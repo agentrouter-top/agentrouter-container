@@ -27,6 +27,10 @@ export const EXTERNAL_ENDPOINT_STATUSES = [
 export const ExternalEndpointStatusSchema = z.enum(EXTERNAL_ENDPOINT_STATUSES)
 export type ExternalEndpointStatus = z.infer<typeof ExternalEndpointStatusSchema>
 
+export const EXTERNAL_ENDPOINT_APP_SCOPES = ['platform_shared', 'app_local'] as const
+export const ExternalEndpointAppScopeSchema = z.enum(EXTERNAL_ENDPOINT_APP_SCOPES)
+export type ExternalEndpointAppScope = z.infer<typeof ExternalEndpointAppScopeSchema>
+
 export const EXTERNAL_INGEST_WAKEUP_POLICIES = [
   'passive_index',
   'when_idle',
@@ -91,6 +95,10 @@ export const EXTERNAL_INGEST_DEFAULTS = Object.freeze({
   URL_INGEST_TIMEOUT_MS: 15_000,
   URL_INGEST_MAX_REDIRECTS: 3,
   URL_INGEST_RATE_LIMIT_PER_MIN: 10,
+  WECHAT_CONTEXT_TOKEN_TTL_MS: 24 * 60 * 60 * 1000, // 24h WeChat reply window
+  EXTERNAL_REPLY_RATE_LIMIT_PER_MIN: 10,
+  EXTERNAL_REPLY_RATE_LIMIT_PER_DAY: 100,
+  EXTERNAL_REPLY_IDEMPOTENCY_TTL_MS: 5 * 60 * 1000, // 5 min dedupe TTL
 })
 
 // ---- External Endpoint DTOs (Zero Secret Material Ever Exposed) -----------------------------------------
@@ -101,6 +109,7 @@ export const ExternalEndpointSummarySchema = z.object({
   kind: ExternalEndpointKindSchema,
   displayName: z.string().min(1).max(160),
   status: ExternalEndpointStatusSchema,
+  appScope: ExternalEndpointAppScopeSchema.default('platform_shared'),
   hasCredentials: z.boolean(),
   credentialKid: z.string().min(1).max(64).nullable().default(null),
   config: z.record(z.string(), z.unknown()).default({}),
@@ -122,6 +131,7 @@ export const CreateExternalEndpointRequestSchema = z.object({
   kind: ExternalEndpointKindSchema,
   displayName: z.string().trim().min(1).max(160),
   status: z.enum(['pending_bind', 'active', 'paused']).optional(),
+  appScope: ExternalEndpointAppScopeSchema.optional(),
   defaultProjectId: z.string().trim().min(1).max(128).nullable().optional(),
   defaultTargetUri: z.string().trim().min(1).max(256).nullable().optional(),
   wakeupPolicy: ExternalIngestWakeupPolicySchema.default('passive_index'),
@@ -133,6 +143,7 @@ export type CreateExternalEndpointRequest = z.input<typeof CreateExternalEndpoin
 export const UpdateExternalEndpointRequestSchema = z.object({
   displayName: z.string().trim().min(1).max(160).optional(),
   status: z.enum(['active', 'paused', 'revoked']).optional(),
+  appScope: ExternalEndpointAppScopeSchema.optional(),
   defaultProjectId: z.string().trim().min(1).max(128).nullable().optional(),
   defaultTargetUri: z.string().trim().min(1).max(256).nullable().optional(),
   wakeupPolicy: ExternalIngestWakeupPolicySchema.optional(),
@@ -259,7 +270,9 @@ export type WechatQrUxStatus = z.infer<typeof WechatQrUxStatusSchema>
 export const WechatQrStartRequestSchema = z
   .object({
     defaultProjectId: z.string().trim().min(1).max(128).nullable().optional(),
+    defaultTargetUri: z.string().trim().min(1).max(256).nullable().optional(),
     displayName: z.string().trim().min(1).max(160).optional(),
+    appScope: ExternalEndpointAppScopeSchema.optional(),
     wakeupPolicy: z.enum(['passive_index', 'when_idle']).optional(),
     debounceWindowMs: z.number().int().min(0).max(300_000).optional(),
   })
@@ -288,3 +301,38 @@ export const WechatQrStatusResponseSchema = z.object({
   alreadyBound: z.boolean().optional(),
 })
 export type WechatQrStatusResponse = z.infer<typeof WechatQrStatusResponseSchema>
+
+// ---- Bidirectional Outbound External Channel Reply DTOs (ZERO Secret/Token Exposure!) -------------------
+
+export const ExternalChannelReplyRequestSchema = z.object({
+  projectId: z.string().trim().min(1).max(128),
+  text: z.string().trim().min(1).max(2000),
+  shareArtifactIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
+  shareFileIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+})
+export type ExternalChannelReplyRequest = z.input<typeof ExternalChannelReplyRequestSchema>
+
+export const ExternalChannelSharedLinkSchema = z.object({
+  kind: z.enum(['artifact', 'file']),
+  sourceId: z.string().min(1).max(128),
+  artifactId: z.string().min(1).max(128),
+  shareId: z.string().min(1).max(128),
+  title: z.string().min(1).max(260),
+  sharePath: z.string().min(1).max(512),
+  url: z.string().min(1).max(2048),
+  reused: z.boolean().default(false),
+})
+export type ExternalChannelSharedLink = z.infer<typeof ExternalChannelSharedLinkSchema>
+
+export const ExternalChannelReplyResponseSchema = z.object({
+  ok: z.literal(true),
+  endpointId: z.string().min(1).max(64),
+  channelKind: ExternalEndpointKindSchema,
+  deliveredAt: z.string().datetime(),
+  deduplicated: z.boolean().default(false),
+  scrubApplied: z.boolean().default(false),
+  sharedLinks: z.array(ExternalChannelSharedLinkSchema).default([]),
+  textPreviewLength: z.number().int().nonnegative(),
+})
+export type ExternalChannelReplyResponse = z.infer<typeof ExternalChannelReplyResponseSchema>

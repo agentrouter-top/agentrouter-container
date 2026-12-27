@@ -354,14 +354,27 @@ export class WechatIlinkConnector implements IngestConnector {
       return
     }
 
-    // Persist fresh `context_token` encrypted inside Vault (fenced!)
+    // Persist fresh `context_token` encrypted inside Vault (fenced!), refreshing
+    // `context_token_updated_at` even when Tencent reuses the same token string across messages
+    // so the 24h outbound reply window accurately tracks the latest inbound customer message.
     const incomingContextToken =
       typeof msg.context_token === 'string' ? msg.context_token.trim() : ''
+    const nowDate = this.nowFn()
+    const prevUpdatedMs = creds.context_token_updated_at
+      ? Date.parse(creds.context_token_updated_at)
+      : NaN
+    const tokenTimestampStale =
+      Boolean(incomingContextToken) &&
+      (!Number.isFinite(prevUpdatedMs) || nowDate.getTime() - prevUpdatedMs >= 60_000)
     const needsUserFill = !creds.ilink_user_id && Boolean(fromUserId)
-    if ((incomingContextToken && incomingContextToken !== creds.context_token) || needsUserFill) {
+    if (
+      (incomingContextToken &&
+        (incomingContextToken !== creds.context_token || tokenTimestampStale)) ||
+      needsUserFill
+    ) {
       if (incomingContextToken) {
         creds.context_token = incomingContextToken
-        creds.context_token_updated_at = this.nowFn().toISOString()
+        creds.context_token_updated_at = nowDate.toISOString()
       }
       if (needsUserFill) {
         creds.ilink_user_id = fromUserId

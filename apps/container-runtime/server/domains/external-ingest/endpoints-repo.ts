@@ -1,18 +1,25 @@
 // Tenant-Scoped External Endpoints & Batches Repository (`endpoints-repo.ts`).
 // Handles CRUD for `external_endpoints`, atomic credential encryption/wiping, and batch queries
 // while strictly ensuring zero plaintext or ciphertext credentials ever escape into DTOs.
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
 import {
   CreateExternalEndpointRequestSchema,
   UpdateExternalEndpointRequestSchema,
+  type ExternalEndpointAppScope,
   type ExternalEndpointKind,
   type ExternalEndpointSummary,
   type ExternalIngestBatchSummary,
 } from '../../../../../packages/container-protocol/src/external-ingest.ts'
 import { HttpError } from '../../errors.ts'
 import { toIso, toIsoOrNull } from '../shared/mappers.ts'
+import {
+  computeWechatBotFingerprint,
+  resolveSynchronizedChannelBinding,
+} from './channel-authority.ts'
 import type { ExternalEndpointRecord, IngestConnector } from './connector-types.ts'
+
+export { computeWechatBotFingerprint }
 import type { ExternalCredentialVault } from './credential-vault.ts'
 import { ensureExternalIngestSchema } from './external-ingest-schema.ts'
 import {
@@ -23,9 +30,6 @@ import {
 
 export const MAX_ENDPOINTS_PER_TENANT = 16
 export const MAX_ENDPOINT_CONFIG_BYTES = 8_192
-
-const PROJECT_TARGET_URI_RE = /^agent:\/\/project\/([A-Za-z0-9_-]{1,128})\/([a-z][a-z0-9_-]{0,47})$/
-const HUMAN_TARGET_URI_RE = /^human:\/\/([^/\s]{1,200})\/(web|mobile|wechat|cli)$/
 
 export interface ExternalEndpointsRepoOptions {
   pool: Pool
@@ -111,45 +115,13 @@ export class ExternalEndpointsRepo {
     }
   }
 
-  private async validateSameTenantTargetUri(
+  private resolveSynchronizedBinding(
     ownerSubject: string,
-    rawUri: string | null | undefined,
-  ): Promise<string | null> {
-    if (rawUri === undefined || rawUri === null) return null
-    const trimmed = rawUri.trim()
-    if (!trimmed) return null
-    if (trimmed.length > 256 || /[\u0000-\u001f\u007f\s]/.test(trimmed) || trimmed.includes('..')) {
-      throw new HttpError(400, 'invalid_default_target_uri', 'Invalid defaultTargetUri format')
-    }
-
-    const projMatch = trimmed.match(PROJECT_TARGET_URI_RE)
-    if (projMatch?.[1]) {
-      await this.verifyOwnedProject(ownerSubject, projMatch[1])
-      return trimmed
-    }
-
-    const humanMatch = trimmed.match(HUMAN_TARGET_URI_RE)
-    if (humanMatch?.[1]) {
-      let decodedSub: string
-      try {
-        decodedSub = decodeURIComponent(humanMatch[1])
-      } catch {
-        throw new HttpError(400, 'invalid_default_target_uri', 'Malformed human target URI encoding')
-      }
-      if (decodedSub !== ownerSubject) {
-        throw new HttpError(
-          403,
-          'forbidden',
-          'defaultTargetUri cannot target a different tenant subject',
-        )
-      }
-      return trimmed
-    }
-
-    throw new HttpError(
-      400,
-      'invalid_default_target_uri',
-      'defaultTargetUri must be a same-tenant agent://project/<id>/<role> or human://<subject>/<channel> URI',
+    current: { defaultProjectId: string | null; defaultTargetUri: string | null },
+    patch: { defaultProjectId?: string | null; defaultTargetUri?: string | null },
+  ): Promise<{ defaultProjectId: string | null; defaultTargetUri: string | null }> {
+    return resolveSynchronizedChannelBinding(ownerSubject, current, patch, (sub, pid) =>
+      this.verifyOwnedProject(sub, pid),
     )
   }
 
@@ -230,9 +202,34 @@ export class ExternalEndpointsRepo {
   ): Promise<ExternalEndpointSummary> {
     await ensureExternalIngestSchema(this.pool)
     const body = CreateExternalEndpointRequestSchema.parse(rawBody)
-    this.assertConfigSizeSafe(body.config ?? {})
+    const appScope: ExternalEndpointAppScope =
+      body.appScope ??
+      (body.config?.appScope === 'app_local' ? 'app_local' : 'platform_shared')
+    const inferredWxFingerprint =
+      body.kind === 'wechat_ilink' && credentials
+        ? computeWechatBotFingerprint(
+            typeof credentials.ilink_bot_id === 'string'
+              ? credentials.ilink_bot_id
+              : typeof credentials.ilinkBotId === 'string'
+                ? credentials.ilinkBotId
+                : null,
+            typeof credentials.ilink_user_id === 'string'
+              ? credentials.ilink_user_id
+              : typeof credentials.ilinkUserId === 'string'
+                ? credentials.ilinkUserId
+                : null,
+          )
+        : null
+    const mergedConfig: Record<string, unknown> = {
+      ...(body.config ?? {}),
+      appScope,
+      ...(inferredWxFingerprint && !body.config?.ilinkBotFingerprint
+        ? { ilinkBotFingerprint: inferredWxFingerprint }
+        : {}),
+    }
+    this.assertConfigSizeSafe(mergedConfig)
 
-    if (body.wakeupPolicy === 'urgent' && body.config?.allowUrgentWakeup !== true) {
+    if (body.wakeupPolicy === 'urgent' && mergedConfig.allowUrgentWakeup !== true) {
       throw new HttpError(
         403,
         'urgent_wakeup_not_enabled',
@@ -259,12 +256,13 @@ export class ExternalEndpointsRepo {
       )
     }
 
-    if (body.defaultProjectId) {
-      await this.verifyOwnedProject(ownerSubject, body.defaultProjectId)
-    }
-    const validatedTargetUri = await this.validateSameTenantTargetUri(
+    const resolvedBinding = await this.resolveSynchronizedBinding(
       ownerSubject,
-      body.defaultTargetUri,
+      { defaultProjectId: null, defaultTargetUri: null },
+      {
+        ...(body.defaultProjectId !== undefined ? { defaultProjectId: body.defaultProjectId } : {}),
+        ...(body.defaultTargetUri !== undefined ? { defaultTargetUri: body.defaultTargetUri } : {}),
+      },
     )
 
     const endpointId = `eep_${randomUUID().replace(/-/g, '').slice(0, 12)}`
@@ -294,9 +292,9 @@ export class ExternalEndpointsRepo {
           body.displayName,
           status,
           encryptedCredentials,
-          JSON.stringify(body.config ?? {}),
-          validatedTargetUri,
-          body.defaultProjectId ?? null,
+          JSON.stringify(mergedConfig),
+          resolvedBinding.defaultTargetUri,
+          resolvedBinding.defaultProjectId,
           body.wakeupPolicy,
           body.debounceWindowMs,
           nowIso,
@@ -321,7 +319,18 @@ export class ExternalEndpointsRepo {
       throw new HttpError(409, 'endpoint_revoked', `External endpoint ${endpointId} has been revoked`)
     }
     const body = UpdateExternalEndpointRequestSchema.parse(rawBody)
-    const nextConfig = body.config !== undefined ? body.config : existing.config
+    const baseConfig = body.config !== undefined ? { ...body.config } : { ...existing.config }
+    const resolvedAppScope: ExternalEndpointAppScope =
+      body.appScope ??
+      (baseConfig.appScope === 'app_local'
+        ? 'app_local'
+        : existing.config.appScope === 'app_local' && body.config === undefined
+          ? 'app_local'
+          : 'platform_shared')
+    const nextConfig: Record<string, unknown> = {
+      ...baseConfig,
+      appScope: resolvedAppScope,
+    }
     this.assertConfigSizeSafe(nextConfig)
     const nextWakeup = body.wakeupPolicy ?? existing.wakeupPolicy
     if (nextWakeup === 'urgent' && nextConfig.allowUrgentWakeup !== true) {
@@ -332,15 +341,19 @@ export class ExternalEndpointsRepo {
       )
     }
 
-    const nextDefaultProjectId =
-      body.defaultProjectId !== undefined ? body.defaultProjectId : existing.defaultProjectId
-    if (nextDefaultProjectId) {
-      await this.verifyOwnedProject(ownerSubject, nextDefaultProjectId)
-    }
-    const nextTargetUri =
-      body.defaultTargetUri !== undefined
-        ? await this.validateSameTenantTargetUri(ownerSubject, body.defaultTargetUri)
-        : existing.defaultTargetUri
+    const resolvedBinding = await this.resolveSynchronizedBinding(
+      ownerSubject,
+      {
+        defaultProjectId: existing.defaultProjectId,
+        defaultTargetUri: existing.defaultTargetUri,
+      },
+      {
+        ...(body.defaultProjectId !== undefined ? { defaultProjectId: body.defaultProjectId } : {}),
+        ...(body.defaultTargetUri !== undefined ? { defaultTargetUri: body.defaultTargetUri } : {}),
+      },
+    )
+    const nextDefaultProjectId = resolvedBinding.defaultProjectId
+    const nextTargetUri = resolvedBinding.defaultTargetUri
 
     const nextStatus = body.status ?? existing.status
     if (nextStatus === 'revoked') {
@@ -456,7 +469,7 @@ export class ExternalEndpointsRepo {
       `SELECT * FROM external_endpoints
        WHERE owner_subject = $1 AND kind = 'wechat_ilink' AND status IN ('active', 'paused')
        ORDER BY updated_at DESC
-       LIMIT 4`,
+       LIMIT 16`,
       [ownerSubject],
     )
     const tokens: string[] = []
@@ -486,17 +499,65 @@ export class ExternalEndpointsRepo {
     return res.rows[0] ? mapExternalEndpointRecord(res.rows[0]) : null
   }
 
+  async findActiveWechatEndpointByFingerprint(
+    ownerSubject: string,
+    botFingerprint: string,
+  ): Promise<ExternalEndpointRecord | null> {
+    await ensureExternalIngestSchema(this.pool)
+    const res = await this.pool.query(
+      `SELECT * FROM external_endpoints
+       WHERE owner_subject = $1
+         AND kind = 'wechat_ilink'
+         AND status <> 'revoked'
+         AND config_json->>'ilinkBotFingerprint' = $2
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      [ownerSubject, botFingerprint],
+    )
+    if (res.rows[0]) return mapExternalEndpointRecord(res.rows[0])
+
+    // Backward-compatible fallback for legacy WeChat rows lacking `config_json.ilinkBotFingerprint`
+    const legacyRes = await this.pool.query(
+      `SELECT * FROM external_endpoints
+       WHERE owner_subject = $1
+         AND kind = 'wechat_ilink'
+         AND status <> 'revoked'
+         AND (config_json->>'ilinkBotFingerprint') IS NULL
+       ORDER BY updated_at DESC
+       LIMIT 16`,
+      [ownerSubject],
+    )
+    for (const row of legacyRes.rows) {
+      const rec = mapExternalEndpointRecord(row)
+      try {
+        const creds = this.decryptEndpointCredentials(rec)
+        const fp = computeWechatBotFingerprint(
+          typeof creds?.ilink_bot_id === 'string' ? creds.ilink_bot_id : null,
+          typeof creds?.ilink_user_id === 'string' ? creds.ilink_user_id : null,
+        )
+        if (fp === botFingerprint) return rec
+      } catch {
+        // ignore undecryptable legacy records
+      }
+    }
+    return null
+  }
+
   /**
-   * Upserts the tenant's `wechat_ilink` endpoint upon QR confirmation:
-   * - Re-binding an existing non-revoked WeChat endpoint (e.g. `reauth_required` / `paused` / `active`)
-   *   aborts any running poller, replaces encrypted credentials atomically, and restores `status = 'active'`.
-   * - Otherwise creates a new active `wechat_ilink` endpoint respecting `MAX_ENDPOINTS_PER_TENANT`.
+   * Upserts a `wechat_ilink` channel upon QR confirmation, strictly keyed by
+   * `(owner_subject, ilinkBotFingerprint)`:
+   * - Re-scanning the SAME WeChat account updates/re-auths that exact channel without touching
+   *   any other bound WeChat channels.
+   * - Scanning a DIFFERENT WeChat account creates a separate independent `wechat_ilink` channel
+   *   under the same user (up to `MAX_ENDPOINTS_PER_TENANT = 16`).
    * - Fail-closed `503` if credential vault is unconfigured.
    */
   async upsertWechatIlinkEndpoint(input: {
     ownerSubject: string
-    displayName: string
-    defaultProjectId: string | null
+    displayName?: string
+    defaultProjectId?: string | null
+    defaultTargetUri?: string | null
+    appScope?: ExternalEndpointAppScope
     wakeupPolicy: 'passive_index' | 'when_idle'
     debounceWindowMs: number
     credentials: {
@@ -508,49 +569,54 @@ export class ExternalEndpointsRepo {
     }
   }): Promise<ExternalEndpointSummary> {
     await ensureExternalIngestSchema(this.pool)
-    if (input.defaultProjectId) {
-      await this.verifyOwnedProject(input.ownerSubject, input.defaultProjectId)
-    }
-
-    const existingRes = await this.pool.query(
-      `SELECT * FROM external_endpoints
-       WHERE owner_subject = $1 AND kind = 'wechat_ilink' AND status <> 'revoked'
-       ORDER BY updated_at DESC
-       LIMIT 1`,
-      [input.ownerSubject],
-    )
 
     const nowIso = this.nowFn().toISOString()
-    const botFingerprint = input.credentials.ilink_bot_id
-      ? createHash('sha256')
-          .update('xuzhang:ilink-bot-fp:v1:')
-          .update(input.credentials.ilink_bot_id)
-          .digest('hex')
-          .slice(0, 16)
+    const botFingerprint = computeWechatBotFingerprint(
+      input.credentials.ilink_bot_id,
+      input.credentials.ilink_user_id,
+    )
+
+    const existing = botFingerprint
+      ? await this.findActiveWechatEndpointByFingerprint(input.ownerSubject, botFingerprint)
       : null
+
+    const resolvedAppScope: ExternalEndpointAppScope =
+      input.appScope ??
+      (existing?.config?.appScope === 'app_local' ? 'app_local' : 'platform_shared')
     const nonSecretMeta: Record<string, unknown> = {
+      appScope: resolvedAppScope,
       ...(botFingerprint ? { ilinkBotFingerprint: botFingerprint } : {}),
       boundAt: nowIso,
     }
 
-    if (existingRes.rows[0]) {
-      const existing = mapExternalEndpointRecord(existingRes.rows[0])
+    if (existing) {
       this.leaseManager.revokeLocalPoller(existing.id, 'wechat_rebound')
+
+      const bindingPatch: { defaultProjectId?: string | null; defaultTargetUri?: string | null } = {}
+      if (input.defaultProjectId !== undefined && input.defaultProjectId !== null) {
+        bindingPatch.defaultProjectId = input.defaultProjectId
+      }
+      if (input.defaultTargetUri !== undefined && input.defaultTargetUri !== null) {
+        bindingPatch.defaultTargetUri = input.defaultTargetUri
+      }
+      const nextBinding = await this.resolveSynchronizedBinding(
+        input.ownerSubject,
+        {
+          defaultProjectId: existing.defaultProjectId,
+          defaultTargetUri: existing.defaultTargetUri,
+        },
+        bindingPatch,
+      )
 
       const encrypted = this.vault.encryptEndpointCredentials(input.credentials, {
         endpointId: existing.id,
         ownerSubject: input.ownerSubject,
         kind: 'wechat_ilink',
       })
-      const sameBot =
-        Boolean(botFingerprint) &&
-        existing.config?.ilinkBotFingerprint === botFingerprint
       const sanitizedPrevConfig = { ...existing.config }
       delete sanitizedPrevConfig.ilinkBotId
       delete sanitizedPrevConfig.ilink_bot_id
       const mergedConfig = { ...sanitizedPrevConfig, ...nonSecretMeta }
-      const nextDefaultProjectId =
-        input.defaultProjectId !== null ? input.defaultProjectId : existing.defaultProjectId
 
       const updRes = await this.pool.query(
         `UPDATE external_endpoints
@@ -559,9 +625,9 @@ export class ExternalEndpointsRepo {
              encrypted_credentials_json = $4,
              config_json = $5::jsonb,
              default_project_id = $6,
-             wakeup_policy = $7,
-             debounce_window_ms = $8,
-             cursor_state_json = CASE WHEN $9::boolean THEN cursor_state_json ELSE '{}'::jsonb END,
+             default_target_uri = $7,
+             wakeup_policy = $8,
+             debounce_window_ms = $9,
              lease_owner = NULL,
              lease_expires_at = NULL,
              last_error_code = NULL,
@@ -572,32 +638,35 @@ export class ExternalEndpointsRepo {
         [
           existing.id,
           input.ownerSubject,
-          input.displayName || existing.displayName,
+          input.displayName?.trim() || existing.displayName,
           encrypted,
           JSON.stringify(mergedConfig),
-          nextDefaultProjectId,
+          nextBinding.defaultProjectId,
+          nextBinding.defaultTargetUri,
           input.wakeupPolicy,
           input.debounceWindowMs,
-          sameBot,
           nowIso,
         ],
       )
       return mapExternalEndpointSummary(mapExternalEndpointRecord(updRes.rows[0]!))
     }
 
-    return this.createEndpoint(
-      input.ownerSubject,
-      {
-        kind: 'wechat_ilink',
-        displayName: input.displayName || '微信收件助手',
-        status: 'active',
-        defaultProjectId: input.defaultProjectId,
-        wakeupPolicy: input.wakeupPolicy,
-        debounceWindowMs: input.debounceWindowMs,
-        config: nonSecretMeta,
-      },
-      input.credentials,
-    )
+    const createPayload: Record<string, unknown> = {
+      kind: 'wechat_ilink',
+      displayName: input.displayName?.trim() || '微信助手',
+      status: 'active',
+      appScope: resolvedAppScope,
+      wakeupPolicy: input.wakeupPolicy,
+      debounceWindowMs: input.debounceWindowMs,
+      config: nonSecretMeta,
+    }
+    if (input.defaultProjectId !== undefined) {
+      createPayload.defaultProjectId = input.defaultProjectId
+    }
+    if (input.defaultTargetUri !== undefined) {
+      createPayload.defaultTargetUri = input.defaultTargetUri
+    }
+    return this.createEndpoint(input.ownerSubject, createPayload, input.credentials)
   }
 
   async listBatches(

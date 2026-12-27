@@ -18,6 +18,7 @@ import type { SandboxStorage } from '../../storage.ts'
 import type { ContainerStore } from '../../store.ts'
 import { toIso } from '../shared/mappers.ts'
 import { executeClaimedBatchFlush, type FlushBatchResult } from './batch-flusher.ts'
+import type { ChannelAuthority } from './channel-authority.ts'
 import type {
   EmitExternalMeshEventFn,
   EnqueueExternalItemResult,
@@ -82,6 +83,7 @@ export class ExternalIngestService {
   private readonly nowFn: () => Date
   private readonly log: (msg: string) => void
   private readonly connectors = new Map<ExternalEndpointKind, IngestConnector>()
+  private channelAuthority?: ChannelAuthority
 
   private flushTimer: ReturnType<typeof setInterval> | null = null
   private inFlightFlushPromise: Promise<void> | null = null
@@ -132,6 +134,10 @@ export class ExternalIngestService {
 
   registerConnector(connector: IngestConnector): void {
     this.connectors.set(connector.kind, connector)
+  }
+
+  setChannelAuthority(authority: ChannelAuthority): void {
+    this.channelAuthority = authority
   }
 
   // ---- Endpoint Repository Delegates --------------------------------------------------------------------
@@ -258,6 +264,8 @@ export class ExternalIngestService {
       explicitProjectId: input.explicitProjectId,
       routingText: input.routingText,
       endpointDefaultProjectId: endpoint.defaultProjectId,
+      endpointDefaultTargetUri: endpoint.defaultTargetUri,
+      enableSingleActiveProjectAutoRoute: endpoint.kind !== 'url_ingest',
     })
 
     // 3. Dedupe Check 2: identical `sha256` inside collecting batch OR within `dedupeWithinHours`
@@ -511,6 +519,7 @@ export class ExternalIngestService {
       nowFn: this.nowFn,
       getConnector: (k: ExternalEndpointKind) => this.connectors.get(k),
       decryptEndpointCredentials: (ep: ExternalEndpointRecord) => this.decryptEndpointCredentials(ep),
+      channelAuthority: this.channelAuthority,
     }
   }
 

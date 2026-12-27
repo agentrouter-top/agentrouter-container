@@ -18,6 +18,7 @@ import {
   DANGEROUS_SPACE_MIMES,
   inferSpaceMimeType,
 } from '../shared/types.ts'
+import { parseProjectIdFromTargetUri } from './channel-authority.ts'
 
 const HASH_PROJECT_TAG_RE = /^#([^\s#]{1,64})(?:\s+|$)/
 
@@ -46,7 +47,12 @@ export interface ResolvedIngestDestination {
   targetKind: ExternalIngestTargetKind
   targetProjectId: string | null
   targetProjectTitle: string | null
-  matchedBy: 'explicit_project' | 'hash_tag' | 'endpoint_default' | 'personal_space_fallback'
+  matchedBy:
+    | 'explicit_project'
+    | 'hash_tag'
+    | 'endpoint_default'
+    | 'single_active_project'
+    | 'personal_space_fallback'
   fallbackReason: string | null
   batchKey: string
 }
@@ -57,6 +63,9 @@ export interface ResolveIngestDestinationInput {
   explicitProjectId?: string | null
   routingText?: string | null
   endpointDefaultProjectId?: string | null
+  endpointDefaultTargetUri?: string | null
+  /** When true (channel endpoints like `wechat_ilink`), auto-routes to the user's sole active project when unpinned. */
+  enableSingleActiveProjectAutoRoute?: boolean
 }
 
 /**
@@ -157,8 +166,9 @@ export async function resolveIngestDestination(
     }
   }
 
-  // 3. Endpoint bound default project (must still be active & owned by ownerSubject)
-  const boundPid = input.endpointDefaultProjectId?.trim() || null
+  // 3. Endpoint bound main Agent (`defaultTargetUri` -> project OR `defaultProjectId`)
+  const parsedTargetProj = parseProjectIdFromTargetUri(input.endpointDefaultTargetUri)
+  const boundPid = parsedTargetProj?.projectId ?? (input.endpointDefaultProjectId?.trim() || null)
   if (boundPid) {
     const res = await pool.query(
       `SELECT id, subject, title, status, purged_at, archived_at
@@ -187,7 +197,36 @@ export async function resolveIngestDestination(
     fallbackReason = fallbackReason ?? 'default_project_unavailable'
   }
 
-  // 4. Personal Space External Inbox fallback
+  // 4. Smart Zero-Burden Auto-Route for unpinned channel endpoints:
+  // If user didn't explicitly pin a project and didn't specify a `#项目名` tag,
+  // auto-route directly when they have EXACTLY 1 active non-archived project;
+  // if they have multiple active projects (or 0), archive safely into Personal Space `外部收件箱/`!
+  if (input.enableSingleActiveProjectAutoRoute && !tag && !boundPid) {
+    const activeRes = await pool.query(
+      `SELECT id, title
+       FROM projects
+       WHERE subject = $1
+         AND purged_at IS NULL
+         AND archived_at IS NULL
+         AND status NOT IN ('cancelled', 'completed')
+       ORDER BY updated_at DESC, created_at DESC
+       LIMIT 2`,
+      [ownerSubject],
+    )
+    if (activeRes.rows.length === 1) {
+      const sole = activeRes.rows[0]!
+      return {
+        targetKind: 'project',
+        targetProjectId: String(sole.id),
+        targetProjectTitle: String(sole.title),
+        matchedBy: 'single_active_project',
+        fallbackReason: null,
+        batchKey: `${endpointId}:${String(sole.id)}`,
+      }
+    }
+  }
+
+  // 5. Personal Space External Inbox fallback
   return {
     targetKind: 'personal_space',
     targetProjectId: null,

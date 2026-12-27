@@ -1,10 +1,12 @@
-// Authenticated Customer-Only HTTP Routes for WeChat ClawBot iLink QR Bind:
+// Authenticated Customer-Only HTTP Routes for WeChat ClawBot iLink QR Bind
+// AND Bridge-Only Outbound External Channel Reply Route:
 // - `POST /api/container/v1/external-endpoints/wechat/qr-start` (plus V5 alias `/api/external-endpoints/wechat/qr-start`)
 // - `GET  /api/container/v1/external-endpoints/wechat/qr-status/:sessionId` (plus V5 alias `/api/external-endpoints/wechat/qr-status/:sessionId`)
+// - `POST /api/bridge/v1/external-endpoints/:endpointId/reply` (Bridge-authenticated outbound Agent -> WeChat reply)
 // Strict security guarantees:
-// - Rejects Bridge tokens with `401` and unauthenticated requests with `401`.
-// - Rejects guest accounts with `403`.
-// - Strict per-subject session ownership (`403` on cross-tenant poll).
+// - Rejects Bridge tokens with `401` and unauthenticated requests with `401` on customer routes.
+// - Rejects ineligible/zero-balance guest accounts with `403 guest_forbidden`.
+// - Strict per-subject session ownership (`403` on cross-tenant poll) & per-channel reply isolation (`403`).
 // - Fail-closed `503` when production credential vault master key is unset.
 // - ZERO plaintext or ciphertext secrets ever returned in responses.
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -16,9 +18,11 @@ import {
   type ExternalIngestRouteContext,
 } from './external-ingest.ts'
 import {
-  computeIsGuest,
   decodePathParam,
+  headerStr,
+  isSubjectWechatBindEligible,
   readJsonBody,
+  resolveRequestBaseUrl,
   sendJson,
   type RouteContext,
 } from './helpers.ts'
@@ -30,6 +34,8 @@ const QR_START_PATHS = new Set([
 
 const QR_STATUS_RE =
   /^\/api(?:\/container\/v1)?\/external-endpoints\/wechat\/qr-status\/([^/]+)$/
+
+const BRIDGE_EXTERNAL_REPLY_RE = /^\/api\/bridge\/v1\/external-endpoints\/([^/]+)\/reply$/
 
 const defaultWechatQrStartLimiter = createSubjectSlidingRateLimiter(15, 60_000)
 const defaultWechatQrStatusLimiter = createSubjectSlidingRateLimiter(60, 60_000)
@@ -101,8 +107,8 @@ export async function tryRouteWechatIlink(
 
   const domain = resolveDomain(ctx, options.domain)
   const identity = await ctx.auth.requireCustomerIdentity(req)
-  const isGuest = await computeIsGuest(ctx, identity)
-  if (isGuest) {
+  const eligible = await isSubjectWechatBindEligible(ctx, identity)
+  if (!eligible) {
     throw new HttpError(
       403,
       'guest_forbidden',
@@ -156,6 +162,44 @@ export async function tryRouteWechatIlink(
   }
 
   return false
+}
+
+/**
+ * Bridge-authenticated outbound channel reply route:
+ * `POST /api/bridge/v1/external-endpoints/:endpointId/reply`
+ * Strictly verifies Bridge auth (`requireBridgeAuth`), optional `X-Bridge-Project-Id` scope,
+ * cross-tenant ownership, 24h WeChat `context_token` window, rate limits, and idempotency.
+ */
+export async function tryRouteBridgeExternalChannelReply(
+  ctx: ExternalIngestRouteContext,
+  method: string,
+  pathname: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: { domain?: ExternalIngestDomain } = {},
+): Promise<boolean> {
+  const match = pathname.match(BRIDGE_EXTERNAL_REPLY_RE)
+  if (!match) return false
+
+  ctx.auth.requireBridgeAuth(req)
+  if (method !== 'POST') {
+    throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+  }
+
+  const domain = resolveDomain(ctx, options.domain)
+  const endpointId = decodePathParam(match[1]!)
+  const rawBody = await readJsonBody(req, 64 * 1024)
+  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+  const publicBaseUrl = ctx.config.publicBaseUrl || resolveRequestBaseUrl(req)
+
+  const result = await domain.replyExternalChannel({
+    endpointId,
+    rawBody,
+    scopedProjectId,
+    publicBaseUrl,
+  })
+  sendJson(res, 200, result)
+  return true
 }
 
 export function registerWechatIlinkRoutes(

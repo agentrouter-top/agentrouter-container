@@ -1,5 +1,5 @@
 /* ==========================================================================
-   XuZhang (序章) V5 · Zero-Jargon Minimalist WeChat Receive Modal
+   XuZhang (序章) V5 · Zero-Jargon Multi-WeChat Receive & Main-Agent Binding
    Fixed 460x528px Porcelain Geometry (Delta-W=0, Delta-H=0 across all states)
    Misty Alabaster x Twilight Indigo · Solid Porcelain ONLY · ZERO blur
    ========================================================================== */
@@ -33,7 +33,7 @@
 
 /* Header */
 .v5-wx-head {
-  flex: 0 0 auto; padding: 20px 28px 16px; background: #FFFFFF;
+  flex: 0 0 auto; padding: 18px 26px 14px; background: #FFFFFF;
   border-bottom: 1px solid rgba(43, 37, 66, 0.09);
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
 }
@@ -62,21 +62,22 @@
 /* Body */
 .v5-wx-body {
   flex: 1 1 0%; min-height: 0; overflow-y: auto; overflow-x: hidden;
-  padding: 20px 28px; background: #FFFFFF; display: flex; flex-direction: column; gap: 15px; box-sizing: border-box;
+  padding: 15px 26px; background: #FFFFFF; display: flex; flex-direction: column; gap: 11px; box-sizing: border-box;
 }
-.v5-wx-lead { margin: 0; font-size: 13px; line-height: 1.62; color: #56506E; }
+.v5-wx-lead { margin: 0; font-size: 12.5px; line-height: 1.56; color: #56506E; }
+.v5-wx-qr-backbar { display: flex; align-items: center; margin: -4px 0 -2px -6px; }
 
 /* Unbound / QR Scanning Stage */
 .v5-wx-qr-stage {
   flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 14px; padding: 4px 0;
+  gap: 10px; padding: 2px 0;
 }
 .v5-wx-qr-frame {
-  position: relative; width: 204px; height: 204px; border-radius: 12px; background: #FFFFFF;
+  position: relative; width: 196px; height: 196px; border-radius: 12px; background: #FFFFFF;
   border: 1px solid rgba(43, 37, 66, 0.11); display: flex; align-items: center; justify-content: center;
   overflow: hidden; flex-shrink: 0;
 }
-.v5-wx-qr-svg { width: 192px; height: 192px; display: block; }
+.v5-wx-qr-svg { width: 184px; height: 184px; display: block; }
 .v5-wx-qr-frame.is-dimmed .v5-wx-qr-svg { opacity: 0.16; }
 .v5-wx-qr-mask {
   position: absolute; inset: 0; background: rgba(255, 255, 255, 0.92);
@@ -102,7 +103,20 @@
 }
 .v5-wx-verify-input:focus { border-color: #5B4D96; box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.12); }
 
-/* Connected / Reauth Calm Rows (Zero box-in-box clutter) */
+/* Multi-WeChat Channel Pool & Calm Porcelain Cards */
+.v5-wx-channel-list { display: flex; flex-direction: column; gap: 10px; }
+.v5-wx-channel-card {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
+  border-radius: 10px; background: #FAF9FC; border: 1px solid rgba(43, 37, 66, 0.09);
+}
+.v5-wx-channel-card.is-reauth { background: #F5F3FA; border-color: rgba(91, 77, 150, 0.22); }
+.v5-wx-ch-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.v5-wx-ch-acts { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.v5-wx-ch-bind {
+  display: flex; flex-direction: column; gap: 6px;
+  padding-top: 9px; border-top: 1px solid rgba(43, 37, 66, 0.07);
+}
+
 .v5-wx-state-band {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 14px 16px; border-radius: 10px; background: #FAF9FC; border: 1px solid rgba(43, 37, 66, 0.09);
@@ -111,45 +125,57 @@
   background: #F5F3FA; border-color: rgba(91, 77, 150, 0.22);
   flex-direction: column; align-items: flex-start; gap: 6px;
 }
-.v5-wx-state-l { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.v5-wx-state-l { display: flex; align-items: flex-start; gap: 9px; min-width: 0; flex: 1 1 auto; }
+.v5-wx-state-copy { min-width: 0; flex: 1 1 auto; }
+.v5-wx-state-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .v5-wx-live-dot {
   width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; flex-shrink: 0;
   background: #397D68; box-shadow: 0 0 0 3px #E5F1EC;
 }
 .v5-wx-live-dot.is-paused { background: #9A96A7; box-shadow: none; }
-.v5-wx-state-title { font-size: 13.6px; font-weight: 640; color: #151320; line-height: 1.35; }
-.v5-wx-state-sub { margin-top: 2px; font-size: 11.8px; color: #746F83; line-height: 1.5; }
-
-.v5-wx-section {
-  display: flex; flex-direction: column; gap: 8px;
-  padding-top: 14px; border-top: 1px solid rgba(43, 37, 66, 0.09);
+.v5-wx-live-dot.is-reauth { background: #5B4D96; box-shadow: 0 0 0 3px #EEEBF7; }
+.v5-wx-state-title { font-size: 13.4px; font-weight: 640; color: #151320; line-height: 1.35; }
+.v5-wx-scope-tag {
+  display: inline-flex; align-items: center; height: 19px; padding: 0 7px; border-radius: 999px;
+  background: #EEEBF7; color: #4A3D82; border: 1px solid rgba(91, 77, 150, 0.16);
+  font-size: 10.4px; font-weight: 580; line-height: 1; white-space: nowrap;
 }
+.v5-wx-state-sub { margin-top: 2px; font-size: 11.4px; color: #746F83; line-height: 1.45; }
+
+/* Inline Channel Rename */
+.v5-wx-rename-row { display: flex; align-items: center; gap: 6px; width: 100%; }
+.v5-wx-rename-input {
+  flex: 1 1 auto; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid rgba(91, 77, 150, 0.36);
+  border-radius: 6px; background: #FFFFFF; font-family: inherit; font-size: 12.2px; color: #151320; outline: 0;
+}
+.v5-wx-rename-input:focus { border-color: #5B4D96; box-shadow: 0 0 0 2px rgba(91, 77, 150, 0.12); }
+
 .v5-wx-label {
-  font-size: 12.2px; font-weight: 620; color: #2B2542;
+  font-size: 11.8px; font-weight: 600; color: #2B2542;
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
 .v5-wx-saved-hint { font-size: 11px; font-weight: 560; color: #397D68; }
 .v5-wx-select {
-  appearance: none; width: 100%; height: 38px; padding: 0 34px 0 12px;
-  border: 1px solid rgba(43, 37, 66, 0.15); border-radius: 8px; background-color: #FFFFFF;
+  appearance: none; width: 100%; height: 35px; padding: 0 32px 0 11px;
+  border: 1px solid rgba(43, 37, 66, 0.14); border-radius: 8px; background-color: #FFFFFF;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23746F83' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
-  background-repeat: no-repeat; background-position: right 12px center;
-  font-family: inherit; font-size: 13px; color: #151320; outline: 0; cursor: pointer;
+  background-repeat: no-repeat; background-position: right 11px center;
+  font-family: inherit; font-size: 12.5px; color: #151320; outline: 0; cursor: pointer;
 }
 .v5-wx-select:hover:not(:disabled) { border-color: rgba(91, 77, 150, 0.30); }
 .v5-wx-select:focus { border-color: #5B4D96; box-shadow: 0 0 0 3px rgba(91, 77, 150, 0.12); }
-.v5-wx-helper { margin: 0; font-size: 11.6px; color: #746F83; line-height: 1.5; }
+.v5-wx-helper { margin: 0; font-size: 11.4px; color: #746F83; line-height: 1.5; }
 
-/* Inline 2-Step Disconnect Row */
-.v5-wx-disconnect-row {
-  margin-top: auto; padding-top: 14px; border-top: 1px solid rgba(43, 37, 66, 0.09);
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+/* Pool Footer & Inline 2-Step Disconnect */
+.v5-wx-pool-foot {
+  margin-top: auto; padding-top: 11px; border-top: 1px solid rgba(43, 37, 66, 0.09);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
 .v5-wx-disconnect-confirm {
-  margin-top: auto; padding: 11px 14px; border-radius: 9px; background: #FAF9FC;
-  border: 1px solid rgba(43, 37, 66, 0.12); display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; border-radius: 8px; background: #FFFFFF;
+  border: 1px solid rgba(184, 74, 88, 0.22); display: flex; flex-direction: column; gap: 8px;
 }
-.v5-wx-confirm-msg { margin: 0; font-size: 12px; line-height: 1.55; color: #2B2542; }
+.v5-wx-confirm-msg { margin: 0; font-size: 11.6px; line-height: 1.5; color: #2B2542; }
 .v5-wx-confirm-acts { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 
 /* Centered Notice (503 Unavailable / Guest) */
@@ -171,25 +197,44 @@
 .v5-wx-btn-primary:disabled { opacity: 0.55; cursor: wait; }
 .v5-wx-btn-full { width: 100%; }
 
+.v5-wx-btn-mini-primary {
+  appearance: none; border: 1px solid #5B4D96; background: #5B4D96; color: #FFFFFF;
+  height: 26px; padding: 0 10px; border-radius: 6px; font-family: inherit; font-size: 11.4px; font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+}
+.v5-wx-btn-mini-primary:hover:not(:disabled) { background: #4D4085; border-color: #4D4085; }
+.v5-wx-btn-mini-ghost {
+  appearance: none; border: 1px solid rgba(43, 37, 66, 0.15); background: #FFFFFF; color: #56506E;
+  height: 26px; padding: 0 9px; border-radius: 6px; font-family: inherit; font-size: 11.4px; font-weight: 560;
+  cursor: pointer; white-space: nowrap;
+}
+.v5-wx-btn-mini-ghost:hover:not(:disabled) { background: #F6F5F9; color: #151320; }
+
 .v5-wx-btn-ghost {
   appearance: none; border: 1px solid rgba(43, 37, 66, 0.15); background: #FFFFFF; color: #2B2542;
-  height: 30px; padding: 0 12px; border-radius: 7px; font-family: inherit; font-size: 12px; font-weight: 560;
+  height: 28px; padding: 0 11px; border-radius: 7px; font-family: inherit; font-size: 11.8px; font-weight: 560;
   cursor: pointer; white-space: nowrap; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 .v5-wx-btn-ghost:hover:not(:disabled) { background: #F5F3FA; border-color: rgba(91, 77, 150, 0.30); color: #3D3073; }
-.v5-wx-btn-ghost:disabled { opacity: 0.55; cursor: wait; }
+.v5-wx-btn-ghost:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .v5-wx-link-quiet {
   appearance: none; border: 0; background: transparent; padding: 4px 6px; border-radius: 6px;
-  font-family: inherit; font-size: 12px; font-weight: 560; color: #746F83; cursor: pointer; white-space: nowrap;
+  font-family: inherit; font-size: 11.8px; font-weight: 560; color: #746F83; cursor: pointer; white-space: nowrap;
 }
 .v5-wx-link-quiet:hover:not(:disabled) { background: #F6F5F9; color: #2B2542; }
+.v5-wx-rename-ico-btn {
+  appearance: none; border: 0; background: transparent; width: 20px; height: 20px; padding: 0; border-radius: 5px;
+  color: #8A8499; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;
+}
+.v5-wx-rename-ico-btn:hover:not(:disabled) { background: #EEEBF7; color: #4A3D82; }
+.v5-wx-rename-ico { width: 12px; height: 12px; display: block; }
 .v5-wx-link-danger { color: #8D323E; }
 .v5-wx-link-danger:hover:not(:disabled) { background: #FDF1F3; color: #8D323E; }
 
 .v5-wx-btn-danger {
   appearance: none; border: 1px solid rgba(184, 74, 88, 0.32); background: #FDF1F3; color: #8D323E;
-  height: 30px; padding: 0 12px; border-radius: 7px; font-family: inherit; font-size: 12px; font-weight: 600;
+  height: 28px; padding: 0 11px; border-radius: 7px; font-family: inherit; font-size: 11.8px; font-weight: 600;
   cursor: pointer; white-space: nowrap;
 }
 .v5-wx-btn-danger:hover:not(:disabled) { background: #F8E1E6; border-color: rgba(184, 74, 88, 0.48); }
@@ -197,19 +242,20 @@
 
 .v5-wx-inline-err {
   margin: 0; padding: 8px 11px; border-radius: 7px; background: #FDF8F9;
-  border: 1px solid rgba(184, 74, 88, 0.22); font-size: 11.8px; color: #8D323E; line-height: 1.45;
+  border: 1px solid rgba(184, 74, 88, 0.22); font-size: 11.6px; color: #8D323E; line-height: 1.45;
 }
 
 /* Footer */
 .v5-wx-foot {
-  flex: 0 0 auto; padding: 12px 28px; background: #FAF9FC;
-  border-top: 1px solid rgba(43, 37, 66, 0.09); font-size: 11.2px; color: #746F83; line-height: 1.45; text-align: center;
+  flex: 0 0 auto; padding: 10px 24px; background: #FAF9FC;
+  border-top: 1px solid rgba(43, 37, 66, 0.09); font-size: 11px; color: #746F83; line-height: 1.45; text-align: center;
 }
 
 @media (max-width: 520px) {
-  .v5-wx-head { padding: 16px 20px 14px; }
-  .v5-wx-body { padding: 18px 20px; gap: 14px; }
-  .v5-wx-foot { padding: 11px 20px; }
-  .v5-wx-qr-frame { width: 188px; height: 188px; }
-  .v5-wx-qr-svg { width: 176px; height: 176px; }
+  .v5-wx-head { padding: 14px 18px 12px; }
+  .v5-wx-body { padding: 13px 18px; gap: 10px; }
+  .v5-wx-foot { padding: 9px 16px; }
+  .v5-wx-channel-card { padding: 11px 12px; gap: 9px; }
+  .v5-wx-qr-frame { width: 176px; height: 176px; }
+  .v5-wx-qr-svg { width: 164px; height: 164px; }
 }

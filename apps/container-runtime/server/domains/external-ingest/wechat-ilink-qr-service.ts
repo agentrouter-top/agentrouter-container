@@ -13,11 +13,14 @@ import {
   WechatQrStartRequestSchema,
   WechatQrStartResponseSchema,
   WechatQrStatusResponseSchema,
+  type ExternalEndpointAppScope,
   type WechatEndpointSummary,
   type WechatQrStartResponse,
   type WechatQrStatusResponse,
 } from '../../../../../packages/container-protocol/src/external-ingest.ts'
 import { HttpError } from '../../errors.ts'
+import { parseProjectIdFromTargetUri } from './channel-authority.ts'
+import { computeWechatBotFingerprint } from './endpoints-repo.ts'
 import type { ExternalIngestService } from './ingest-batcher.ts'
 import {
   DEFAULT_ILINK_CDN_BASE_URL,
@@ -43,7 +46,9 @@ interface EphemeralWechatQrSession {
   qrUrl: string
   activeBaseUrl: string
   defaultProjectId: string | null
+  defaultTargetUri: string | null
   displayName: string
+  appScope: ExternalEndpointAppScope
   wakeupPolicy: 'passive_index' | 'when_idle'
   debounceWindowMs: number
   createdAtMs: number
@@ -170,8 +175,17 @@ export class WechatIlinkQrService {
       )
     }
 
-    if (req.defaultProjectId) {
-      await this.ingestService.store.getProjectOrThrow(req.defaultProjectId, ownerSubject)
+    const parsedTargetProj = parseProjectIdFromTargetUri(req.defaultTargetUri)
+    const effectiveDefaultProjectId = req.defaultProjectId ?? parsedTargetProj?.projectId ?? null
+    if (effectiveDefaultProjectId) {
+      await this.ingestService.store.getProjectOrThrow(effectiveDefaultProjectId, ownerSubject)
+    }
+    if (req.defaultProjectId && parsedTargetProj && req.defaultProjectId !== parsedTargetProj.projectId) {
+      throw new HttpError(
+        400,
+        'target_uri_project_mismatch',
+        'defaultTargetUri and defaultProjectId refer to different projects',
+      )
     }
 
     const nowMs = this.nowFn().getTime()
@@ -201,9 +215,11 @@ export class WechatIlinkQrService {
       qrcode: qr.qrcode,
       qrUrl: qr.qrcodeImgContent,
       activeBaseUrl: this.protocolClient.baseUrl,
-      defaultProjectId: req.defaultProjectId ?? null,
-      displayName: req.displayName?.trim() || '微信收件助手',
-      wakeupPolicy: req.wakeupPolicy ?? 'passive_index',
+      defaultProjectId: effectiveDefaultProjectId,
+      defaultTargetUri: req.defaultTargetUri ?? null,
+      displayName: req.displayName?.trim() || '微信助手',
+      appScope: req.appScope ?? 'platform_shared',
+      wakeupPolicy: req.wakeupPolicy ?? 'when_idle',
       debounceWindowMs: req.debounceWindowMs ?? 20_000,
       createdAtMs: nowMs,
       expiresAtMs,
@@ -352,6 +368,8 @@ export class WechatIlinkQrService {
           ownerSubject,
           displayName: session.displayName,
           defaultProjectId: session.defaultProjectId,
+          ...(session.defaultTargetUri !== null ? { defaultTargetUri: session.defaultTargetUri } : {}),
+          appScope: session.appScope,
           wakeupPolicy: session.wakeupPolicy,
           debounceWindowMs: session.debounceWindowMs,
           credentials: {
@@ -378,12 +396,27 @@ export class WechatIlinkQrService {
       }
 
       if (rawStatus === 'binded_redirect') {
-        const existing = await this.ingestService.endpoints.findLatestActiveWechatEndpoint(ownerSubject)
+        const redirectFp = computeWechatBotFingerprint(
+          statusResp.ilink_bot_id,
+          statusResp.ilink_user_id,
+        )
+        const existing =
+          (redirectFp
+            ? await this.ingestService.endpoints.findActiveWechatEndpointByFingerprint(
+                ownerSubject,
+                redirectFp,
+              )
+            : null) ??
+          (await this.ingestService.endpoints.findLatestActiveWechatEndpoint(ownerSubject))
         if (existing) {
           let summary = await this.ingestService.getEndpointSummary(ownerSubject, existing.id)
           if (session.defaultProjectId && existing.defaultProjectId !== session.defaultProjectId) {
             summary = await this.ingestService.updateEndpoint(ownerSubject, existing.id, {
               defaultProjectId: session.defaultProjectId,
+            })
+          } else if (session.defaultTargetUri && existing.defaultTargetUri !== session.defaultTargetUri) {
+            summary = await this.ingestService.updateEndpoint(ownerSubject, existing.id, {
+              defaultTargetUri: session.defaultTargetUri,
             })
           }
           session.confirmedEndpointId = existing.id

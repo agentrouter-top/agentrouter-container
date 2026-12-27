@@ -1,8 +1,10 @@
-// Agent-to-Agent Event Mesh MCP Tools (`container_mesh_send`, `container_mesh_list_peers`).
-// Modular extension spread into `createBridgeTools` (`BRIDGE_MCP_TOOL_COUNT: 31 -> 33`).
+// Agent-to-Agent Event Mesh & Bidirectional External Channel MCP Tools
+// (`container_mesh_send`, `container_mesh_list_peers`, `container_reply_external_channel`).
+// Modular extension spread into `createBridgeTools` (`BRIDGE_MCP_TOOL_COUNT: 31 -> 34`).
 import { z } from 'zod'
 import {
   EndpointUriSchema,
+  ExternalChannelReplyRequestSchema,
   MESH_ENVELOPE_MAX_BYTES,
   MESH_MAX_HOPS_HARD_CAP,
   MeshAttachmentRefSchema,
@@ -47,6 +49,13 @@ export const ContainerMeshSendInputSchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(128).optional(),
 })
 export type ContainerMeshSendInput = z.input<typeof ContainerMeshSendInputSchema>
+
+export const ContainerReplyExternalChannelInputSchema = ExternalChannelReplyRequestSchema.extend({
+  endpointId: z.string().trim().min(1).max(64),
+})
+export type ContainerReplyExternalChannelInput = z.input<
+  typeof ContainerReplyExternalChannelInputSchema
+>
 
 export interface MeshToolContext {
   client: AgentBridgeClient
@@ -132,6 +141,30 @@ export function createMeshTools(ctx: MeshToolContext): MeshToolDefinition[] {
           expectReply: args.expectReply,
           maxHops: args.maxHops,
           wakeupPolicy: args.wakeupPolicy,
+          ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
+        })
+      },
+    ),
+
+    defineTool(
+      'container_reply_external_channel',
+      'Send a natural, plain-text reply back to the customer on their bound external channel (e.g., WeChat within the 24h reply window) via POST /api/bridge/v1/external-endpoints/:endpointId/reply. Optionally pass shareArtifactIds or shareFileIds (max 5 each, strictly belonging to projectId) to auto-mint or reuse read-only public deliverable share links appended to the reply. Server enforces strict tenant isolation, Markdown cleanup, secret scrubbing, rate limits (10/min, 100/day), and 5-minute idempotency deduplication.',
+      ContainerReplyExternalChannelInputSchema,
+      async (args) => {
+        const secrets = collectRuntimeSecrets([ctx.client.token])
+        const scrubbedText = scrubSignalText(args.text, secrets).trim().slice(0, 2000)
+        if (!scrubbedText) {
+          throw new Error('Reply text is empty after secret redaction')
+        }
+        return ctx.client.replyExternalChannel(args.endpointId, {
+          projectId: args.projectId,
+          text: scrubbedText,
+          ...(args.shareArtifactIds && args.shareArtifactIds.length > 0
+            ? { shareArtifactIds: args.shareArtifactIds }
+            : {}),
+          ...(args.shareFileIds && args.shareFileIds.length > 0
+            ? { shareFileIds: args.shareFileIds }
+            : {}),
           ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
         })
       },

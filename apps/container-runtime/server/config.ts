@@ -236,6 +236,7 @@ export interface RuntimeConfig {
   executorOnlineTtlMs: number
   meshSameTenantPolicy: MeshSameTenantPolicy
   meshRateLimitPairPerMin: number
+  wechatAllowFundedPilotGuests: boolean
   externalIngest: ExternalIngestConfig
 }
 
@@ -1359,6 +1360,9 @@ export function loadRuntimeConfig(
     )
   }
 
+  const wechatAllowFundedPilotGuests =
+    parseOptionalEnvBoolean(env, 'WECHAT_ALLOW_FUNDED_PILOT_GUESTS') ?? false
+
   const externalIngest = loadExternalIngestConfig(env, {
     authMode,
     sessionSecret,
@@ -1432,6 +1436,7 @@ export function loadRuntimeConfig(
     executorOnlineTtlMs,
     meshSameTenantPolicy,
     meshRateLimitPairPerMin,
+    wechatAllowFundedPilotGuests,
     externalIngest,
   }
 }

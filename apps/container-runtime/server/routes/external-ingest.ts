@@ -12,6 +12,7 @@ import { HttpError } from '../errors.ts'
 import {
   computeIsGuest,
   decodePathParam,
+  isSubjectWechatBindEligible,
   readJsonBody,
   sendJson,
   type CustomerRouteIdentity,
@@ -165,8 +166,9 @@ export async function tryRouteExternalIngest(
   const domain = resolveDomain(ctx, options.domain)
   const customer = await resolveCustomerIdentityForExternalIngest(ctx, req)
 
-  // Guests cannot register persistent external endpoints or invoke outbound URL fetches
-  if (customer.isGuest) {
+  // Ineligible / zero-balance guests cannot register persistent external endpoints or invoke outbound URL fetches
+  const eligible = await isSubjectWechatBindEligible(ctx, customer.identity, customer.isGuest)
+  if (!eligible) {
     throw new HttpError(
       403,
       'guest_forbidden',

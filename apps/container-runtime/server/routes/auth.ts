@@ -16,8 +16,10 @@ import {
   DevSessionBodySchema,
   RedeemInviteBodySchema,
   computeIsGuest,
+  isSubjectWechatBindEligible,
   readJsonBody,
   resolveRequestBaseUrl,
+  resolveWechatVaultConfigured,
   sendJson,
   type RouteContext,
 } from './helpers.ts'
@@ -110,6 +112,8 @@ export async function tryRoutePublicAuth(
             subject: identity.subject,
           })
         : resolveEffectiveReleaseMode(config, identity?.subject)
+      const wechatBindEligible = await isSubjectWechatBindEligible(ctx, identity, isGuest)
+      const wechatVaultConfigured = resolveWechatVaultConfigured(ctx)
       sendJson(res, 200, {
         authenticated: Boolean(identity),
         subject: identity?.subject ?? null,
@@ -117,6 +121,8 @@ export async function tryRoutePublicAuth(
         isGuest,
         isOperator,
         isExplicitOperator,
+        wechatBindEligible,
+        wechatVaultConfigured,
         deliveryReleaseMode: effectiveDeliveryReleaseMode,
         maxUploadBytes: config.maxUploadBytes,
         maxProjectStorageBytes: config.maxProjectStorageBytes,

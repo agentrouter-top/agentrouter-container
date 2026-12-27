@@ -13,7 +13,7 @@ import {
 import { renderAccountPopoverInto } from './account-popover.js'
 import { createChangelogModalController } from './changelog-modal.js'
 import { createUpdatePillController } from './update-pill.js'
-import { createWechatBindModalController } from './wechat-bind-modal.js'
+import { createWechatBindModalController, isWechatBindEligible } from './wechat-bind-modal.js'
 import {
   clearEl,
   createBellSvg,
@@ -84,6 +84,8 @@ export function createTopbarPopoversController({
   let lastTopbarSig = ''
   let lastUpdateSig = ''
   let wechatEndpoint = null
+  let wechatEndpoints = []
+  let wechatEndpointSubject = ''
 
   const changelogModal = createChangelogModalController({
     doc,
@@ -106,8 +108,10 @@ export function createTopbarPopoversController({
     fetchImpl,
     onShowToast,
     onOpenIdentityDialog,
-    onStatusChange: (nextEp) => {
+    onStatusChange: (nextEp, nextList = null) => {
       wechatEndpoint = nextEp || null
+      wechatEndpoints = Array.isArray(nextList) ? nextList : nextEp ? [nextEp] : []
+      wechatEndpointSubject = nextEp ? String(state.me?.subject || '') : ''
       if (accountOpen) renderAccountPopover()
     },
   })
@@ -123,8 +127,8 @@ export function createTopbarPopoversController({
   }
 
   function maybeRefreshWechatStatus() {
-    if (!state.me?.authenticated || state.me?.isGuest) {
-      wechatEndpoint = null
+    if (!isWechatBindEligible(state.me) || state.me?.wechatVaultConfigured === false) {
+      wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = ''
       void wechatBindModal.refreshStatus().catch(() => {})
       return
     }
@@ -584,12 +588,16 @@ export function createTopbarPopoversController({
       if (host.childNodes?.length > 0) clearEl(host)
       return
     }
-    const effectiveWechatEp = state.me?.authenticated && !state.me?.isGuest ? wechatEndpoint : null
-    if (!effectiveWechatEp) wechatEndpoint = null
+    const subjectMatch = !wechatEndpointSubject || wechatEndpointSubject === String(state.me?.subject || '')
+    const canShowWechat = isWechatBindEligible(state.me) && state.me?.wechatVaultConfigured !== false && subjectMatch
+    const effectiveWechatEp = canShowWechat ? wechatEndpoint : null
+    const effectiveWechatList = canShowWechat ? wechatEndpoints : []
+    if (!effectiveWechatEp) { wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = '' }
     renderAccountPopoverInto(host, {
       doc,
       commerceKit,
       wechatEndpoint: effectiveWechatEp,
+      wechatEndpoints: effectiveWechatList,
       onClose: closePopovers,
       onOpenIdentityDialog,
       onOpenBillingModal,
@@ -597,7 +605,7 @@ export function createTopbarPopoversController({
       onOpenWechatBindModal: (openOpts) => void openWechatBindModal(openOpts),
       onOpenChangelogModal: (openOpts) => void openChangelogModal(openOpts),
       onSignOut: async () => {
-        wechatEndpoint = null
+        wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = ''
         wechatBindModal.close()
         await onSignOut?.()
       },

@@ -3,6 +3,7 @@
 import type { Pool } from 'pg'
 import {
   EXTERNAL_INGEST_DEFAULTS,
+  type ExternalChannelReplyResponse,
   type ExternalEndpointSummary,
   type ExternalIngestBatchSummary,
   type UrlIngestResponse,
@@ -12,6 +13,15 @@ import {
 import type { AuthMode, RuntimeConfig } from '../../config.ts'
 import type { SandboxStorage } from '../../storage.ts'
 import type { ContainerStore } from '../../store.ts'
+import {
+  LocalChannelAuthority,
+  type ChannelAuthority,
+} from './channel-authority.ts'
+import {
+  ChannelReplyRateLimiter,
+  ChannelReplyService,
+  type DispatchExternalChannelReplyInput,
+} from './channel-reply-service.ts'
 import type {
   EmitExternalMeshEventFn,
   EnqueueExternalItemResult,
@@ -85,9 +95,30 @@ export {
 } from './ingest-router.ts'
 export {
   ExternalEndpointsRepo,
+  computeWechatBotFingerprint,
   mapBatchSummary,
   type ExternalEndpointsRepoOptions,
 } from './endpoints-repo.ts'
+export {
+  DEFAULT_CHANNEL_APP_SCOPE,
+  LocalChannelAuthority,
+  buildProjectFrontdeskUri,
+  parseProjectIdFromTargetUri,
+  resolveEndpointAppScope,
+  sanitizeCandidateProjectTitle,
+  type ChannelActiveProjectSummary,
+  type ChannelAuthority,
+  type LocalChannelAuthorityOptions,
+} from './channel-authority.ts'
+export {
+  ChannelReplyRateLimiter,
+  ChannelReplyService,
+  isWechatContextTokenFresh,
+  scrubOutboundWechatText,
+  stripMarkdownForWechat,
+  type ChannelReplyServiceOptions,
+  type DispatchExternalChannelReplyInput,
+} from './channel-reply-service.ts'
 export {
   ExternalIngestService,
   type ExternalIngestServiceOptions,
@@ -280,6 +311,8 @@ export interface CreateExternalIngestDomainOptions {
   fetchOptions?: SsrfFetchOptions
   asrConfig?: WechatAsrRuntimeConfig | null
   wechatIlink?: WechatIlinkRuntimeOptions
+  replyRateLimiter?: ChannelReplyRateLimiter
+  replyExtraSecrets?: readonly string[]
   onWarn?: (message: string) => void
 }
 
@@ -292,6 +325,8 @@ export class ExternalIngestDomain {
   readonly wechatProtocol: WechatIlinkProtocolClient
   readonly wechatIlink: WechatIlinkConnector
   readonly wechatQr: WechatIlinkQrService
+  readonly channelReply: ChannelReplyService
+  readonly channelAuthority: ChannelAuthority
 
   constructor(options: CreateExternalIngestDomainOptions) {
     const env = options.env ?? process.env
@@ -404,6 +439,27 @@ export class ExternalIngestDomain {
       qrStatusTimeoutMs: wxOpts.qrStatusTimeoutMs,
       now: options.now,
     })
+
+    const extraSecrets = [
+      ...(options.replyExtraSecrets ?? []),
+      ...(resolvedConfig.sessionSecret ? [resolvedConfig.sessionSecret] : []),
+    ]
+    this.channelReply = new ChannelReplyService({
+      pool: options.pool,
+      store: options.store,
+      vault: this.vault,
+      wechatProtocol: this.wechatProtocol,
+      getEndpointById: async (endpointId) => this.channelAuthority.getChannelRecordById(endpointId),
+      onStaleToken: (ep, code) => this.ingestService.markEndpointReauthRequired(ep, code),
+      rateLimiter: options.replyRateLimiter,
+      extraSecrets,
+      now: options.now,
+    })
+    this.channelAuthority = new LocalChannelAuthority({
+      pool: options.pool,
+      replyService: this.channelReply,
+    })
+    this.ingestService.setChannelAuthority(this.channelAuthority)
   }
 
   registerConnector(connector: IngestConnector): void {
@@ -489,6 +545,12 @@ export class ExternalIngestDomain {
 
   flushDueBatchesOnce(nowOverride?: Date, maxBatches?: number): Promise<FlushBatchResult[]> {
     return this.ingestService.flushDueBatchesOnce(nowOverride, maxBatches)
+  }
+
+  replyExternalChannel(
+    input: DispatchExternalChannelReplyInput,
+  ): Promise<ExternalChannelReplyResponse> {
+    return this.channelAuthority.dispatchReply(input)
   }
 }
 

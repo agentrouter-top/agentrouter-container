@@ -166,6 +166,11 @@ export interface ExternalIngestMeshEventInput {
     kindCounts?: Partial<Record<ExternalIngestContentKind, number>>
     routingFallbackReason?: string | null
     errorCode?: string | null
+    replyEndpointId?: string | null
+    replyChannelKind?: ExternalEndpointKind | null
+    canReplyInWechat?: boolean
+    routedToPersonalInbox?: boolean
+    candidateProjects?: Array<{ projectId: string; title: string }>
   }
   attachments: ExternalIngestMeshAttachment[]
   wakeupPolicy: ExternalIngestWakeupPolicy
