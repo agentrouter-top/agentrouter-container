@@ -81,12 +81,21 @@ export function createTopbarPopoversController({
   let commsUnreadCount = Math.max(0, Number(state.platformCommsUnreadCount || 0) || 0)
   let hasExplicitCommsUnread = false
   let lastTopbarSig = ''
+  let lastUpdateSig = ''
 
   const changelogModal = createChangelogModalController({
     doc,
     win,
     fetchImpl,
     onShowToast,
+    getPendingUpdateHash: () => resolveEffectiveUpdateHash(),
+    onReloadForUpdate: (info) => {
+      if (typeof onReloadForUpdate === 'function') {
+        onReloadForUpdate(info)
+      } else {
+        getWin()?.location?.reload?.()
+      }
+    },
   })
 
   function openChangelogModal(openOpts = {}) {
@@ -136,10 +145,13 @@ export function createTopbarPopoversController({
   }
 
   function handleGlobalKeydown(e) {
-    if (e.key !== 'Escape') return
+    if (e.key !== 'Escape' || e.defaultPrevented) return
     if (updatePill.isPreviewOpen()) {
       e.preventDefault?.()
+      e.stopPropagation?.()
+      e.stopImmediatePropagation?.()
       updatePill.closePreviewImmediate()
+      return
     }
     if (accountOpen || notifyOpen) {
       e.preventDefault?.()
@@ -204,12 +216,20 @@ export function createTopbarPopoversController({
     return availableUpdateHash || fromState
   }
 
-  function renderUpdateSlot(slotEl) {
+  function renderUpdateSlot(fullSlotEl, microSlotEl) {
     const d = getDoc()
-    const target = slotEl || d?.getElementById?.('v5-topbar-update-slot')
-    if (!d || !target) return
+    const fullTarget = fullSlotEl || d?.getElementById?.('v5-topbar-update-slot')
+    const microTarget = microSlotEl || d?.getElementById?.('v5-topbar-micro-slot')
+    if (!d || (!fullTarget && !microTarget)) return
     const hash = resolveEffectiveUpdateHash()
-    updatePill.renderInto(target, hash && hash !== dismissedUpdateHash ? hash : null)
+    const minimized = Boolean(hash && hash === dismissedUpdateHash)
+    lastUpdateSig = `${hash || ''}|${minimized ? 1 : 0}`
+    updatePill.renderSlots({
+      fullSlotEl: fullTarget,
+      microSlotEl: microTarget,
+      hash: hash || null,
+      minimized,
+    })
   }
 
   function showUpdateAvailable(detail = {}) {
@@ -223,6 +243,7 @@ export function createTopbarPopoversController({
     if (!latestHash) return
     availableUpdateHash = latestHash
     renderUpdateSlot()
+    if (changelogModal.isOpen()) changelogModal.syncPendingUpdate?.()
   }
 
   function dismissUpdate() {
@@ -274,8 +295,10 @@ export function createTopbarPopoversController({
     const monogram = deriveUserMonogram(state.me)
     const displayName = state.me?.name || state.me?.username || (state.me?.isGuest ? '访客' : '未登录')
     const updateHash = resolveEffectiveUpdateHash() || ''
-    const nextTopbarSig = `${inRepo ? 1 : 0}|${proj?.id || ''}|${repoTitle}|${repoVer}|${state.activeLeftTab || ''}|${unreadCount > 0 ? 1 : 0}|${effectiveCommsUnread}|${monogram}|${displayName}|${accountOpen ? 1 : 0}|${notifyOpen ? 1 : 0}|${updateHash}|${dismissedUpdateHash || ''}`
+    const nextUpdateSig = `${updateHash}|${updateHash && updateHash === dismissedUpdateHash ? 1 : 0}`
+    const nextTopbarSig = `${inRepo ? 1 : 0}|${proj?.id || ''}|${repoTitle}|${repoVer}|${state.activeLeftTab || ''}|${unreadCount > 0 ? 1 : 0}|${effectiveCommsUnread}|${monogram}|${displayName}|${accountOpen ? 1 : 0}|${notifyOpen ? 1 : 0}`
     if (!force && nextTopbarSig === lastTopbarSig && host.childNodes?.length > 0) {
+      if (nextUpdateSig !== lastUpdateSig) renderUpdateSlot()
       return
     }
     lastTopbarSig = nextTopbarSig
@@ -428,8 +451,15 @@ export function createTopbarPopoversController({
       [],
       d,
     )
-    renderUpdateSlot(updateSlot)
+    const microSlot = h(
+      'div',
+      { id: 'v5-topbar-micro-slot', class: 'v5-topbar-micro-slot', dataset: { updateState: 'hidden' } },
+      [],
+      d,
+    )
+    renderUpdateSlot(updateSlot, microSlot)
 
+    rightChildren.unshift(microSlot)
     rightChildren.push(commsBtn, h('div', { class: 'v5-notify-anchor' }, [bellBtn], d), acctBtn)
     host.appendChild(h('header', { id: 'v5-topbar', class: 'v5-topbar', role: 'banner' }, [
       leftSlot,
@@ -680,11 +710,15 @@ export function createTopbarPopoversController({
       const hash = resolveEffectiveUpdateHash()
       return {
         visible: Boolean(hash && hash !== dismissedUpdateHash),
+        minimized: Boolean(hash && hash === dismissedUpdateHash),
+        hasPendingUpdate: Boolean(hash),
+        mode: updatePill.getMode(),
         previewOpen: updatePill.isPreviewOpen(),
         latestBuildHash: hash,
         dismissedBuildHash: dismissedUpdateHash,
       }
     },
+    updatePill,
     openChangelogModal,
     closeChangelogModal: () => changelogModal.close(),
     changelogModal,

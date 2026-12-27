@@ -1,17 +1,30 @@
-// XuZhang (序章) V5 Topbar `U1-A` Centered Floating Notification Pill + Locked `F4` Summary Bubble.
-// - Exact `30px` centered porcelain `v5-u1-pill-a`: `[ • 发现新版本 (✦ 含你提的 N 项) (更新) × ]`.
-// - Primary button strictly says `更新` (NEVER `查看更新` or `收起`) and directly triggers reload/update.
-// - Hover (`mouseenter` / `focusin`) drops down the centered `~256px` `F4` 一句话极轻摘要泡
-//   with 8px top caret + invisible hover-bridge + 180ms `mouseleave` grace collapse + `Escape` close.
-// - Clicking `完整日志 ↗` or `✦ 含你提的 N 项` opens the in-workspace `CM-3(TY-3)` Changelog Modal.
-// Pure DOM builders ONLY; ZERO raw HTML sinks, ZERO blur.
+// XuZhang (序章) V5 Topbar `U1-A` Centered Floating Notification Pill + Persistent `• 有新版本` Micro-Capsule
+// + Shared Locked `F4` Summary Bubble (dynamically viewport-clamped).
+// - Before dismiss: exact `30px` centered porcelain `v5-u1-pill-a`: `[ • 发现新版本 (✦ 含你提的 N 项) (更新) × ]`.
+// - After dismiss (`×`): collapses into whisper-light `24px` solid-porcelain micro-capsule `#v5-u1-micro-pill`
+//   (`• 有新版本` + optional `✦` accent) until an even-newer `buildHash` arrives to re-expand full `U1-A`.
+// - Hover (`mouseenter` / `focusin`) drops down the shared locked `F4` summary bubble clamped inside viewport
+//   (`>= 10px` left/right margin), with 180ms `mouseleave` grace & capture-phase `Escape` close (never exits fullscreen).
+// - Pure DOM builders ONLY; ZERO raw HTML sinks, ZERO blur.
 
 import { clearEl, h, resolveDoc, resolveWin } from './dom-utils.js'
 
 const DEFAULT_CLOSE_GRACE_MS = 180
+const DEFAULT_POPOVER_WIDTH_PX = 256
+const VIEWPORT_EDGE_MARGIN_PX = 10
+const CARET_SAFE_INSET_PX = 16
 
 function sanitizeAnchor(raw) {
   return String(raw ?? '').trim().replace(/^#+/, '').replace(/[^a-zA-Z0-9_.:-]/g, '')
+}
+
+function setCssVar(el, prop, value) {
+  if (!el?.style) return
+  if (typeof el.style.setProperty === 'function') {
+    el.style.setProperty(prop, value)
+  } else {
+    el.style[prop] = value
+  }
 }
 
 function normalizeLatestSummary(payload) {
@@ -48,14 +61,19 @@ export function createUpdatePillController({
   let closeTimer = null
   let stageEl = null
   let pillEl = null
+  let microPillEl = null
   let fbChipHostEl = null
+  let microFbHostEl = null
   let popoverEl = null
   let f4InnerEl = null
   let activeHash = ''
-  let lastAnimatedHash = null
+  let activeMode = 'hidden' // 'hidden' | 'full' | 'micro'
+  let lastAnimatedFullHash = null
+  let lastAnimatedMicroHash = null
   let fetchedForHash = null
   let fetchLoading = false
   let cachedSummary = null
+  let globalListenersBound = false
 
   function clearCloseTimer() {
     if (closeTimer) {
@@ -64,28 +82,116 @@ export function createUpdatePillController({
     }
   }
 
+  function clampPopoverPosition() {
+    if (!stageEl || !popoverEl) return { shiftX: 0, clampedLeft: 0, popoverWidth: DEFAULT_POPOVER_WIDTH_PX }
+    const w = getWin()
+    const vpW = Math.max(320, Number(w?.innerWidth) || 1440)
+    const stageRect = typeof stageEl.getBoundingClientRect === 'function' ? stageEl.getBoundingClientRect() : null
+    if (!stageRect || (!stageRect.width && !stageRect.left && !stageRect.right)) {
+      setCssVar(popoverEl, '--v5-f4-shift-x', '0px')
+      setCssVar(popoverEl, '--v5-f4-caret-left', '50%')
+      popoverEl.dataset.clampedShiftX = '0'
+      return { shiftX: 0, clampedLeft: 0, popoverWidth: DEFAULT_POPOVER_WIDTH_PX }
+    }
+
+    const measuredPopRect = typeof popoverEl.getBoundingClientRect === 'function' ? popoverEl.getBoundingClientRect() : null
+    const rawPopW = Number(popoverEl.offsetWidth) || Number(measuredPopRect?.width) || DEFAULT_POPOVER_WIDTH_PX
+    const popoverWidth = Math.min(Math.max(180, rawPopW), Math.max(180, vpW - VIEWPORT_EDGE_MARGIN_PX * 2))
+    const anchorCenterX = stageRect.left + stageRect.width / 2
+    const idealLeft = anchorCenterX - popoverWidth / 2
+    const maxLeft = Math.max(VIEWPORT_EDGE_MARGIN_PX, vpW - VIEWPORT_EDGE_MARGIN_PX - popoverWidth)
+    const clampedLeft = Math.max(VIEWPORT_EDGE_MARGIN_PX, Math.min(idealLeft, maxLeft))
+    const shiftX = Math.round(clampedLeft - idealLeft)
+    const caretLeftPx = Math.round(
+      Math.max(CARET_SAFE_INSET_PX, Math.min(popoverWidth - CARET_SAFE_INSET_PX, popoverWidth / 2 - shiftX)),
+    )
+
+    setCssVar(popoverEl, '--v5-f4-shift-x', `${shiftX}px`)
+    setCssVar(popoverEl, '--v5-f4-caret-left', `${caretLeftPx}px`)
+    popoverEl.dataset.clampedShiftX = String(shiftX)
+    popoverEl.dataset.clampedLeft = String(Math.round(clampedLeft))
+    popoverEl.dataset.clampedRight = String(Math.round(clampedLeft + popoverWidth))
+    return { shiftX, clampedLeft: Math.round(clampedLeft), popoverWidth }
+  }
+
   function syncPreviewDomState() {
     if (stageEl) {
       stageEl.classList?.toggle?.('is-preview-open', previewOpen)
       stageEl.dataset.previewOpen = previewOpen ? 'true' : 'false'
     }
+    if (microPillEl) {
+      microPillEl.setAttribute?.('aria-expanded', previewOpen ? 'true' : 'false')
+    }
     if (popoverEl) {
       popoverEl.classList?.toggle?.('is-open', previewOpen)
       popoverEl.setAttribute?.('aria-hidden', previewOpen ? 'false' : 'true')
+      if (previewOpen) {
+        clampPopoverPosition()
+        const raf = getWin()?.requestAnimationFrame
+        if (typeof raf === 'function') {
+          raf(() => {
+            if (previewOpen) clampPopoverPosition()
+          })
+        }
+      }
+    }
+  }
+
+  function handleDocumentKeydownCapture(e) {
+    if (!previewOpen || !e || e.key !== 'Escape' || e.defaultPrevented) return
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    e.stopImmediatePropagation?.()
+    closePreviewImmediate()
+  }
+
+  function handleWindowResize() {
+    if (previewOpen) clampPopoverPosition()
+  }
+
+  function bindGlobalListeners() {
+    if (globalListenersBound) return
+    const d = getDoc()
+    const w = getWin()
+    d?.addEventListener?.('keydown', handleDocumentKeydownCapture, true)
+    w?.addEventListener?.('resize', handleWindowResize)
+    globalListenersBound = true
+  }
+
+  function unbindGlobalListeners() {
+    if (!globalListenersBound) return
+    const d = getDoc()
+    const w = getWin()
+    d?.removeEventListener?.('keydown', handleDocumentKeydownCapture, true)
+    w?.removeEventListener?.('resize', handleWindowResize)
+    globalListenersBound = false
+  }
+
+  function triggerReloadForUpdate(hash) {
+    closePreviewImmediate()
+    if (typeof onReloadForUpdate === 'function') {
+      onReloadForUpdate({ latestBuildHash: hash })
+    } else {
+      getWin()?.location?.reload?.()
     }
   }
 
   function triggerOpenChangelogModal(onlyMine = false) {
     closePreviewImmediate()
     if (typeof onOpenChangelogModal === 'function') {
-      onOpenChangelogModal({ source: 'u1a_f4', onlyMine: Boolean(onlyMine) })
+      onOpenChangelogModal({ source: activeMode === 'micro' ? 'u1_micro_f4' : 'u1a_f4', onlyMine: Boolean(onlyMine) })
       return
     }
     const w = getWin()
     if (w && typeof w.dispatchEvent === 'function') {
       const evt = typeof CustomEvent === 'function'
-        ? new CustomEvent('xuzhang:open-changelog-modal', { detail: { source: 'u1a_f4', onlyMine: Boolean(onlyMine) } })
-        : { type: 'xuzhang:open-changelog-modal', detail: { source: 'u1a_f4', onlyMine: Boolean(onlyMine) } }
+        ? new CustomEvent('xuzhang:open-changelog-modal', {
+            detail: { source: activeMode === 'micro' ? 'u1_micro_f4' : 'u1a_f4', onlyMine: Boolean(onlyMine) },
+          })
+        : {
+            type: 'xuzhang:open-changelog-modal',
+            detail: { source: activeMode === 'micro' ? 'u1_micro_f4' : 'u1a_f4', onlyMine: Boolean(onlyMine) },
+          }
       w.dispatchEvent(evt)
     }
   }
@@ -119,6 +225,22 @@ export function createUpdatePillController({
       }
     }
     pillEl?.classList?.toggle?.('is-feedback', matchedCount > 0)
+
+    if (microFbHostEl) {
+      clearEl(microFbHostEl)
+      if (matchedCount > 0) {
+        microFbHostEl.appendChild(
+          h('span', {
+            id: 'v5-u1-micro-fb-star',
+            class: 'v5-u1-micro-star',
+            'aria-hidden': 'true',
+            title: `含你反馈的 ${matchedCount} 项改进`,
+            text: '✦',
+          }, [], d),
+        )
+      }
+    }
+    microPillEl?.classList?.toggle?.('is-feedback', matchedCount > 0)
 
     if (!f4InnerEl) return
     clearEl(f4InnerEl)
@@ -173,6 +295,8 @@ export function createUpdatePillController({
         ], d),
       ], d),
     )
+
+    if (previewOpen) clampPopoverPosition()
   }
 
   async function ensureLatestReleaseSummary(hash) {
@@ -211,6 +335,8 @@ export function createUpdatePillController({
     if (!previewOpen) {
       previewOpen = true
       syncPreviewDomState()
+    } else {
+      clampPopoverPosition()
     }
     if (activeHash) void ensureLatestReleaseSummary(activeHash)
   }
@@ -231,43 +357,147 @@ export function createUpdatePillController({
     }, Math.max(0, Number(closeGraceMs) || 0))
   }
 
-  function renderInto(slotEl, hash) {
-    const d = getDoc()
-    if (!d || !slotEl) return null
+  function resetSlotToHidden(slotEl) {
+    if (!slotEl) return
     clearEl(slotEl)
+    slotEl.dataset.updateState = 'hidden'
+    delete slotEl.dataset.latestBuildHash
+  }
 
-    if (!hash) {
+  function createSharedStageHandlers() {
+    return {
+      mouseenter: () => openPreview(),
+      mouseleave: () => scheduleClosePreview(),
+      focusin: () => openPreview(),
+      focusout: (e) => {
+        const next = e?.relatedTarget || null
+        if (next && stageEl?.contains?.(next)) return
+        scheduleClosePreview()
+      },
+      keydown: (e) => {
+        if (e?.key === 'Escape' && previewOpen) {
+          e.preventDefault?.()
+          e.stopPropagation?.()
+          e.stopImmediatePropagation?.()
+          closePreviewImmediate()
+        }
+      },
+    }
+  }
+
+  function renderSlots({ fullSlotEl = null, microSlotEl = null, hash = null, minimized = false } = {}) {
+    const d = getDoc()
+    if (!d) return null
+    const cleanHash = typeof hash === 'string' ? hash.trim() : ''
+
+    if (!cleanHash) {
       clearCloseTimer()
       previewOpen = false
       activeHash = ''
-      stageEl = pillEl = fbChipHostEl = popoverEl = f4InnerEl = null
-      slotEl.dataset.updateState = 'hidden'
-      delete slotEl.dataset.latestBuildHash
+      activeMode = 'hidden'
+      stageEl = pillEl = microPillEl = fbChipHostEl = microFbHostEl = popoverEl = f4InnerEl = null
+      unbindGlobalListeners()
+      resetSlotToHidden(fullSlotEl)
+      resetSlotToHidden(microSlotEl)
       return null
     }
 
-    if (activeHash !== hash) {
-      activeHash = hash
+    const isSameHash = activeHash === cleanHash
+    if (!isSameHash) {
+      activeHash = cleanHash
       fetchedForHash = null
       cachedSummary = null
       fetchLoading = false
+      previewOpen = false
     }
 
-    const shouldAnimate = lastAnimatedHash !== hash
-    lastAnimatedHash = hash
-    slotEl.dataset.updateState = 'available'
-    slotEl.dataset.latestBuildHash = hash
+    const nextMode = minimized && microSlotEl ? 'micro' : 'full'
+    const targetSlotEl = nextMode === 'micro' ? microSlotEl : fullSlotEl
+    if (isSameHash && activeMode === nextMode && stageEl && targetSlotEl && stageEl.parentNode === targetSlotEl) {
+      if (nextMode === 'micro') resetSlotToHidden(fullSlotEl)
+      else resetSlotToHidden(microSlotEl)
+      return stageEl
+    }
 
-    fbChipHostEl = h('span', { class: 'v5-u1-fb-host' }, [], d)
+    if (activeMode !== nextMode) {
+      clearCloseTimer()
+      previewOpen = false
+    }
+    activeMode = nextMode
+    bindGlobalListeners()
+
     f4InnerEl = h('div', { class: 'v5-u1-f4-inner' }, [], d)
-
     popoverEl = h('div', {
       id: 'v5-u1-update-popover',
-      class: `v5-u1-tooltip v5-u1-f4${previewOpen ? ' is-open' : ''}`,
+      class: `v5-u1-tooltip v5-u1-f4${nextMode === 'micro' ? ' v5-u1-micro-f4' : ''}${previewOpen ? ' is-open' : ''}`,
       role: 'region',
       'aria-label': '版本更新摘要',
       'aria-hidden': previewOpen ? 'false' : 'true',
     }, [f4InnerEl], d)
+
+    if (nextMode === 'micro') {
+      resetSlotToHidden(fullSlotEl)
+      clearEl(microSlotEl)
+
+      const shouldAnimate = lastAnimatedMicroHash !== cleanHash
+      lastAnimatedMicroHash = cleanHash
+      microSlotEl.dataset.updateState = 'minimized'
+      microSlotEl.dataset.latestBuildHash = cleanHash
+
+      pillEl = null
+      fbChipHostEl = null
+      microFbHostEl = h('span', { id: 'v5-u1-micro-fb-host', class: 'v5-u1-micro-fb-host' }, [], d)
+
+      microPillEl = h('button', {
+        id: 'v5-u1-micro-pill',
+        type: 'button',
+        class: 'v5-u1-micro-pill',
+        'aria-label': '有新版本，点击立即无损更新',
+        'aria-expanded': previewOpen ? 'true' : 'false',
+        dataset: { latestBuildHash: cleanHash },
+        on: {
+          click: (e) => {
+            e?.stopPropagation?.()
+            triggerReloadForUpdate(cleanHash)
+          },
+        },
+      }, [
+        h('span', { class: 'v5-u1-micro-dot', 'aria-hidden': 'true' }, [], d),
+        h('span', { class: 'v5-u1-micro-label', text: '有新版本' }, [], d),
+        microFbHostEl,
+      ], d)
+
+      stageEl = h('div', {
+        id: 'v5-u1-micro-stage',
+        class: `v5-u1-micro-stage${shouldAnimate ? ' is-entering' : ''}${previewOpen ? ' is-preview-open' : ''}`,
+        role: 'status',
+        'aria-live': 'polite',
+        dataset: { u1Variant: 'micro', latestBuildHash: cleanHash, previewOpen: previewOpen ? 'true' : 'false' },
+        on: createSharedStageHandlers(),
+      }, [microPillEl, popoverEl], d)
+
+      renderFeedbackChipAndF4()
+      microSlotEl.appendChild(stageEl)
+      void ensureLatestReleaseSummary(cleanHash)
+      return stageEl
+    }
+
+    // Full centered U1-A pill
+    resetSlotToHidden(microSlotEl)
+    if (!fullSlotEl) {
+      stageEl = pillEl = microPillEl = fbChipHostEl = microFbHostEl = popoverEl = f4InnerEl = null
+      return null
+    }
+    clearEl(fullSlotEl)
+
+    const shouldAnimate = lastAnimatedFullHash !== cleanHash
+    lastAnimatedFullHash = cleanHash
+    fullSlotEl.dataset.updateState = 'available'
+    fullSlotEl.dataset.latestBuildHash = cleanHash
+
+    microPillEl = null
+    microFbHostEl = null
+    fbChipHostEl = h('span', { class: 'v5-u1-fb-host' }, [], d)
 
     pillEl = h('div', { class: 'v5-u1-pill-a', dataset: { u1Body: 'A' } }, [
       h('span', { class: 'v5-u1-a-dot', 'aria-hidden': 'true' }, [], d),
@@ -281,11 +511,7 @@ export function createUpdatePillController({
         on: {
           click: (e) => {
             e?.stopPropagation?.()
-            if (typeof onReloadForUpdate === 'function') {
-              onReloadForUpdate({ latestBuildHash: hash })
-            } else {
-              getWin()?.location?.reload?.()
-            }
+            triggerReloadForUpdate(cleanHash)
           },
         },
       }, [], d),
@@ -294,7 +520,7 @@ export function createUpdatePillController({
         type: 'button',
         class: 'v5-u1-a-close',
         'aria-label': '稍后提醒',
-        title: '稍后提醒',
+        title: '收起为角落提示',
         text: '×',
         on: {
           click: (e) => {
@@ -311,43 +537,36 @@ export function createUpdatePillController({
       class: `v5-u1-stage${shouldAnimate ? ' is-entering' : ''}${previewOpen ? ' is-preview-open' : ''}`,
       role: 'status',
       'aria-live': 'polite',
-      dataset: { u1Variant: 'A', latestBuildHash: hash, previewOpen: previewOpen ? 'true' : 'false' },
-      on: {
-        mouseenter: () => openPreview(),
-        mouseleave: () => scheduleClosePreview(),
-        focusin: () => openPreview(),
-        focusout: (e) => {
-          const next = e?.relatedTarget || null
-          if (next && stageEl?.contains?.(next)) return
-          scheduleClosePreview()
-        },
-        keydown: (e) => {
-          if (e?.key === 'Escape' && previewOpen) {
-            e.preventDefault?.()
-            e.stopPropagation?.()
-            closePreviewImmediate()
-          }
-        },
-      },
+      dataset: { u1Variant: 'A', latestBuildHash: cleanHash, previewOpen: previewOpen ? 'true' : 'false' },
+      on: createSharedStageHandlers(),
     }, [pillEl, popoverEl], d)
 
     renderFeedbackChipAndF4()
-    slotEl.appendChild(stageEl)
-    void ensureLatestReleaseSummary(hash)
+    fullSlotEl.appendChild(stageEl)
+    void ensureLatestReleaseSummary(cleanHash)
     return stageEl
   }
 
+  function renderInto(slotEl, hash) {
+    return renderSlots({ fullSlotEl: slotEl, microSlotEl: null, hash, minimized: false })
+  }
+
   return {
+    renderSlots,
     renderInto,
     openPreview,
     closePreviewImmediate,
     scheduleClosePreview,
+    clampPopoverPosition,
     isPreviewOpen: () => previewOpen,
+    getMode: () => activeMode,
     getSummary: () => cachedSummary,
     destroy: () => {
       clearCloseTimer()
+      unbindGlobalListeners()
       previewOpen = false
-      stageEl = pillEl = fbChipHostEl = popoverEl = f4InnerEl = null
+      activeMode = 'hidden'
+      stageEl = pillEl = microPillEl = fbChipHostEl = microFbHostEl = popoverEl = f4InnerEl = null
     },
   }
 }

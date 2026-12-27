@@ -84,4 +84,5 @@
 @import './styles/changelog.css';
 @import './styles/features/v5-shell/file-tree-crud.css';
 @import './styles/features/v5-artifacts/index.css';
+@import './styles/features/v5-shell/update-pill.css';
 
