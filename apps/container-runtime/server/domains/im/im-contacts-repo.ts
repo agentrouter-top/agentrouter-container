@@ -257,6 +257,23 @@ function assertAvatarBytesRasterSafe(bytes: Uint8Array, expectedMime: string): s
   return detected.mimeType
 }
 
+async function readBoundedAvatarBytes(
+  storage: SandboxStorage,
+  fileRec: ResolvedAvatarFileRow,
+): Promise<Uint8Array> {
+  if (fileRec.storageRelPath) {
+    const head = await storage.headStoredFile(fileRec.storageRelPath)
+    if (head && head.bytes > IM_AVATAR_MAX_BYTES) {
+      throw new HttpError(
+        413,
+        'avatar_too_large',
+        `Avatar exceeds maximum allowed size (${IM_AVATAR_MAX_BYTES} bytes)`,
+      )
+    }
+  }
+  return storage.readStoredFile(fileRec.storageRelPath, fileRec.sha256)
+}
+
 export interface UpsertContactOptions {
   updatedBy?: 'agent' | 'owner' | 'system'
   ownerWechatUris?: ReadonlySet<string>
@@ -301,7 +318,7 @@ export async function upsertContact(
     const fileRec = await lookupOwnedAvatarFileRecord(pool, ownerSubject, avatarFileId)
     const expectedMime = assertAvatarFileMetadataSafe(fileRec)
     if (options.storage && fileRec.storageRelPath) {
-      const bytes = await options.storage.readStoredFile(fileRec.storageRelPath, fileRec.sha256)
+      const bytes = await readBoundedAvatarBytes(options.storage, fileRec)
       assertAvatarBytesRasterSafe(bytes, expectedMime)
     }
   }
@@ -428,7 +445,7 @@ export async function patchContactById(
     const fileRec = await lookupOwnedAvatarFileRecord(pool, ownerSubject, avatarFileId)
     const expectedMime = assertAvatarFileMetadataSafe(fileRec)
     if (options.storage && fileRec.storageRelPath) {
-      const bytes = await options.storage.readStoredFile(fileRec.storageRelPath, fileRec.sha256)
+      const bytes = await readBoundedAvatarBytes(options.storage, fileRec)
       assertAvatarBytesRasterSafe(bytes, expectedMime)
     }
   }
@@ -667,7 +684,7 @@ export async function resolveContactAvatarBytes(
 
   const fileRec = await lookupOwnedAvatarFileRecord(pool, ownerSubject, avatarFileId)
   const expectedMime = assertAvatarFileMetadataSafe(fileRec)
-  const bytes = await storage.readStoredFile(fileRec.storageRelPath, fileRec.sha256)
+  const bytes = await readBoundedAvatarBytes(storage, fileRec)
   const verifiedMime = assertAvatarBytesRasterSafe(bytes, expectedMime)
   return {
     bytes,

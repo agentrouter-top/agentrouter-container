@@ -6,7 +6,10 @@
 // - Markdown noise stripping & secret/token scrubbing prior to `wechat-ilink-protocol.ts` `sendMessage`
 import { createHash } from 'node:crypto'
 import type { Pool } from 'pg'
-import { classifyArtifactPreviewKind } from '@agentrouter-top/container-protocol'
+import {
+  classifyArtifactPreviewKind,
+  formatWechatHumanUri,
+} from '@agentrouter-top/container-protocol'
 import {
   EXTERNAL_INGEST_DEFAULTS,
   ExternalChannelReplyRequestSchema,
@@ -506,6 +509,21 @@ export class ChannelReplyService {
         'external_reply_window_expired',
         'WeChat 24-hour reply window has expired or is unavailable',
       )
+    }
+
+    // 3b. Enforce Agent QQ `agent_contacts.blocked` cutoff on the actual WeChat recipient URI
+    try {
+      const wechatRecipientUri = formatWechatHumanUri(creds.ilink_user_id)
+      const blkRes = await this.pool.query(
+        `SELECT blocked FROM agent_contacts WHERE owner_subject = $1 AND contact_uri = $2 LIMIT 1`,
+        [endpoint.ownerSubject, wechatRecipientUri],
+      )
+      if (blkRes.rows[0]?.blocked === true) {
+        throw new HttpError(403, 'im_contact_blocked', 'Recipient contact is blocked')
+      }
+    } catch (err) {
+      if (err instanceof HttpError) throw err
+      // Ignore if minimal legacy test DB has not bootstrapped `agent_contacts`
     }
 
     // 4. 5-min idempotency deduplication with strict payload-hash conflict guard (before rate limit / upstream!)

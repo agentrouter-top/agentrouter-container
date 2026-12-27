@@ -148,6 +148,20 @@ interface ExtractedSignalConversation {
   createdAt: string
 }
 
+function rowBelongsToProject(
+  row: Record<string, unknown>,
+  projectId: string,
+  rawFromUri: string | null,
+  rawToUri: string | null,
+): boolean {
+  if (row.project_id && String(row.project_id) === projectId) return true
+  const parsedFrom = rawFromUri ? tryParseEndpointUri(rawFromUri) : null
+  if (parsedFrom?.kind === 'project_agent' && parsedFrom.projectId === projectId) return true
+  const parsedTo = rawToUri ? tryParseEndpointUri(rawToUri) : null
+  if (parsedTo?.kind === 'project_agent' && parsedTo.projectId === projectId) return true
+  return false
+}
+
 function extractSignalConversationRecord(
   row: Record<string, unknown>,
   projectId: string,
@@ -168,8 +182,9 @@ function extractSignalConversationRecord(
   const seq = Number(row.seq)
   const createdAt = toIso(row.created_at)
 
-  // 1. WeChat inbound batch signal
+  // 1. WeChat inbound batch signal (strictly project-scoped!)
   if (topic === 'external.ingest.batch') {
+    if (!rowBelongsToProject(row, projectId, rawFromUri, rawToUri)) return null
     const sourceKind = String(payload.sourceKind ?? '')
     if (sourceKind !== 'wechat_ilink') return null
     if (!rawSenderUri || !tryParseEndpointUri(rawSenderUri)) return null
@@ -207,8 +222,9 @@ function extractSignalConversationRecord(
     }
   }
 
-  // 2. Outbound IM audit record (e.g., WeChat outbound sent via container_im_send)
+  // 2. Outbound IM audit record (strictly project-scoped!)
   if (topic === 'im.outbound_message') {
+    if (!rowBelongsToProject(row, projectId, rawFromUri, rawToUri)) return null
     if (!rawFromUri || !rawToUri) return null
     if (!tryParseEndpointUri(rawFromUri) || !tryParseEndpointUri(rawToUri)) return null
     const fromUri = canonicalizeImParticipantUri(rawFromUri)
@@ -477,10 +493,8 @@ export async function readConversationMessages(
        WHERE subject = $1
          AND seq > $2
          AND topic IN ('external.ingest.batch', 'im.outbound_message', 'agent.mesh_message', 'agent.mesh_reply')
-         AND (
-           conversation_id = $3
-           OR (conversation_id IS NULL AND (project_id = $4 OR from_uri LIKE $5 OR to_uri LIKE $5))
-         )
+         AND (project_id = $4 OR from_uri LIKE $5 OR to_uri LIKE $5)
+         AND (conversation_id = $3 OR conversation_id IS NULL)
        ORDER BY seq ASC
        LIMIT $6`,
       [ownerSubject, afterSeq, validConvId, projectId, projectUriPrefix, limit + 50],

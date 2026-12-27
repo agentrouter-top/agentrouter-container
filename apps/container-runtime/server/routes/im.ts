@@ -7,6 +7,7 @@
 //   and safe raster-only avatar serving with `X-Content-Type-Options: nosniff`.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
+  EndpointUriSchema,
   ImChannelSchema,
   ImContactKindSchema,
   ImFriendshipStatusSchema,
@@ -164,7 +165,8 @@ export async function tryRouteBridgeIm(
         ? ImFriendshipStatusSchema.parse(rawStatus)
         : undefined
       const includeBlocked = url.searchParams.get('includeBlocked') === 'true'
-      const contactUri = url.searchParams.get('contactUri')?.trim() || undefined
+      const rawContactUri = url.searchParams.get('contactUri')?.trim()
+      const contactUri = rawContactUri ? EndpointUriSchema.parse(rawContactUri) : undefined
       const query = url.searchParams.get('query')?.trim() || undefined
       const limit = parseIntQuery(url.searchParams.get('limit'), 'limit', 1, 200)
       const result = await listContacts(ctx.store.pool, project.subject, {
@@ -358,6 +360,8 @@ export async function tryRouteCustomerIm(
       'Content-Length': String(avatar.bytes.byteLength),
       'Content-Disposition': contentDispositionInline(avatar.filename),
       'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Referrer-Policy': 'no-referrer',
       'Cache-Control': 'private, max-age=300',
     })
     res.end(method === 'HEAD' ? undefined : Buffer.from(avatar.bytes))

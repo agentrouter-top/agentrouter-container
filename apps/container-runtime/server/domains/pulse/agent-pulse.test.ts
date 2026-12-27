@@ -138,7 +138,13 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
     const projectId = await createCustomerProject(rt, 'alice', 'Quiet & Caps Test')
 
     // 1. Schedule a 23:15+08 when_idle pulse -> defers cleanly to next 08:30+08 with original_fire_at preserved
-    const lateNight = new Date('2026-12-27T15:15:00.000Z') // 23:15 Asia/Shanghai
+    const nowWall = new Date()
+    const tmr = new Date(nowWall.getTime() + 24 * 3_600_000)
+    const lateNight = new Date(Date.UTC(tmr.getUTCFullYear(), tmr.getUTCMonth(), tmr.getUTCDate(), 15, 15, 0)) // 23:15+08
+    const tickQuietAt = new Date(lateNight.getTime() + 60_000)
+    const morningDate = new Date(lateNight.getTime() + 12 * 3_600_000)
+    const dayRef = nowWall.getUTCHours() >= 15 ? tmr : nowWall
+    const daytime = new Date(Date.UTC(dayRef.getUTCFullYear(), dayRef.getUTCMonth(), dayRef.getUTCDate(), 3, 0, 0)) // 11:00+08 within ±12h of NOW()
     const schedRes = await fetch(`${rt.baseUrl}/api/bridge/v1/projects/${projectId}/pulses`, {
       method: 'POST',
       headers: {
@@ -161,7 +167,7 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
     expect(schedData.deferredByQuietHours).toBe(true)
     expect(schedData.pulse.note).not.toContain('<agent_pulse>')
 
-    const tickQuiet = await rt.agentPulseWorker.runOnce(new Date('2026-12-27T15:16:00.000Z'))
+    const tickQuiet = await rt.agentPulseWorker.runOnce(tickQuietAt)
     expect(tickQuiet.deferredPulses).toBe(1)
     expect(tickQuiet.emittedPulses).toBe(0)
 
@@ -172,7 +178,7 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
     expect(deferredRow.last_defer_reason).toBe('quiet_hours')
     expect(deferredRow.original_fire_at).toBeTruthy()
     expect(formatLocalTimeIso(new Date(deferredRow.next_fire_at), 'Asia/Shanghai')).toMatch(
-      /^2026-12-28T08:3[0-3]:/,
+      new RegExp(`^${morningDate.toISOString().slice(0, 10)}T08:3[0-3]:`),
     )
 
     // 2. overrideQuietHours=true fires immediately during quiet hours
@@ -191,7 +197,7 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
       }),
     })
     expect(overrideRes.status).toBe(201)
-    const tickOverride = await rt.agentPulseWorker.runOnce(new Date('2026-12-27T15:16:00.000Z'))
+    const tickOverride = await rt.agentPulseWorker.runOnce(tickQuietAt)
     expect(tickOverride.emittedPulses).toBe(1)
 
     // 3. Operator forceQuietHours=true overrides even overrideQuietHours=true!
@@ -227,12 +233,11 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
       }),
     })
     expect(forcedRes.status).toBe(201)
-    const tickForced = await rt.agentPulseWorker.runOnce(new Date('2026-12-27T15:16:00.000Z'))
+    const tickForced = await rt.agentPulseWorker.runOnce(tickQuietAt)
     expect(tickForced.deferredPulses).toBe(1)
     expect(tickForced.emittedPulses).toBe(0)
 
     // 4. Per-subject 1/24h proactive cooldown for platform/preset_pack -> 2nd downgrades to passive_index
-    const daytime = new Date('2026-12-28T03:00:00.000Z') // 11:00 Asia/Shanghai
     await rt.agentPulseWorker.handleCueEvent(
       {
         topic: 'quota.weekly_reset',
@@ -297,11 +302,11 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
     // Fire all 20 during daytime (2 ticks since alice also had 2 deferred morning pulses in batchLimit=20)
     // -> first 10 emit when_idle, remaining 10 downgrade cleanly to passive_index!
     await rt.store.pool.query(
-      `UPDATE agent_pulses SET next_fire_at = '2026-12-28T03:00:00.000Z' WHERE project_id = $1`,
-      [capProject],
+      `UPDATE agent_pulses SET next_fire_at = $2 WHERE project_id = $1`,
+      [capProject, daytime.toISOString()],
     )
-    const tickCap1 = await rt.agentPulseWorker.runOnce(new Date('2026-12-28T03:01:00.000Z'))
-    const tickCap2 = await rt.agentPulseWorker.runOnce(new Date('2026-12-28T03:01:05.000Z'))
+    const tickCap1 = await rt.agentPulseWorker.runOnce(new Date(daytime.getTime() + 60_000))
+    const tickCap2 = await rt.agentPulseWorker.runOnce(new Date(daytime.getTime() + 65_000))
     expect(tickCap1.emittedPulses + tickCap2.emittedPulses).toBeGreaterThanOrEqual(20)
     const bobSigs = await listPulseSignals(rt, capProject)
     expect(bobSigs).toHaveLength(20)

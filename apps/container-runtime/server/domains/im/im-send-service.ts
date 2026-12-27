@@ -15,12 +15,12 @@ import {
   computeDmConversationId,
   formatEndpointUri,
   formatWebHumanUri,
+  formatWechatHumanUri,
   parseEndpointUri,
   tryParseEndpointUri,
   type EventAttachment,
   type ImMessageAttachment,
   type ImSendResponse,
-  type ImSendSharedLink,
   type MeshAttachmentRef,
   type MeshSameTenantPolicy,
 } from '@agentrouter-top/container-protocol'
@@ -29,20 +29,20 @@ import type { SandboxStorage } from '../../storage.ts'
 import type { ContainerStore } from '../../store.ts'
 import type { ExternalIngestDomain } from '../external-ingest/index.ts'
 import {
-  isDisallowedOutboundAttachmentFile,
   validateRequestedAttachmentTargets,
   type ValidatedAttachmentTarget,
 } from '../external-ingest/channel-reply-attachments.ts'
-import {
-  normalizePublicBaseUrl,
-  scrubOutboundWechatText,
-} from '../external-ingest/channel-reply-helpers.ts'
-import { parseWechatStoredCredentials } from '../external-ingest/wechat-ilink-connector.ts'
-import { classifyOutboundWechatAttachmentKind } from '../external-ingest/wechat-ilink-upload.ts'
+import { scrubOutboundWechatText } from '../external-ingest/channel-reply-helpers.ts'
 import { sendMeshMessage } from '../signals/agent-mesh-repo.ts'
 import type { MeshCallerAuth } from '../signals/mesh-acl.ts'
 import { getContactByPeerUri, touchContactInteraction } from './im-contacts-repo.ts'
 import { ensureAgentImSchema } from './im-schema.ts'
+import {
+  assertImageTargetsAreVerifiedRasters,
+  dedupeIds,
+  mintReadOnlyShareLinksForPeer,
+  resolveWechatEndpointForTarget,
+} from './im-send-helpers.ts'
 
 export interface SendImMessageDeps {
   pool: Pool
@@ -62,21 +62,6 @@ export interface SendImMessageInput {
   publicBaseUrl?: string | null
 }
 
-function dedupeIds(lists: ReadonlyArray<readonly string[] | undefined>): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const list of lists) {
-    if (!list) continue
-    for (const raw of list) {
-      const s = raw.trim()
-      if (!s || seen.has(s)) continue
-      seen.add(s)
-      out.push(s)
-    }
-  }
-  return out
-}
-
 async function resolveConversationCounterparty(
   pool: Pool,
   ownerSubject: string,
@@ -89,13 +74,15 @@ async function resolveConversationCounterparty(
     return { toUri: webUri, endpointId: null }
   }
 
+  const projectPrefix = `agent://project/${projectId}/%`
   const sigRes = await pool.query(
     `SELECT topic, from_uri, to_uri, sender_uri, payload_json
      FROM platform_signals
      WHERE subject = $1 AND conversation_id = $2
+       AND (project_id = $3 OR from_uri LIKE $4 OR to_uri LIKE $4)
      ORDER BY seq DESC
      LIMIT 1`,
-    [ownerSubject, conversationId],
+    [ownerSubject, conversationId, projectId, projectPrefix],
   )
   const sig = sigRes.rows[0]
   if (sig) {
@@ -109,21 +96,24 @@ async function resolveConversationCounterparty(
         : typeof payload.endpointId === 'string'
           ? payload.endpointId
           : null
-    const senderUri = sig.sender_uri ? String(sig.sender_uri) : null
-    if (senderUri && tryParseEndpointUri(senderUri) && canonicalizeImParticipantUri(senderUri) !== selfUri) {
-      return { toUri: canonicalizeImParticipantUri(senderUri), endpointId }
-    }
-    const fromUri = sig.from_uri ? String(sig.from_uri) : null
-    const toUri = sig.to_uri ? String(sig.to_uri) : null
-    if (fromUri && tryParseEndpointUri(fromUri) && canonicalizeImParticipantUri(fromUri) !== selfUri) {
-      const parsedFrom = tryParseEndpointUri(fromUri)
-      if (parsedFrom && parsedFrom.kind !== 'external_source' && parsedFrom.kind !== 'system') {
-        return { toUri: canonicalizeImParticipantUri(fromUri), endpointId }
+    const accept = (raw: string | null, rejectSystemFrom = false) => {
+      if (!raw) return null
+      const parsed = tryParseEndpointUri(raw)
+      if (!parsed) return null
+      if (rejectSystemFrom && (parsed.kind === 'external_source' || parsed.kind === 'system')) {
+        return null
       }
+      const canonical = canonicalizeImParticipantUri(raw)
+      if (canonical === selfUri || computeDmConversationId(selfUri, canonical) !== conversationId) {
+        return null
+      }
+      return { toUri: canonical, endpointId }
     }
-    if (toUri && tryParseEndpointUri(toUri) && canonicalizeImParticipantUri(toUri) !== selfUri) {
-      return { toUri: canonicalizeImParticipantUri(toUri), endpointId }
-    }
+    const found =
+      accept(sig.sender_uri ? String(sig.sender_uri) : null) ??
+      accept(sig.from_uri ? String(sig.from_uri) : null, true) ??
+      accept(sig.to_uri ? String(sig.to_uri) : null)
+    if (found) return found
   }
 
   const contactsRes = await pool.query(
@@ -142,201 +132,6 @@ async function resolveConversationCounterparty(
   }
 
   return null
-}
-
-async function resolveWechatEndpointForTarget(
-  pool: Pool,
-  externalIngest: ExternalIngestDomain,
-  ownerSubject: string,
-  ilinkUserId: string,
-  explicitEndpointId?: string | null,
-  contactEndpointId?: string | null,
-): Promise<string> {
-  if (explicitEndpointId) return explicitEndpointId
-  if (contactEndpointId) return contactEndpointId
-
-  const { rows } = await pool.query(
-    `SELECT id, encrypted_credentials_json
-     FROM external_endpoints
-     WHERE owner_subject = $1 AND kind = 'wechat_ilink' AND status = 'active'
-     ORDER BY updated_at DESC`,
-    [ownerSubject],
-  )
-  let fallbackId: string | null = null
-  for (const row of rows) {
-    const id = String(row.id)
-    if (!fallbackId) fallbackId = id
-    if (row.encrypted_credentials_json) {
-      try {
-        const raw = externalIngest.vault.decryptEndpointCredentials(
-          String(row.encrypted_credentials_json),
-          { endpointId: id, ownerSubject, kind: 'wechat_ilink' },
-        )
-        const creds = parseWechatStoredCredentials(raw)
-        if (creds?.ilink_user_id && creds.ilink_user_id === ilinkUserId) {
-          return id
-        }
-      } catch {
-        // ignore decrypt error on unmatched row
-      }
-    }
-  }
-  if (fallbackId) return fallbackId
-  throw new HttpError(
-    404,
-    'endpoint_not_found',
-    'No active WeChat channel endpoint found for this owner',
-  )
-}
-
-async function assertImageTargetsAreVerifiedRasters(input: {
-  imageFileIds: readonly string[]
-  targets: readonly ValidatedAttachmentTarget[]
-  projectId: string
-  ownerSubject: string
-  storage?: SandboxStorage
-  store: ContainerStore
-}): Promise<void> {
-  if (input.imageFileIds.length === 0) return
-  const byId = new Map(input.targets.map((t) => [t.fileId, t]))
-  for (const fid of input.imageFileIds) {
-    const target = byId.get(fid)
-    if (!target) continue
-    const bytes =
-      input.storage && target.storageRelPath
-        ? await input.storage.readStoredFile(target.storageRelPath, target.sha256)
-        : (await input.store.getFileForDownload(input.projectId, target.fileId, input.ownerSubject))
-            .bytes
-    const kind = classifyOutboundWechatAttachmentKind(target.filename, bytes)
-    if (kind !== 'image') {
-      throw new HttpError(
-        415,
-        'invalid_image_magic',
-        `File "${target.filename}" passed in attachImageFileIds is not a verified raster image`,
-      )
-    }
-  }
-}
-
-async function mintReadOnlyShareLinksForPeer(input: {
-  pool: Pool
-  store: ContainerStore
-  projectId: string
-  ownerSubject: string
-  manualReleaseActive: boolean
-  shareArtifactIds: readonly string[]
-  shareFileIds: readonly string[]
-  publicBaseUrl?: string | null
-}): Promise<ImSendSharedLink[]> {
-  const artIds = dedupeIds([input.shareArtifactIds])
-  const fileIds = dedupeIds([input.shareFileIds])
-  if (artIds.length === 0 && fileIds.length === 0) return []
-
-  const sharePolicy = input.store.artifacts.getConfig().sharePolicy
-  if (!sharePolicy.enabled || (!sharePolicy.allowLiveHead && !sharePolicy.allowLockedSnapshot)) {
-    throw new HttpError(403, 'artifact_shares_disabled', 'Artifact sharing is disabled')
-  }
-  const normalizedBase =
-    input.publicBaseUrl && input.publicBaseUrl.trim()
-      ? normalizePublicBaseUrl(input.publicBaseUrl)
-      : ''
-  const versionMode = sharePolicy.allowLiveHead ? 'live_head' : 'locked_snapshot'
-  const out: ImSendSharedLink[] = []
-  const emittedArtIds = new Set<string>()
-
-  for (const aid of artIds) {
-    const res = await input.pool.query(
-      `SELECT pa.id, pa.project_id, pa.status, sf.area, sf.filename, sf.path, sf.mime_type, sf.deleted_at, sf.purged_at
-       FROM project_artifacts pa
-       INNER JOIN sandbox_files sf ON sf.id = pa.file_id AND sf.project_id = pa.project_id
-       WHERE pa.id = $1 LIMIT 1`,
-      [aid],
-    )
-    const row = res.rows[0]
-    if (!row || String(row.status) !== 'active' || row.deleted_at || row.purged_at) {
-      throw new HttpError(404, 'artifact_not_found', `Artifact not found: ${aid}`)
-    }
-    if (String(row.project_id) !== input.projectId) {
-      throw new HttpError(403, 'forbidden', `Artifact ${aid} does not belong to ${input.projectId}`)
-    }
-    if (String(row.area) === 'inputs') {
-      throw new HttpError(403, 'inputs_not_shareable', 'Original inputs cannot be shared')
-    }
-    if (input.manualReleaseActive && String(row.area) === 'working') {
-      throw new HttpError(403, 'working_area_hidden', 'Working files cannot be shared in manual release mode')
-    }
-    if (isDisallowedOutboundAttachmentFile({ filename: String(row.filename), path: String(row.path), mimeType: String(row.mime_type) })) {
-      throw new HttpError(403, 'hidden_file_not_shareable', 'Hidden files cannot be shared')
-    }
-    if (emittedArtIds.has(aid)) continue
-    emittedArtIds.add(aid)
-    const minted = await input.store.artifactShares.createShare(input.projectId, input.ownerSubject, {
-      scope: 'single_artifact',
-      artifactId: aid,
-      versionMode,
-      allowDownload: sharePolicy.defaultAllowDownload,
-    })
-    out.push({
-      kind: 'artifact',
-      sourceId: aid,
-      artifactId: aid,
-      shareId: minted.share.id,
-      title: minted.share.title,
-      sharePath: minted.shareUrl,
-      url: normalizedBase ? `${normalizedBase}${minted.shareUrl}` : minted.shareUrl,
-      reused: false,
-    })
-  }
-
-  for (const fid of fileIds) {
-    const fRes = await input.pool.query(
-      `SELECT id, project_id, area, filename, path, mime_type, deleted_at, purged_at
-       FROM sandbox_files WHERE id = $1 LIMIT 1`,
-      [fid],
-    )
-    const fRow = fRes.rows[0]
-    if (!fRow || fRow.deleted_at || fRow.purged_at) {
-      throw new HttpError(404, 'file_not_found', `File not found: ${fid}`)
-    }
-    if (String(fRow.project_id) !== input.projectId) {
-      throw new HttpError(403, 'forbidden', `File ${fid} does not belong to ${input.projectId}`)
-    }
-    if (String(fRow.area) === 'inputs') {
-      throw new HttpError(403, 'inputs_not_shareable', 'Original inputs cannot be shared')
-    }
-    if (input.manualReleaseActive && String(fRow.area) === 'working') {
-      throw new HttpError(403, 'working_area_hidden', 'Working files cannot be shared in manual release mode')
-    }
-    if (isDisallowedOutboundAttachmentFile({ filename: String(fRow.filename), path: String(fRow.path), mimeType: String(fRow.mime_type) })) {
-      throw new HttpError(403, 'hidden_file_not_shareable', 'Hidden files cannot be shared')
-    }
-    const upserted = await input.store.artifacts.upsertArtifact(
-      input.projectId,
-      { fileId: fid },
-      { createdBy: 'agent', expectedAccess: input.ownerSubject },
-    )
-    const aid = upserted.artifact.id
-    if (emittedArtIds.has(aid)) continue
-    emittedArtIds.add(aid)
-    const minted = await input.store.artifactShares.createShare(input.projectId, input.ownerSubject, {
-      scope: 'single_artifact',
-      artifactId: aid,
-      versionMode,
-      allowDownload: sharePolicy.defaultAllowDownload,
-    })
-    out.push({
-      kind: 'file',
-      sourceId: fid,
-      artifactId: aid,
-      shareId: minted.share.id,
-      title: minted.share.title,
-      sharePath: minted.shareUrl,
-      url: normalizedBase ? `${normalizedBase}${minted.shareUrl}` : minted.shareUrl,
-      reused: false,
-    })
-  }
-
-  return out
 }
 
 export async function sendImMessage(
@@ -409,6 +204,49 @@ export async function sendImMessage(
   }
 
   const parsedTo = parseEndpointUri(canonicalToUri)
+  const isWechatTarget = parsedTo.kind === 'human_actor' && parsedTo.channel === 'wechat'
+  const isWebTarget = parsedTo.kind === 'human_actor' && parsedTo.channel === 'web'
+  const isPeerTarget = parsedTo.kind === 'project_agent' || parsedTo.kind === 'platform_agent'
+  if (!isWechatTarget && !isWebTarget && !isPeerTarget) {
+    throw new HttpError(
+      400,
+      'unsupported_im_recipient',
+      `IM sending is not supported for target endpoint kind "${parsedTo.kind}"`,
+    )
+  }
+  if (isWebTarget && parsedTo.actorId !== ownerSubject) {
+    throw new HttpError(403, 'forbidden', 'Cannot send Web IM message to a different tenant subject')
+  }
+
+  // Resolve & verify WeChat endpoint + re-check blocked status on actual decrypted recipient BEFORE reading any storage bytes
+  let verifiedWechatEndpointId: string | null = null
+  if (isWechatTarget) {
+    if (!deps.externalIngest) {
+      throw new HttpError(
+        503,
+        'external_ingest_unavailable',
+        'WeChat channel service is not enabled on this server',
+      )
+    }
+    const resolvedWx = await resolveWechatEndpointForTarget(
+      deps.pool,
+      deps.externalIngest,
+      ownerSubject,
+      parsedTo.actorId,
+      resolvedEndpointHint,
+      contact?.transportEndpointId,
+    )
+    const verifiedUri = formatWechatHumanUri(resolvedWx.verifiedIlinkUserId)
+    const verifiedContact =
+      verifiedUri === canonicalToUri
+        ? contact
+        : await getContactByPeerUri(deps.pool, ownerSubject, verifiedUri)
+    if (verifiedContact?.blocked) {
+      throw new HttpError(403, 'im_contact_blocked', 'Recipient contact is blocked')
+    }
+    verifiedWechatEndpointId = resolvedWx.endpointId
+  }
+
   const extraSecrets = deps.extraSecrets ?? []
   const scrubbedTextRes = parsed.text
     ? scrubOutboundWechatText(parsed.text, extraSecrets)
@@ -421,7 +259,7 @@ export async function sendImMessage(
   const attachArtifactIds = dedupeIds([parsed.attachArtifactIds])
   const manualReleaseActive = project.deliveryReleaseMode === 'manual_release'
 
-  // Pre-validate explicit `attachImageFileIds` across ALL transports so SVG/non-image spoof fails closed (415)
+  // Pre-validate explicit `attachImageFileIds` across ALL transports (extension + bounded size before any disk read)
   let preValidatedTargets: ValidatedAttachmentTarget[] = []
   if (combinedFileIds.length > 0 || attachArtifactIds.length > 0) {
     preValidatedTargets = await validateRequestedAttachmentTargets({
@@ -437,28 +275,16 @@ export async function sendImMessage(
       targets: preValidatedTargets,
       projectId,
       ownerSubject,
+      isWechatTarget,
+      fallbackToShareLink: parsed.fallbackToShareLink !== false,
       storage: deps.storage,
       store: deps.store,
     })
   }
 
   // ---- Route 1: WeChat (`human://wechat/<encIlinkUserId>`) -----------------------------------------------
-  if (parsedTo.kind === 'human_actor' && parsedTo.channel === 'wechat') {
-    if (!deps.externalIngest) {
-      throw new HttpError(
-        503,
-        'external_ingest_unavailable',
-        'WeChat channel service is not enabled on this server',
-      )
-    }
-    const endpointId = await resolveWechatEndpointForTarget(
-      deps.pool,
-      deps.externalIngest,
-      ownerSubject,
-      parsedTo.actorId,
-      resolvedEndpointHint,
-      contact?.transportEndpointId,
-    )
+  if (isWechatTarget && verifiedWechatEndpointId && deps.externalIngest) {
+    const endpointId = verifiedWechatEndpointId
     const replyRes = await deps.externalIngest.replyExternalChannel({
       endpointId,
       rawBody: {
@@ -549,14 +375,7 @@ export async function sendImMessage(
   }
 
   // ---- Route 2: Web Project Stream (`human://web/<encSubject>`) -----------------------------------------
-  if (parsedTo.kind === 'human_actor' && parsedTo.channel === 'web') {
-    if (parsedTo.actorId !== ownerSubject) {
-      throw new HttpError(
-        403,
-        'forbidden',
-        'Cannot send Web IM message to a different tenant subject',
-      )
-    }
+  if (isWebTarget) {
     const webAttachments: EventAttachment[] = preValidatedTargets.map((t) => ({
       fileId: t.fileId,
       filename: t.filename,
