@@ -7,6 +7,7 @@ import type { Pool, PoolClient } from 'pg'
 import {
   BillingSnapshotSchema,
   classifyLane,
+  computeEffectiveWindowUsage,
   computeTotalPoolWorkerAllowance,
   computeWalletTargetReserveCredits,
   evaluateWaterfallDeduction,
@@ -24,13 +25,16 @@ import { withTransaction } from '../../db.ts'
 import { mapBillingAccountRow, toIso, toIsoOrNull } from '../shared/mappers.ts'
 import { personalBillingAccountIdFor, type BillingAccountRow } from '../shared/types.ts'
 import {
+  advanceLocalResetIfDue,
   applyLocalPointsLegTx,
   buildObjectiveMetersFromUsage,
   buildSplitUsageLegs,
   computeCachedWorkerBufferPoints,
+  computeInitialNextResetAt,
   emptyRemoteDebitResult,
   mapSubscriptionRowToQuotaPool,
   normalizeStoreQuotaPool,
+  persistLocalPoolDebitTx,
   rankActivePlan,
   sortBillingPools,
   type PrepareRemoteUsageDebitInput,
@@ -60,8 +64,10 @@ import {
 import { ensureUnifiedPlanSchema } from './unified-plan-schemas.ts'
 
 export {
+  advanceLocalResetIfDue,
   buildObjectiveMetersFromUsage,
   computeCachedWorkerBufferPoints,
+  computeInitialNextResetAt,
   mapSubscriptionRowToQuotaPool,
   normalizeStoreQuotaPool,
   type PrepareRemoteUsageDebitInput,
@@ -310,8 +316,10 @@ export class StandaloneBillingAuthority implements BillingAuthority {
   }
 
   async applyStandalonePointsUsageTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult> {
+    const now = new Date()
     const subRes = await client.query(`SELECT * FROM billing_subscriptions WHERE billing_account_id = $1 AND status = 'active' AND period_end > NOW() ORDER BY period_end ASC, created_at ASC FOR UPDATE`, [input.billingAccount.id])
-    const localPools = subRes.rows.map((r) => mapSubscriptionRowToQuotaPool(r, this.appId, this.catalogById).pool).filter((p) => p.unit === 'points')
+    const rowByPoolId = new Map<string, Record<string, unknown>>()
+    const localPools = subRes.rows.map((r) => { const p = mapSubscriptionRowToQuotaPool(r, this.appId, this.catalogById, now).pool; rowByPoolId.set(p.poolId, r); return p }).filter((p) => p.unit === 'points')
     const walletRes = await client.query(`SELECT balance_credits FROM credit_accounts WHERE subject = $1 FOR UPDATE`, [input.walletSubject])
     let localBal = walletRes.rows[0] ? Math.max(0, Number(walletRes.rows[0].balance_credits ?? 0)) : 0
     let localPointsPoolDebited = 0, localWalletCharged = 0, localProtectedCharged = 0, localGatedCharged = 0, localWorkerArrearsDelta = 0
@@ -319,7 +327,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     for (const leg of buildSplitUsageLegs(input)) {
       if (leg.dueCredits <= 0) continue
       const res = await applyLocalPointsLegTx(client, {
-        leg, localPools, localBal, platformBal: 0, canOverflow: false, billingAccountType: input.billingAccount.type,
+        leg, localPools, rowByPoolId, now, localBal, platformBal: 0, canOverflow: false, billingAccountType: input.billingAccount.type,
         lanePolicy: input.lanePolicy, projectId: input.projectId, idempotencyKey: input.idempotencyKey,
         walletReason: `Points-pool wallet overage (${input.projectId})`, chargeLocalWalletTx: input.chargeLocalWalletTx,
       })
@@ -370,21 +378,24 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     client: PoolClient,
     input: { subject: string; billingAccountId: string; walletSubject: string; amountPoints: number; lane: string; idempotencyKey: string; projectId?: string | null; laneQuotaPolicy: LaneQuotaPolicy; pools?: readonly BillingQuotaPool[] },
   ): Promise<WaterfallDeductionResult> {
+    const now = new Date()
     const subRes = await client.query(`SELECT * FROM billing_subscriptions WHERE billing_account_id = $1 AND status = 'active' AND period_end > NOW() ORDER BY period_end ASC, created_at ASC FOR UPDATE`, [input.billingAccountId])
     const walletRes = await client.query(`SELECT balance_credits FROM credit_accounts WHERE subject = $1 FOR UPDATE`, [input.walletSubject])
     const localWalletPoints = walletRes.rows[0] ? Math.max(0, Number(walletRes.rows[0].balance_credits ?? 0)) : 0
     const accRes = await client.query(`SELECT type FROM billing_accounts WHERE id = $1`, [input.billingAccountId])
     const payerType = accRes.rows[0]?.type === 'organization' ? 'organization' : 'personal'
-    const dbPools = subRes.rows.map((r) => mapSubscriptionRowToQuotaPool(r, this.appId, this.catalogById).pool)
+    const rowByPoolId = new Map<string, Record<string, unknown>>()
+    const dbPools = subRes.rows.map((r) => { const p = mapSubscriptionRowToQuotaPool(r, this.appId, this.catalogById, now).pool; rowByPoolId.set(p.poolId, r); return p })
     const isGatedLane = input.laneQuotaPolicy.enabled && classifyLane(input.lane, input.laneQuotaPolicy) === 'gated'
     const protectedFloorPoints = computeWalletTargetReserveCredits(localWalletPoints, payerType, input.laneQuotaPolicy)
     const result = evaluateWaterfallDeduction({
       amountPoints: input.amountPoints, isGatedLane, pools: input.pools ? [...dbPools, ...input.pools] : dbPools,
-      localWalletPoints, protectedFloorPoints, allowProtectedFloorDraw: !isGatedLane,
+      localWalletPoints, protectedFloorPoints, allowProtectedFloorDraw: !isGatedLane, nowMs: now.getTime(),
     })
     for (const line of result.lines) {
       if (line.tier === 'local_wallet' || line.tier === 'platform_wallet' || line.poolDebitedPoints <= 0) continue
-      await client.query(`UPDATE billing_subscriptions SET pool_points_used = pool_points_used + $2, worker_pool_used_points = worker_pool_used_points + $3, updated_at = NOW() WHERE id = $1`, [line.poolId, line.poolDebitedPoints, isGatedLane ? line.poolDebitedPoints : 0])
+      const poolRef = dbPools.find((p) => p.poolId === line.poolId) ?? null
+      await persistLocalPoolDebitTx(client, { poolId: line.poolId, poolDebitedPoints: line.poolDebitedPoints, isGatedLane, row: rowByPoolId.get(line.poolId) ?? null, poolRef, now })
     }
     if (result.localWalletDebitedPoints > 0) {
       await client.query(`UPDATE credit_accounts SET balance_credits = balance_credits - $2, updated_at = NOW() WHERE subject = $1 AND balance_credits >= $2`, [input.walletSubject, result.localWalletDebitedPoints])
@@ -448,7 +459,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
       window: 'unavailable', ageMs: Number.POSITIVE_INFINITY, degraded: true, authoritativeSource: 'store_cache_stale', frontdeskAllowed: false, workerPolicy: 'fail_closed',
     }
     const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
-    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map(normalizeStoreQuotaPool)) : []
+    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p))) : []
     const activePlan = storeSnap?.activePlan ?? null
     const fetchedMs = cached?.cachedAtMs ?? Date.now()
     const snapshot = BillingSnapshotSchema.parse({
@@ -525,7 +536,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
       window: 'unavailable', ageMs: Number.POSITIVE_INFINITY, degraded: true, authoritativeSource: 'store_cache_stale', frontdeskAllowed: false, workerPolicy: 'fail_closed',
     }
     const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
-    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map(normalizeStoreQuotaPool)) : []
+    const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p))) : []
     const activePlan = storeSnap?.activePlan ?? null
     const entitlements = await this.entitlementsService.resolveForSubject({
       subject, isGuest: effectiveIsGuest, isExplicitOperator: ctx.isExplicitOperator, billingAccountId: local.account?.id ?? null, queryable,
@@ -590,6 +601,8 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     for (const pool of input.snapshot.pools) {
       if (pool.sourceAuthority !== 'platform_store' || pool.unit !== 'points' || pool.remainingAmount <= 0 || pool.workerFrozenReason) continue
       let avail = pool.remainingAmount
+      const win = computeEffectiveWindowUsage(pool)
+      if (win.enabled && win.windowRemainingPoints !== null) avail = Math.min(avail, win.windowRemainingPoints)
       if (pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) avail = Math.min(avail, Math.max(0, pool.workerPoolCapAmount - pool.workerPoolUsedAmount))
       if (pool.dailyAppCapPoints !== null && pool.dailyAppCapPoints !== undefined) avail = Math.min(avail, Math.max(0, pool.dailyAppCapPoints - pool.dailyAppUsedPoints))
       storePoolWorkerPoints += Math.max(0, avail)
@@ -660,7 +673,7 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     const storeSnap = lookup?.snapshot ?? null
     const freshness = lookup?.freshness ?? null
     const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
-    const storePools = storeSnap ? (storeSnap.pools ?? []).map(normalizeStoreQuotaPool) : []
+    const storePools = storeSnap ? (storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p)) : []
     const localIds = new Set(local.pools.map((p) => p.poolId))
     const mergedPools = sortBillingPools([...local.pools, ...storePools.filter((p) => !localIds.has(p.poolId))])
     const remotePlan = storeSnap?.activePlan ?? null
@@ -709,11 +722,13 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
   }
 
   override async prepareRemoteUsageDebitTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult> {
+    const now = new Date()
     const effectiveIsGuest = await this.resolveEffectiveIsGuest(client, input.subject)
     const storeAccountId = this.resolveStoreAccountId(input.subject, input.billingAccount.storeAccountId, effectiveIsGuest)
     const canOverflow = Boolean(storeAccountId && this.storeClient && input.billingAccount.autoPlatformOverflow !== false)
     const subRes = await client.query(`SELECT * FROM billing_subscriptions WHERE billing_account_id = $1 AND status = 'active' AND period_end > NOW() ORDER BY period_end ASC, created_at ASC FOR UPDATE`, [input.billingAccount.id])
-    const localPools = subRes.rows.map((r) => mapSubscriptionRowToQuotaPool(r, this.appId, this.catalogById).pool).filter((p) => p.unit === 'points')
+    const rowByPoolId = new Map<string, Record<string, unknown>>()
+    const localPools = subRes.rows.map((r) => { const p = mapSubscriptionRowToQuotaPool(r, this.appId, this.catalogById, now).pool; rowByPoolId.set(p.poolId, r); return p }).filter((p) => p.unit === 'points')
     const walletRes = await client.query(`SELECT balance_credits FROM credit_accounts WHERE subject = $1 FOR UPDATE`, [input.walletSubject])
     let localBal = walletRes.rows[0] ? Math.max(0, Number(walletRes.rows[0].balance_credits ?? 0)) : 0
     const cachedPlatformBal = canOverflow && storeAccountId ? Math.max(0, Math.floor(this.storeClient!.peekCachedSnapshot(storeAccountId)?.snapshot.wallet.balancePoints ?? 0)) : 0
@@ -729,7 +744,7 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
       })
       allMeters.push(...legMeters)
       const res = await applyLocalPointsLegTx(client, {
-        leg, localPools, localBal, platformBal: cachedPlatformBal, canOverflow, billingAccountType: input.billingAccount.type,
+        leg, localPools, rowByPoolId, now, localBal, platformBal: cachedPlatformBal, canOverflow, billingAccountType: input.billingAccount.type,
         lanePolicy: input.lanePolicy, projectId: input.projectId, idempotencyKey: input.idempotencyKey,
         walletReason: `Hybrid local wallet deduction (${input.projectId})`, chargeLocalWalletTx: input.chargeLocalWalletTx,
       })

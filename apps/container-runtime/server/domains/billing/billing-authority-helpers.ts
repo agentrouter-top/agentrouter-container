@@ -1,10 +1,12 @@
 // Pure normalization, objective-meter, split-leg & waterfall pool-debit helpers for `billing-authority.ts`.
-import type { PoolClient } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import {
   BillingQuotaPoolSchema,
+  DEFAULT_ROLLING_WINDOW_SECONDS,
   PlanKindSchema,
   PlanScopeSchema,
   PoolResetPolicySchema,
+  computeEffectiveWindowUsage,
   computeWalletTargetReserveCredits,
   evaluateWaterfallDeduction,
   resolvePoolPriority,
@@ -19,9 +21,31 @@ import {
   type PlanSnapshot,
   type PoolResetPolicy,
 } from '@agentrouter-top/container-protocol'
-import { toIsoOrNull } from '../shared/mappers.ts'
 import type { BillingAccountRow } from '../shared/types.ts'
-import { parseStoredPlanSnapshot } from './plan-catalog-repo.ts'
+import {
+  advanceLocalResetIfDue,
+  computeInitialNextResetAt,
+  parseStoredPlanSnapshot,
+  resetCycleSecondsForPolicy,
+  type LocalResetResolution,
+} from './plan-catalog-repo.ts'
+
+function toIsoOrNull(val: unknown): string | null {
+  if (val === null || val === undefined) return null
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.toISOString() : null
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val)
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+  }
+  return null
+}
+
+export {
+  advanceLocalResetIfDue,
+  computeInitialNextResetAt,
+  resetCycleSecondsForPolicy,
+  type LocalResetResolution,
+}
 
 export interface PrepareRemoteUsageDebitInput {
   projectId: string
@@ -226,9 +250,24 @@ export function buildObjectiveMetersFromUsage(input: {
   return meters
 }
 
-export function normalizeStoreQuotaPool(raw: BillingQuotaPool): BillingQuotaPool {
+export function normalizeStoreQuotaPool(
+  raw: BillingQuotaPool,
+  nowMs = Date.now(),
+): BillingQuotaPool {
   const scope = parsePlanScope(raw.scope)
   const planKind = parsePlanKind(raw.planKind)
+  const rawWinCap =
+    raw.windowCapPoints !== null && raw.windowCapPoints !== undefined && Number(raw.windowCapPoints) > 0
+      ? Math.floor(Number(raw.windowCapPoints))
+      : null
+  const rawWinSecs =
+    rawWinCap !== null
+      ? raw.windowSeconds !== null && raw.windowSeconds !== undefined && Number(raw.windowSeconds) > 0
+        ? Math.floor(Number(raw.windowSeconds))
+        : DEFAULT_ROLLING_WINDOW_SECONDS
+      : null
+  const rawWinResetIso = rawWinCap !== null && raw.windowResetAt ? toIsoOrNull(raw.windowResetAt) : null
+  const winActive = rawWinResetIso !== null && Date.parse(rawWinResetIso) > nowMs
   return BillingQuotaPoolSchema.parse({
     poolId: String(raw.poolId),
     sourceAuthority: 'platform_store',
@@ -253,6 +292,11 @@ export function normalizeStoreQuotaPool(raw: BillingQuotaPool): BillingQuotaPool
         ? Math.max(0, Math.floor(Number(raw.dailyAppCapPoints)))
         : null,
     dailyAppUsedPoints: Math.max(0, Math.ceil(Number(raw.dailyAppUsedPoints ?? 0))),
+    windowSeconds: rawWinSecs,
+    windowCapPoints: rawWinCap,
+    windowUsedPoints:
+      rawWinCap !== null && winActive ? Math.max(0, Math.ceil(Number(raw.windowUsedPoints ?? 0))) : 0,
+    windowResetAt: rawWinCap !== null && winActive ? rawWinResetIso : null,
     softSpillOnLimit: raw.softSpillOnLimit !== false,
     workerPoolCapAmount:
       raw.workerPoolCapAmount !== null && raw.workerPoolCapAmount !== undefined
@@ -267,11 +311,16 @@ export function computeCachedWorkerBufferPoints(
   snapshot: BillingSnapshot,
   lanePolicy: LaneQuotaPolicy,
   activeLeasedCredits = 0,
+  nowMs = Date.now(),
 ): number {
   let poolWorkerPoints = 0
   for (const pool of snapshot.pools) {
     if (pool.unit !== 'points' || pool.remainingAmount <= 0 || pool.workerFrozenReason) continue
     let avail = pool.remainingAmount
+    const win = computeEffectiveWindowUsage(pool, nowMs)
+    if (win.enabled && win.windowRemainingPoints !== null) {
+      avail = Math.min(avail, win.windowRemainingPoints)
+    }
     if (pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) {
       avail = Math.min(avail, Math.max(0, pool.workerPoolCapAmount - pool.workerPoolUsedAmount))
     }
@@ -289,13 +338,16 @@ export function mapSubscriptionRowToQuotaPool(
   row: Record<string, unknown>,
   appId: string,
   catalogById?: ReadonlyMap<string, PlanCatalogEntry>,
-): { pool: BillingQuotaPool; snapshot: PlanSnapshot | null } {
+  now: Date | number = new Date(),
+): { pool: BillingQuotaPool; snapshot: PlanSnapshot | null; resetResolution: LocalResetResolution } {
+  const nowMs = typeof now === 'number' ? now : now.getTime()
   const snapshot = parseStoredPlanSnapshot(row.plan_snapshot)
   const planId = String(row.plan_id)
   const cat = catalogById?.get(planId) ?? null
   const scope = snapshot?.scope ?? parsePlanScope(row.scope ?? cat?.scope)
   const planKind = snapshot?.planKind ?? parsePlanKind(row.plan_kind ?? cat?.planKind)
   const resetPolicy = snapshot?.resetPolicy ?? parseResetPolicy(row.reset_policy ?? cat?.resetPolicy)
+  const resetResolution = advanceLocalResetIfDue(row, nowMs, resetPolicy)
   const poolPointsTotal = Math.max(0, Number(row.pool_points_total ?? snapshot?.poolPoints ?? 0))
   const unit: 'points' | 'billable_tokens' =
     String(row.pool_unit ?? '') === 'points' || poolPointsTotal > 0 ? 'points' : 'billable_tokens'
@@ -305,8 +357,8 @@ export function mapSubscriptionRowToQuotaPool(
       : Math.max(0, Number(row.monthly_tokens_total ?? snapshot?.monthlyTokens ?? 0))
   const usedAmount =
     unit === 'points'
-      ? Math.max(0, Number(row.pool_points_used ?? 0))
-      : Math.max(0, Number(row.monthly_tokens_used ?? 0))
+      ? resetResolution.poolPointsUsed
+      : resetResolution.monthlyTokensUsed
   const rawWorkerCap =
     row.worker_pool_cap_points !== null && row.worker_pool_cap_points !== undefined
       ? Number(row.worker_pool_cap_points)
@@ -319,8 +371,32 @@ export function mapSubscriptionRowToQuotaPool(
         : null
   const dailyCapByApp = snapshot?.dailyCapByApp ?? cat?.dailyCapByApp ?? {}
   const appBurnMap = snapshot?.appBurnMultiplier ?? cat?.appBurnMultiplier ?? {}
+  const rawWinCap =
+    row.window_cap_points !== null && row.window_cap_points !== undefined
+      ? Number(row.window_cap_points)
+      : (snapshot?.windowCapPoints ?? cat?.windowCapPoints ?? null)
+  const windowCapPoints =
+    rawWinCap !== null && Number.isFinite(rawWinCap) && rawWinCap > 0 ? Math.floor(rawWinCap) : null
+  const rawWinSecs =
+    row.window_seconds !== null && row.window_seconds !== undefined
+      ? Number(row.window_seconds)
+      : (snapshot?.windowSeconds ?? cat?.windowSeconds ?? null)
+  const windowSeconds =
+    windowCapPoints !== null
+      ? rawWinSecs !== null && Number.isFinite(rawWinSecs) && rawWinSecs > 0
+        ? Math.floor(rawWinSecs)
+        : DEFAULT_ROLLING_WINDOW_SECONDS
+      : null
+  const rawWinResetIso = windowCapPoints !== null ? toIsoOrNull(row.window_reset_at) : null
+  const winActive = rawWinResetIso !== null && Date.parse(rawWinResetIso) > nowMs
+  const windowUsedPoints =
+    windowCapPoints !== null && winActive
+      ? Math.max(0, Math.floor(Number(row.window_used_points ?? 0)))
+      : 0
+  const windowResetAt = windowCapPoints !== null && winActive ? rawWinResetIso : null
   return {
     snapshot,
+    resetResolution,
     pool: {
       poolId: String(row.id),
       sourceAuthority: 'local',
@@ -334,7 +410,7 @@ export function mapSubscriptionRowToQuotaPool(
       usedAmount,
       remainingAmount: Math.max(0, totalAmount - usedAmount),
       resetPolicy,
-      nextResetAt: toIsoOrNull(row.next_reset_at),
+      nextResetAt: resetResolution.nextResetAt,
       expiresAt: toIsoOrNull(row.period_end),
       appBurnMultiplier: Object.prototype.hasOwnProperty.call(appBurnMap, appId)
         ? appBurnMap[appId]!
@@ -343,14 +419,209 @@ export function mapSubscriptionRowToQuotaPool(
         ? Math.max(0, Math.floor(dailyCapByApp[appId]!))
         : null,
       dailyAppUsedPoints: 0,
+      windowSeconds,
+      windowCapPoints,
+      windowUsedPoints,
+      windowResetAt,
       softSpillOnLimit: true,
       workerPoolCapAmount:
         rawWorkerCap !== null && Number.isFinite(rawWorkerCap) && rawWorkerCap >= 0
           ? Math.floor(rawWorkerCap)
           : null,
-      workerPoolUsedAmount: Math.max(0, Number(row.worker_pool_used_points ?? 0)),
+      workerPoolUsedAmount: resetResolution.workerPoolUsedPoints,
       workerFrozenReason,
     },
+  }
+}
+
+export async function loadLocalActiveQuotaPoolsTx(
+  queryable: Pool | PoolClient,
+  billingAccountId: string,
+  appId = 'default',
+  catalogById?: ReadonlyMap<string, PlanCatalogEntry>,
+  now: Date | number = new Date(),
+): Promise<BillingQuotaPool[]> {
+  const { rows } = await queryable.query(
+    `SELECT * FROM billing_subscriptions
+     WHERE billing_account_id = $1 AND status = 'active' AND period_end > NOW()
+     ORDER BY period_end ASC, created_at ASC`,
+    [billingAccountId],
+  )
+  return sortBillingPools(rows.map((r) => mapSubscriptionRowToQuotaPool(r, appId, catalogById, now).pool))
+}
+
+/**
+ * Loads all active local quota pools for lane-quota evaluation ONLY when at least one active
+ * subscription uses unified points pools, worker caps, anti-farming freeze, or a 5h burst window
+ * (preserving legacy `allowed_monthly_pass` semantics for pure token-only passes).
+ */
+export async function loadLocalActiveLanePoolsTx(
+  queryable: Pool | PoolClient,
+  billingAccountId: string,
+  appId = 'default',
+  catalogById?: ReadonlyMap<string, PlanCatalogEntry>,
+  now: Date | number = new Date(),
+): Promise<BillingQuotaPool[] | undefined> {
+  const pools = await loadLocalActiveQuotaPoolsTx(queryable, billingAccountId, appId, catalogById, now)
+  const hasUnified = pools.some(
+    (p) =>
+      p.unit === 'points' ||
+      p.workerFrozenReason !== null ||
+      p.workerPoolCapAmount !== null ||
+      (p.windowCapPoints !== null && p.windowCapPoints !== undefined && p.windowCapPoints > 0),
+  )
+  return hasUnified ? pools : undefined
+}
+
+/**
+ * Batch-loads all active local subscriptions & unified lane pools across multiple billing accounts
+ * in ONE query (used by `enrichProjectRowsQuery` so project lists stay consistent with detail/lease
+ * when an account holds both a 5h-capped plan and a `project_pack`).
+ */
+export async function loadLocalActiveLanePoolsByAccountsTx(
+  queryable: Pool | PoolClient,
+  billingAccountIds: readonly string[],
+  appId = 'default',
+  now: Date | number = new Date(),
+): Promise<{
+  primaryRowByAccount: Map<string, Record<string, unknown>>
+  lanePoolsByAccount: Map<string, BillingQuotaPool[]>
+}> {
+  const primaryRowByAccount = new Map<string, Record<string, unknown>>()
+  const lanePoolsByAccount = new Map<string, BillingQuotaPool[]>()
+  if (billingAccountIds.length === 0) return { primaryRowByAccount, lanePoolsByAccount }
+  const { rows } = await queryable.query(
+    `SELECT * FROM billing_subscriptions
+     WHERE billing_account_id = ANY($1::text[])
+       AND status = 'active'
+       AND period_end > NOW()
+     ORDER BY billing_account_id,
+              CASE WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 1 ELSE 0 END ASC,
+              period_end DESC,
+              created_at ASC`,
+    [billingAccountIds],
+  )
+  const rawPoolsByAcct = new Map<string, BillingQuotaPool[]>()
+  for (const row of rows) {
+    const acctId = String(row.billing_account_id)
+    if (!primaryRowByAccount.has(acctId)) primaryRowByAccount.set(acctId, row)
+    const { pool } = mapSubscriptionRowToQuotaPool(row, appId, undefined, now)
+    const list = rawPoolsByAcct.get(acctId) ?? []
+    list.push(pool)
+    rawPoolsByAcct.set(acctId, list)
+  }
+  for (const [acctId, pools] of rawPoolsByAcct) {
+    const hasUnified = pools.some(
+      (p) =>
+        p.unit === 'points' ||
+        p.workerFrozenReason !== null ||
+        p.workerPoolCapAmount !== null ||
+        (p.windowCapPoints !== null && p.windowCapPoints !== undefined && p.windowCapPoints > 0),
+    )
+    if (hasUnified) lanePoolsByAccount.set(acctId, sortBillingPools(pools))
+  }
+  return { primaryRowByAccount, lanePoolsByAccount }
+}
+
+export async function persistLocalPoolDebitTx(
+  client: PoolClient,
+  input: {
+    poolId: string
+    poolDebitedPoints: number
+    isGatedLane: boolean
+    row?: Record<string, unknown> | null
+    poolRef?: BillingQuotaPool | null
+    now?: Date
+  },
+): Promise<void> {
+  if (input.poolDebitedPoints <= 0) return
+  const now = input.now ?? new Date()
+  const nowMs = now.getTime()
+  const nowIso = now.toISOString()
+  let row = input.row ?? null
+  if (!row) {
+    const r = await client.query(`SELECT * FROM billing_subscriptions WHERE id = $1 FOR UPDATE`, [
+      input.poolId,
+    ])
+    row = r.rows[0] ?? null
+  }
+  if (!row) return
+
+  const reset = advanceLocalResetIfDue(row, nowMs, input.poolRef?.resetPolicy)
+  const nextPoolUsed = reset.poolPointsUsed + input.poolDebitedPoints
+  const nextWorkerUsed = reset.workerPoolUsedPoints + (input.isGatedLane ? input.poolDebitedPoints : 0)
+  const nextResetAtIso = reset.nextResetAt
+
+  const snapshot = parseStoredPlanSnapshot(row.plan_snapshot)
+  const rawWinCap =
+    row.window_cap_points !== null && row.window_cap_points !== undefined
+      ? Number(row.window_cap_points)
+      : (input.poolRef?.windowCapPoints ?? snapshot?.windowCapPoints ?? null)
+  const winEnabled = rawWinCap !== null && Number.isFinite(rawWinCap) && rawWinCap > 0
+  const rawWinSecs =
+    row.window_seconds !== null && row.window_seconds !== undefined
+      ? Number(row.window_seconds)
+      : (input.poolRef?.windowSeconds ?? snapshot?.windowSeconds ?? null)
+  const winSecs = winEnabled
+    ? rawWinSecs !== null && Number.isFinite(rawWinSecs) && rawWinSecs > 0
+      ? Math.floor(rawWinSecs)
+      : DEFAULT_ROLLING_WINDOW_SECONDS
+    : null
+
+  let nextWinUsed = Math.max(0, Math.floor(Number(row.window_used_points ?? 0)))
+  let nextWinStartedAt = toIsoOrNull(row.window_started_at)
+  let nextWinResetAt = toIsoOrNull(row.window_reset_at)
+
+  if (winEnabled && winSecs !== null) {
+    const prevResetMs = nextWinResetAt ? Date.parse(nextWinResetAt) : NaN
+    if (!Number.isFinite(prevResetMs) || prevResetMs <= nowMs) {
+      nextWinStartedAt = nowIso
+      nextWinResetAt = new Date(nowMs + winSecs * 1000).toISOString()
+      nextWinUsed = input.poolDebitedPoints
+    } else {
+      nextWinStartedAt = nextWinStartedAt ?? nowIso
+      nextWinResetAt = new Date(prevResetMs).toISOString()
+      nextWinUsed += input.poolDebitedPoints
+    }
+  }
+
+  await client.query(
+    `UPDATE billing_subscriptions
+     SET pool_points_used = $2,
+         worker_pool_used_points = $3,
+         next_reset_at = $4::timestamptz,
+         window_used_points = $5,
+         window_started_at = $6::timestamptz,
+         window_reset_at = $7::timestamptz,
+         updated_at = NOW()
+     WHERE id = $1`,
+    [
+      input.poolId,
+      nextPoolUsed,
+      nextWorkerUsed,
+      nextResetAtIso,
+      nextWinUsed,
+      nextWinStartedAt,
+      nextWinResetAt,
+    ],
+  )
+
+  row.pool_points_used = nextPoolUsed
+  row.worker_pool_used_points = nextWorkerUsed
+  row.next_reset_at = nextResetAtIso
+  row.window_used_points = nextWinUsed
+  row.window_started_at = nextWinStartedAt
+  row.window_reset_at = nextWinResetAt
+
+  if (input.poolRef) {
+    input.poolRef.usedAmount = nextPoolUsed
+    input.poolRef.remainingAmount = Math.max(0, input.poolRef.totalAmount - nextPoolUsed)
+    input.poolRef.workerPoolUsedAmount = nextWorkerUsed
+    input.poolRef.nextResetAt = nextResetAtIso
+    if (winEnabled) {
+      input.poolRef.windowUsedPoints = nextWinUsed
+      input.poolRef.windowResetAt = nextWinResetAt
+    }
   }
 }
 
@@ -359,6 +630,8 @@ export async function applyLocalPointsLegTx(
   input: {
     leg: UsageDebitLeg
     localPools: BillingQuotaPool[]
+    rowByPoolId?: ReadonlyMap<string, Record<string, unknown>>
+    now?: Date
     localBal: number
     platformBal: number
     canOverflow: boolean
@@ -377,6 +650,7 @@ export async function applyLocalPointsLegTx(
   protectedFloorPoints: number
   unsettledWorkerArrears: number
 }> {
+  const now = input.now ?? new Date()
   const protectedFloorPoints = computeWalletTargetReserveCredits(
     input.localBal + input.platformBal,
     input.billingAccountType,
@@ -391,24 +665,20 @@ export async function applyLocalPointsLegTx(
     autoPlatformOverflow: input.canOverflow,
     protectedFloorPoints,
     allowProtectedFloorDraw: !input.leg.isGatedLane,
+    nowMs: now.getTime(),
   })
   let poolDebited = 0
   for (const line of wf.lines) {
     if (line.tier === 'local_wallet' || line.tier === 'platform_wallet' || line.poolDebitedPoints <= 0) continue
-    await client.query(
-      `UPDATE billing_subscriptions
-       SET pool_points_used = pool_points_used + $2,
-           worker_pool_used_points = worker_pool_used_points + $3,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [line.poolId, line.poolDebitedPoints, input.leg.isGatedLane ? line.poolDebitedPoints : 0],
-    )
-    const poolRef = input.localPools.find((p) => p.poolId === line.poolId)
-    if (poolRef) {
-      poolRef.usedAmount += line.poolDebitedPoints
-      poolRef.remainingAmount = Math.max(0, poolRef.remainingAmount - line.poolDebitedPoints)
-      if (input.leg.isGatedLane) poolRef.workerPoolUsedAmount += line.poolDebitedPoints
-    }
+    const poolRef = input.localPools.find((p) => p.poolId === line.poolId) ?? null
+    await persistLocalPoolDebitTx(client, {
+      poolId: line.poolId,
+      poolDebitedPoints: line.poolDebitedPoints,
+      isGatedLane: input.leg.isGatedLane,
+      row: input.rowByPoolId?.get(line.poolId) ?? null,
+      poolRef,
+      now,
+    })
     poolDebited += line.grossCoveredPoints
   }
   let walletCharged = 0

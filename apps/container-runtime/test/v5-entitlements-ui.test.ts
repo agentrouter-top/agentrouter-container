@@ -502,5 +502,195 @@ describe('V5 880x640 Δ0px BillingSnapshot & 7-Capability Entitlements Matrix UI
     expect(resolvedCss).toContain('.v5x-snapshot-pools-card')
     expect(resolvedCss).toContain('.v5x-ent-grid')
     expect(resolvedCss).toContain('.v5x-ent-guidance')
+    expect(resolvedCss).toContain('.v5x-qr-window-pill')
+    expect(resolvedCss).toContain('.v5x-sp-pool-window')
+    // Desktop 880x640 Δ0px + Mobile 390x844 0px horizontal overflow CSS invariants
+    expect(resolvedCss).toContain('width: min(880px, 92vw)')
+    expect(resolvedCss).toContain('height: min(640px, 84vh)')
+    expect(resolvedCss).toContain('@media (max-width: 640px)')
+    expect(resolvedCss).toContain('width: calc(100vw - 20px)')
+    expect(resolvedCss).toContain('overflow-wrap: anywhere')
+  })
+
+  it('4. Renders period-aware copy for weekly_rolling (+5h pill), project_pack, trial_welcome, and monthly_pool with zero hardcoded monthly copy and zero banned jargon', () => {
+    const env = createMiniEnv()
+    const host = env.doc.createElement('div')
+    env.body.appendChild(host)
+
+    const futureWinReset = new Date(Date.now() + 2 * 3600 * 1000).toISOString()
+    const futureNextReset = '2027-01-03T10:30:00.000Z'
+
+    // Case A: weekly_rolling with active 5h burst window (40% used -> 60% remaining!)
+    const weeklyPayload = {
+      ...makeHybridTrialBillingPayload(),
+      billingSnapshot: {
+        ...makeHybridTrialBillingPayload().billingSnapshot,
+        authorityMode: 'standalone',
+        pools: [
+          {
+            poolId: 'pool_wk_1',
+            sourceAuthority: 'local',
+            scope: 'app_scoped',
+            planKind: 'weekly_rolling',
+            planId: 'weekly_pro',
+            planLabel: '周度协同版',
+            priority: 200,
+            unit: 'points',
+            totalAmount: 5000,
+            usedAmount: 1000,
+            remainingAmount: 4000,
+            resetPolicy: 'weekly_rolling',
+            nextResetAt: futureNextReset,
+            expiresAt: '2027-01-27T00:00:00.000Z',
+            windowSeconds: 18000,
+            windowCapPoints: 500,
+            windowUsedPoints: 200,
+            windowResetAt: futureWinReset,
+            softSpillOnLimit: true,
+            workerPoolCapAmount: null,
+            workerPoolUsedAmount: 0,
+            workerFrozenReason: null,
+          },
+        ],
+        activePlan: {
+          subscriptionId: 'sub_wk_1',
+          planId: 'weekly_pro',
+          planLabel: '周度协同版',
+          scope: 'app_scoped',
+          planKind: 'weekly_rolling',
+          periodStart: '2026-12-27T00:00:00.000Z',
+          periodEnd: '2027-01-27T00:00:00.000Z',
+        },
+      },
+    }
+
+    const wkCfg = hydrateEntitlementConfigFromApi({ billing: weeklyPayload })
+    const plans = createPlansViewController({ initialConfig: wkCfg, doc: env.doc, win: env.win, fetchImpl: vi.fn() })
+    plans.render(host)
+
+    const modalText = host.querySelector('#v5x-plans-sheet')!.textContent
+    expect(modalText).toContain('本周已用')
+    expect(modalText).toContain('每 7 天滚动刷新')
+    expect(modalText).toContain('下次刷新')
+    expect(modalText).not.toContain('本月已用')
+    expect(modalText).not.toContain('次月 1 日自动重置')
+
+    const ribbonPill = host.querySelector('#v5x-qr-window-pill')!
+    expect(ribbonPill).not.toBeNull()
+    expect(ribbonPill.textContent).toMatch(/^5 小时高频窗剩余 60% · \d{2}:\d{2} 自动恢复（主顾问问答不受影响）$/)
+    const poolWindowEl = host.querySelector('.v5x-sp-pool-window')!
+    expect(poolWindowEl).not.toBeNull()
+    expect(poolWindowEl.textContent).toBe(ribbonPill.textContent)
+
+    // Exhausted weekly_rolling shows weekly banner (never hardcoded "本月套餐额度已用尽")
+    plans.setConfig({ usage: { ...wkCfg.usage, used: 5000, limit: 5000 } })
+    const zeroAlert = host.querySelector('#v5x-bm-quota-alert')!
+    expect(zeroAlert.textContent).toContain('本周套餐额度已用尽（0%）')
+    expect(zeroAlert.textContent).not.toContain('本月套餐额度已用尽')
+
+    // Case B: project_pack with NO 5h window -> renders 加量包已用 / 有效期内不重置 & hides 5h pill completely!
+    const packPayload = {
+      ...weeklyPayload,
+      billingSnapshot: {
+        ...weeklyPayload.billingSnapshot,
+        pools: [
+          {
+            poolId: 'pool_pack_only',
+            sourceAuthority: 'local',
+            scope: 'app_scoped',
+            planKind: 'project_pack',
+            planId: 'pack_1',
+            planLabel: '标书加量包',
+            priority: 200,
+            unit: 'points',
+            totalAmount: 3000,
+            usedAmount: 600,
+            remainingAmount: 2400,
+            resetPolicy: 'never',
+            nextResetAt: null,
+            expiresAt: '2027-06-30T00:00:00.000Z',
+            windowSeconds: null,
+            windowCapPoints: null,
+            windowUsedPoints: 0,
+            windowResetAt: null,
+            softSpillOnLimit: true,
+            workerPoolCapAmount: null,
+            workerPoolUsedAmount: 0,
+            workerFrozenReason: null,
+          },
+        ],
+        activePlan: {
+          subscriptionId: 'sub_pack_only',
+          planId: 'pack_1',
+          planLabel: '标书加量包',
+          scope: 'app_scoped',
+          planKind: 'project_pack',
+          periodStart: '2026-12-27T00:00:00.000Z',
+          periodEnd: '2027-06-30T00:00:00.000Z',
+        },
+      },
+    }
+    const packCfg = hydrateEntitlementConfigFromApi({ billing: packPayload })
+    plans.setConfig(packCfg)
+    const packText = host.querySelector('#v5x-plans-sheet')!.textContent
+    expect(packText).toContain('加量包已用')
+    expect(packText).toContain('有效期内不重置')
+    expect(packText).not.toContain('本月已用')
+    expect(packText).not.toContain('次月 1 日')
+    expect(host.querySelector('#v5x-qr-window-pill')).toBeNull()
+    expect(host.querySelector('.v5x-sp-pool-window')).toBeNull()
+
+    // Case C: monthly_pool -> renders 本周期已用 / 按月刷新 (no hardcoded 次月 1 日!)
+    const monthlyPayload = {
+      ...weeklyPayload,
+      billingSnapshot: {
+        ...weeklyPayload.billingSnapshot,
+        pools: [
+          {
+            poolId: 'pool_m_1',
+            sourceAuthority: 'local',
+            scope: 'app_scoped',
+            planKind: 'monthly_pool',
+            planId: 'pro',
+            planLabel: '专业协同版',
+            priority: 200,
+            unit: 'points',
+            totalAmount: 10000,
+            usedAmount: 2500,
+            remainingAmount: 7500,
+            resetPolicy: 'monthly_cycle',
+            nextResetAt: '2027-01-26T00:00:00.000Z',
+            expiresAt: '2027-01-26T00:00:00.000Z',
+            softSpillOnLimit: true,
+            workerPoolCapAmount: null,
+            workerPoolUsedAmount: 0,
+            workerFrozenReason: null,
+          },
+        ],
+        activePlan: {
+          subscriptionId: 'sub_m_1',
+          planId: 'pro',
+          planLabel: '专业协同版',
+          scope: 'app_scoped',
+          planKind: 'monthly_pool',
+          periodStart: '2026-12-27T00:00:00.000Z',
+          periodEnd: '2027-01-26T00:00:00.000Z',
+        },
+      },
+    }
+    const monthlyCfg = hydrateEntitlementConfigFromApi({ billing: monthlyPayload })
+    plans.setConfig(monthlyCfg)
+    const monthlyText = host.querySelector('#v5x-plans-sheet')!.textContent
+    expect(monthlyText).toContain('本周期已用')
+    expect(monthlyText).toContain('按月刷新')
+    expect(monthlyText).not.toContain('次月 1 日自动重置')
+    expect(host.querySelector('#v5x-qr-window-pill')).toBeNull()
+
+    // Strict zero-jargon check across all period modes (incl. Token / 通道!)
+    for (const text of [modalText, packText, monthlyText]) {
+      for (const banned of ['Token', 'token', '通道', '沙箱', 'NewAPI', 'PGlite', 'window_5h_soft_spill', 'reserve_only']) {
+        expect(text, `Found banned jargon "${banned}"`).not.toContain(banned)
+      }
+    }
   })
 })

@@ -29,10 +29,10 @@ export const POOL_SCOPE_LABELS_ZH = Object.freeze({
 })
 
 export const RESET_POLICY_LABELS_ZH = Object.freeze({
-  never: '有效期内自由突发',
+  never: '有效期内不重置',
   daily_soft_spill: '单日满额自动顺延',
   weekly_rolling: '每 7 天滚动刷新',
-  monthly_cycle: '按月自由突发 · 无单日锁死',
+  monthly_cycle: '按月刷新',
 })
 
 export const CANONICAL_ENTITLEMENT_META = Object.freeze([
@@ -68,10 +68,182 @@ function formatExpiryShort(iso) {
   return iso.length >= 10 ? iso.slice(0, 10) : iso
 }
 
+export function formatResetDateTimeShort(iso) {
+  if (!iso || typeof iso !== 'string') return ''
+  if (!iso.includes('T') && iso.length >= 10) return iso.slice(0, 10)
+  const d = new Date(iso)
+  if (!Number.isFinite(d.getTime())) return iso.slice(0, 10)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+export function formatResetClockHm(iso) {
+  if (!iso || typeof iso !== 'string') return ''
+  const d = new Date(iso)
+  if (!Number.isFinite(d.getTime())) return iso.length >= 16 ? iso.slice(11, 16) : ''
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/**
+ * Computes the calm compact 5-hour rolling window status copy for a quota pool.
+ * Returns `null` when the plan has NO short rolling window (`windowCapPoints <= 0 || null`)
+ * so the UI hides it completely.
+ */
+export function computePoolWindowPillInfo(pool, nowMs = Date.now()) {
+  if (!pool || !pool.windowCapPoints || Number(pool.windowCapPoints) <= 0) return null
+  const cap = nonNegInt(pool.windowCapPoints)
+  if (cap <= 0) return null
+  const secs = pool.windowSeconds && Number(pool.windowSeconds) > 0 ? nonNegInt(pool.windowSeconds) : 18000
+  const hours = secs % 3600 === 0 ? Math.max(1, Math.round(secs / 3600)) : Math.max(1, Math.round(secs / 3600))
+  const hoursLabel = `${hours} 小时`
+  const resetMs = pool.windowResetAt ? Date.parse(pool.windowResetAt) : NaN
+  const active = Number.isFinite(resetMs) && resetMs > nowMs
+  const used = active ? Math.min(cap, nonNegInt(pool.windowUsedPoints)) : 0
+  const remaining = Math.max(0, cap - used)
+  const remainingPct = Math.max(0, Math.min(100, Math.round((remaining / cap) * 100)))
+  const state = remaining <= 0 ? 'capped' : remainingPct <= 20 ? 'low' : 'ok'
+  if (active) {
+    const hhmm = formatResetClockHm(pool.windowResetAt)
+    return {
+      active: true,
+      hoursLabel,
+      remaining,
+      cap,
+      remainingPct,
+      resetHm: hhmm,
+      state,
+      text: `${hoursLabel}高频窗剩余 ${remainingPct}% · ${hhmm} 自动恢复（主顾问问答不受影响）`,
+    }
+  }
+  return {
+    active: false,
+    hoursLabel,
+    remaining: cap,
+    cap,
+    remainingPct: 100,
+    resetHm: null,
+    state: 'ok',
+    text: `${hoursLabel}高频窗剩余 100% · 首次消耗起计时（主顾问问答不受影响）`,
+  }
+}
+
+/**
+ * Resolves period-aware, zero-jargon Chinese quota copy for `plans-view.js` across
+ * `weekly_rolling`, `project_pack`, `trial_welcome`, `daily_pass_compat`, and `monthly_pool`.
+ */
+export function resolvePeriodUsageCopy(config, pct) {
+  const snap = config?.billingSnapshot || null
+  const pools = Array.isArray(snap?.pools) ? snap.pools : []
+  const primaryPool = pools.find((p) => p.totalAmount > 0) || pools[0] || null
+  const planKind = String(
+    primaryPool?.planKind || snap?.activePlan?.planKind || config?.usage?.planKind || 'monthly_pool',
+  )
+  const resetPolicy = String(
+    primaryPool?.resetPolicy ||
+      config?.usage?.resetPolicy ||
+      (planKind === 'weekly_rolling'
+        ? 'weekly_rolling'
+        : planKind === 'project_pack' || planKind === 'trial_welcome' || planKind === 'referral_trial'
+          ? 'never'
+          : planKind === 'daily_pass_compat'
+            ? 'daily_soft_spill'
+            : 'monthly_cycle'),
+  )
+  const nextResetAt = String(primaryPool?.nextResetAt || config?.usage?.nextResetAt || '')
+  const expiresAt = String(
+    primaryPool?.expiresAt || snap?.activePlan?.periodEnd || config?.usage?.expiresAt || '',
+  )
+  const renewDate = String(config?.usage?.renewDate || '')
+  const windowPool = pools.find((p) => p.windowCapPoints && Number(p.windowCapPoints) > 0) || null
+  const windowInfo = computePoolWindowPillInfo(windowPool)
+
+  if (planKind === 'weekly_rolling' || resetPolicy === 'weekly_rolling') {
+    const resetSuffix = nextResetAt
+      ? `每 7 天滚动刷新 · 下次 ${formatResetDateTimeShort(nextResetAt)}`
+      : renewDate
+        ? `每 7 天滚动刷新 · ${renewDate} 刷新`
+        : '每 7 天滚动刷新'
+    return {
+      planKind,
+      resetPolicy,
+      cycleTag: '每 7 天滚动刷新',
+      usageFootText: `本周已用 ${pct}% · ${resetSuffix}`,
+      zeroBannerTitle: '本周套餐额度已用尽（0%）',
+      windowInfo,
+    }
+  }
+  if (planKind === 'project_pack') {
+    const expStr = formatExpiryShort(expiresAt)
+    return {
+      planKind,
+      resetPolicy,
+      cycleTag: '项目加量包 · 有效期内不重置',
+      usageFootText: `加量包已用 ${pct}% · 有效期内不重置${expStr ? ` · 至 ${expStr}` : ''}`,
+      zeroBannerTitle: '加量包额度已用尽（0%）',
+      windowInfo,
+    }
+  }
+  if (planKind === 'trial_welcome' || planKind === 'referral_trial') {
+    const expStr = formatExpiryShort(expiresAt)
+    return {
+      planKind,
+      resetPolicy,
+      cycleTag: '体验额度 · 有效期内不重置',
+      usageFootText: `体验额度已用 ${pct}% · 有效期内不重置${expStr ? ` · 至 ${expStr}` : ''}`,
+      zeroBannerTitle: '体验额度已用尽（0%）',
+      windowInfo,
+    }
+  }
+  if (planKind === 'daily_pass_compat' || resetPolicy === 'daily_soft_spill') {
+    const resetSuffix = nextResetAt
+      ? `单日满额自动顺延 · 下次 ${formatResetDateTimeShort(nextResetAt)}`
+      : '单日满额自动顺延'
+    return {
+      planKind,
+      resetPolicy,
+      cycleTag: '每日刷新 · 满额自动顺延',
+      usageFootText: `本周期已用 ${pct}% · ${resetSuffix}`,
+      zeroBannerTitle: '本周期额度已用尽（0%）',
+      windowInfo,
+    }
+  }
+  const refDate = renewDate || formatExpiryShort(nextResetAt) || formatExpiryShort(expiresAt)
+  const cycleTag =
+    refDate && refDate.length >= 7
+      ? `${refDate.slice(0, 7)} 计费周期`
+      : (() => {
+          const now = new Date()
+          return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')} 计费周期`
+        })()
+  const resetSuffix = nextResetAt
+    ? `按月刷新 · 下次 ${formatResetDateTimeShort(nextResetAt)}`
+    : renewDate
+      ? `按月刷新 · ${renewDate} 刷新`
+      : '按月刷新'
+  return {
+    planKind,
+    resetPolicy,
+    cycleTag,
+    usageFootText: `本周期已用 ${pct}% · ${resetSuffix}`,
+    zeroBannerTitle: '本周期套餐额度已用尽（0%）',
+    windowInfo,
+  }
+}
+
 function normalizePool(raw) {
   if (!raw || typeof raw !== 'object') return null
   const poolId = String(raw.poolId || '').trim()
   if (!poolId) return null
+  const rawWinCap =
+    raw.windowCapPoints !== null && raw.windowCapPoints !== undefined && Number(raw.windowCapPoints) > 0
+      ? nonNegInt(raw.windowCapPoints)
+      : null
+  const rawWinSecs =
+    rawWinCap !== null
+      ? raw.windowSeconds !== null && raw.windowSeconds !== undefined && Number(raw.windowSeconds) > 0
+        ? nonNegInt(raw.windowSeconds)
+        : 18000
+      : null
   return {
     poolId,
     sourceAuthority: raw.sourceAuthority === 'platform_store' ? 'platform_store' : 'local',
@@ -87,6 +259,10 @@ function normalizePool(raw) {
     resetPolicy: String(raw.resetPolicy || 'monthly_cycle'),
     nextResetAt: raw.nextResetAt ? String(raw.nextResetAt) : null,
     expiresAt: raw.expiresAt ? String(raw.expiresAt) : null,
+    windowSeconds: rawWinSecs,
+    windowCapPoints: rawWinCap,
+    windowUsedPoints: rawWinCap !== null ? nonNegInt(raw.windowUsedPoints) : 0,
+    windowResetAt: rawWinCap !== null && raw.windowResetAt ? String(raw.windowResetAt) : null,
     softSpillOnLimit: raw.softSpillOnLimit !== false,
     workerPoolCapAmount:
       raw.workerPoolCapAmount !== null && raw.workerPoolCapAmount !== undefined
@@ -378,10 +554,24 @@ export function buildBillingSnapshotPoolsNode(d, config, { onOpenBillingPortal =
       const pct = pool.totalAmount > 0 ? Math.min(100, Math.round((pool.remainingAmount / pool.totalAmount) * 100)) : 0
       const kindLabel = POOL_KIND_LABELS_ZH[pool.planKind] || pool.planLabel
       const scopeLabel = POOL_SCOPE_LABELS_ZH[pool.scope] || '应用专属'
-      const resetLabel = RESET_POLICY_LABELS_ZH[pool.resetPolicy] || '按周期刷新'
+      const resetLabel =
+        pool.planKind === 'project_pack' && pool.resetPolicy === 'never'
+          ? '有效期内不重置'
+          : RESET_POLICY_LABELS_ZH[pool.resetPolicy] || '按周期刷新'
+      const nextResetStr = pool.nextResetAt ? formatResetDateTimeShort(pool.nextResetAt) : ''
       const expStr = formatExpiryShort(pool.expiresAt)
       const metaParts = [scopeLabel, resetLabel]
+      if (nextResetStr) metaParts.push(`下次刷新 ${nextResetStr}`)
       if (expStr) metaParts.push(`有效期至 ${expStr}`)
+
+      const winInfo = computePoolWindowPillInfo(pool)
+      const windowNode = winInfo
+        ? h('div', {
+            class: `v5x-sp-pool-window v5x-mono${winInfo.state === 'capped' ? ' is-capped' : winInfo.state === 'low' ? ' is-low' : ''}`,
+            dataset: { poolWindowState: winInfo.state },
+            text: winInfo.text,
+          }, [], d)
+        : null
 
       let tasteSplitNode = null
       if (pool.workerFrozenReason) {
@@ -411,6 +601,7 @@ export function buildBillingSnapshotPoolsNode(d, config, { onOpenBillingPortal =
           h('div', { class: 'v5x-sp-pool-fill', style: { width: `${pct}%` } }, [], d),
         ], d),
         h('div', { class: 'v5x-sp-pool-meta', text: metaParts.join(' · ') }, [], d),
+        windowNode,
         tasteSplitNode,
       ], d)
     }), d)

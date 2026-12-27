@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest'
 import {
   BILLING_AUTHORITY_MODES,
   BillingAuthorityModeSchema,
+  BillingQuotaPoolSchema,
   BillingSnapshotSchema,
   CANONICAL_ENTITLEMENT_KEYS,
   DEFAULT_LANE_QUOTA_MESSAGES,
   DEFAULT_LANE_QUOTA_POLICY,
+  DEFAULT_ROLLING_WINDOW_SECONDS,
   LaneQuotaPolicySchema,
   PLAN_KINDS,
   PLAN_SCOPES,
@@ -15,7 +17,10 @@ import {
   PlanScopeSchema,
   PlanSnapshotSchema,
   RuntimeEntitlementsSummarySchema,
+  WEEKLY_ROLLING_SECONDS,
   buildLaneQuotaSummary,
+  computeEffectiveWindowUsage,
+  computeTotalPoolWorkerAllowance,
   evaluateLaneQuota,
   evaluateWaterfallDeduction,
   resolvePoolPriority,
@@ -320,5 +325,149 @@ describe('Unified Billing Authority, Plan Catalog, LaneQuota v2 & 4-Tier Waterfa
       },
     })
     expect(parsedSnap.pointsPerYuan).toBe(100)
+  })
+
+  it('enforces optional 5h first-spend rolling window (T0 + 5h): idle before spend, window_5h_soft_spill into project_pack/wallet, reserve_only with windowResetAt, and recovery after T0 + 5h', () => {
+    expect(DEFAULT_ROLLING_WINDOW_SECONDS).toBe(18_000)
+    expect(WEEKLY_ROLLING_SECONDS).toBe(604_800)
+
+    const cat = PlanCatalogEntrySchema.parse({
+      planId: 'wk_5h_pro',
+      label: '周度高频版',
+      summary: '每 7 天滚动刷新 + 5 小时高频窗',
+      scope: 'app_scoped',
+      planKind: 'weekly_rolling',
+      resetPolicy: 'weekly_rolling',
+      poolPoints: 5000,
+      windowSeconds: 18_000,
+      windowCapPoints: 500,
+    })
+    expect(cat.windowSeconds).toBe(18_000)
+    expect(cat.windowCapPoints).toBe(500)
+
+    const t0 = Date.parse('2026-12-27T10:00:00.000Z')
+    const resetIso = new Date(t0 + 18_000 * 1000).toISOString()
+
+    // Idle before first spend -> effectiveWindowUsedPoints=0, full cap available
+    expect(
+      computeEffectiveWindowUsage({ windowSeconds: 18_000, windowCapPoints: 500, windowUsedPoints: 300, windowResetAt: null }, t0),
+    ).toMatchObject({ enabled: true, active: false, effectiveWindowUsedPoints: 0, windowRemainingPoints: 500, windowResetAt: null })
+
+    // Active window -> clamps remaining to cap - used
+    expect(
+      computeEffectiveWindowUsage({ windowSeconds: 18_000, windowCapPoints: 500, windowUsedPoints: 300, windowResetAt: resetIso }, t0 + 3600_000),
+    ).toMatchObject({ enabled: true, active: true, effectiveWindowUsedPoints: 300, windowRemainingPoints: 200, windowResetAt: resetIso })
+
+    // Expired window (at exact T0 + 5h) -> resets to idle (effectiveWindowUsedPoints=0)
+    expect(
+      computeEffectiveWindowUsage({ windowSeconds: 18_000, windowCapPoints: 500, windowUsedPoints: 500, windowResetAt: resetIso }, t0 + 18_000_000),
+    ).toMatchObject({ enabled: true, active: false, effectiveWindowUsedPoints: 0, windowRemainingPoints: 500, windowResetAt: null })
+
+    const weeklyPool = BillingQuotaPoolSchema.parse({
+      poolId: 'pool_wk',
+      sourceAuthority: 'local',
+      scope: 'app_scoped',
+      planKind: 'weekly_rolling',
+      planId: 'wk_5h_pro',
+      planLabel: '周度高频版',
+      priority: 200,
+      unit: 'points',
+      totalAmount: 5000,
+      usedAmount: 300,
+      remainingAmount: 4700,
+      resetPolicy: 'weekly_rolling',
+      nextResetAt: '2027-01-03T10:00:00.000Z',
+      expiresAt: '2027-01-26T10:00:00.000Z',
+      windowSeconds: 18_000,
+      windowCapPoints: 500,
+      windowUsedPoints: 300,
+      windowResetAt: resetIso,
+    })
+    const packPool = BillingQuotaPoolSchema.parse({
+      poolId: 'pool_pack',
+      sourceAuthority: 'local',
+      scope: 'app_scoped',
+      planKind: 'project_pack',
+      planId: 'pack_1',
+      planLabel: '加量包',
+      priority: 200,
+      unit: 'points',
+      totalAmount: 1000,
+      usedAmount: 0,
+      remainingAmount: 1000,
+      resetPolicy: 'never',
+      nextResetAt: null,
+      expiresAt: '2027-06-01T10:00:00.000Z',
+    })
+
+    // Waterfall clamps weeklyPool at 200 remaining in 5h window with spillReason='window_5h_soft_spill',
+    // then seamlessly soft-spills 1000 to project_pack and 200 to wallet (preserving 1000 Frontdesk floor!)
+    const wf = evaluateWaterfallDeduction({
+      amountPoints: 1500,
+      isGatedLane: true,
+      pools: [packPool, weeklyPool],
+      localWalletPoints: 1200,
+      protectedFloorPoints: 1000,
+      allowProtectedFloorDraw: false,
+      nowMs: t0 + 3600_000,
+    })
+    expect(wf.softSpillTriggered).toBe(true)
+    expect(wf.lines[0]).toMatchObject({
+      poolId: 'pool_wk',
+      grossCoveredPoints: 200,
+      poolDebitedPoints: 200,
+      softSpilled: true,
+      spillReason: 'window_5h_soft_spill',
+    })
+    expect(wf.lines[1]).toMatchObject({ poolId: 'pool_pack', grossCoveredPoints: 1000 })
+    expect(wf.lines[2]).toMatchObject({ tier: 'local_wallet', grossCoveredPoints: 200 })
+    expect(wf.unsettledArrearsPoints).toBe(100)
+
+    // Lane quota when weeklyPool is 500/500 capped with NO project_pack & wallet at protected floor:
+    const cappedPool: BillingQuotaPool = { ...weeklyPool, usedAmount: 500, remainingAmount: 4500, windowUsedPoints: 500 }
+    const allow = computeTotalPoolWorkerAllowance([cappedPool], DEFAULT_LANE_QUOTA_POLICY, t0 + 3600_000)
+    expect(allow.totalPoolWorkerPoints).toBe(0)
+    expect(allow.anyPoolWindowCapped).toBe(true)
+    expect(allow.earliestWindowResetAt).toBe(resetIso)
+
+    const baseSnap: LaneQuotaAccountSnapshot = {
+      payerType: 'personal',
+      totalBalanceCredits: 1000,
+      overageMode: 'metered_overage',
+      minCreditsToContinue: 100,
+      projectQuotaBlocked: false,
+      projectQuotaStatus: 'normal',
+      monthlyPassTokensTotal: null,
+      monthlyPassTokensUsed: 0,
+      effectiveIncludedTokens: 0,
+      nonPassBillableTokens: 0,
+      hardCapTokens: null,
+      billableTokens: 0,
+      memberMonthlyTokenLimit: null,
+      memberMonthlyTokensUsed: 0,
+      pools: [cappedPool],
+      nowMs: t0 + 3600_000,
+    }
+    const wkBlocked = evaluateLaneQuota(baseSnap, 'worker', DEFAULT_LANE_QUOTA_POLICY)
+    expect(wkBlocked.allowed).toBe(false)
+    expect(wkBlocked.state).toBe('reserve_only')
+    expect(wkBlocked.reason).toBe('window_5h_cap_reached')
+    expect(wkBlocked.windowResetAt).toBe(resetIso)
+
+    // Frontdesk stays 100% online on prompt_only_no_respawn!
+    const fdAllowed = evaluateLaneQuota(baseSnap, 'frontdesk', DEFAULT_LANE_QUOTA_POLICY)
+    expect(fdAllowed.allowed).toBe(true)
+    expect(fdAllowed.state).toBe('available')
+
+    const summaryBlocked = buildLaneQuotaSummary(baseSnap, DEFAULT_LANE_QUOTA_POLICY)
+    expect(summaryBlocked.workerQuotaState).toBe('reserve_only')
+    expect(summaryBlocked.windowResetAt).toBe(resetIso)
+    expect(summaryBlocked.policyMeta.reserveEffortApplyStrategy).toBe('prompt_only_no_respawn')
+
+    // After T0 + 5h: full automatic recovery!
+    const wkRecovered = evaluateLaneQuota({ ...baseSnap, nowMs: t0 + 18_000_000 }, 'worker', DEFAULT_LANE_QUOTA_POLICY)
+    expect(wkRecovered.allowed).toBe(true)
+    expect(wkRecovered.state).toBe('available')
+    expect(wkRecovered.reason).toBe('allowed_quota_pool')
   })
 })

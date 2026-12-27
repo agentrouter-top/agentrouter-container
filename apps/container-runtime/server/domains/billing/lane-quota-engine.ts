@@ -24,6 +24,7 @@ import {
 
 import { HttpError } from '../../errors.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
+import { loadLocalActiveLanePoolsTx } from './billing-authority-helpers.ts'
 
 export {
   DEFAULT_LANE_QUOTA_MESSAGES,
@@ -336,6 +337,10 @@ export function buildLocalSubscriptionLanePools(
         workerPoolCapPoints?: number | null
         workerPoolUsedPoints?: number
         workerFrozenReason?: string | null
+        windowSeconds?: number | null
+        windowCapPoints?: number | null
+        windowUsedPoints?: number
+        windowResetAt?: string | null
         monthlyTokensTotal: number
         monthlyTokensUsed: number
       }
@@ -344,7 +349,14 @@ export function buildLocalSubscriptionLanePools(
 ): LaneQuotaAccountSnapshot['pools'] | undefined {
   if (!sub) return undefined
   const isPoints = isPointsPoolSubscription(sub)
-  if (!isPoints && !sub.workerFrozenReason && sub.workerPoolCapPoints === undefined) return undefined
+  if (
+    !isPoints &&
+    !sub.workerFrozenReason &&
+    sub.workerPoolCapPoints === undefined &&
+    (sub.windowCapPoints === undefined || sub.windowCapPoints === null)
+  ) {
+    return undefined
+  }
   const totalAmount = isPoints ? nonNegInt(sub.poolPointsTotal) : nonNegInt(sub.monthlyTokensTotal)
   const usedAmount = isPoints ? nonNegInt(sub.poolPointsUsed) : nonNegInt(sub.monthlyTokensUsed)
   return [
@@ -355,6 +367,10 @@ export function buildLocalSubscriptionLanePools(
       totalAmount,
       usedAmount,
       remainingAmount: Math.max(0, totalAmount - usedAmount),
+      ...(sub.windowSeconds !== undefined ? { windowSeconds: sub.windowSeconds } : {}),
+      ...(sub.windowCapPoints !== undefined ? { windowCapPoints: sub.windowCapPoints } : {}),
+      ...(sub.windowUsedPoints !== undefined ? { windowUsedPoints: nonNegInt(sub.windowUsedPoints) } : {}),
+      ...(sub.windowResetAt !== undefined ? { windowResetAt: sub.windowResetAt } : {}),
       workerPoolCapAmount: sub.workerPoolCapPoints ?? null,
       workerPoolUsedAmount: nonNegInt(sub.workerPoolUsedPoints),
       workerFrozenReason: sub.workerFrozenReason ?? null,
@@ -592,10 +608,14 @@ export async function assertReserveBulkWriteAllowedTx(
   const overlay = ctx.buildBillingOverlayFromContext(billingCtx, {
     availableBalanceCredits: availBal,
   })
+  const localLanePools =
+    !remoteMeta?.snapshot.pools?.length
+      ? await loadLocalActiveLanePoolsTx(client, billingCtx.account.id, ctx.billingAuthority?.appId ?? 'default')
+      : undefined
   const effectivePools =
     remoteMeta?.snapshot.pools?.length
       ? remoteMeta.snapshot.pools
-      : buildLocalSubscriptionLanePools(billingCtx.subscription)
+      : (localLanePools ?? buildLocalSubscriptionLanePools(billingCtx.subscription))
   const liveProject = ctx.mapProjectRow(projRow, availBal, {
     ...overlay,
     ...(effectivePools ? { pools: effectivePools } : {}),

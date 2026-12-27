@@ -549,7 +549,7 @@ export class EntitlementsService {
           planId: ov.planId,
           planLabel: ov.planLabel,
           planSnapshot: ov.entitlementsSnapshot && Object.keys(ov.entitlementsSnapshot).length > 0
-            ? ({ schemaVersion: '1.0', planId: ov.planId, revision: 'r1', label: ov.planLabel, scope: 'platform_universal', planKind: 'monthly_pool', resetPolicy: 'monthly_cycle', tierOrder: ov.tierOrder ?? 0, priceFen: null, priceCredits: 0, poolPoints: 0, monthlyTokens: 0, workerPoolCapPoints: null, carryOverUnusedOnRenew: false, walletOverflow: true, allowedApps: '*', dailyCapByApp: {}, appBurnMultiplier: {}, entitlements: ov.entitlementsSnapshot, laneQuotaPolicy: null, capturedAt: new Date().toISOString() } satisfies PlanSnapshot)
+            ? ({ schemaVersion: '1.0', planId: ov.planId, revision: 'r1', label: ov.planLabel, scope: 'platform_universal', planKind: 'monthly_pool', resetPolicy: 'monthly_cycle', tierOrder: ov.tierOrder ?? 0, priceFen: null, priceCredits: 0, poolPoints: 0, monthlyTokens: 0, workerPoolCapPoints: null, windowSeconds: null, windowCapPoints: null, carryOverUnusedOnRenew: false, walletOverflow: true, allowedApps: '*', dailyCapByApp: {}, appBurnMultiplier: {}, entitlements: ov.entitlementsSnapshot, laneQuotaPolicy: null, capturedAt: new Date().toISOString() } satisfies PlanSnapshot)
             : null,
         }
       : input.subject ? await this.findActivePlanRecord(queryable, input.subject, input.billingAccountId) : null
