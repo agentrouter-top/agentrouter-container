@@ -215,7 +215,7 @@ function createEnv(innerWidth = 1440) {
   body.appendChild(acctHost)
 
   const docListeners = new Map<string, DocListenerEntry[]>()
-  const winListeners = new Map<string, Array<(e: unknown) => void>>()
+  const winListeners = new Map<string, DocListenerEntry[]>()
   const reloadSpy = vi.fn()
 
   const doc = {
@@ -273,19 +273,57 @@ function createEnv(innerWidth = 1440) {
     innerWidth,
     innerHeight: 900,
     location: { origin: 'https://xuzhang.example.com', reload: reloadSpy },
-    addEventListener: (type: string, fn: (e: unknown) => void) => {
+    addEventListener: (type: string, fn: (e: unknown) => void, opts?: unknown) => {
+      const capture = typeof opts === 'boolean' ? opts : Boolean((opts as { capture?: boolean } | null)?.capture)
       const list = winListeners.get(type) ?? []
-      list.push(fn)
+      list.push({ fn, capture })
       winListeners.set(type, list)
     },
-    removeEventListener: (type: string, fn: (e: unknown) => void) => {
+    removeEventListener: (type: string, fn: (e: unknown) => void, opts?: unknown) => {
+      const capture = typeof opts === 'boolean' ? opts : Boolean((opts as { capture?: boolean } | null)?.capture)
       const list = winListeners.get(type)
       if (!list) return
-      winListeners.set(type, list.filter((x) => x !== fn))
+      winListeners.set(type, list.filter((x) => !(x.fn === fn && x.capture === capture)))
     },
     dispatchEvent: (evt: { type: string; detail?: unknown }) => {
-      for (const fn of [...(winListeners.get(evt.type) ?? [])]) fn(evt)
+      for (const entry of [...(winListeners.get(evt.type) ?? [])]) entry.fn(evt)
       return true
+    },
+    dispatchWindowKeydown: (key: string) => {
+      let immediateStopped = false
+      let propagationStopped = false
+      const eventObj = {
+        type: 'keydown',
+        key,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true
+        },
+        stopPropagation() {
+          propagationStopped = true
+        },
+        stopImmediatePropagation() {
+          propagationStopped = true
+          immediateStopped = true
+        },
+      }
+      // Realistic Chromium dispatch order: window(capture) -> document(capture) -> document(bubble) -> window(bubble)
+      const winList = winListeners.get('keydown') ?? []
+      const docList = docListeners.get('keydown') ?? []
+      const phases = [
+        winList.filter((l) => l.capture),
+        docList.filter((l) => l.capture),
+        docList.filter((l) => !l.capture),
+        winList.filter((l) => !l.capture),
+      ]
+      for (const phase of phases) {
+        if (propagationStopped || immediateStopped) break
+        for (const entry of [...phase]) {
+          if (immediateStopped) break
+          entry.fn(eventObj)
+        }
+      }
+      return { eventObj, propagationStopped }
     },
   }
 
@@ -567,5 +605,78 @@ describe('PR #100 · Persistent Update Micro-Capsule (`• 有新版本`) + Clam
     expect(onReloadSpy).toHaveBeenLastCalledWith({ latestBuildHash: 'hash_cm3_ready', source: 'cm3_modal' })
 
     modal.destroy()
+  })
+
+  it('4. Round-1 Red-Team regressions: elevates #v5-topbar while F4 is open (above A3-3), closes F4 BEFORE A3-3 on window-capture Esc, and resets F4 cleanly across topbar DOM rebuilds', async () => {
+    const env = createEnv(1280)
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_1', name: 'Lin', username: 'lin@example.com' }
+    state.activeSpace = 'personal'
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => RELEASE_PLAIN }))
+
+    // Simulate A3-3 registering its document-capture Esc listener BEFORE any update arrives (exact live boot order!)
+    let a3Open = true
+    const a3DocCaptureEsc = (e: unknown) => {
+      const evt = e as { key?: string; defaultPrevented?: boolean; preventDefault?: () => void; stopImmediatePropagation?: () => void }
+      if (a3Open && evt.key === 'Escape' && !evt.defaultPrevented) {
+        evt.preventDefault?.()
+        evt.stopImmediatePropagation?.()
+        a3Open = false
+      }
+    }
+    env.doc.addEventListener('keydown', a3DocCaptureEsc, true)
+
+    const topbar = createTopbarPopoversController({
+      topbarMountEl: env.topbarHost,
+      accountMountEl: env.acctHost,
+      doc: env.doc,
+      win: env.win,
+      fetchImpl: fetchMock,
+    })
+    topbar.bind()
+    topbar.sync()
+    topbar.showUpdateAvailable({ latestBuildHash: 'hash_r1_fix' })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Dismiss to micro-capsule, hover -> #v5-topbar gets `.is-u1-preview-open` (z-index: 1010 > A3-3 980)
+    env.doc.getElementById('v5-u1-dismiss-btn')?.click()
+    const headerEl = env.doc.getElementById('v5-topbar')!
+    expect(headerEl.classList.contains('is-u1-preview-open')).toBe(false)
+
+    env.doc.getElementById('v5-u1-micro-stage')?.dispatchEvent({ type: 'mouseenter' })
+    expect(topbar.updatePill.isPreviewOpen()).toBe(true)
+    expect(headerEl.classList.contains('is-u1-preview-open')).toBe(true)
+
+    // P1-1: Esc #1 hits window-capture FIRST -> closes F4 ONLY, keeping A3-3 open! Esc #2 closes A3-3!
+    env.win.dispatchWindowKeydown('Escape')
+    expect(topbar.updatePill.isPreviewOpen()).toBe(false)
+    expect(headerEl.classList.contains('is-u1-preview-open')).toBe(false)
+    expect(a3Open).toBe(true)
+
+    env.win.dispatchWindowKeydown('Escape')
+    expect(a3Open).toBe(false)
+
+    // P1-2: Hover F4 open, then trigger topbar DOM rebuild (e.g. space switch personal -> repo)
+    env.doc.getElementById('v5-u1-micro-stage')?.dispatchEvent({ type: 'mouseenter' })
+    expect(topbar.updatePill.isPreviewOpen()).toBe(true)
+    expect(env.doc.getElementById('v5-topbar')?.classList.contains('is-u1-preview-open')).toBe(true)
+
+    state.activeSpace = 'repo'
+    state.previewProject = { id: 'prj_rebuild', title: 'Rebuild Test', latestVersion: 'v1.0' }
+    state.previewProjectId = 'prj_rebuild'
+    topbar.sync()
+
+    // After rebuild, F4 MUST be cleanly closed (never stuck open!) and #v5-topbar elevation cleared!
+    expect(topbar.updatePill.isPreviewOpen()).toBe(false)
+    expect(env.doc.getElementById('v5-u1-micro-stage')?.classList.contains('is-preview-open')).toBe(false)
+    expect(env.doc.getElementById('v5-u1-update-popover')?.classList.contains('is-open')).toBe(false)
+    expect(env.doc.getElementById('v5-u1-update-popover')?.getAttribute('aria-hidden')).toBe('true')
+    expect(env.doc.getElementById('v5-topbar')?.classList.contains('is-u1-preview-open')).toBe(false)
+
+    env.doc.removeEventListener('keydown', a3DocCaptureEsc, true)
+    state.activeSpace = 'repo'
+    state.previewProject = null
+    state.previewProjectId = null
+    topbar.destroy()
   })
 })

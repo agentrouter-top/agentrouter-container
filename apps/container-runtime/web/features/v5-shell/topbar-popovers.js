@@ -457,8 +457,6 @@ export function createTopbarPopoversController({
       [],
       d,
     )
-    renderUpdateSlot(updateSlot, microSlot)
-
     rightChildren.unshift(microSlot)
     rightChildren.push(commsBtn, h('div', { class: 'v5-notify-anchor' }, [bellBtn], d), acctBtn)
     host.appendChild(h('header', { id: 'v5-topbar', class: 'v5-topbar', role: 'banner' }, [
@@ -466,6 +464,8 @@ export function createTopbarPopoversController({
       updateSlot,
       h('div', { class: 'v5-top-right' }, rightChildren, d),
     ], d))
+    // Render update slots AFTER mounting <header id="v5-topbar"> so layout measurements run on attached DOM
+    renderUpdateSlot(updateSlot, microSlot)
   }
 
   function renderNotifyPopover() {

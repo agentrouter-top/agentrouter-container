@@ -114,6 +114,14 @@ export function createUpdatePillController({
     return { shiftX, clampedLeft: Math.round(clampedLeft), popoverWidth }
   }
 
+  function syncTopbarPreviewClass(isOpen) {
+    const topbarEl =
+      (typeof stageEl?.closest === 'function' ? stageEl.closest('#v5-topbar') : null) ||
+      getDoc()?.getElementById?.('v5-topbar') ||
+      null
+    topbarEl?.classList?.toggle?.('is-u1-preview-open', Boolean(isOpen))
+  }
+
   function syncPreviewDomState() {
     if (stageEl) {
       stageEl.classList?.toggle?.('is-preview-open', previewOpen)
@@ -122,6 +130,7 @@ export function createUpdatePillController({
     if (microPillEl) {
       microPillEl.setAttribute?.('aria-expanded', previewOpen ? 'true' : 'false')
     }
+    syncTopbarPreviewClass(previewOpen)
     if (popoverEl) {
       popoverEl.classList?.toggle?.('is-open', previewOpen)
       popoverEl.setAttribute?.('aria-hidden', previewOpen ? 'false' : 'true')
@@ -153,6 +162,8 @@ export function createUpdatePillController({
     if (globalListenersBound) return
     const d = getDoc()
     const w = getWin()
+    // Bind on BOTH window capture (fires before document-capture popovers like A3-3) and document capture (unit/fallback)
+    w?.addEventListener?.('keydown', handleDocumentKeydownCapture, true)
     d?.addEventListener?.('keydown', handleDocumentKeydownCapture, true)
     w?.addEventListener?.('resize', handleWindowResize)
     globalListenersBound = true
@@ -162,6 +173,7 @@ export function createUpdatePillController({
     if (!globalListenersBound) return
     const d = getDoc()
     const w = getWin()
+    w?.removeEventListener?.('keydown', handleDocumentKeydownCapture, true)
     d?.removeEventListener?.('keydown', handleDocumentKeydownCapture, true)
     w?.removeEventListener?.('resize', handleWindowResize)
     globalListenersBound = false
@@ -393,6 +405,7 @@ export function createUpdatePillController({
     if (!cleanHash) {
       clearCloseTimer()
       previewOpen = false
+      syncTopbarPreviewClass(false)
       activeHash = ''
       activeMode = 'hidden'
       stageEl = pillEl = microPillEl = fbChipHostEl = microFbHostEl = popoverEl = f4InnerEl = null
@@ -419,10 +432,10 @@ export function createUpdatePillController({
       return stageEl
     }
 
-    if (activeMode !== nextMode) {
-      clearCloseTimer()
-      previewOpen = false
-    }
+    // Rebuilding stage DOM into a fresh/replaced slot: always reset previewOpen so detached hover can never stick open
+    clearCloseTimer()
+    previewOpen = false
+    syncTopbarPreviewClass(false)
     activeMode = nextMode
     bindGlobalListeners()
 
@@ -565,6 +578,7 @@ export function createUpdatePillController({
       clearCloseTimer()
       unbindGlobalListeners()
       previewOpen = false
+      syncTopbarPreviewClass(false)
       activeMode = 'hidden'
       stageEl = pillEl = microPillEl = fbChipHostEl = microFbHostEl = popoverEl = f4InnerEl = null
     },

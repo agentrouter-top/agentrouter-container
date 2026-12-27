@@ -85,6 +85,12 @@
   margin-left: -1px;
 }
 
+/* Elevate topbar stacking context ONLY while F4 is open and NOT in Canvas Fullscreen:
+ * sits above A3-3 Artifacts Popover (980) while staying below Notify/Account (1120) & CM-3 (1230). */
+body:not(.v5-canvas-fullscreen-mode) .v5-topbar.is-u1-preview-open {
+  z-index: 1010;
+}
+
 /* Shared F4 Summary Bubble: viewport-clamped horizontal shift + caret tracking + normal text wrapping */
 .v5-u1-tooltip {
   white-space: normal;
