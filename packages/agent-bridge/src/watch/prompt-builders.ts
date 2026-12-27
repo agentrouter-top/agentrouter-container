@@ -16,6 +16,7 @@ import {
   appendEntitlementNoticeSection,
   resolveFrontdeskUpgradeAdvisorNote,
 } from './entitlements-effort.ts'
+import { appendImSenderContextSection } from './im-context.ts'
 import { formatCloudHandoffContextSection } from './handoff.ts'
 import {
   formatMeshInboxPromptSection,
@@ -476,6 +477,7 @@ export function buildWatchPrompt(input: {
   uploadSoftHint?: UploadSoftHintResult | null
   directoryIndex?: DirectoryIndex | null
   entitlementNotice?: string | null
+  imSenderContext?: string | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -567,7 +569,7 @@ export function buildWatchPrompt(input: {
     lines.push('')
     lines.push('## Initial Project Intake')
     lines.push(
-      'This project was newly submitted and claimed for you. Start with a lightweight overview of its materials, establish clean project order (`README.md`, non-destructive tidying if cluttered), and choose proportionally between direct execution and the 「搭骨架 → 填肉 → 画皮 → 换位拆台」 flow (lightweight repo-native skeleton drafts when complex trade-offs exist, never running premature adversarial critique during exploration or mid-drafting, and applying independent evidence-backed 换位拆台 only at the final pre-delivery gate for substantial deliverables).',
+      'This project was newly submitted and claimed for you. Start with a lightweight overview of its materials, establish clean project order (`README.md`, non-destructive tidying if cluttered), and choose proportionally between direct execution and the 「搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台」 flow (lightweight repo-native skeleton drafts when complex trade-offs exist, purposeful visual elevation beyond dry text walls where helpful, never running premature adversarial critique during exploration or mid-drafting, and applying independent evidence-backed 换位拆台 only at the final pre-delivery gate for substantial deliverables).',
     )
   } else if (input.reason === 'platform_reply') {
     lines.push('')
@@ -621,14 +623,15 @@ export function buildWatchPrompt(input: {
 
   appendDualPoolNoticeSection(lines, input.project)
   appendEntitlementNoticeSection(lines, input.entitlementNotice)
+  appendImSenderContextSection(lines, input.imSenderContext)
 
   lines.push('')
   lines.push('## Native CLI Workspace Discipline')
   lines.push(
-    '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, `container_get_events`, `container_read_platform_thread`, `container_reply_platform_thread`, and `container_reply_external_channel` (when replying to customer WeChat messages within `<external_ingest_hint>`).',
+    '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, `container_get_events`, `container_read_platform_thread`, `container_reply_platform_thread`, `container_im_send`, `container_im_contact_upsert`, and `container_reply_external_channel` (when replying to customer WeChat messages within `<external_ingest_hint>`).',
   )
   lines.push(
-    '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`, `<workspace_hint>`, `<directory_index>`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
+    '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims; keep formal deliverables strictly professional regardless of chat persona); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`, `<workspace_hint>`, `<directory_index>`, `<im_sender_context>`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
   )
   lines.push(
     '- **Multi-Beat Waterfall Updates**: Stream concise, natural multi-beat updates via `container_post_message` as concrete findings or milestones emerge (pair crisp takeaways with clickable `container_post_card` options when a decision helps) instead of holding everything for one opaque monologue.',
@@ -710,6 +713,7 @@ export function buildFrontdeskPrompt(input: {
   uploadSoftHint?: UploadSoftHintResult | null
   directoryIndex?: DirectoryIndex | null
   entitlementNotice?: string | null
+  imSenderContext?: string | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -856,7 +860,7 @@ export function buildFrontdeskPrompt(input: {
       )
     } else {
       lines.push(
-        'This project was just submitted with materials or starter artifacts. Start with a lightweight overview of the workspace and establish out-of-the-box engineering order (maintain the canonical `README.md` front door, and tidy cluttered uploads non-destructively if warranted). Confirm your understanding concisely and choose the right gear by judgment: execute directly or dispatch background specialists (`container_dispatch_specialist`) when the ask is small or unambiguous; for complex deliverables with real structural or strategic trade-offs, follow 「搭骨架 → 填肉 → 画皮 → 换位拆台」 instead of jumping straight to heavy full-draft prose—align on direction first via lightweight repo-native skeleton drafts (`.agents/skills/design-before-drafting/SKILL.md`) before committing heavy multi-specialist drafting, never introduce adversarial critique early during exploration or mid-drafting, and save independent evidence-backed 换位拆台 strictly for the final pre-delivery gate.',
+        'This project was just submitted with materials or starter artifacts. Start with a lightweight overview of the workspace and establish out-of-the-box engineering order (maintain the canonical `README.md` front door, and tidy cluttered uploads non-destructively if warranted). Confirm your understanding concisely and choose the right gear by judgment: execute directly or dispatch background specialists (`container_dispatch_specialist`) when the ask is small or unambiguous; for complex deliverables with real structural or strategic trade-offs, follow 「搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台」 instead of jumping straight to heavy full-draft prose—align on direction first via lightweight repo-native skeleton drafts (`.agents/skills/design-before-drafting/SKILL.md`), elevate finished deliverables with purposeful visuals where helpful, never introduce adversarial critique early during exploration or mid-drafting, and save independent evidence-backed 换位拆台 strictly for the final pre-delivery gate.',
       )
     }
   } else if (input.reason === 'platform_reply') {
@@ -934,22 +938,23 @@ export function buildFrontdeskPrompt(input: {
 
   appendDualPoolNoticeSection(lines, input.project)
   appendEntitlementNoticeSection(lines, input.entitlementNotice)
+  appendImSenderContextSection(lines, input.imSenderContext)
 
   lines.push('')
   lines.push('## Native CLI Workspace & MCP Discipline')
   lines.push(
     isCloudMode
-      ? `- **Cloud-First MCP Tools**: Inspect customer/project files directly via \`container_space_list\` and \`container_space_read\` (use \`container_space_fetch_local\` ONLY for large binary or media files); edit drafts via \`container_space_write\` / \`container_space_patch\`; inspect/resolve staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`; inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`; reply back to customer WeChat channels when instructed by \`<external_ingest_hint>\` via \`container_reply_external_channel\`.`
-      : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`, inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`, and reply back to customer WeChat channels when instructed by \`<external_ingest_hint>\` via \`container_reply_external_channel\`.`,
+      ? `- **Cloud-First MCP Tools**: Inspect customer/project files directly via \`container_space_list\` and \`container_space_read\` (use \`container_space_fetch_local\` ONLY for large binary or media files); edit drafts via \`container_space_write\` / \`container_space_patch\`; inspect/resolve staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`; inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`; use \`container_im_send\` / \`container_im_contact_upsert\` (or \`container_reply_external_channel\` on \`<external_ingest_hint>\`) for QQ contacts and cross-channel messaging.`
+      : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`, inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`, and use \`container_im_send\` / \`container_im_contact_upsert\` (or \`container_reply_external_channel\` on \`<external_ingest_hint>\`) for QQ contacts and cross-channel messaging.`,
   )
   lines.push(
-    `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`), using clickable \`container_post_card\` options for key decisions and real repository files (living \`README.md\`, lightweight skeleton drafts under \`working/design/\` when trade-offs are meaningful, or visual summaries/master-docs) over plain text walls. Choose the natural gear by judgment: handle quick unambiguous edits directly (zero ceremony); on complex open-ended tasks, follow 「搭骨架 → 填肉 → 画皮 → 换位拆台」 (iterate repo-native skeleton drafts first, spawn background specialists for substantive drafting via \`container_dispatch_specialist\`, polish/package last, and run independent evidence-backed 换位拆台 strictly at the final pre-delivery gate—never prematurely during exploration or mid-drafting; fallback \`${dispatchPath}\`, relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
+    `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`), using clickable \`container_post_card\` options for key decisions and real repository files (living \`README.md\`, lightweight skeleton drafts under \`working/design/\` when trade-offs are meaningful, or visual summaries/master-docs) over plain text walls. Choose the natural gear by judgment: handle quick unambiguous edits directly (zero ceremony); on complex open-ended tasks, follow 「搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台」 (iterate repo-native skeleton drafts first, spawn background specialists for substantive drafting via \`container_dispatch_specialist\`, polish/package and apply purposeful visual 点睛 where helpful, and run independent evidence-backed 换位拆台 strictly at the final pre-delivery gate—never prematurely during exploration or mid-drafting; fallback \`${dispatchPath}\`, relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
   )
   lines.push(
     '- **Multi-Beat Waterfall Updates**: Stream concise, natural multi-beat updates as concrete findings or milestones emerge (pair crisp takeaways with clickable option cards when a decision helps) instead of holding everything for one opaque monologue.',
   )
   lines.push(
-    `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`, \`<workspace_hint>\`, \`<directory_index>\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
+    `- **3 Crisp Boundaries**: (1) Natural, candid business-partner tone matching the user's language (no sales clichés${isMeteredBilling ? '; never claim "内测期免费" or "免费 ¥0"' : ''}; formal deliverables always stay strictly professional regardless of chat persona); (2) NEVER output local filesystem paths, internal folder prefixes (\`inputs/\`, \`working/\`, \`deliverables/\`), raw \`prj_\`/\`fil_\`/\`ann_\`/\`wave_\` or \`moduleId\` IDs, internal infra/tool jargon (\`cloud_mcp\`, \`MCP\`, \`未下载本地\`, \`<workspace_hint>\`, \`<directory_index>\`, \`<im_sender_context>\`), or internal role slugs in customer-facing messages/cards; (3) Publish deliverables via MCP (\`container_space_write\` + \`container_publish_deliverables\`) and exit immediately without calling \`container_wait_reply\`.`,
   )
 
   return `${lines.join('\n')}\n`

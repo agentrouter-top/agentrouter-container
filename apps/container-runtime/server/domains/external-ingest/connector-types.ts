@@ -177,6 +177,8 @@ export interface ExternalIngestMeshEventInput {
     canReplyInWechat?: boolean
     routedToPersonalInbox?: boolean
     candidateProjects?: Array<{ projectId: string; title: string }>
+    senderUri?: string | null
+    conversationId?: string | null
   }
   attachments: ExternalIngestMeshAttachment[]
   wakeupPolicy: ExternalIngestWakeupPolicy
@@ -184,6 +186,8 @@ export interface ExternalIngestMeshEventInput {
   trustLevel: 'untrusted_external'
   ownerSubject: string
   targetProjectId: string | null
+  senderUri?: string | null
+  conversationId?: string | null
   idempotencyKey: string
 }
 

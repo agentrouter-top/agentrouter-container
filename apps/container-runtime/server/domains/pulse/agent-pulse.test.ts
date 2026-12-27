@@ -629,7 +629,7 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
     expect(cancelled.pulse.status).toBe('cancelled')
 
     // 5. Outbound WeChat scrubber strips all 11 internal XML tags including <agent_pulse>
-    expect(INTERNAL_XML_TAG_NAMES).toHaveLength(11)
+    expect(INTERNAL_XML_TAG_NAMES).toHaveLength(12)
     expect(INTERNAL_XML_TAG_NAMES).toContain('agent_pulse')
     const scrubbedWx = scrubOutboundWechatText(
       '你好客户 <agent_pulse id="mdl_1">secret</agent_pulse> 进度正常 <agent_pulse unclosed',

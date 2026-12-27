@@ -105,6 +105,13 @@ export type ParsedEndpointUri =
     }
   | {
       scheme: 'agent'
+      kind: 'owner_agent'
+      tenantSubject: string
+      role: string
+      uri: EndpointUri
+    }
+  | {
+      scheme: 'agent'
       kind: 'platform_agent'
       agentId: string
       uri: EndpointUri
@@ -125,6 +132,14 @@ export type ParsedEndpointUri =
       uri: EndpointUri
     }
   | {
+      scheme: 'human'
+      kind: 'human_actor'
+      channel: MeshHumanChannel
+      actorId: string
+      tenantSubject?: string
+      uri: EndpointUri
+    }
+  | {
       scheme: 'system'
       kind: 'system'
       subsystem: string
@@ -133,9 +148,11 @@ export type ParsedEndpointUri =
 
 export type EndpointUriInput =
   | { kind: 'project_agent'; projectId: string; role: string }
+  | { kind: 'owner_agent'; tenantSubject: string; role: string }
   | { kind: 'platform_agent'; agentId: string }
   | { kind: 'external_source'; tenantSubject: string; sourceKind: MeshSourceKind; endpointId: string }
   | { kind: 'human'; tenantSubject: string; channel: MeshHumanChannel }
+  | { kind: 'human_actor'; channel: MeshHumanChannel; actorId: string }
   | { kind: 'system'; subsystem: string }
 
 function validateRawUriEnvelope(uri: string): void {
@@ -195,6 +212,17 @@ export function formatEndpointUri(input: EndpointUriInput): EndpointUri {
       formatted = `agent://project/${input.projectId}/${input.role}`
       break
     }
+    case 'owner_agent': {
+      const sub = input.tenantSubject
+      if (!sub || sub.length > 256 || sub === '.' || sub === '..' || sub.includes('..') || SUBJECT_CONTROL_OR_SLASH_RE.test(sub)) {
+        throw new Error('Invalid tenantSubject in owner_agent URI')
+      }
+      if (!AGENT_ROLE_RE.test(input.role)) {
+        throw new Error(`Invalid role in owner_agent URI: ${input.role}`)
+      }
+      formatted = `agent://owner/${encodeURIComponent(sub)}/${input.role}`
+      break
+    }
     case 'platform_agent': {
       if (!PLATFORM_AGENT_ID_RE.test(input.agentId)) {
         throw new Error(`Invalid agentId in platform_agent URI: ${input.agentId}`)
@@ -225,6 +253,17 @@ export function formatEndpointUri(input: EndpointUriInput): EndpointUri {
         throw new Error(`Invalid channel in human URI: ${input.channel}`)
       }
       formatted = `human://${encodeURIComponent(sub)}/${input.channel}`
+      break
+    }
+    case 'human_actor': {
+      if (!(MESH_HUMAN_CHANNELS as readonly string[]).includes(input.channel)) {
+        throw new Error(`Invalid channel in human_actor URI: ${input.channel}`)
+      }
+      const actorId = input.actorId
+      if (!actorId || actorId.length > 256 || actorId === '.' || actorId === '..' || actorId.includes('..') || SUBJECT_CONTROL_OR_SLASH_RE.test(actorId)) {
+        throw new Error('Invalid actorId in human_actor URI')
+      }
+      formatted = `human://${input.channel}/${encodeURIComponent(actorId)}`
       break
     }
     case 'system': {
@@ -272,6 +311,20 @@ export function parseEndpointUri(uri: string): ParsedEndpointUri {
         uri: formatEndpointUri({ kind: 'project_agent', projectId, role }),
       }
     }
+    if (segments[0] === 'owner' && segments.length === 3) {
+      const tenantSubject = decodeEncodedSubjectSegment(segments[1]!)
+      const role = segments[2]!
+      if (!AGENT_ROLE_RE.test(role)) {
+        throw new Error(`Invalid role in agent://owner URI: ${role}`)
+      }
+      return {
+        scheme: 'agent',
+        kind: 'owner_agent',
+        tenantSubject,
+        role,
+        uri: formatEndpointUri({ kind: 'owner_agent', tenantSubject, role }),
+      }
+    }
     if (segments[0] === 'platform' && segments.length === 2) {
       const agentId = segments[1]!
       if (!PLATFORM_AGENT_ID_RE.test(agentId)) {
@@ -284,7 +337,9 @@ export function parseEndpointUri(uri: string): ParsedEndpointUri {
         uri: formatEndpointUri({ kind: 'platform_agent', agentId }),
       }
     }
-    throw new Error('Invalid agent:// URI; expected agent://project/<projectId>/<role> or agent://platform/<agentId>')
+    throw new Error(
+      'Invalid agent:// URI; expected agent://project/<projectId>/<role>, agent://owner/<encSubject>/<role>, or agent://platform/<agentId>',
+    )
   }
 
   if (scheme === 'source') {
@@ -312,20 +367,38 @@ export function parseEndpointUri(uri: string): ParsedEndpointUri {
 
   if (scheme === 'human') {
     if (segments.length !== 2) {
-      throw new Error('Invalid human:// URI; expected human://<encSubject>/<channel>')
+      throw new Error(
+        'Invalid human:// URI; expected human://<channel>/<encActorId> or legacy human://<encSubject>/<channel>',
+      )
     }
-    const tenantSubject = decodeEncodedSubjectSegment(segments[0]!)
-    const channel = segments[1]! as MeshHumanChannel
-    if (!(MESH_HUMAN_CHANNELS as readonly string[]).includes(channel)) {
-      throw new Error(`Invalid channel in human:// URI: ${channel}`)
+    const seg0 = segments[0]!
+    const seg1 = segments[1]!
+    // V2 canonical grammar: human://<channel>/<encActorId> (e.g. human://wechat/..., human://web/...)
+    if ((MESH_HUMAN_CHANNELS as readonly string[]).includes(seg0)) {
+      const channel = seg0 as MeshHumanChannel
+      const actorId = decodeEncodedSubjectSegment(seg1)
+      return {
+        scheme: 'human',
+        kind: 'human_actor',
+        channel,
+        actorId,
+        ...(channel !== 'wechat' ? { tenantSubject: actorId } : {}),
+        uri: formatEndpointUri({ kind: 'human_actor', channel, actorId }),
+      }
     }
-    return {
-      scheme: 'human',
-      kind: 'human',
-      tenantSubject,
-      channel,
-      uri: formatEndpointUri({ kind: 'human', tenantSubject, channel }),
+    // V1 legacy backward-compatible grammar: human://<encSubject>/<channel>
+    if ((MESH_HUMAN_CHANNELS as readonly string[]).includes(seg1)) {
+      const tenantSubject = decodeEncodedSubjectSegment(seg0)
+      const channel = seg1 as MeshHumanChannel
+      return {
+        scheme: 'human',
+        kind: 'human',
+        tenantSubject,
+        channel,
+        uri: formatEndpointUri({ kind: 'human', tenantSubject, channel }),
+      }
     }
+    throw new Error(`Invalid channel in human:// URI: ${seg1}`)
   }
 
   if (scheme === 'system') {

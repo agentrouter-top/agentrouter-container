@@ -1,4 +1,4 @@
-// Canonical Single Source of Truth (SSOT) for all 11 internal XML prompt/telemetry tags.
+// Canonical Single Source of Truth (SSOT) for all 12 internal XML prompt/telemetry tags.
 // Consumed across Bridge edge-filter, Watch prompt-safety, Mesh prompt-format, and WeChat outbound
 // reply scrubbers so internal tags can NEVER leak to customer-facing UIs or chat bubbles.
 
@@ -14,6 +14,7 @@ export const INTERNAL_XML_TAG_NAMES = [
   'agent_mesh_message',
   'external_ingest_hint',
   'agent_pulse',
+  'im_sender_context',
 ] as const
 
 export type InternalXmlTagName = (typeof INTERNAL_XML_TAG_NAMES)[number]
@@ -40,7 +41,7 @@ const INTERNAL_XML_TRUNCATED_RE = new RegExp(
 )
 
 /**
- * Iteratively strips all 11 internal XML blocks (innermost-out for nested tags), plus any
+ * Iteratively strips all 12 internal XML blocks (innermost-out for nested tags), plus any
  * unclosed opening block, stray open/close tag, or truncated trailing tag without `>`.
  */
 export function stripInternalXmlTagsWithReport(raw: string): { text: string; stripped: boolean } {

@@ -21,6 +21,7 @@ import { registerSignalEventsBus } from './domains/signals/platform-signals-repo
 import { HttpError } from './errors.ts'
 import { tryRouteBridgeMesh, tryRouteCustomerMesh } from './routes/agent-mesh.ts'
 import { tryRouteBridgePulses, tryRouteOperatorPulses } from './routes/agent-pulse.ts'
+import { tryRouteBridgeIm, tryRouteCustomerIm } from './routes/im.ts'
 import { tryRoutePublicArtifactShares } from './routes/artifacts.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
@@ -130,6 +131,8 @@ export function createContainerRuntimeServer(options: {
             sameTenantPolicy: config.meshSameTenantPolicy,
             pairRateLimitPerMin: config.meshRateLimitPairPerMin,
             allowUrgentFromExternal: evt.allowUrgentWakeup === true,
+            ...(evt.conversationId ? { conversationId: evt.conversationId } : {}),
+            ...(evt.senderUri ? { senderUri: evt.senderUri } : {}),
           },
         )
         return { signalId: res.signal.id, deduplicated: res.deduplicated }
@@ -302,6 +305,16 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (await tryRouteBridgePulses(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
+      if (
+        pathname.startsWith('/api/bridge/v1/projects/') &&
+        pathname.includes('/im/') &&
+        (await tryRouteBridgeIm(ctx, method, pathname, url, req, res, {
+          externalIngest: getOrCreateExternalIngest(),
+        }))
+      ) {
         return
       }
 
@@ -486,6 +499,14 @@ export function createContainerRuntimeServer(options: {
     if (await tryRouteOperator(ctx, customer, method, pathname, url, req, res)) return
     if (await tryRouteCustomerBilling(ctx, customer, method, pathname, url, req, res)) return
     if (await tryRouteCustomerMesh(ctx, customer, method, pathname, req, res)) return
+    if (
+      pathname.startsWith('/api/container/v1/im/') &&
+      (await tryRouteCustomerIm(ctx, customer, method, pathname, url, req, res, {
+        externalIngest: getOrCreateExternalIngest(),
+      }))
+    ) {
+      return
+    }
     if (await tryRouteCustomerSpacesAndVault(ctx, customer, method, pathname, url, req, res)) return
     if (await tryRouteCustomerProjects(ctx, customer, method, pathname, url, req, res)) return
 

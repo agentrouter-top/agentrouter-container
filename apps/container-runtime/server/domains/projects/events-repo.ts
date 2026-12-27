@@ -4,6 +4,9 @@ import {
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
+  computeDmConversationId,
+  formatEndpointUri,
+  formatWebHumanUri,
   type ArtifactSseUpsertedPayload,
   type CreditHold,
   type CreditLedgerEntry,
@@ -30,6 +33,22 @@ import {
   queryCompactedHydrationEvents,
   shouldHideLiveTeamBoardEvents,
 } from './event-hydration.ts'
+
+function deriveWebImActorMeta(
+  projectId: string,
+  subject: string,
+  from: 'customer' | 'agent',
+  rawRole?: string,
+): { senderUri: string; conversationId: string } | undefined {
+  try {
+    const role = rawRole && /^[a-z][a-z0-9_-]{0,47}$/.test(rawRole.trim()) ? rawRole.trim() : 'frontdesk'
+    const agentUri = formatEndpointUri({ kind: 'project_agent', projectId, role })
+    const humanUri = formatWebHumanUri(subject)
+    return { senderUri: from === 'customer' ? humanUri : agentUri, conversationId: computeDmConversationId(agentUri, humanUri) }
+  } catch {
+    return undefined
+  }
+}
 
 export class EventsDomain {
   private readonly ctx: StoreDomainContext
@@ -103,6 +122,7 @@ export class EventsDomain {
     actor: ProjectEvent['actor'],
     payload: EventPayload,
     idempotencyKey?: string,
+    extraActorMeta?: { senderUri?: string; conversationId?: string },
   ): Promise<{ event: ProjectEvent; deduplicated: boolean }> {
     if (idempotencyKey) {
       const existing = await client.query(
@@ -122,6 +142,8 @@ export class EventsDomain {
     if (actor.agentLabel) actorMeta.agentLabel = actor.agentLabel
     if (actor.waveId) actorMeta.waveId = actor.waveId
     if (actor.dispatchId) actorMeta.dispatchId = actor.dispatchId
+    if (extraActorMeta?.senderUri) actorMeta.senderUri = extraActorMeta.senderUri
+    if (extraActorMeta?.conversationId) actorMeta.conversationId = extraActorMeta.conversationId
 
     const { rows } = await client.query(
       `INSERT INTO project_events (
@@ -325,6 +347,7 @@ export class EventsDomain {
             ...(Object.keys(metaObj).length > 0 ? { meta: metaObj } : {}),
           },
           input.idempotencyKey,
+          deriveWebImActorMeta(project.id, actingSubject, 'customer'),
         )
         if (shouldAutoReopenCompleted) {
           await client.query(
@@ -422,6 +445,7 @@ export class EventsDomain {
         actor,
         payload,
         body.idempotencyKey,
+        payload.kind === 'text' ? deriveWebImActorMeta(project.id, project.subject, 'agent', body.actor?.agentRole) : undefined,
       )
 
       if (!appended.deduplicated && shouldUpdateStageOrStatus) {

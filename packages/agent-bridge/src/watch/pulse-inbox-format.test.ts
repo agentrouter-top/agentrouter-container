@@ -215,7 +215,7 @@ describe('AgentPulse Watch Inbox, Tail Envelope & 11-Tag Internal XML SSOT', () 
   })
 
   it('strips all 11 unified internal XML tags (nested, unclosed, truncated) across prompt-safety and edge-filter', () => {
-    expect(INTERNAL_XML_TAG_NAMES).toHaveLength(11)
+    expect(INTERNAL_XML_TAG_NAMES).toHaveLength(12)
     expect(INTERNAL_XML_TAG_NAMES).toContain('agent_pulse')
 
     for (const tag of INTERNAL_XML_TAG_NAMES) {

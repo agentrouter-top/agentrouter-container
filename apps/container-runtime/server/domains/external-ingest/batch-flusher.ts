@@ -3,6 +3,11 @@
 // (`外部收件箱/...`), generates concise `00_收件摘要.md` manifests, refreshes 0-token `dir-index`,
 // emits ONE zero-prose `external.ingest.batch` mesh event, and sends best-effort connector receipts.
 import type { Pool } from 'pg'
+import {
+  computeDmConversationId,
+  formatWechatHumanUri,
+  tryParseEndpointUri,
+} from '@agentrouter-top/container-protocol'
 import type {
   ExternalEndpointKind,
   ExternalIngestContentKind,
@@ -158,6 +163,7 @@ export async function executeClaimedBatchFlush(
   const kindCounts: Partial<Record<ExternalIngestContentKind, number>> = {}
   let routingFallbackReason: string | null = null
   let itemWakeupOverride: 'passive_index' | 'when_idle' | null = null
+  let batchSenderUri: string | null = null
 
   try {
     for (let i = 0; i < itemsRes.rows.length; i += 1) {
@@ -171,6 +177,9 @@ export async function executeClaimedBatchFlush(
       const origFilename = typeof meta.filename === 'string' && meta.filename ? meta.filename : 'item.bin'
       if (!routingFallbackReason && typeof meta.fallbackReason === 'string' && meta.fallbackReason) {
         routingFallbackReason = meta.fallbackReason
+      }
+      if (!batchSenderUri && typeof meta.senderUri === 'string' && tryParseEndpointUri(meta.senderUri)) {
+        batchSenderUri = meta.senderUri.trim()
       }
       if (meta.wakeupPolicyOverride === 'when_idle') {
         itemWakeupOverride = 'when_idle'
@@ -372,6 +381,23 @@ export async function executeClaimedBatchFlush(
         deps.channelAuthority?.hasValidReplyWindow(endpoint, now.getTime()),
     )
 
+    if (!batchSenderUri && endpoint.kind === 'wechat_ilink') {
+      const creds = deps.decryptEndpointCredentials(endpoint)
+      const rawUserId =
+        typeof creds?.ilink_user_id === 'string'
+          ? creds.ilink_user_id.trim()
+          : typeof creds?.ilinkUserId === 'string'
+            ? creds.ilinkUserId.trim()
+            : ''
+      if (rawUserId) {
+        batchSenderUri = formatWechatHumanUri(rawUserId)
+      }
+    }
+    const batchConversationId =
+      batchSenderUri && tryParseEndpointUri(meshToUri)
+        ? computeDmConversationId(meshToUri, batchSenderUri)
+        : null
+
     // Emit ONE zero-prose `external.ingest.batch` mesh event via decoupled callback
     let meshSignalId: string | null = null
     if (deps.emitMeshEvent && archivedItems.length > 0) {
@@ -398,6 +424,8 @@ export async function executeClaimedBatchFlush(
                 replyChannelKind: endpoint.kind,
                 canReplyInWechat,
                 routedToPersonalInbox,
+                ...(batchSenderUri ? { senderUri: batchSenderUri } : {}),
+                ...(batchConversationId ? { conversationId: batchConversationId } : {}),
                 ...(candidateProjects && candidateProjects.length > 0 ? { candidateProjects } : {}),
               }
             : {}),
@@ -408,6 +436,8 @@ export async function executeClaimedBatchFlush(
         trustLevel: 'untrusted_external',
         ownerSubject,
         targetProjectId: meshTargetProjectId,
+        ...(batchSenderUri ? { senderUri: batchSenderUri } : {}),
+        ...(batchConversationId ? { conversationId: batchConversationId } : {}),
         idempotencyKey: `ext_batch:${batchId}`,
       })
       meshSignalId = emitted.signalId
