@@ -17,10 +17,23 @@ import { bootstrapSchema, createDatabasePool } from './db.ts'
 import { createContainerRuntimeServer } from './http.ts'
 import { startContainerRuntime } from './index.ts'
 import {
+  MANIFEST_RELEASES,
+  seedDay1ReleasesWithQueryable,
+} from './domains/releases/releases-seed.ts'
+import {
   parseReleaseNotes,
   sanitizePublicReleaseText,
   sanitizeReleaseItems,
 } from './release-notes-parser.ts'
+import {
+  BANNED_JARGON_RULES,
+  DEFAULT_MANIFEST_PATH,
+  buildReleaseEntryFromPr,
+  findBannedJargon,
+  publishManifestLive,
+  validateChangelogManifest,
+// @ts-expect-error ESM automation script verified directly in server suite
+} from '../../../scripts/sync-changelog-manifest.mjs'
 import type { ContainerStore } from './store.ts'
 
 interface TestDatabase {
@@ -231,9 +244,9 @@ Release-Notes:
 // 2. Integration Tests: Day-1 Seed, Public `/api/changelog`, `/changelog` Route & Assets
 // ========================================================================================================
 
-describe('Standalone /changelog API, Day-1 Seed & Static Page Serving', () => {
+describe('Standalone /changelog API, Boot-Time Manifest Sync & Static Page Serving', () => {
   it(
-    'seeds the 4 verified public-safe 2026-12-26 releases (PRs #82/#81/#80/#78) and filters by category/limit without auth',
+    'syncs the curated Dec 26-27 public manifest (preserving all 4 Day-1 releases verbatim) and filters by category/limit without auth',
     { timeout: 20_000 },
     async () => {
     const { baseUrl, runtime } = await startTestRuntime()
@@ -256,37 +269,45 @@ describe('Standalone /changelog API, Day-1 Seed & Static Page Serving', () => {
       }>
     }
     expect(data.ok).toBe(true)
-    expect(data.releases).toHaveLength(4)
-    expect(data.releases.map((r) => r.prNumber)).toEqual([82, 81, 80, 78])
-    expect(data.releases.map((r) => r.id)).toEqual([
-      'rel_20261226_pr82',
-      'rel_20261226_pr81',
-      'rel_20261226_pr80',
-      'rel_20261226_pr78',
-    ])
-    expect(data.releases[0]?.versionTag).toBe('v2026.12.26 · 20:18')
-    expect(data.releases[0]?.buildHash).toBe('b3d6f39b0fba9163')
+    expect(data.releases).toHaveLength(MANIFEST_RELEASES.length)
+    expect(data.releases.length).toBe(12)
+    expect(data.releases.map((r) => r.prNumber)).toEqual([108, 107, 103, 100, 98, 94, 92, 90, 82, 81, 80, 78])
+    expect(data.releases.map((r) => r.id)).toEqual(MANIFEST_RELEASES.map((r) => r.id))
 
-    // Public-safety invariant: ZERO private IDs anywhere in Day-1 seed payload
+    // Day-1 releases preserved verbatim
+    const rel82 = data.releases.find((r) => r.id === 'rel_20261226_pr82')!
+    expect(rel82.versionTag).toBe('v2026.12.26 · 20:18')
+    expect(rel82.buildHash).toBe('b3d6f39b0fba9163')
+    expect(rel82.title).toBe('60fps 秒切文档与多文件极速响应')
+
+    // Public-safety invariant: ZERO private IDs and ZERO banned jargon anywhere in live manifest payload
     const rawJson = JSON.stringify(data)
     expect(rawJson).not.toMatch(/\b(?:gst|prj|fbk|sig|thr|tmg|cust|usr)_[A-Za-z0-9]/i)
+    for (const rel of data.releases) {
+      expect(findBannedJargon(rel.title)).toEqual([])
+      expect(findBannedJargon(rel.summary)).toEqual([])
+      for (const item of rel.items) {
+        expect(findBannedJargon(item.title)).toEqual([])
+        expect(findBannedJargon(item.summary)).toEqual([])
+      }
+    }
 
-    // Category filter: ?category=fix returns only fix items and omits releases with 0 fix items (PR #81 has no fix)
+    // Category filter: ?category=fix returns only fix items and omits releases with 0 fix items
     const fixRes = await fetch(`${baseUrl}/api/changelog?category=fix`)
     expect(fixRes.status).toBe(200)
     const fixData = (await fixRes.json()) as typeof data
-    expect(fixData.releases.map((r) => r.prNumber)).toEqual([82, 80, 78])
+    expect(fixData.releases.map((r) => r.prNumber)).toEqual([100, 92, 90, 82, 80, 78])
     for (const rel of fixData.releases) {
       expect(rel.items.length).toBeGreaterThan(0)
       expect(rel.items.every((it) => it.category === 'fix')).toBe(true)
     }
 
-    // Category filter + limit
+    // Category filter + limit returns newest feature release
     const featRes = await fetch(`${baseUrl}/api/changelog?category=feature&limit=1`)
     expect(featRes.status).toBe(200)
     const featData = (await featRes.json()) as typeof data
     expect(featData.releases).toHaveLength(1)
-    expect(featData.releases[0]?.prNumber).toBe(81)
+    expect(featData.releases[0]?.prNumber).toBe(108)
     expect(featData.releases[0]?.items.every((it) => it.category === 'feature')).toBe(true)
 
     // Invalid query params -> 400
@@ -297,8 +318,74 @@ describe('Standalone /changelog API, Day-1 Seed & Static Page Serving', () => {
     // Idempotent re-bootstrap does not duplicate rows
     await bootstrapSchema(runtime.store.pool)
     const countRes = await runtime.store.pool.query(`SELECT COUNT(*)::int AS cnt FROM platform_releases`)
-    expect(Number(countRes.rows[0]?.cnt)).toBe(4)
+    expect(Number(countRes.rows[0]?.cnt)).toBe(MANIFEST_RELEASES.length)
   })
+
+  it(
+    'boot-time manifest upsert updates changed published copy idempotently while preserving operator rows, archived status, and signal_release_links',
+    { timeout: 20_000 },
+    async () => {
+      const { baseUrl, bridgeAuth, runtime } = await startTestRuntime()
+      const pool = runtime.store.pool
+
+      // 1. Insert a non-manifest operator release + link a customer signal to a manifest release
+      const opRes = await fetch(`${baseUrl}/api/bridge/v1/releases`, {
+        method: 'POST',
+        headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'rel_20261228_operator_custom',
+          versionTag: 'v2026.12.28 · 10:00',
+          title: '运营商定制发布',
+          summary: '非 manifest 运营自定义发布条目，必须完整保留。',
+          publishedAt: '2026-12-28T02:00:00.000Z',
+          items: [{ anchorId: 'rel-op-1', category: 'improvement', title: '定制优化', summary: '保持存在' }],
+          linkedSignals: [],
+        }),
+      })
+      expect(opRes.status).toBe(201)
+
+      await pool.query(
+        `INSERT INTO signal_release_links (id, release_id, anchor_ids_json, signal_id, subject)
+         VALUES ('srl_preserve_1', 'rel_20261227_pr108', '["rel-108-wechat-files"]'::jsonb, 'sig_preserve_1', 'cust_preserve')`,
+      )
+      // Archive one manifest release to verify boot upsert respects operator status changes
+      await pool.query(`UPDATE platform_releases SET status = 'archived' WHERE id = 'rel_20261226_pr78'`)
+
+      const beforeTsRes = await pool.query(`SELECT updated_at FROM platform_releases WHERE id = 'rel_20261227_pr108'`)
+      const beforeTs = String(beforeTsRes.rows[0]!.updated_at)
+
+      // 2. Re-running with identical manifest is a true no-op (updated_at unchanged)
+      await seedDay1ReleasesWithQueryable(pool, MANIFEST_RELEASES)
+      const sameTsRes = await pool.query(`SELECT updated_at FROM platform_releases WHERE id = 'rel_20261227_pr108'`)
+      expect(String(sameTsRes.rows[0]!.updated_at)).toBe(beforeTs)
+
+      // 3. Running with updated copy updates published manifest row, skips archived row, keeps operator row & signal_release_links!
+      const modified = MANIFEST_RELEASES.map((rel) => {
+        if (rel.id === 'rel_20261227_pr108') {
+          return { ...rel, title: '微信助手双向联动与悬浮滚动条（文案修订）' }
+        }
+        if (rel.id === 'rel_20261226_pr78') {
+          return { ...rel, title: '不应覆盖已归档条目' }
+        }
+        return rel
+      })
+      await seedDay1ReleasesWithQueryable(pool, modified)
+
+      const updatedRow = (await pool.query(`SELECT title, status FROM platform_releases WHERE id = 'rel_20261227_pr108'`)).rows[0]!
+      expect(updatedRow.title).toBe('微信助手双向联动与悬浮滚动条（文案修订）')
+      expect(updatedRow.status).toBe('published')
+
+      const archivedRow = (await pool.query(`SELECT title, status FROM platform_releases WHERE id = 'rel_20261226_pr78'`)).rows[0]!
+      expect(archivedRow.status).toBe('archived')
+      expect(archivedRow.title).toBe('首屏加载提速与旧版浏览器 PPTX 兼容保障')
+
+      const opRow = (await pool.query(`SELECT id, title FROM platform_releases WHERE id = 'rel_20261228_operator_custom'`)).rows[0]
+      expect(opRow?.title).toBe('运营商定制发布')
+
+      const linkRow = (await pool.query(`SELECT id, signal_id FROM signal_release_links WHERE id = 'srl_preserve_1'`)).rows[0]
+      expect(linkRow?.signal_id).toBe('sig_preserve_1')
+    },
+  )
 
   it(
     'serves GET /changelog fallback HTML when changelog.html is absent, and serves changelog.html + CSS/JS assets when present',
@@ -833,10 +920,10 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
         headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: 'rel_20261226_pr85',
-          versionTag: 'v2026.12.26 · 22:15',
+          versionTag: 'v2026.12.28 · 22:15',
           title: '更新日志个性化反馈标记上线',
           summary: '支持为提交过建议的用户静默高亮对应已上线条目。',
-          publishedAt: '2026-12-26T14:15:00.000Z',
+          publishedAt: '2026-12-28T14:15:00.000Z',
           prNumber: 85,
           items: [
             {
@@ -962,6 +1049,136 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
       expect(bodyUserAFix.myLatestMatchedAnchors).toEqual(['rel-85-badge', 'rel-85-typography'])
       expect(bodyUserAFix.releases[0]?.id).toBe('rel_20261226_pr85')
       expect(bodyUserAFix.releases[0]?.myMatchedAnchors).toEqual(['rel-85-badge'])
+    },
+  )
+})
+
+// ========================================================================================================
+// 4. Sync Automation & CI Guard Tests (`scripts/sync-changelog-manifest.mjs`)
+// ========================================================================================================
+
+describe('sync-changelog-manifest.mjs (--check, --from-pr & --publish-live)', () => {
+  it('validates the checked-in releases-manifest.json and rejects banned jargon, private IDs, duplicates, and bad order', () => {
+    const okRes = validateChangelogManifest({ schemaVersion: 1, releases: MANIFEST_RELEASES })
+    expect(okRes.ok).toBe(true)
+    expect(okRes.errors).toEqual([])
+
+    // Every single banned jargon term MUST be caught
+    for (const rule of BANNED_JARGON_RULES as Array<{ label: string }>) {
+      expect(findBannedJargon(`测试文案包含 ${rule.label} 术语`).length).toBeGreaterThan(0)
+    }
+    expect(findBannedJargon('参考 PR #108 优化')).toContain('internal PR number')
+    expect(findBannedJargon('修改 apps/container-runtime/server/index.ts')).toContain('internal repo path')
+
+    // Rejects banned jargon, private IDs, duplicate anchors, and reversed chronological order
+    const badManifest = {
+      schemaVersion: 1,
+      releases: [
+        {
+          id: 'rel_20261226_pr80',
+          versionTag: 'v2026.12.26 · 19:07',
+          publishedAt: '2026-12-26T11:07:00.000Z',
+          title: '引入 IndexedDB 与 ASR 沙箱通道',
+          summary: '包含 gst_secret01 与 k3s 术语',
+          prNumber: 80,
+          buildHash: 'abc1234',
+          status: 'published',
+          items: [
+            { anchorId: 'dup-anchor', category: 'feature', title: '测试 Token 租约', summary: '使用 PGlite 与 Gotenberg' },
+            { anchorId: 'dup-anchor', category: 'fix', title: '重复锚点', summary: '使用 agent:// Mesh' },
+          ],
+        },
+        {
+          id: 'rel_20261226_pr82',
+          versionTag: 'v2026.12.26 · 20:18',
+          publishedAt: '2026-12-26T12:18:00.000Z',
+          title: '顺序倒挂的更新',
+          summary: '时间戳晚于前一条',
+          prNumber: 82,
+          buildHash: 'def5678',
+          status: 'published',
+          items: [{ anchorId: 'rel-82-ok', category: 'improvement', title: '干净条目', summary: '正常描述' }],
+        },
+      ],
+    }
+    const badRes = validateChangelogManifest(badManifest)
+    expect(badRes.ok).toBe(false)
+    expect(badRes.errors.join('\n')).toMatch(/IndexedDB|ASR|沙箱|通道/)
+    expect(badRes.errors.join('\n')).toMatch(/private_id:gst_|forbidden private IDs/i)
+    expect(badRes.errors.join('\n')).toMatch(/duplicate anchorId/)
+    expect(badRes.errors.join('\n')).toMatch(/out of descending chronological order/)
+    expect(badRes.errors.join('\n')).toMatch(/Missing required Day-1 release/)
+  })
+
+  it('builds a valid public manifest entry from PR Release-Notes: and rejects jargon/private IDs', () => {
+    const cleanEntry = buildReleaseEntryFromPr({
+      number: 120,
+      title: 'feat(ui): 表格导出与目录搜索体验升级',
+      mergedAt: '2026-12-28T03:30:00Z',
+      mergeCommit: { oid: '1234567890abcdef' },
+      body: `
+Release-Title: 表格导出与目录快速定位升级
+Release-Summary: 让日常整理项目文件与交付表格更顺手。
+
+## Release-Notes:
+- [feature] (#rel-120-export) 支持一键导出标准格式表格 — 保留合并单元格与列宽比例。
+- [fix] (#rel-120-scroll) 修复长目录滚动定位偏差 — 切换文件更顺滑。
+`,
+    })
+    expect(cleanEntry.id).toBe('rel_20261228_pr120')
+    expect(cleanEntry.versionTag).toBe('v2026.12.28 · 11:30')
+    expect(cleanEntry.buildHash).toBe('1234567')
+    expect(cleanEntry.items).toHaveLength(2)
+
+    expect(() =>
+      buildReleaseEntryFromPr({
+        number: 121,
+        title: 'feat: unsafe jargon',
+        mergedAt: '2026-12-28T04:00:00Z',
+        body: `Release-Notes:\n- [feature] (#rel-121-bad) 升级 Webhook 与 iLink 长轮询连接器 — 使用 WAV 分片。`,
+      }),
+    ).toThrow(/failed public-copy gate/i)
+  })
+
+  it(
+    'publishes manifest idempotently via --publish-live with linkedSignals: [] and zero notifications/threads',
+    { timeout: 20_000 },
+    async () => {
+      const { baseUrl, runtime } = await startTestRuntime()
+      const pool = runtime.store.pool
+
+      // Clear seeded rows to simulate an older Dev DB stuck on only the 4 Day-1 releases
+      await pool.query(
+        `DELETE FROM platform_releases WHERE id NOT IN ('rel_20261226_pr82', 'rel_20261226_pr81', 'rel_20261226_pr80', 'rel_20261226_pr78')`,
+      )
+      expect(Number((await pool.query(`SELECT COUNT(*)::int AS cnt FROM platform_releases`)).rows[0]!.cnt)).toBe(4)
+
+      const firstRun = await publishManifestLive({
+        manifestPath: DEFAULT_MANIFEST_PATH,
+        bridgeUrl: baseUrl,
+        bridgeToken: 'bridge-test-token-releases',
+      })
+      expect(firstRun).toHaveLength(MANIFEST_RELEASES.length)
+      expect(firstRun.filter((r: { created: boolean }) => r.created)).toHaveLength(MANIFEST_RELEASES.length - 4)
+
+      // Second run is 100% idempotent (0 created, all updated)
+      const secondRun = await publishManifestLive({
+        manifestPath: DEFAULT_MANIFEST_PATH,
+        bridgeUrl: baseUrl,
+        bridgeToken: 'bridge-test-token-releases',
+      })
+      expect(secondRun.every((r: { created: boolean }) => !r.created)).toBe(true)
+
+      // Strictly ZERO customer threads or notifications created
+      expect(Number((await pool.query(`SELECT COUNT(*)::int AS cnt FROM platform_threads`)).rows[0]!.cnt)).toBe(0)
+      expect(Number((await pool.query(`SELECT COUNT(*)::int AS cnt FROM signal_release_links`)).rows[0]!.cnt)).toBe(0)
+
+      // Public /api/changelog returns all 12 entries cleanly
+      const liveResp = await fetch(`${baseUrl}/api/changelog`)
+      expect(liveResp.status).toBe(200)
+      const liveData = (await liveResp.json()) as { releases: Array<{ id: string }> }
+      expect(liveData.releases).toHaveLength(MANIFEST_RELEASES.length)
+      expect(liveData.releases[0]?.id).toBe('rel_20261227_pr108')
     },
   )
 })

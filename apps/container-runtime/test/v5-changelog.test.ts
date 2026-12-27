@@ -763,4 +763,40 @@ describe('XuZhang V5 Standalone /changelog (CP-A + TY-3), CM-3(TY-3) Modal & U1-
 
     modal.destroy()
   })
+
+  it('7. Renders the full checked-in Dec 26-27 releases-manifest.json cleanly in both standalone /changelog and CM-3 modal', async () => {
+    const manifestPath = path.resolve(WEB_DIR, '..', 'server', 'domains', 'releases', 'releases-manifest.json')
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      schemaVersion: number
+      releases: Array<{ id: string; items: Array<{ anchorId: string; category: string }> }>
+    }
+    expect(manifest.schemaVersion).toBe(1)
+    expect(manifest.releases.length).toBeGreaterThanOrEqual(12)
+
+    const normalized = normalizeReleasesPayload({ ok: true, releases: manifest.releases })
+    expect(normalized).toHaveLength(manifest.releases.length)
+    const counts = countItemsByCategory(normalized)
+    expect(counts.all).toBeGreaterThanOrEqual(30)
+    expect(counts.feature).toBeGreaterThan(0)
+    expect(counts.improvement).toBeGreaterThan(0)
+    expect(counts.fix).toBeGreaterThan(0)
+
+    const env = createChangelogEnv()
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, releases: manifest.releases, myLatestMatchedAnchors: [] }),
+    }))
+    const ctrl = createChangelogPageController({
+      mountEl: env.root,
+      doc: env.doc,
+      win: env.win,
+      fetchImpl: fetchMock,
+    })
+    await ctrl.mount()
+    expect(env.root.querySelectorAll('.v5cl-release')).toHaveLength(manifest.releases.length)
+    expect(env.root.querySelector('[data-anchor-id="rel-108-wechat-files"]')).not.toBeNull()
+    expect(env.root.querySelector('[data-anchor-id="rel-82-switch"]')).not.toBeNull()
+    ctrl.destroy()
+  })
 })
