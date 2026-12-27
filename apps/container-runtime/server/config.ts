@@ -203,6 +203,10 @@ export interface RuntimeConfig {
   asrMaxBytes: number
   asrMaxDurationSec: number
   asrEnabled: boolean
+  meetingWorkerConcurrency: number
+  meetingWorkerPollMs: number
+  meetingAsrChunkTimeoutMs: number
+  meetingAsrLongTimeoutMs: number
   ssePollIntervalMs: number
   sseKeepaliveIntervalMs: number
   shutdownPrestopDelayMs: number
@@ -1306,6 +1310,38 @@ export function loadRuntimeConfig(
   const asrEnabledFlag = parseOptionalEnvBoolean(env, 'ASR_ENABLED')
   const asrEnabled = asrEnabledFlag !== false && Boolean(asrBaseUrl && asrApiKey)
 
+  const rawMeetingConc = parseOptionalEnvInt(env, 'MEETING_WORKER_CONCURRENCY')
+  const meetingWorkerConcurrency = rawMeetingConc ?? 3
+  if (meetingWorkerConcurrency < 1 || meetingWorkerConcurrency > 16) {
+    throw new Error(
+      `Invalid MEETING_WORKER_CONCURRENCY="${meetingWorkerConcurrency}" (expected integer 1..16)`,
+    )
+  }
+
+  const rawMeetingPollMs = parseOptionalEnvInt(env, 'MEETING_WORKER_POLL_MS')
+  const meetingWorkerPollMs = rawMeetingPollMs ?? 1_500
+  if (meetingWorkerPollMs < 0 || meetingWorkerPollMs > 60_000) {
+    throw new Error(
+      `Invalid MEETING_WORKER_POLL_MS="${meetingWorkerPollMs}" (expected integer 0..60000)`,
+    )
+  }
+
+  const rawMeetingChunkTimeoutMs = parseOptionalEnvInt(env, 'MEETING_ASR_CHUNK_TIMEOUT_MS')
+  const meetingAsrChunkTimeoutMs = rawMeetingChunkTimeoutMs ?? 60_000
+  if (meetingAsrChunkTimeoutMs < 1_000 || meetingAsrChunkTimeoutMs > 300_000) {
+    throw new Error(
+      `Invalid MEETING_ASR_CHUNK_TIMEOUT_MS="${meetingAsrChunkTimeoutMs}" (expected integer 1000..300000)`,
+    )
+  }
+
+  const rawMeetingLongTimeoutMs = parseOptionalEnvInt(env, 'MEETING_ASR_LONG_TIMEOUT_MS')
+  const meetingAsrLongTimeoutMs = rawMeetingLongTimeoutMs ?? 300_000
+  if (meetingAsrLongTimeoutMs < 1_000 || meetingAsrLongTimeoutMs > 600_000) {
+    throw new Error(
+      `Invalid MEETING_ASR_LONG_TIMEOUT_MS="${meetingAsrLongTimeoutMs}" (expected integer 1000..600000)`,
+    )
+  }
+
   const rawMeshPolicy = env.MESH_SAME_TENANT_POLICY?.trim() || 'explicit_links_only'
   const parsedMeshPolicy = MeshSameTenantPolicySchema.safeParse(rawMeshPolicy)
   if (!parsedMeshPolicy.success) {
@@ -1363,6 +1399,10 @@ export function loadRuntimeConfig(
     asrMaxBytes,
     asrMaxDurationSec,
     asrEnabled,
+    meetingWorkerConcurrency,
+    meetingWorkerPollMs,
+    meetingAsrChunkTimeoutMs,
+    meetingAsrLongTimeoutMs,
     ssePollIntervalMs: Math.max(100, Number(env.SSE_POLL_INTERVAL_MS ?? '1000')),
     sseKeepaliveIntervalMs: Math.max(1000, Number(env.SSE_KEEPALIVE_INTERVAL_MS ?? '15000')),
     shutdownPrestopDelayMs,

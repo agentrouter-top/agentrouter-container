@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
+import { formatEndpointUri } from '@agentrouter-top/container-protocol'
 import { AiAccessGateService } from './access-gate.ts'
 import { AuthService } from './auth.ts'
 import { StoreBusinessSyncReporter } from './business-sync.ts'
@@ -21,6 +22,7 @@ import {
   type ExternalIngestMeshEventInput,
 } from './domains/external-ingest/index.ts'
 import { sendMeshMessage } from './domains/signals/agent-mesh-repo.ts'
+import { startMeetingWorker, type MeetingWorker } from './domains/meetings/meeting-worker.ts'
 import { startTrashReaperWorker, type TrashReaperWorker } from './domains/spaces/trash-reaper.ts'
 
 export interface RunningContainerRuntime {
@@ -29,6 +31,7 @@ export interface RunningContainerRuntime {
   accessGate: AiAccessGateService
   businessSyncReporter: StoreBusinessSyncReporter
   trashReaper: TrashReaperWorker
+  meetingWorker: MeetingWorker
   externalIngest: ExternalIngestDomain
   server: ContainerRuntimeServer
   baseUrl: string
@@ -241,6 +244,58 @@ export async function startContainerRuntime(
     businessSyncReporter.start()
     const approvalCallbackWorker = startApprovalCallbackWorker(pool, config, store)
     const trashReaper = startTrashReaperWorker(pool, storage, env)
+    const isVitestDefaultMeetingPoll =
+      process.env.VITEST === 'true' && env.MEETING_WORKER_POLL_MS === undefined
+    const meetingWorker = startMeetingWorker({
+      pool,
+      storage,
+      store,
+      config,
+      pollIntervalMs: isVitestDefaultMeetingPoll ? 0 : config.meetingWorkerPollMs,
+    })
+    store.meetings.setMeshHandoffEmitter(async (evt) => {
+      const fromUri = formatEndpointUri({
+        kind: 'external_source',
+        tenantSubject: evt.subject,
+        sourceKind: 'meeting_asr',
+        endpointId: evt.sessionId,
+      })
+      const toUri = formatEndpointUri({
+        kind: 'project_agent',
+        projectId: evt.projectId,
+        role: 'frontdesk',
+      })
+      await sendMeshMessage(
+        pool,
+        {
+          fromUri,
+          toUri,
+          topic: 'meeting.handoff',
+          severity: 'info',
+          title: 'Meeting transcript archived for change triage',
+          summary: `Meeting session ${evt.sessionId} archived (${evt.durationSeconds}s, ${evt.speakerCount} speakers, ${evt.bookmarkCount} bookmarks).`,
+          payload: {
+            meetingSessionId: evt.sessionId,
+            transcriptFileId: evt.transcriptFileId,
+            transcriptPath: evt.transcriptPath,
+            audioFileId: evt.audioFileId,
+            durationSeconds: evt.durationSeconds,
+            speakerCount: evt.speakerCount,
+            bookmarkCount: evt.bookmarkCount,
+            targetDeliverableFileId: evt.targetDeliverableFileId,
+            handoffEventSeq: evt.handoffEventSeq,
+          },
+          wakeupPolicy: 'passive_index',
+          idempotencyKey: `meeting_mesh_handoff:${evt.sessionId}`,
+        },
+        {
+          caller: { kind: 'internal', actorId: fromUri },
+          eventsBus: store.eventsBus,
+          sameTenantPolicy: config.meshSameTenantPolicy,
+          pairRateLimitPerMin: config.meshRateLimitPairPerMin,
+        },
+      )
+    })
     let externalIngestStarted = false
     if (!isVitestDefaultPoll) {
       externalIngest.start()
@@ -254,6 +309,7 @@ export async function startContainerRuntime(
       accessGate,
       businessSyncReporter,
       trashReaper,
+      meetingWorker,
       externalIngest,
       server,
       baseUrl,
@@ -263,6 +319,7 @@ export async function startContainerRuntime(
         server.beginDrain()
         accessGate.stop()
         trashReaper.stop()
+        await meetingWorker.stop().catch(() => {})
         if (externalIngestStarted) {
           await externalIngest.stop().catch(() => {})
         }

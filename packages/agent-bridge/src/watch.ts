@@ -249,6 +249,7 @@ export * from './watch/swarm-board-relay.ts'
 export * from './watch/workspace-agents-md.ts'
 export * from './watch/workspace-skills.ts'
 export * from './watch/upload-soft-hint.ts'
+export * from './watch/meeting-handoff-hint.ts'
 
 const WATCH_REVERSE_SIGNAL_TOPICS: string[] = [PLATFORM_REPLY_TOPIC, ...WATCH_MESH_TOPICS]
 

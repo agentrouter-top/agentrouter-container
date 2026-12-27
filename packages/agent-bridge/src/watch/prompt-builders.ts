@@ -56,6 +56,7 @@ import {
   formatUploadSoftHintBlock,
   type UploadSoftHintResult,
 } from './upload-soft-hint.ts'
+import { formatMeetingHandoffHintBlock } from './meeting-handoff-hint.ts'
 import {
   appendVoicePromptSection,
   collectFallbackVoiceAttachments,
@@ -583,6 +584,16 @@ export function buildWatchPrompt(input: {
     lines.push(watchHintBlock)
   }
 
+  const watchMeetingHintBlock = formatMeetingHandoffHintBlock(
+    input.newCustomerEvents,
+    input.project.id,
+    { requireProposalBeforeEdit: input.container?.audioIngest?.handoff?.requireProposalBeforeEdit },
+  )
+  if (watchMeetingHintBlock) {
+    lines.push('')
+    lines.push(watchMeetingHintBlock)
+  }
+
   if (input.platformReplies && input.platformReplies.length > 0) {
     lines.push(formatPlatformOpsRepliesPromptSection(input.platformReplies, input.project.id))
   }
@@ -855,6 +866,16 @@ export function buildFrontdeskPrompt(input: {
   if (frontdeskHintBlock) {
     lines.push('')
     lines.push(frontdeskHintBlock)
+  }
+
+  const frontdeskMeetingHintBlock = formatMeetingHandoffHintBlock(
+    input.newCustomerEvents,
+    input.project.id,
+    { requireProposalBeforeEdit: input.container?.audioIngest?.handoff?.requireProposalBeforeEdit },
+  )
+  if (frontdeskMeetingHintBlock) {
+    lines.push('')
+    lines.push(frontdeskMeetingHintBlock)
   }
 
   if (input.platformReplies && input.platformReplies.length > 0) {

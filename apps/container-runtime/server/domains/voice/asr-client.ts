@@ -1,7 +1,16 @@
 // Decoupled OpenAI-compatible `/audio/transcriptions` client (MOSS / api.mosi.cn & peers).
-// Sends native browser audio (webm/mp4/ogg/wav/mpeg/aac) directly via multipart/form-data
-// with `response_format=json`, strict timeout, usage fallback, and zero-leak secret scrubbing.
+// Sends native audio (webm/mp4/ogg/wav/mpeg/aac/flac) via multipart/form-data with
+// `response_format=json` (short dictation) or `response_format=diarized_json` (diarized meetings),
+// strict timeout, empirical usage fallback, and zero-leak secret scrubbing.
 import { HttpError } from '../../errors.ts'
+
+export interface AsrDiarizedSegment {
+  id: string
+  start: number
+  end: number
+  text: string
+  speaker: string
+}
 
 export interface AsrTranscribeInput {
   baseUrl: string
@@ -10,6 +19,7 @@ export interface AsrTranscribeInput {
   audioBytes: Uint8Array
   mimeType: string
   filename: string
+  diarize?: boolean
   timeoutMs?: number
   maxDurationSec?: number
   hintDurationSeconds?: number
@@ -25,6 +35,7 @@ export interface AsrTranscriptionResult {
   completionTokens: number
   totalTokens: number
   model: string
+  segments?: AsrDiarizedSegment[]
 }
 
 const DEFAULT_ASR_TIMEOUT_MS = 25_000
@@ -167,8 +178,9 @@ export async function transcribeAudioWithProvider(
   const audioBlob = new Blob([audioCopy], { type: baseMime })
   form.append('file', audioBlob, safeFilename)
   form.append('model', model)
-  // MOSS requires `response_format=json`; `verbose_json` returns 400 unsupported_response_format.
-  form.append('response_format', 'json')
+  // MOSS supports `json` (flat text) and `diarized_json` (structured speaker segments + timestamps).
+  // Never send `verbose_json` (rejected with 400 unsupported_response_format).
+  form.append('response_format', input.diarize ? 'diarized_json' : 'json')
   if (input.language && input.language.trim()) {
     form.append('language', input.language.trim())
   }
@@ -262,10 +274,16 @@ export async function transcribeAudioWithProvider(
     )
 
   const rawPromptTokens = normalizeNonNegInt(usageObj?.prompt_tokens)
+  // Empirical MOSS scaling (`84 + 12.9 * sec`) avoids 2.3x over-billing when MOSS omits
+  // `prompt_tokens` on silent audio (`text === ''`) or diarized runs, while preserving the
+  // legacy no-usage short-dictation fallback (`30 * sec`) for non-silent non-diarized responses.
+  const useEmpiricalFallback = text.length === 0 || Boolean(input.diarize) || usageObj !== null
   const promptTokens =
     rawPromptTokens !== null && rawPromptTokens > 0
       ? rawPromptTokens
-      : Math.max(30, Math.round(durationSeconds * 30))
+      : useEmpiricalFallback
+        ? Math.max(30, Math.round(84 + durationSeconds * 12.9))
+        : Math.max(30, Math.round(durationSeconds * 30))
 
   const rawCompletionTokens = normalizeNonNegInt(usageObj?.completion_tokens)
   const completionTokens =
@@ -282,6 +300,38 @@ export async function transcribeAudioWithProvider(
   const resolvedModel =
     typeof obj.model === 'string' && obj.model.trim().length > 0 ? obj.model.trim() : model
 
+  let segments: AsrDiarizedSegment[] | undefined
+  if (input.diarize || Array.isArray(obj.segments)) {
+    const rawSegs = Array.isArray(obj.segments) ? obj.segments : []
+    segments = []
+    for (let i = 0; i < rawSegs.length; i += 1) {
+      const item = rawSegs[i]
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const segText = typeof rec.text === 'string' ? rec.text.trim() : ''
+      if (!segText) continue
+      const rawStart = typeof rec.start === 'number' && Number.isFinite(rec.start) ? rec.start : 0
+      const rawEnd = typeof rec.end === 'number' && Number.isFinite(rec.end) ? rec.end : rawStart
+      const start = Math.max(0, Math.round(rawStart * 100) / 100)
+      const end = Math.max(start, Math.round(rawEnd * 100) / 100)
+      const rawSpeaker =
+        typeof rec.speaker === 'string' && rec.speaker.trim().length > 0
+          ? rec.speaker.trim()
+          : 'S01'
+      const rawId =
+        typeof rec.id === 'string' && rec.id.trim().length > 0
+          ? rec.id.trim()
+          : `seg_${String(i + 1).padStart(3, '0')}`
+      segments.push({
+        id: rawId,
+        start,
+        end,
+        text: segText,
+        speaker: rawSpeaker,
+      })
+    }
+  }
+
   return {
     text,
     durationSeconds,
@@ -289,5 +339,6 @@ export async function transcribeAudioWithProvider(
     completionTokens,
     totalTokens,
     model: resolvedModel,
+    ...(segments !== undefined ? { segments } : {}),
   }
 }

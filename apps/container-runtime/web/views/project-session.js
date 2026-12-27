@@ -1078,6 +1078,18 @@ export function createProjectSession(ctx) {
         }
         dispatchXuZhangEvent('xuzhang:artifact-archived', data)
       },
+      onMeetingSessionUpdated: (data) => {
+        if (data && typeof data === 'object') dispatchXuZhangEvent('xuzhang:meeting-session-updated', data)
+      },
+      onMeetingChunkTranscribed: (data) => {
+        if (data && typeof data === 'object') dispatchXuZhangEvent('xuzhang:meeting-chunk-transcribed', data)
+      },
+      onMeetingSessionFinalized: (data) => {
+        if (data && typeof data === 'object') {
+          dispatchXuZhangEvent('xuzhang:meeting-session-finalized', data)
+          scheduleMetaRefresh({ syncEvents: true })
+        }
+      },
       onEvent: (evt) => {
         const applied = applyIncomingProjectEvent(evt)
         if (!applied.added) return

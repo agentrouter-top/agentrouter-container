@@ -16,6 +16,7 @@ import {
   state,
 } from '../modules/state.js'
 import { bootstrapV5Artifacts } from './v5-artifacts/index.js'
+import { bootstrapV5Meetings } from './v5-meetings/index.js'
 
 const PORTAL_MOUNT_IDS = [
   'v5-shell-identity-dialog-mount',
@@ -103,6 +104,10 @@ export function createV5Integration(ctx = {}, opts = {}) {
 
   function getArtifacts() {
     return ctx.v5Artifacts || win?.__v5Artifacts || null
+  }
+
+  function getMeetings() {
+    return ctx.v5Meetings || win?.__v5Meetings || null
   }
 
   function isV5ShellActive() {
@@ -271,6 +276,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       if (!skipExtrasSync || !skipShellSync) {
         extras?.sync?.()
         getArtifacts()?.sync?.()
+        getMeetings()?.sync?.()
       }
 
       const activeExtrasOverlay = extras?.getActiveOverlay?.() || null
@@ -606,6 +612,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
         try {
           getExtras()?.sync?.()
           getArtifacts()?.sync?.()
+          getMeetings()?.sync?.()
         } finally {
           shellAnchorsObserver?.takeRecords?.()
           accountPopoverObserver?.takeRecords?.()
@@ -649,6 +656,9 @@ export function createV5Integration(ctx = {}, opts = {}) {
     stitchDomSlots()
     if (!ctx.v5Artifacts && !win?.__v5Artifacts) {
       ctx.v5Artifacts = bootstrapV5Artifacts(ctx, { doc, win })
+    }
+    if (!ctx.v5Meetings && !win?.__v5Meetings) {
+      ctx.v5Meetings = bootstrapV5Meetings(ctx, { doc, win })
     }
     wrapExtrasOverlayMethods()
     bindObservers()
@@ -712,6 +722,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
     accountPopoverObserver?.disconnect?.()
     accountPopoverObserver = null
     getArtifacts()?.destroy?.()
+    getMeetings()?.destroy?.()
     shellAnchorsObserver?.disconnect?.()
     shellAnchorsObserver = null
     extrasOverlayObserver?.disconnect?.()
@@ -760,6 +771,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       stream: getStream(),
       extras: getExtras(),
       artifacts: getArtifacts(),
+      meetings: getMeetings(),
     }),
   }
 

@@ -42,6 +42,7 @@ import { UsageReportDomain } from './domains/billing/usage-report-repo.ts'
 import { WalletHoldsDomain } from './domains/billing/wallet-holds-repo.ts'
 import { WalletDomain } from './domains/billing/wallet-repo.ts'
 import { HandoffDomain } from './domains/handoff/handoff-repo.ts'
+import { MeetingsDomain } from './domains/meetings/meetings-repo.ts'
 import { OperatorControlPlaneFacade } from './domains/operator/index.ts'
 import { AnnotationsDomain } from './domains/projects/annotations-repo.ts'
 import { CardsDomain } from './domains/projects/cards-repo.ts'
@@ -122,6 +123,7 @@ export class ContainerStore {
   readonly operator: OperatorControlPlaneFacade
   readonly artifacts: ArtifactsDomain
   readonly artifactShares: ArtifactSharesDomain
+  readonly meetings: MeetingsDomain
   private readonly signalsIntakeDomain: SignalsIntakeDomain
   private readonly approvalCallbacksDomain: ApprovalCallbacksDomain
 
@@ -347,6 +349,12 @@ export class ContainerStore {
     this.operator = new OperatorControlPlaneFacade(ctx, this.entitlementsService)
     this.artifacts = new ArtifactsDomain(ctx)
     this.artifactShares = new ArtifactSharesDomain(ctx, this.artifacts)
+    this.meetings = new MeetingsDomain({
+      ctx,
+      dualPoolLeases: this.dualPoolLeasesDomain,
+      treeCrud: this.treeCrud,
+      onPostCustomerMessage: (...a) => this.postCustomerMessage(...a),
+    })
     this.signalsIntakeDomain = new SignalsIntakeDomain(ctx)
     this.approvalCallbacksDomain = new ApprovalCallbacksDomain(ctx)
   }
@@ -782,13 +790,8 @@ export class ContainerStore {
 
   // ---- Signal Intake & Outbound Approval Callbacks Facade -----------------------------------------------
 
-  ingestSignal: SignalsIntakeDomain['ingestSignal'] = (...args) =>
-    this.signalsIntakeDomain.ingestSignal(...args)
-  markApprovalCallbackSucceeded: ApprovalCallbacksDomain['markApprovalCallbackSucceeded'] = (
-    ...args
-  ) => this.approvalCallbacksDomain.markApprovalCallbackSucceeded(...args)
-  markApprovalCallbackTerminalFailure: ApprovalCallbacksDomain['markApprovalCallbackTerminalFailure'] =
-    (...args) => this.approvalCallbacksDomain.markApprovalCallbackTerminalFailure(...args)
-  recordApprovalReceipt: ApprovalCallbacksDomain['recordApprovalReceipt'] = (...args) =>
-    this.approvalCallbacksDomain.recordApprovalReceipt(...args)
+  ingestSignal: SignalsIntakeDomain['ingestSignal'] = (...a) => this.signalsIntakeDomain.ingestSignal(...a)
+  markApprovalCallbackSucceeded: ApprovalCallbacksDomain['markApprovalCallbackSucceeded'] = (...a) => this.approvalCallbacksDomain.markApprovalCallbackSucceeded(...a)
+  markApprovalCallbackTerminalFailure: ApprovalCallbacksDomain['markApprovalCallbackTerminalFailure'] = (...a) => this.approvalCallbacksDomain.markApprovalCallbackTerminalFailure(...a)
+  recordApprovalReceipt: ApprovalCallbacksDomain['recordApprovalReceipt'] = (...a) => this.approvalCallbacksDomain.recordApprovalReceipt(...a)
 }

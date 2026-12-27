@@ -59,6 +59,7 @@ export const ARTIFACT_PREVIEW_KINDS = [
   'pdf',
   'spreadsheet',
   'image',
+  'audio',
   'markdown',
   'code',
   'binary',
@@ -212,6 +213,7 @@ const HTML_DRAFT_EXTS = new Set(['.html', '.htm'])
 const A4_DOC_EXTS = new Set(['.docx', '.doc', '.rtf', '.odt', '.wps'])
 const SPREADSHEET_EXTS = new Set(['.xlsx', '.xls', '.csv', '.tsv', '.ods', '.et'])
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.heic', '.avif'])
+const AUDIO_EXTS = new Set(['.wav', '.mp3', '.m4a', '.ogg', '.aac', '.flac', '.opus'])
 const MARKDOWN_EXTS = new Set(['.md', '.markdown'])
 const CODE_EXTS = new Set([
   '.txt', '.json', '.jsonl', '.yaml', '.yml', '.xml', '.sql', '.ts', '.tsx',
@@ -232,6 +234,8 @@ export function classifyArtifactPreviewKind(
     if (ext === '.pdf') return 'pdf'
     if (SPREADSHEET_EXTS.has(ext)) return 'spreadsheet'
     if (IMAGE_EXTS.has(ext)) return 'image'
+    if (AUDIO_EXTS.has(ext)) return 'audio'
+    if ((ext === '.webm' || ext === '.mp4') && baseMime.startsWith('audio/')) return 'audio'
     if (MARKDOWN_EXTS.has(ext)) return 'markdown'
     if (CODE_EXTS.has(ext)) return 'code'
   }
@@ -254,6 +258,7 @@ export function classifyArtifactPreviewKind(
       return 'spreadsheet'
     }
     if (baseMime.startsWith('image/') && baseMime !== 'image/svg+xml') return 'image'
+    if (baseMime.startsWith('audio/')) return 'audio'
     if (baseMime === 'text/markdown' || baseMime === 'text/x-markdown') return 'markdown'
     if (baseMime.startsWith('text/') || baseMime === 'application/json') return 'code'
   }

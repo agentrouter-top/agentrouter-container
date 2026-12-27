@@ -1137,6 +1137,9 @@ export function connectProjectSse(
     onCanvasFocus,
     onArtifactUpserted,
     onArtifactArchived,
+    onMeetingSessionUpdated,
+    onMeetingChunkTranscribed,
+    onMeetingSessionFinalized,
     onServerHello,
     onServerRestarting,
     onStatusChange,
@@ -1340,6 +1343,33 @@ export function connectProjectSse(
       try {
         const data = JSON.parse(msg.data)
         onArtifactArchived?.(data)
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('meeting_session_updated', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        onMeetingSessionUpdated?.(JSON.parse(msg.data))
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('meeting_chunk_transcribed', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        onMeetingChunkTranscribed?.(JSON.parse(msg.data))
+      } catch {
+        // ignore malformed frames
+      }
+    })
+
+    instance.addEventListener('meeting_session_finalized', (msg) => {
+      if (closed || es !== instance) return
+      try {
+        onMeetingSessionFinalized?.(JSON.parse(msg.data))
       } catch {
         // ignore malformed frames
       }
@@ -1855,3 +1885,4 @@ export async function listFeedbackInbox(query = {}, opts = {}) {
 }
 
 export * from './api-tree-crud.js'
+export * from '../features/v5-meetings/api-meetings.js'
