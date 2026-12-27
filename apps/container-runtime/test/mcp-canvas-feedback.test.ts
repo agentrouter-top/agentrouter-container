@@ -442,7 +442,7 @@ describe('XuZhang V5 Modules #19 & #20 — Canvas Focus SSE, MCP Tools & Feedbac
         workDir,
       })
       expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
-      expect(BRIDGE_MCP_TOOL_COUNT).toBe(44)
+      expect(BRIDGE_MCP_TOOL_COUNT).toBe(46)
 
       const mcp = createMcpHarness(tools)
       cleanups.push(() => mcp.close())

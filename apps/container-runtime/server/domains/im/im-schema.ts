@@ -3,6 +3,7 @@
 // `sender_uri` columns on `platform_signals` & `mesh_deliveries`.
 import type { Pool } from 'pg'
 import { ensureAgentMeshSchema } from '../signals/agent-mesh-schema.ts'
+import { AGENT_IM_FRIEND_SCHEMA_STATEMENTS } from './im-friend-schema.ts'
 
 export const AGENT_IM_SCHEMA_STATEMENTS: readonly string[] = [
   // 1. Additive conversation window & authentic sender columns on existing AgentEvents tables
@@ -73,7 +74,7 @@ export function ensureAgentImSchema(pool: Pool): Promise<void> {
   if (!promise) {
     promise = (async () => {
       await ensureAgentMeshSchema(pool)
-      for (const sql of AGENT_IM_SCHEMA_STATEMENTS) {
+      for (const sql of [...AGENT_IM_SCHEMA_STATEMENTS, ...AGENT_IM_FRIEND_SCHEMA_STATEMENTS]) {
         await pool.query(sql)
       }
     })().catch((err) => {

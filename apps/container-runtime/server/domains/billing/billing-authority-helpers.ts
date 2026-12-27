@@ -209,10 +209,24 @@ export function buildObjectiveMetersFromUsage(input: {
   const durationSec =
     typeof input.metadata?.durationSeconds === 'number'
       ? Math.ceil(input.metadata.durationSeconds)
-      : 0
+      : typeof input.metadata?.ttsSeconds === 'number'
+        ? Math.ceil(input.metadata.ttsSeconds)
+        : typeof input.metadata?.audioSeconds === 'number'
+          ? Math.ceil(input.metadata.audioSeconds)
+          : 0
   if (input.lane === 'meeting_asr' && durationSec > 0) {
     meters.push({
       meterKey: 'moss_asr_seconds',
+      quantity: durationSec,
+      breakdown: {
+        durationSeconds: durationSec,
+        ...(input.effectiveModel ? { model: input.effectiveModel } : {}),
+      },
+    })
+  }
+  if ((input.lane === 'im_tts' || input.metadata?.source === 'im_tts') && durationSec > 0) {
+    meters.push({
+      meterKey: 'tts_seconds',
       quantity: durationSec,
       breakdown: {
         durationSeconds: durationSec,

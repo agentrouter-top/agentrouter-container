@@ -30,6 +30,10 @@ import {
   readConversationMessages,
 } from '../domains/im/im-conversations-repo.ts'
 import { sendImMessage } from '../domains/im/im-send-service.ts'
+import {
+  OpenAiCompatibleTtsSynthesizer,
+  type TtsSynthesizer,
+} from '../domains/im/tts-voice-service.ts'
 import { HttpError } from '../errors.ts'
 import {
   contentDispositionInline,
@@ -40,6 +44,11 @@ import {
   type CustomerRouteIdentity,
   type RouteContext,
 } from './helpers.ts'
+import {
+  mintOptionalBridgeMyCard,
+  tryRouteBridgeImFriends,
+  tryRouteCustomerImFriends,
+} from './im-friends.ts'
 
 const BRIDGE_IM_CONTACTS_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/im\/contacts$/
 const BRIDGE_IM_CONVERSATIONS_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/im\/conversations$/
@@ -138,8 +147,12 @@ export async function tryRouteBridgeIm(
   url: URL,
   req: IncomingMessage,
   res: ServerResponse,
-  options: { externalIngest?: ExternalIngestDomain } = {},
+  options: { externalIngest?: ExternalIngestDomain; ttsSynthesizer?: TtsSynthesizer | null } = {},
 ): Promise<boolean> {
+  if (await tryRouteBridgeImFriends(ctx, method, pathname, req, res, enforceBridgeProjectScope)) {
+    return true
+  }
+
   const contactsMatch = pathname.match(BRIDGE_IM_CONTACTS_RE)
   const convsMatch = contactsMatch ? null : pathname.match(BRIDGE_IM_CONVERSATIONS_RE)
   const msgsMatch = contactsMatch || convsMatch ? null : pathname.match(BRIDGE_IM_MESSAGES_RE)
@@ -165,6 +178,7 @@ export async function tryRouteBridgeIm(
         ? ImFriendshipStatusSchema.parse(rawStatus)
         : undefined
       const includeBlocked = url.searchParams.get('includeBlocked') === 'true'
+      const includeMyCard = url.searchParams.get('includeMyCard') === 'true'
       const rawContactUri = url.searchParams.get('contactUri')?.trim()
       const contactUri = rawContactUri ? EndpointUriSchema.parse(rawContactUri) : undefined
       const query = url.searchParams.get('query')?.trim() || undefined
@@ -177,6 +191,9 @@ export async function tryRouteBridgeIm(
         contactUri,
         limit,
       })
+      if (includeMyCard) {
+        result.myContactCard = await mintOptionalBridgeMyCard(ctx, project.subject)
+      }
       sendJson(res, 200, result)
       return true
     }
@@ -256,12 +273,26 @@ export async function tryRouteBridgeIm(
       throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
     }
     const rawBody = await readJsonBody(req, 128 * 1024)
+    const ttsSynthesizer =
+      options.ttsSynthesizer !== undefined
+        ? options.ttsSynthesizer
+        : ctx.config.ttsEnabled
+          ? new OpenAiCompatibleTtsSynthesizer({
+              baseUrl: ctx.config.ttsBaseUrl,
+              apiKey: ctx.config.ttsApiKey,
+              model: ctx.config.ttsModel,
+              voice: ctx.config.ttsVoice,
+              timeoutMs: ctx.config.ttsTimeoutMs,
+              enabled: ctx.config.ttsEnabled,
+            })
+          : null
     const result = await sendImMessage(
       {
         pool: ctx.store.pool,
         store: ctx.store,
         storage: ctx.store.storage,
         externalIngest: options.externalIngest,
+        ttsSynthesizer,
         sameTenantPolicy: ctx.config.meshSameTenantPolicy,
         pairRateLimitPerMin: ctx.config.meshRateLimitPairPerMin,
         extraSecrets: [
@@ -269,6 +300,8 @@ export async function tryRouteBridgeIm(
           ctx.config.sessionSecret,
           ...(ctx.config.operatorToken ? [ctx.config.operatorToken] : []),
           ...(ctx.config.adminToken ? [ctx.config.adminToken] : []),
+          ...(ctx.config.ttsApiKey ? [ctx.config.ttsApiKey] : []),
+          ...(ctx.config.imFriendCardSecret ? [ctx.config.imFriendCardSecret] : []),
         ],
       },
       {
@@ -295,6 +328,10 @@ export async function tryRouteCustomerIm(
   res: ServerResponse,
   options: { externalIngest?: ExternalIngestDomain } = {},
 ): Promise<boolean> {
+  if (await tryRouteCustomerImFriends(ctx, customer, method, pathname, req, res)) {
+    return true
+  }
+
   const isContacts = pathname === CUSTOMER_IM_CONTACTS_PATH
   const isReset = CUSTOMER_IM_RESET_PATHS.has(pathname)
   const avatarMatch = !isContacts && !isReset ? pathname.match(CUSTOMER_IM_CONTACT_AVATAR_RE) : null

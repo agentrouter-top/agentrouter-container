@@ -548,7 +548,21 @@ export async function listContacts(
   const contacts = rows.map(mapAgentContactRow)
   const ownerSelfContacts = contacts.filter((c) => c.isOwnerSelf)
   const agentSelfProfile = contacts.find((c) => c.isAgentSelf) ?? null
-  return { ok: true, contacts, ownerSelfContacts, agentSelfProfile }
+  const pendingCntRes = await pool.query(
+    `SELECT COUNT(*)::int AS cnt
+     FROM agent_contacts
+     WHERE owner_subject = $1 AND friendship_status = 'pending_inbound' AND blocked = FALSE`,
+    [ownerSubject],
+  )
+  const pendingInboundCount = Number(pendingCntRes.rows[0]?.cnt ?? 0)
+  return {
+    ok: true,
+    contacts,
+    ownerSelfContacts,
+    agentSelfProfile,
+    agentSelfContact: agentSelfProfile,
+    pendingInboundCount,
+  }
 }
 
 export async function getContactById(

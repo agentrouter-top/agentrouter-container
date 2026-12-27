@@ -26,6 +26,11 @@ import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { toIso } from '../shared/mappers.ts'
 import { ensureAgentMeshSchema } from './agent-mesh-schema.ts'
+import {
+  authorizeFriendHandshakeRouteTx,
+  resolveAgentEndpointSubjectTx,
+  resolveOwnerConciergeAnchorProjectTx,
+} from './mesh-friend-acl.ts'
 import { cleanOptionalId } from './platform-signals-repo.ts'
 
 export interface MeshCallerAuth {
@@ -52,8 +57,10 @@ export interface MeshAclDecision {
   sourceProjectId: string | null
   targetProjectId: string | null
   ownerSubject: string | null
+  senderSubject?: string | null
   linkSource:
     | 'explicit_link'
+    | 'friend_handshake'
     | 'external_ref'
     | 'same_tenant_policy'
     | 'same_project'
@@ -240,43 +247,31 @@ export async function authorizeMeshRouteTx(
   assertAllowedMeshTopic(topic, from, caller)
 
   // 2. Route Matrix Evaluation
-  // Case A: project_agent -> project_agent
-  if (from.kind === 'project_agent' && to.kind === 'project_agent') {
-    if (caller.kind === 'bridge' && caller.scopedProjectId && caller.scopedProjectId !== from.projectId) {
-      throw new HttpError(
-        403,
-        'mesh_project_scope_mismatch',
-        `Bridge caller scoped to ${caller.scopedProjectId} cannot send as ${from.projectId}`,
-      )
-    }
+  // Case A: project_agent | owner_agent -> project_agent | owner_agent
+  if (
+    (from.kind === 'project_agent' || from.kind === 'owner_agent') &&
+    (to.kind === 'project_agent' || to.kind === 'owner_agent')
+  ) {
+    const resolvedFrom = await resolveAgentEndpointSubjectTx(client, from, caller, 'from')
+    const resolvedTo = await resolveAgentEndpointSubjectTx(client, to, caller, 'to')
+    const fromSubject = resolvedFrom.subject
+    const toSubject = resolvedTo.subject
+    const sourceProjectId = resolvedFrom.projectId
+    const explicitTargetProjectId = resolvedTo.projectId
 
-    const projects = await loadActiveProjectsTx(client, [from.projectId, to.projectId])
-    const fromProj = projects.get(from.projectId)
-    const toProj = projects.get(to.projectId)
-    if (!fromProj) {
-      throw new HttpError(404, 'mesh_project_not_found', `Source project not found: ${from.projectId}`)
-    }
-    if (!toProj) {
-      throw new HttpError(404, 'mesh_project_not_found', `Target project not found: ${to.projectId}`)
-    }
-
-    // Same project internal handoff
-    if (from.projectId === to.projectId) {
-      const maxWake: MeshWakeupPolicy = severity === 'critical' ? 'urgent' : 'when_idle'
-      const wake = clampWakeupPolicy(requestedWakeupPolicy, maxWake)
-      return {
-        trustLevel: 'trusted_project',
-        effectiveWakeupPolicy: wake.effective,
-        wakeupDowngraded: wake.downgraded,
-        sourceProjectId: fromProj.id,
-        targetProjectId: toProj.id,
-        ownerSubject: fromProj.subject,
-        linkSource: 'same_project',
-      }
-    }
-
-    // Cross-project HARD same-tenant invariant
-    if (fromProj.subject !== toProj.subject) {
+    // Cross-user route: strictly denied UNLESS authorized by enabled & unblocked `friend_handshake`!
+    if (fromSubject !== toSubject) {
+      const friendDecision = await authorizeFriendHandshakeRouteTx(client, {
+        from,
+        to,
+        fromSubject,
+        toSubject,
+        topic,
+        requestedWakeupPolicy,
+        sourceProjectId,
+        explicitTargetProjectId,
+      })
+      if (friendDecision) return friendDecision
       throw new HttpError(
         403,
         'mesh_cross_tenant_denied',
@@ -284,7 +279,43 @@ export async function authorizeMeshRouteTx(
       )
     }
 
-    const ownerSubject = fromProj.subject
+    // Same-tenant owner_agent concierge route
+    if (from.kind === 'owner_agent' || to.kind === 'owner_agent') {
+      const targetProjectId =
+        explicitTargetProjectId ?? (await resolveOwnerConciergeAnchorProjectTx(client, toSubject))
+      const wake = clampWakeupPolicy(requestedWakeupPolicy, 'when_idle')
+      return {
+        trustLevel: 'trusted_project',
+        effectiveWakeupPolicy: wake.effective,
+        wakeupDowngraded: wake.downgraded,
+        sourceProjectId,
+        targetProjectId,
+        ownerSubject: fromSubject,
+        senderSubject: fromSubject,
+        linkSource: 'same_project',
+      }
+    }
+
+    const fromProjId = from.projectId
+    const toProjId = to.projectId
+
+    // Same project internal handoff
+    if (fromProjId === toProjId) {
+      const maxWake: MeshWakeupPolicy = severity === 'critical' ? 'urgent' : 'when_idle'
+      const wake = clampWakeupPolicy(requestedWakeupPolicy, maxWake)
+      return {
+        trustLevel: 'trusted_project',
+        effectiveWakeupPolicy: wake.effective,
+        wakeupDowngraded: wake.downgraded,
+        sourceProjectId: fromProjId,
+        targetProjectId: toProjId,
+        ownerSubject: fromSubject,
+        senderSubject: fromSubject,
+        linkSource: 'same_project',
+      }
+    }
+
+    const ownerSubject = fromSubject
 
     // Check explicit mesh_peer_links first
     const linksRes = await client.query(
@@ -322,23 +353,25 @@ export async function authorizeMeshRouteTx(
         trustLevel: 'trusted_project',
         effectiveWakeupPolicy: wake.effective,
         wakeupDowngraded: wake.downgraded,
-        sourceProjectId: fromProj.id,
-        targetProjectId: toProj.id,
+        sourceProjectId: fromProjId,
+        targetProjectId: toProjId,
         ownerSubject,
+        senderSubject: ownerSubject,
         linkSource: 'explicit_link',
       }
     }
 
     // Check PR #91 sibling project_external_refs mount
-    if (await hasExternalRefBetweenProjectsTx(client, ownerSubject, fromProj.id, toProj.id)) {
+    if (await hasExternalRefBetweenProjectsTx(client, ownerSubject, fromProjId, toProjId)) {
       const wake = clampWakeupPolicy(requestedWakeupPolicy, 'when_idle')
       return {
         trustLevel: 'trusted_project',
         effectiveWakeupPolicy: wake.effective,
         wakeupDowngraded: wake.downgraded,
-        sourceProjectId: fromProj.id,
-        targetProjectId: toProj.id,
+        sourceProjectId: fromProjId,
+        targetProjectId: toProjId,
         ownerSubject,
+        senderSubject: ownerSubject,
         linkSource: 'external_ref',
       }
     }
@@ -350,9 +383,10 @@ export async function authorizeMeshRouteTx(
         trustLevel: 'trusted_project',
         effectiveWakeupPolicy: wake.effective,
         wakeupDowngraded: wake.downgraded,
-        sourceProjectId: fromProj.id,
-        targetProjectId: toProj.id,
+        sourceProjectId: fromProjId,
+        targetProjectId: toProjId,
         ownerSubject,
+        senderSubject: ownerSubject,
         linkSource: 'same_tenant_policy',
       }
     }
@@ -360,7 +394,7 @@ export async function authorizeMeshRouteTx(
     throw new HttpError(
       403,
       'mesh_peer_not_linked',
-      `Target project ${toProj.id} is not explicitly linked with ${fromProj.id} via mesh_peer_links or project_external_refs`,
+      `Target project ${toProjId} is not explicitly linked with ${fromProjId} via mesh_peer_links or project_external_refs`,
     )
   }
 
@@ -623,6 +657,8 @@ function mapMeshPeerLinkRow(row: Record<string, unknown>): MeshPeerLink {
   return {
     id: String(row.id),
     ownerSubject: String(row.owner_subject),
+    peerOwnerSubject: row.peer_owner_subject ? String(row.peer_owner_subject) : null,
+    linkKind: row.link_kind === 'friend_handshake' ? 'friend_handshake' : 'same_tenant',
     sourceUri: String(row.source_uri),
     targetUri: String(row.target_uri),
     bidirectional: Boolean(row.bidirectional),

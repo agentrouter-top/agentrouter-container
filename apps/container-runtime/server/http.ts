@@ -22,6 +22,7 @@ import { HttpError } from './errors.ts'
 import { tryRouteBridgeMesh, tryRouteCustomerMesh } from './routes/agent-mesh.ts'
 import { tryRouteBridgePulses, tryRouteOperatorPulses } from './routes/agent-pulse.ts'
 import { tryRouteBridgeIm, tryRouteCustomerIm } from './routes/im.ts'
+import type { TtsSynthesizer } from './domains/im/tts-voice-service.ts'
 import { tryRoutePublicArtifactShares } from './routes/artifacts.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
@@ -74,6 +75,7 @@ export function createContainerRuntimeServer(options: {
   accessGate?: AiAccessGateService
   businessSyncReporter?: StoreBusinessSyncReporter
   externalIngest?: ExternalIngestDomain
+  ttsSynthesizer?: TtsSynthesizer | null
   onOfficeVerifyQueued?: () => void
   agentPulseWorker?: AgentPulseWorker
 }): ContainerRuntimeServer {
@@ -313,6 +315,7 @@ export function createContainerRuntimeServer(options: {
         pathname.includes('/im/') &&
         (await tryRouteBridgeIm(ctx, method, pathname, url, req, res, {
           externalIngest: getOrCreateExternalIngest(),
+          ...(options.ttsSynthesizer !== undefined ? { ttsSynthesizer: options.ttsSynthesizer } : {}),
         }))
       ) {
         return

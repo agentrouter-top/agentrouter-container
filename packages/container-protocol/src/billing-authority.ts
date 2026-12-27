@@ -67,6 +67,7 @@ export const OBJECTIVE_METER_KEYS = [
   'ag_worker_tokens',
   'ag_swarm_tokens',
   'moss_asr_seconds',
+  'tts_seconds',
   'gotenberg_renders',
   'storage_gb_days',
 ] as const

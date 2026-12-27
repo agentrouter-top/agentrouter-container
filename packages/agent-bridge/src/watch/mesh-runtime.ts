@@ -42,6 +42,7 @@ export interface WatchMeshRuntimeContext {
   readonly scheduleWakeup: (projectId: string) => void
   readonly isTerminalProjectStatus: (status: Project['status']) => boolean
   readonly isLeaseExpired: (leaseExpiresAt: string | null, nowMs: number) => boolean
+  readonly isContactMuted?: (projectId: string, senderUri: string) => Promise<boolean>
 }
 
 /**
@@ -117,6 +118,15 @@ export async function processIncomingMeshSignal(
       trustLevel: item.trustLevel,
       wakeupPolicy: item.wakeupPolicy,
     })
+  }
+
+  const senderUriForMute = item.externalMeta?.senderUri ?? item.fromUri
+  if (senderUriForMute && ctx.isContactMuted) {
+    const muted = await ctx.isContactMuted(item.projectId, senderUriForMute).catch(() => false)
+    if (muted) {
+      item.contactMuted = true
+      item.wakeupPolicy = 'passive_index'
+    }
   }
 
   const sandboxDir = ctx.resolveProjectSandboxDir(item.projectId)
