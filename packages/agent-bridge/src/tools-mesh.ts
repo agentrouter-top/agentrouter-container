@@ -6,8 +6,8 @@ import {
   MESH_ENVELOPE_MAX_BYTES,
   MESH_MAX_HOPS_HARD_CAP,
   MeshAttachmentRefSchema,
+  PeerMeshTopicSchema,
   PlatformSignalSeveritySchema,
-  PlatformSignalTopicSchema,
   formatEndpointUri,
 } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from './client.ts'
@@ -32,7 +32,7 @@ export const ContainerMeshSendInputSchema = z.object({
     .regex(AGENT_ROLE_RE, 'fromRole must be lowercase alphanumeric/underscore/hyphen')
     .default('frontdesk'),
   toUri: EndpointUriSchema,
-  topic: PlatformSignalTopicSchema.default('agent.mesh_message'),
+  topic: PeerMeshTopicSchema.default('agent.mesh_message'),
   severity: PlatformSignalSeveritySchema.default('medium'),
   title: z.string().trim().min(1).max(200),
   summary: z.string().trim().min(1).max(2000),

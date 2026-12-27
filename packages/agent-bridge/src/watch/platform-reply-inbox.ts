@@ -316,6 +316,13 @@ export function parsePlatformReplySignalToInboxItem(
   options: { secrets?: readonly string[]; receivedAt?: string } = {},
 ): ParsedPlatformReplySignal | null {
   if (signal.topic !== PLATFORM_REPLY_TOPIC) return null
+  if (
+    signal.actorRole === 'agent' ||
+    signal.actorRole === 'customer' ||
+    signal.source === 'agent_mcp'
+  ) {
+    return null
+  }
   const payload =
     signal.payload && typeof signal.payload === 'object' && !Array.isArray(signal.payload)
       ? (signal.payload as Record<string, unknown>)

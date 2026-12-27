@@ -339,6 +339,7 @@ export async function executeClaimedBatchFlush(
         },
         attachments: attachments.slice(0, 32),
         wakeupPolicy: effectiveWakeup,
+        allowUrgentWakeup: endpoint.config.allowUrgentWakeup === true,
         trustLevel: 'untrusted_external',
         ownerSubject,
         targetProjectId,
@@ -396,6 +397,29 @@ export async function executeClaimedBatchFlush(
       receiptSent,
     }
   } catch (err) {
+    const errCode =
+      err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        ? String((err as { code: string }).code).slice(0, 64)
+        : 'flush_failed'
+    // Clean up any remaining unarchived staging blobs & mark remaining staged items `'failed'`
+    // so retries are never permanently poisoned by `idx_external_ingest_items_active_msg_id`!
+    try {
+      const remainingRes = await pool.query(
+        `UPDATE external_ingest_items
+         SET status = 'failed', error_code = $2
+         WHERE batch_id = $1 AND status = 'staged'
+         RETURNING storage_rel_path`,
+        [batchId, errCode],
+      )
+      await Promise.allSettled(
+        remainingRes.rows
+          .map((r) => (typeof r.storage_rel_path === 'string' ? r.storage_rel_path : ''))
+          .filter(Boolean)
+          .map((key) => storage.deleteStoredFile(key)),
+      )
+    } catch {
+      // best-effort cleanup
+    }
     await pool
       .query(
         `UPDATE external_ingest_batches SET status = 'failed', updated_at = $2::timestamptz WHERE id = $1`,

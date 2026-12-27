@@ -1,6 +1,8 @@
 // 20s Sliding / 90s Capped Debounce Batcher & Background Worker (`ingest-batcher.ts`).
-// Handles staging, deduplication (`external_msg_id` + `sha256`), sliding debounce windowing,
-// early burst flush (`>= 20` items), and periodic flush / poller lease lifecycle.
+// - Concurrency-safe staging: isolated immediate batches for `flushImmediately: true`, atomic
+//   `ON CONFLICT ... DO UPDATE` for debounced batches, idempotent `external_msg_id` race handling.
+// - Crash-resilient flush recovery: reclaims stale `'flushing'` batches after pod restarts.
+// - Clean shutdown drain: awaits bounded in-flight flush ticks before returning from `stop()`.
 import { createHash, randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
 import {
@@ -36,6 +38,15 @@ import type { PollerLeaseManager } from './lease-manager.ts'
 
 export type { FlushBatchResult }
 
+const DEFAULT_STALE_FLUSHING_MS = 120_000
+const STOP_FLUSH_DRAIN_TIMEOUT_MS = 5_000
+
+class DuplicateMsgIdRaceError extends Error {
+  constructor() {
+    super('duplicate_external_msg_id_race')
+  }
+}
+
 export interface ExternalIngestServiceOptions {
   pool: Pool
   store: ContainerStore
@@ -48,6 +59,7 @@ export interface ExternalIngestServiceOptions {
   batchPollIntervalMs?: number
   debounceMaxCapMs?: number
   earlyFlushItemCount?: number
+  staleFlushingMs?: number
   now?: () => Date
   onLog?: (message: string) => void
 }
@@ -66,12 +78,13 @@ export class ExternalIngestService {
   private readonly batchPollIntervalMs: number
   private readonly debounceMaxCapMs: number
   private readonly earlyFlushItemCount: number
+  private readonly staleFlushingMs: number
   private readonly nowFn: () => Date
   private readonly log: (msg: string) => void
   private readonly connectors = new Map<ExternalEndpointKind, IngestConnector>()
 
   private flushTimer: ReturnType<typeof setInterval> | null = null
-  private flushingTick = false
+  private inFlightFlushPromise: Promise<void> | null = null
   private stopped = false
 
   constructor(options: ExternalIngestServiceOptions) {
@@ -97,6 +110,10 @@ export class ExternalIngestService {
     this.earlyFlushItemCount = Math.max(
       1,
       Math.floor(options.earlyFlushItemCount ?? EXTERNAL_INGEST_DEFAULTS.BATCH_MAX_ITEMS_EARLY_FLUSH),
+    )
+    this.staleFlushingMs = Math.max(
+      1_000,
+      Math.floor(options.staleFlushingMs ?? DEFAULT_STALE_FLUSHING_MS),
     )
     this.nowFn = options.now ?? (() => new Date())
     this.log =
@@ -158,6 +175,45 @@ export class ExternalIngestService {
     return this.endpoints.listBatches(ownerSubject, filters)
   }
 
+  // ---- Dedupe Helper ------------------------------------------------------------------------------------
+
+  private async findActiveMsgIdDuplicate(
+    endpointId: string,
+    externalMsgId: string,
+    fallbackBytes: number,
+  ): Promise<EnqueueExternalItemResult | null> {
+    const res = await this.pool.query(
+      `SELECT i.*, b.target_project_id, b.mesh_signal_id, b.status AS batch_status
+       FROM external_ingest_items i
+       LEFT JOIN external_ingest_batches b ON b.id = i.batch_id
+       WHERE i.endpoint_id = $1
+         AND i.external_msg_id = $2
+         AND i.status <> 'failed'
+       ORDER BY i.created_at DESC
+       LIMIT 1`,
+      [endpointId, externalMsgId],
+    )
+    const row = res.rows[0]
+    if (!row) return null
+    const targetProjectId = row.target_project_id ? String(row.target_project_id) : null
+    return {
+      deduplicated: true,
+      dedupeReason: 'external_msg_id',
+      endpointId,
+      batchId: String(row.batch_id ?? ''),
+      itemId: String(row.id),
+      targetKind: targetProjectId ? 'project' : 'personal_space',
+      targetProjectId,
+      flushed: String(row.batch_status ?? '') === 'completed',
+      archivedFileId: row.archived_file_id ? String(row.archived_file_id) : null,
+      archivedPath: row.storage_rel_path ? String(row.storage_rel_path) : null,
+      meshSignalId: row.mesh_signal_id ? String(row.mesh_signal_id) : null,
+      directoryIndexSignature: null,
+      sha256: String(row.sha256),
+      bytes: Number(row.bytes ?? fallbackBytes),
+    }
+  }
+
   // ---- Enqueue & 20s Sliding / 90s Capped Debounce Batching ---------------------------------------------
 
   async enqueueItem(input: NormalizedIngestItem): Promise<EnqueueExternalItemResult> {
@@ -191,35 +247,9 @@ export class ExternalIngestService {
     const now = this.nowFn()
     const nowIso = now.toISOString()
 
-    // 1. Dedupe Check 1: `(endpoint_id, external_msg_id)`
-    const msgDupRes = await this.pool.query(
-      `SELECT i.*, b.target_project_id, b.mesh_signal_id, b.status AS batch_status
-       FROM external_ingest_items i
-       LEFT JOIN external_ingest_batches b ON b.id = i.batch_id
-       WHERE i.endpoint_id = $1 AND i.external_msg_id = $2
-       LIMIT 1`,
-      [endpoint.id, input.externalMsgId],
-    )
-    if (msgDupRes.rows[0]) {
-      const row = msgDupRes.rows[0]
-      const targetProjectId = row.target_project_id ? String(row.target_project_id) : null
-      return {
-        deduplicated: true,
-        dedupeReason: 'external_msg_id',
-        endpointId: endpoint.id,
-        batchId: String(row.batch_id ?? ''),
-        itemId: String(row.id),
-        targetKind: targetProjectId ? 'project' : 'personal_space',
-        targetProjectId,
-        flushed: String(row.batch_status ?? '') === 'completed',
-        archivedFileId: row.archived_file_id ? String(row.archived_file_id) : null,
-        archivedPath: row.storage_rel_path ? String(row.storage_rel_path) : null,
-        meshSignalId: row.mesh_signal_id ? String(row.mesh_signal_id) : null,
-        directoryIndexSignature: null,
-        sha256: String(row.sha256),
-        bytes: Number(row.bytes ?? bytes),
-      }
-    }
+    // 1. Dedupe Check 1: active `(endpoint_id, external_msg_id)` (ignores `'failed'` so retries work!)
+    const msgDup = await this.findActiveMsgIdDuplicate(endpoint.id, input.externalMsgId, bytes)
+    if (msgDup) return msgDup
 
     // 2. Deterministic 0-token destination routing
     const route = await resolveIngestDestination(this.pool, {
@@ -265,7 +295,7 @@ export class ExternalIngestService {
              content_kind, sha256, mime_type, bytes, storage_rel_path,
              archived_file_id, raw_meta_json, status, created_at
            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, 'deduped', $13::timestamptz)
-           ON CONFLICT (endpoint_id, external_msg_id) DO NOTHING`,
+           ON CONFLICT (endpoint_id, external_msg_id) WHERE status <> 'failed' DO NOTHING`,
           [
             dedupeItemId,
             existing.batch_id ? String(existing.batch_id) : null,
@@ -324,58 +354,76 @@ export class ExternalIngestService {
     }
 
     let stagedBatchId: string
-    let shouldFlushNow = Boolean(input.flushImmediately)
+    let alreadyClaimedForFlush = false
+    let shouldFlushCollectingBatch = false
 
     try {
       const txOut = await withTransaction(this.pool, async (client) => {
-        const curBatchRes = await client.query(
-          `SELECT * FROM external_ingest_batches
-           WHERE endpoint_id = $1 AND batch_key = $2 AND status = 'collecting'
-           FOR UPDATE`,
-          [endpoint.id, route.batchKey],
-        )
-
         let batchId: string
-        if (curBatchRes.rows[0]) {
-          const batchRow = curBatchRes.rows[0]
-          batchId = String(batchRow.id)
-          const nextCount = Number(batchRow.item_count ?? 0) + 1
-          const createdMs = new Date(toIso(batchRow.created_at)).getTime()
-          const maxCapMs = createdMs + this.debounceMaxCapMs
-          const slidingMs = now.getTime() + effectiveWindowMs
-          const flushEarly = Boolean(input.flushImmediately) || nextCount >= this.earlyFlushItemCount
-          const nextFlushMs = flushEarly ? now.getTime() : Math.min(maxCapMs, slidingMs)
+        let claimedDirectly = false
+        let triggerEarlyFlush = false
 
-          await client.query(
-            `UPDATE external_ingest_batches
-             SET item_count = $2, flush_after_at = $3::timestamptz, updated_at = $4::timestamptz
-             WHERE id = $1`,
-            [batchId, nextCount, new Date(nextFlushMs).toISOString(), nowIso],
-          )
-          if (flushEarly) shouldFlushNow = true
-        } else {
+        if (input.flushImmediately) {
+          // Isolated immediate batch created directly in `'flushing'` -> zero contention between
+          // concurrent `POST /api/ingest/url` calls on the same subject/project!
           batchId = `eib_${randomUUID().replace(/-/g, '').slice(0, 12)}`
-          const flushEarly = Boolean(input.flushImmediately) || 1 >= this.earlyFlushItemCount
-          const flushAfterIso = new Date(
-            flushEarly ? now.getTime() : now.getTime() + effectiveWindowMs,
-          ).toISOString()
-
+          const isolatedBatchKey = `${route.batchKey}:imm:${itemId}`
           await client.query(
             `INSERT INTO external_ingest_batches (
                id, endpoint_id, owner_subject, target_project_id, batch_key,
                status, item_count, flush_after_at, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, 'collecting', 1, $6::timestamptz, $7::timestamptz, $7::timestamptz)`,
-            [batchId, endpoint.id, input.ownerSubject, route.targetProjectId, route.batchKey, flushAfterIso, nowIso],
+             ) VALUES ($1, $2, $3, $4, $5, 'flushing', 1, $6::timestamptz, $6::timestamptz, $6::timestamptz)`,
+            [batchId, endpoint.id, input.ownerSubject, route.targetProjectId, isolatedBatchKey, nowIso],
           )
-          if (flushEarly) shouldFlushNow = true
+          claimedDirectly = true
+        } else {
+          // Atomic cold-batch upsert (PG 15+ & PGlite compatible): eliminates concurrent `23505` races!
+          const candidateBatchId = `eib_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+          const initialFlushIso = new Date(now.getTime() + effectiveWindowMs).toISOString()
+          const upsertRes = await client.query(
+            `INSERT INTO external_ingest_batches (
+               id, endpoint_id, owner_subject, target_project_id, batch_key,
+               status, item_count, flush_after_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, 'collecting', 1, $6::timestamptz, $7::timestamptz, $7::timestamptz)
+             ON CONFLICT (endpoint_id, batch_key) WHERE status = 'collecting'
+             DO UPDATE SET
+               item_count = external_ingest_batches.item_count + 1,
+               updated_at = EXCLUDED.updated_at
+             RETURNING id, item_count, created_at`,
+            [
+              candidateBatchId,
+              endpoint.id,
+              input.ownerSubject,
+              route.targetProjectId,
+              route.batchKey,
+              initialFlushIso,
+              nowIso,
+            ],
+          )
+          const batchRow = upsertRes.rows[0]!
+          batchId = String(batchRow.id)
+          const nextCount = Number(batchRow.item_count ?? 1)
+          const createdMs = new Date(toIso(batchRow.created_at)).getTime()
+          const maxCapMs = createdMs + this.debounceMaxCapMs
+          const slidingMs = now.getTime() + effectiveWindowMs
+          triggerEarlyFlush = nextCount >= this.earlyFlushItemCount
+          const nextFlushMs = triggerEarlyFlush ? now.getTime() : Math.min(maxCapMs, slidingMs)
+
+          await client.query(
+            `UPDATE external_ingest_batches SET flush_after_at = $2::timestamptz WHERE id = $1`,
+            [batchId, new Date(nextFlushMs).toISOString()],
+          )
         }
 
-        await client.query(
+        // Atomic duplicate `external_msg_id` guard: rolls back batch increment cleanly if raced!
+        const insItemRes = await client.query(
           `INSERT INTO external_ingest_items (
              id, batch_id, endpoint_id, owner_subject, external_msg_id,
              content_kind, sha256, mime_type, bytes, storage_rel_path,
              raw_meta_json, status, created_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, 'staged', $12::timestamptz)`,
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, 'staged', $12::timestamptz)
+           ON CONFLICT (endpoint_id, external_msg_id) WHERE status <> 'failed' DO NOTHING
+           RETURNING id`,
           [
             itemId,
             batchId,
@@ -391,17 +439,31 @@ export class ExternalIngestService {
             nowIso,
           ],
         )
-        return { batchId }
+        if (insItemRes.rows.length === 0) {
+          throw new DuplicateMsgIdRaceError()
+        }
+
+        return { batchId, claimedDirectly, triggerEarlyFlush }
       })
+
       stagedBatchId = txOut.batchId
+      alreadyClaimedForFlush = txOut.claimedDirectly
+      shouldFlushCollectingBatch = txOut.triggerEarlyFlush
     } catch (err) {
       await this.storage.deleteStoredFile(stagingKey).catch(() => {})
+      if (err instanceof DuplicateMsgIdRaceError) {
+        const racedDup = await this.findActiveMsgIdDuplicate(endpoint.id, input.externalMsgId, bytes)
+        if (racedDup) return racedDup
+      }
       throw err
     }
 
-    if (shouldFlushNow) {
-      const flushed = await this.flushBatchById(stagedBatchId)
-      const archived = flushed?.archivedItems.find((x) => x.itemId === itemId) ?? flushed?.archivedItems[0]
+    if (alreadyClaimedForFlush || shouldFlushCollectingBatch) {
+      const flushed = alreadyClaimedForFlush
+        ? await executeClaimedBatchFlush(this.flusherDeps(), stagedBatchId)
+        : await this.flushBatchById(stagedBatchId)
+      const archived =
+        flushed?.archivedItems.find((x) => x.itemId === itemId) ?? flushed?.archivedItems[0]
       return {
         deduplicated: false,
         endpointId: endpoint.id,
@@ -436,7 +498,7 @@ export class ExternalIngestService {
     }
   }
 
-  // ---- Batch Flush Triggers & Background Worker ---------------------------------------------------------
+  // ---- Batch Flush Triggers (With Stale `'flushing'` Crash Recovery) & Background Worker ----------------
 
   private flusherDeps() {
     return {
@@ -454,24 +516,28 @@ export class ExternalIngestService {
 
   async flushDueBatchesOnce(nowOverride?: Date, maxBatches = 10): Promise<FlushBatchResult[]> {
     await ensureExternalIngestSchema(this.pool)
-    const nowIso = (nowOverride ?? this.nowFn()).toISOString()
+    const now = nowOverride ?? this.nowFn()
+    const nowIso = now.toISOString()
+    const staleFlushingCutoffIso = new Date(now.getTime() - this.staleFlushingMs).toISOString()
 
     const claimedIds = await withTransaction(this.pool, async (client) => {
       const dueRes = await client.query(
         `SELECT id FROM external_ingest_batches
-         WHERE status = 'collecting' AND flush_after_at <= $1::timestamptz
+         WHERE (status = 'collecting' AND flush_after_at <= $1::timestamptz)
+            OR (status = 'flushing' AND updated_at <= $2::timestamptz)
          ORDER BY flush_after_at ASC
-         LIMIT $2
+         LIMIT $3
          FOR UPDATE SKIP LOCKED`,
-        [nowIso, maxBatches],
+        [nowIso, staleFlushingCutoffIso, maxBatches],
       )
       const ids = dueRes.rows.map((r) => String(r.id))
       if (ids.length === 0) return []
       await client.query(
         `UPDATE external_ingest_batches
          SET status = 'flushing', updated_at = $2::timestamptz
-         WHERE id = ANY($1::text[]) AND status = 'collecting'`,
-        [ids, nowIso],
+         WHERE id = ANY($1::text[])
+           AND (status = 'collecting' OR (status = 'flushing' AND updated_at <= $3::timestamptz))`,
+        [ids, nowIso, staleFlushingCutoffIso],
       )
       return ids
     })
@@ -507,13 +573,16 @@ export class ExternalIngestService {
     this.stopped = false
     if (!this.flushTimer && this.batchPollIntervalMs > 0) {
       this.flushTimer = setInterval(() => {
-        if (this.stopped || this.flushingTick) return
-        this.flushingTick = true
-        void this.flushDueBatchesOnce()
+        if (this.stopped || this.inFlightFlushPromise) return
+        const tick = this.flushDueBatchesOnce()
+          .then(() => {})
           .catch((err) => this.log(`batch poll error: ${err instanceof Error ? err.message : String(err)}`))
           .finally(() => {
-            this.flushingTick = false
+            if (this.inFlightFlushPromise === tick) {
+              this.inFlightFlushPromise = null
+            }
           })
+        this.inFlightFlushPromise = tick
       }, this.batchPollIntervalMs)
       this.flushTimer.unref?.()
     }
@@ -522,28 +591,32 @@ export class ExternalIngestService {
       decryptCredentials: (ep) => this.decryptEndpointCredentials(ep),
       enqueueItem: (item) => this.enqueueItem(item),
       updateCursorState: async (endpointId, fencingToken, cursorState) => {
+        const nowIso = this.nowFn().toISOString()
         const res = await this.pool.query(
-          `UPDATE external_endpoints SET cursor_state_json = $4::jsonb, updated_at = NOW()
-           WHERE id = $1 AND lease_owner = $2 AND lease_fencing_token = $3 AND status = 'active'`,
-          [endpointId, this.leaseManager.leaseOwner, fencingToken, JSON.stringify(cursorState)],
+          `UPDATE external_endpoints SET cursor_state_json = $4::jsonb, updated_at = $5::timestamptz
+           WHERE id = $1 AND lease_owner = $2 AND lease_fencing_token = $3
+             AND status = 'active' AND lease_expires_at > $5::timestamptz`,
+          [endpointId, this.leaseManager.leaseOwner, fencingToken, JSON.stringify(cursorState), nowIso],
         )
         if ((res.rowCount ?? 0) === 0) {
-          throw new HttpError(409, 'lease_fencing_lost', 'Lost endpoint lease before updating cursor')
+          throw new HttpError(409, 'lease_fencing_lost', 'Lost or expired endpoint lease before updating cursor')
         }
       },
       updateCredentials: async (ep, fencingToken, creds) => {
+        const nowIso = this.nowFn().toISOString()
         const enc = this.vault.encryptEndpointCredentials(creds, {
           endpointId: ep.id,
           ownerSubject: ep.ownerSubject,
           kind: ep.kind,
         })
         const res = await this.pool.query(
-          `UPDATE external_endpoints SET encrypted_credentials_json = $4, updated_at = NOW()
-           WHERE id = $1 AND lease_owner = $2 AND lease_fencing_token = $3 AND status = 'active'`,
-          [ep.id, this.leaseManager.leaseOwner, fencingToken, enc],
+          `UPDATE external_endpoints SET encrypted_credentials_json = $4, updated_at = $5::timestamptz
+           WHERE id = $1 AND lease_owner = $2 AND lease_fencing_token = $3
+             AND status = 'active' AND lease_expires_at > $5::timestamptz`,
+          [ep.id, this.leaseManager.leaseOwner, fencingToken, enc, nowIso],
         )
         if ((res.rowCount ?? 0) === 0) {
-          throw new HttpError(409, 'lease_fencing_lost', 'Lost endpoint lease before updating credentials')
+          throw new HttpError(409, 'lease_fencing_lost', 'Lost or expired endpoint lease before updating credentials')
         }
       },
       markReauthRequired: async (ep, errorCode) => {
@@ -581,6 +654,20 @@ export class ExternalIngestService {
     if (this.flushTimer) {
       clearInterval(this.flushTimer)
       this.flushTimer = null
+    }
+    if (this.inFlightFlushPromise) {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      try {
+        await Promise.race([
+          this.inFlightFlushPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, STOP_FLUSH_DRAIN_TIMEOUT_MS)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
     }
     await this.leaseManager.stop()
   }

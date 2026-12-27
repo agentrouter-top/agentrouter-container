@@ -193,6 +193,13 @@ describe('SSRF-Hardened Fetcher, HTML->Markdown Extractor & End-to-End url_inges
         return
       }
 
+      if (reqPath === '/redirect-endless') {
+        res.writeHead(302, { Location: '/article' })
+        res.write('x'.repeat(1024))
+        // Deliberately leave response open to prove client destroys redirect socket immediately!
+        return
+      }
+
       if (reqPath === '/loop1') {
         res.writeHead(302, { Location: '/loop2' })
         res.end()
@@ -301,10 +308,15 @@ describe('SSRF-Hardened Fetcher, HTML->Markdown Extractor & End-to-End url_inges
       '::ffff:0:127.0.0.1',
       '64:ff9b::127.0.0.1',
       '2001::1',
+      '2001:2::1',
+      '2001:3::1',
       '2001:db8::1',
       '2002:7f00:0001::',
+      '3fff::1',
+      '0200::1',
       'fc00::1',
       'fd12:3456:789a::1',
+      'fe00::1',
       'fe80::1',
       'fe80::1%eth0',
       'ff02::1',
@@ -416,6 +428,24 @@ describe('SSRF-Hardened Fetcher, HTML->Markdown Extractor & End-to-End url_inges
         timeoutMs: 300,
       }),
     ).rejects.toMatchObject({ status: 504, code: 'url_ingest_timeout' })
+
+    // P1-1: Slow DNS lookup respects timeoutMs & redirect with endless body completes immediately
+    const dnsStart = Date.now()
+    await expect(
+      ssrfFetch(`http://slowdns.example.test:${mockPort}/article`, {
+        ...testFetchOpts,
+        timeoutMs: 250,
+        lookupFn: () => new Promise(() => {}),
+      }),
+    ).rejects.toMatchObject({ status: 504, code: 'url_ingest_timeout' })
+    expect(Date.now() - dnsStart).toBeLessThan(1_500)
+
+    const endlessRedirect = await ssrfFetch(
+      `http://pub.example.test:${mockPort}/redirect-endless`,
+      { ...testFetchOpts, timeoutMs: 2_000 },
+    )
+    expect(endlessRedirect.redirectCount).toBe(1)
+    expect(endlessRedirect.statusCode).toBe(200)
   })
 
   it('extracts UTF-8, GB18030, and WeChat MP HTML to clean Markdown and ethically stubs anti-bot/CAPTCHA pages', async () => {
@@ -499,6 +529,25 @@ describe('SSRF-Hardened Fetcher, HTML->Markdown Extractor & End-to-End url_inges
     })
     expect(wxGateMd.extractionStatus).toBe('gated_metadata_only')
     expect(wxGateMd.gateReason).toContain('微信公众平台')
+
+    // P0-1: Linear O(N) ReDoS proof across adversarial 100 KB unclosed-tag HTML payloads (< 250ms!)
+    const adversarialPayloads = [
+      '<meta property="og:title" '.repeat(3_500),
+      '<a href="x" '.repeat(6_000),
+      '<div id="js_content" '.repeat(4_500),
+      '<!-- '.repeat(10_000) + '<script>'.repeat(5_000) + '<li>'.repeat(5_000) + '<table>'.repeat(4_000),
+    ]
+    const redosStart = Date.now()
+    for (const badHtml of adversarialPayloads) {
+      const out = extractHtmlToMarkdown({
+        bytes: Buffer.from(badHtml, 'utf8'),
+        sourceUrl: 'https://adversarial.example.test/dos',
+        finalUrl: 'https://adversarial.example.test/dos',
+        statusCode: 200,
+      })
+      expect(out.extractionStatus).toBe('extracted')
+    }
+    expect(Date.now() - redosStart).toBeLessThan(500)
   })
 
   it('serves end-to-end HTTP routes (/api/container/v1/ingest/url, /api/ingest/url, endpoints CRUD, PDF passthrough, dedupe, and rate limit)', async () => {

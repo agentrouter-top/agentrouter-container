@@ -21,6 +21,12 @@ import {
   type PollerLeaseManager,
 } from './lease-manager.ts'
 
+export const MAX_ENDPOINTS_PER_TENANT = 16
+export const MAX_ENDPOINT_CONFIG_BYTES = 8_192
+
+const PROJECT_TARGET_URI_RE = /^agent:\/\/project\/([A-Za-z0-9_-]{1,128})\/([a-z][a-z0-9_-]{0,47})$/
+const HUMAN_TARGET_URI_RE = /^human:\/\/([^/\s]{1,200})\/(web|mobile|wechat|cli)$/
+
 export interface ExternalEndpointsRepoOptions {
   pool: Pool
   vault: ExternalCredentialVault
@@ -92,6 +98,59 @@ export class ExternalEndpointsRepo {
     if (row.purged_at) {
       throw new HttpError(409, 'project_purged', `Project ${projectId} has been purged`)
     }
+  }
+
+  private assertConfigSizeSafe(config: Record<string, unknown>): void {
+    const bytes = Buffer.byteLength(JSON.stringify(config ?? {}), 'utf8')
+    if (bytes > MAX_ENDPOINT_CONFIG_BYTES) {
+      throw new HttpError(
+        413,
+        'endpoint_config_too_large',
+        `Endpoint config exceeds maximum allowed size (${MAX_ENDPOINT_CONFIG_BYTES} bytes)`,
+      )
+    }
+  }
+
+  private async validateSameTenantTargetUri(
+    ownerSubject: string,
+    rawUri: string | null | undefined,
+  ): Promise<string | null> {
+    if (rawUri === undefined || rawUri === null) return null
+    const trimmed = rawUri.trim()
+    if (!trimmed) return null
+    if (trimmed.length > 256 || /[\u0000-\u001f\u007f\s]/.test(trimmed) || trimmed.includes('..')) {
+      throw new HttpError(400, 'invalid_default_target_uri', 'Invalid defaultTargetUri format')
+    }
+
+    const projMatch = trimmed.match(PROJECT_TARGET_URI_RE)
+    if (projMatch?.[1]) {
+      await this.verifyOwnedProject(ownerSubject, projMatch[1])
+      return trimmed
+    }
+
+    const humanMatch = trimmed.match(HUMAN_TARGET_URI_RE)
+    if (humanMatch?.[1]) {
+      let decodedSub: string
+      try {
+        decodedSub = decodeURIComponent(humanMatch[1])
+      } catch {
+        throw new HttpError(400, 'invalid_default_target_uri', 'Malformed human target URI encoding')
+      }
+      if (decodedSub !== ownerSubject) {
+        throw new HttpError(
+          403,
+          'forbidden',
+          'defaultTargetUri cannot target a different tenant subject',
+        )
+      }
+      return trimmed
+    }
+
+    throw new HttpError(
+      400,
+      'invalid_default_target_uri',
+      'defaultTargetUri must be a same-tenant agent://project/<id>/<role> or human://<subject>/<channel> URI',
+    )
   }
 
   async ensureBuiltInUrlIngestEndpoint(ownerSubject: string): Promise<ExternalEndpointRecord> {
@@ -171,6 +230,8 @@ export class ExternalEndpointsRepo {
   ): Promise<ExternalEndpointSummary> {
     await ensureExternalIngestSchema(this.pool)
     const body = CreateExternalEndpointRequestSchema.parse(rawBody)
+    this.assertConfigSizeSafe(body.config ?? {})
+
     if (body.wakeupPolicy === 'urgent' && body.config?.allowUrgentWakeup !== true) {
       throw new HttpError(
         403,
@@ -178,9 +239,33 @@ export class ExternalEndpointsRepo {
         'Urgent wakeup for external endpoints requires config.allowUrgentWakeup=true',
       )
     }
+    if (body.kind !== 'url_ingest' && body.status === 'active' && !credentials) {
+      throw new HttpError(
+        400,
+        'credentials_required_for_active_endpoint',
+        `Endpoint kind "${body.kind}" cannot be activated without bound credentials`,
+      )
+    }
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::int AS cnt FROM external_endpoints WHERE owner_subject = $1 AND status <> 'revoked'`,
+      [ownerSubject],
+    )
+    if (Number(countRes.rows[0]?.cnt ?? 0) >= MAX_ENDPOINTS_PER_TENANT) {
+      throw new HttpError(
+        409,
+        'endpoint_limit_exceeded',
+        `Account has reached the maximum of ${MAX_ENDPOINTS_PER_TENANT} active external endpoints`,
+      )
+    }
+
     if (body.defaultProjectId) {
       await this.verifyOwnedProject(ownerSubject, body.defaultProjectId)
     }
+    const validatedTargetUri = await this.validateSameTenantTargetUri(
+      ownerSubject,
+      body.defaultTargetUri,
+    )
 
     const endpointId = `eep_${randomUUID().replace(/-/g, '').slice(0, 12)}`
     const encryptedCredentials = credentials
@@ -210,7 +295,7 @@ export class ExternalEndpointsRepo {
           status,
           encryptedCredentials,
           JSON.stringify(body.config ?? {}),
-          body.defaultTargetUri ?? null,
+          validatedTargetUri,
           body.defaultProjectId ?? null,
           body.wakeupPolicy,
           body.debounceWindowMs,
@@ -237,6 +322,7 @@ export class ExternalEndpointsRepo {
     }
     const body = UpdateExternalEndpointRequestSchema.parse(rawBody)
     const nextConfig = body.config !== undefined ? body.config : existing.config
+    this.assertConfigSizeSafe(nextConfig)
     const nextWakeup = body.wakeupPolicy ?? existing.wakeupPolicy
     if (nextWakeup === 'urgent' && nextConfig.allowUrgentWakeup !== true) {
       throw new HttpError(
@@ -251,8 +337,23 @@ export class ExternalEndpointsRepo {
     if (nextDefaultProjectId) {
       await this.verifyOwnedProject(ownerSubject, nextDefaultProjectId)
     }
+    const nextTargetUri =
+      body.defaultTargetUri !== undefined
+        ? await this.validateSameTenantTargetUri(ownerSubject, body.defaultTargetUri)
+        : existing.defaultTargetUri
 
     const nextStatus = body.status ?? existing.status
+    if (
+      existing.kind !== 'url_ingest' &&
+      nextStatus === 'active' &&
+      !existing.encryptedCredentialsJson
+    ) {
+      throw new HttpError(
+        400,
+        'credentials_required_for_active_endpoint',
+        `Endpoint kind "${existing.kind}" cannot be activated without bound credentials`,
+      )
+    }
     const clearLease = nextStatus === 'paused'
     if (clearLease) {
       this.leaseManager.revokeLocalPoller(endpointId, 'endpoint_paused')
@@ -278,7 +379,7 @@ export class ExternalEndpointsRepo {
         body.displayName ?? existing.displayName,
         nextStatus,
         nextDefaultProjectId,
-        body.defaultTargetUri !== undefined ? body.defaultTargetUri : existing.defaultTargetUri,
+        nextTargetUri,
         nextWakeup,
         body.debounceWindowMs ?? existing.debounceWindowMs,
         JSON.stringify(nextConfig),

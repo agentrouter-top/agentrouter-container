@@ -191,49 +191,28 @@ export function isPublicIpAddress(ipRaw: string): boolean {
     const b = parseIpv6Bytes(ip)
     if (!b) return false
 
-    const first12Zero = b.subarray(0, 12).every((x) => x === 0)
     const first10Zero = b.subarray(0, 10).every((x) => x === 0)
-    const first8Zero = b.subarray(0, 8).every((x) => x === 0)
 
-    // ::/128 (unspecified), ::1/128 (loopback), ::/96 (deprecated IPv4-compatible)
-    if (first12Zero) return false
-
-    // ::ffff:0:0/96 (IPv4-mapped IPv6)
+    // Allow IPv4-mapped IPv6 (`::ffff:0:0/96`) ONLY when embedded IPv4 is public unicast
     if (first10Zero && b[10] === 0xff && b[11] === 0xff) {
       return !isNonPublicIpv4Bytes(b[12]!, b[13]!, b[14]!, b[15]!)
     }
 
-    // ::ffff:0:0:0/96 (IPv4-translated SIIT)
-    if (first8Zero && b[8] === 0xff && b[9] === 0xff && b[10] === 0 && b[11] === 0) {
-      return !isNonPublicIpv4Bytes(b[12]!, b[13]!, b[14]!, b[15]!)
-    }
+    // Strict IANA global unicast allowlist: ONLY `2000::/3` (blocks ::/128, ::1, ::/96, 0200::/7,
+    // 64:ff9b::/96 NAT64, 100::/64, fc00::/7 ULA, fe00::/9, fe80::/10, fec0::/10, ff00::/8, reserved)
+    if ((b[0]! & 0xe0) !== 0x20) return false
 
-    // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64 — blocks IPv4 private smuggling)
-    if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b) return false
-
-    // 100::/64 (discard-only)
-    if (b[0] === 0x01 && b[1] === 0x00 && b.subarray(2, 8).every((x) => x === 0)) return false
-
-    // 2001::/32 (Teredo tunneling) & 2001:db8::/32 (documentation) & 2001:10::/28 (ORCHID)
+    // Subtract non-global / special-purpose allocations inside `2000::/3`:
     if (b[0] === 0x20 && b[1] === 0x01) {
-      if (b[2] === 0x00 && b[3] === 0x00) return false
-      if (b[2] === 0x0d && b[3] === 0xb8) return false
-      if (b[2] === 0x00 && (b[3]! & 0xf0) === 0x10) return false
-      if (b[2] === 0x00 && (b[3]! & 0xf0) === 0x20) return false
+      if (b[2] === 0x00 && b[3] === 0x00) return false // 2001::/32 Teredo
+      if (b[2] === 0x00 && b[3] === 0x02 && b[4] === 0x00 && b[5] === 0x00) return false // 2001:2::/48 Benchmarking
+      if (b[2] === 0x00 && b[3] === 0x03) return false // 2001:3::/32 AMT
+      if (b[2] === 0x00 && (b[3]! & 0xf0) === 0x10) return false // 2001:10::/28 ORCHIDv1
+      if (b[2] === 0x00 && (b[3]! & 0xf0) === 0x20) return false // 2001:20::/28 ORCHIDv2
+      if (b[2] === 0x0d && b[3] === 0xb8) return false // 2001:db8::/32 Documentation
     }
-
-    // 2002::/16 (6to4 — can embed arbitrary IPv4 in bytes 2..5)
-    if (b[0] === 0x20 && b[1] === 0x02) return false
-
-    // fc00::/7 (Unique Local Address)
-    if ((b[0]! & 0xfe) === 0xfc) return false
-
-    // fe80::/10 (Link-Local) & fec0::/10 (deprecated Site-Local)
-    if (b[0] === 0xfe && (b[1]! & 0xc0) === 0x80) return false
-    if (b[0] === 0xfe && (b[1]! & 0xc0) === 0xc0) return false
-
-    // ff00::/8 (Multicast)
-    if (b[0] === 0xff) return false
+    if (b[0] === 0x20 && b[1] === 0x02) return false // 2002::/16 6to4
+    if (b[0] === 0x3f && b[1] === 0xff && (b[2]! & 0xf0) === 0x00) return false // 3fff::/20 Documentation (RFC 9637)
 
     return true
   }
@@ -254,6 +233,7 @@ export async function validateAndResolveUrlHop(
   options: {
     allowedPorts?: ReadonlySet<number>
     lookupFn?: SsrfLookupFn
+    timeoutMs?: number
   } = {},
 ): Promise<ValidatedHopTarget> {
   let parsed: URL
@@ -329,11 +309,29 @@ export async function validateAndResolveUrlHop(
 
   const lookupFn: SsrfLookupFn =
     options.lookupFn ?? ((h) => dnsLookup(h, { all: true, verbatim: true }))
+  const dnsTimeoutMs =
+    options.timeoutMs !== undefined ? Math.max(1, Math.floor(options.timeoutMs)) : null
   let records: ResolvedDnsRecord[]
+  let dnsTimer: ReturnType<typeof setTimeout> | null = null
   try {
-    records = await lookupFn(hostname)
-  } catch {
+    if (dnsTimeoutMs !== null) {
+      records = await Promise.race([
+        lookupFn(hostname),
+        new Promise<ResolvedDnsRecord[]>((_resolve, reject) => {
+          dnsTimer = setTimeout(() => {
+            reject(new HttpError(504, 'url_ingest_timeout', 'External URL DNS resolution timed out'))
+          }, dnsTimeoutMs)
+          dnsTimer.unref?.()
+        }),
+      ])
+    } else {
+      records = await lookupFn(hostname)
+    }
+  } catch (err) {
+    if (err instanceof HttpError) throw err
     throw new HttpError(502, 'url_ingest_dns_failed', `Failed to resolve hostname "${hostname}"`)
+  } finally {
+    if (dnsTimer) clearTimeout(dnsTimer)
   }
 
   if (!Array.isArray(records) || records.length === 0) {
@@ -453,9 +451,10 @@ function executePinnedHttpRequest(
         port: hop.port,
         path: `${hop.url.pathname}${hop.url.search}`,
         method: 'GET',
+        agent: false, // Never inherit globalAgent keep-alive or NODE_USE_ENV_PROXY!
         headers: reqHeaders,
         lookup: pinnedLookup,
-        ...(isHttps ? { servername: hop.hostname } : {}),
+        ...(isHttps && isIP(hop.hostname) === 0 ? { servername: hop.hostname } : {}),
       },
       (res) => {
         const statusCode = res.statusCode ?? 0
@@ -465,10 +464,11 @@ function executePinnedHttpRequest(
           flatHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v
         }
 
-        // Redirects carry no body we need to read — drain/destroy immediately and return headers
+        // Redirects carry no body we need — immediately destroy socket to prevent endless-body leaks
         if (REDIRECT_STATUS_CODES.has(statusCode)) {
-          res.resume()
           finishOk({ statusCode, headers: flatHeaders, body: new Uint8Array(0) })
+          res.destroy()
+          req.destroy()
           return
         }
 
@@ -636,9 +636,14 @@ export async function ssrfFetch(
   const pinnedIps: string[] = []
 
   while (true) {
+    const preDnsRemainingMs = deadlineMs - Date.now()
+    if (preDnsRemainingMs <= 0) {
+      throw new HttpError(504, 'url_ingest_timeout', 'External URL fetch timed out')
+    }
     const hop = await validateAndResolveUrlHop(currentUrl, {
       allowedPorts,
       lookupFn: options.lookupFn,
+      timeoutMs: preDnsRemainingMs,
     })
     pinnedIps.push(hop.pinnedAddress)
 

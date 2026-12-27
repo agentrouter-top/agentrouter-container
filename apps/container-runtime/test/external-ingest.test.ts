@@ -91,18 +91,19 @@ describe('External Ingest Substrate — Vault, Lease Manager, Debounce Batcher, 
     const encryptedWithOld = oldVault.encryptEndpointCredentials(secretPayload, aad)
     expect(encryptedWithOld).not.toContain('super_secret_ilink_bot_token_999')
     expect(encryptedWithOld).not.toContain('ctx_secret_888')
-
-    // Rotate key: mount old key under kid 'primary' in previousMasterKeys? Or encrypt with new primary & decrypt old via kid
     const parsedOld = JSON.parse(encryptedWithOld) as Record<string, unknown>
-    parsedOld.kid = 'v0'
+    expect(String(parsedOld.kid)).toMatch(/^k_[a-f0-9]{12}$/)
+
+    // P1-2: Real zero-downtime key rotation WITHOUT mutating stored DB envelopes
     const rotatedVault = new ExternalCredentialVault({
       masterKey: masterHex,
       previousMasterKeys: `v0:${oldHex}`,
       isProduction: true,
     })
-    expect(rotatedVault.decryptEndpointCredentials(JSON.stringify(parsedOld), aad)).toEqual(
-      secretPayload,
-    )
+    expect(rotatedVault.decryptEndpointCredentials(encryptedWithOld, aad)).toEqual(secretPayload)
+    // Also supports legacy `kid: "primary"` envelopes encrypted by old key
+    const legacyPrimaryEnvelope = JSON.stringify({ ...parsedOld, kid: 'primary' })
+    expect(rotatedVault.decryptEndpointCredentials(legacyPrimaryEnvelope, aad)).toEqual(secretPayload)
 
     // Primary round-trip
     const encrypted = rotatedVault.encryptEndpointCredentials(secretPayload, aad)
@@ -189,7 +190,7 @@ describe('External Ingest Substrate — Vault, Lease Manager, Debounce Batcher, 
     )
     // Verify DTO never leaks secrets
     expect(ep.hasCredentials).toBe(true)
-    expect(ep.credentialKid).toBe('primary')
+    expect(ep.credentialKid).toMatch(/^k_[a-f0-9]{12}$/)
     expect(JSON.stringify(ep)).not.toContain('tok_lease_secret')
 
     const podA = new PollerLeaseManager(pool, {
@@ -228,8 +229,11 @@ describe('External Ingest Substrate — Vault, Lease Manager, Debounce Batcher, 
     // Loser cannot steal before expiry
     expect((await loser.claimAvailableLeases(['wechat_ilink'], 4)).length).toBe(0)
 
-    // Advance past 45s TTL -> loser takes over with incremented fencing token = 2
+    // Advance past 45s TTL -> P1-3: expired lease CANNOT be resurrected by old owner BEFORE takeover!
     clockMs += 50_000
+    expect((await winner.renewLease(ep.id, 1)).renewed).toBe(false)
+
+    // Loser takes over cleanly with incremented fencing token = 2
     const takeover = await loser.claimAvailableLeases(['wechat_ilink'], 4)
     expect(takeover.length).toBe(1)
     expect(takeover[0]!.fencingToken).toBe(2)
@@ -606,5 +610,135 @@ describe('External Ingest Substrate — Vault, Lease Manager, Debounce Batcher, 
 
     // Sanity check sha256 utility
     expect(createHash('sha256').update('个人收件箱备忘内容').digest('hex')).toBe(psRes.sha256)
+  })
+
+  it('enforces R6/R8 hardening: endpoint caps, credentialed active guard, stale flushing recovery, failed-retry, and concurrent immediate flush (P1-4/P1-5/P1-6)', async () => {
+    let clockMs = Date.parse('2026-12-27T14:00:00.000Z')
+    const now = () => new Date(clockMs)
+    const { project: projQ } = await store.createProject('usr_hard', { title: '加固项目' })
+    const { project: projOther } = await store.createProject('usr_other_hard', { title: '他租户项目' })
+
+    const domain = createExternalIngestDomain({
+      pool,
+      store,
+      storage,
+      config: { masterKey: 'f'.repeat(64), batchPollIntervalMs: 0, maxProjectStorageBytes: 50 },
+      claimScanIntervalMs: 0,
+      now,
+    })
+
+    // P1-6: Reject credential-free status='active', cross-tenant defaultTargetUri, oversized config, and >16 endpoints
+    await expect(
+      domain.createEndpoint('usr_hard', { kind: 'wechat_ilink', displayName: 'NoCred', status: 'active' }),
+    ).rejects.toMatchObject({ status: 400, code: 'credentials_required_for_active_endpoint' })
+    await expect(
+      domain.createEndpoint('usr_hard', {
+        kind: 'webhook',
+        displayName: 'CrossTenantUri',
+        defaultTargetUri: `agent://project/${projOther.id}/frontdesk`,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'forbidden' })
+    await expect(
+      domain.createEndpoint('usr_hard', {
+        kind: 'webhook',
+        displayName: 'HugeCfg',
+        config: { blob: 'x'.repeat(9000) },
+      }),
+    ).rejects.toMatchObject({ status: 413, code: 'endpoint_config_too_large' })
+
+    const createdIds: string[] = []
+    for (let i = 0; i < 16; i += 1) {
+      const ep = await domain.createEndpoint('usr_hard', { kind: 'webhook', displayName: `WH-${i}` })
+      createdIds.push(ep.id)
+    }
+    await expect(
+      domain.createEndpoint('usr_hard', { kind: 'webhook', displayName: 'WH-17' }),
+    ).rejects.toMatchObject({ status: 409, code: 'endpoint_limit_exceeded' })
+    await domain.revokeEndpoint('usr_hard', createdIds[0]!)
+
+    // P1-4: Flush failure due to storage quota marks item failed (no permanent dedupe poisoning!)
+    const epActive = await domain.createEndpoint(
+      'usr_hard',
+      { kind: 'webhook', displayName: 'ActiveWH', status: 'active', defaultProjectId: projQ.id },
+      { secret: 'wh_sec' },
+    )
+    await expect(
+      domain.enqueueItem({
+        endpointId: epActive.id,
+        ownerSubject: 'usr_hard',
+        externalMsgId: 'retry_after_quota',
+        contentKind: 'text',
+        filename: 'big.md',
+        mimeType: 'text/markdown',
+        data: Buffer.from('A'.repeat(200), 'utf8'),
+        flushImmediately: true,
+      }),
+    ).rejects.toMatchObject({ status: 413 })
+
+    // Retry SAME external_msg_id on a domain with sufficient quota -> succeeds cleanly!
+    const domainUnbounded = createExternalIngestDomain({
+      pool,
+      store,
+      storage,
+      config: { masterKey: 'f'.repeat(64), batchPollIntervalMs: 0, maxProjectStorageBytes: 0 },
+      claimScanIntervalMs: 0,
+      now,
+    })
+    const retried = await domainUnbounded.enqueueItem({
+      endpointId: epActive.id,
+      ownerSubject: 'usr_hard',
+      externalMsgId: 'retry_after_quota',
+      contentKind: 'text',
+      filename: 'big.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('A'.repeat(200), 'utf8'),
+      flushImmediately: true,
+    })
+    expect(retried.deduplicated).toBe(false)
+    expect(retried.archivedFileId).toBeTruthy()
+
+    // P1-5: Concurrent flushImmediately calls never contend or return null archivedFileId
+    const [imm1, imm2] = await Promise.all([
+      domainUnbounded.enqueueItem({
+        endpointId: epActive.id,
+        ownerSubject: 'usr_hard',
+        externalMsgId: 'conc_imm_1',
+        contentKind: 'text',
+        filename: 'c1.md',
+        mimeType: 'text/markdown',
+        data: Buffer.from('concurrent 1', 'utf8'),
+        flushImmediately: true,
+      }),
+      domainUnbounded.enqueueItem({
+        endpointId: epActive.id,
+        ownerSubject: 'usr_hard',
+        externalMsgId: 'conc_imm_2',
+        contentKind: 'text',
+        filename: 'c2.md',
+        mimeType: 'text/markdown',
+        data: Buffer.from('concurrent 2', 'utf8'),
+        flushImmediately: true,
+      }),
+    ])
+    expect(imm1.archivedFileId).toBeTruthy()
+    expect(imm2.archivedFileId).toBeTruthy()
+    expect(imm1.batchId).not.toBe(imm2.batchId)
+
+    // P1-4: Stale 'flushing' batch left behind by simulated pod crash is reclaimed on flushDueBatchesOnce
+    const staged = await domainUnbounded.enqueueItem({
+      endpointId: epActive.id,
+      ownerSubject: 'usr_hard',
+      externalMsgId: 'crash_recover_1',
+      contentKind: 'text',
+      filename: 'recover.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('survives crash', 'utf8'),
+    })
+    await pool.query(
+      `UPDATE external_ingest_batches SET status = 'flushing', updated_at = $2::timestamptz WHERE id = $1`,
+      [staged.batchId, new Date(clockMs - 180_000).toISOString()],
+    )
+    const recovered = await domainUnbounded.flushDueBatchesOnce()
+    expect(recovered.some((r) => r.batchId === staged.batchId && r.archivedItems.length === 1)).toBe(true)
   })
 })

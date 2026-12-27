@@ -7,7 +7,10 @@
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import {
+  CANONICAL_MESH_TOPICS,
   CreateMeshPeerLinkRequestSchema,
+  EXTERNAL_SOURCE_MESH_TOPICS,
+  PEER_MESH_ALLOWED_TOPICS,
   uriMatchesPeerLinkPattern,
   type CreateMeshPeerLinkResponse,
   type DeleteMeshPeerLinkResponse,
@@ -63,6 +66,67 @@ const WAKEUP_RANK: Record<MeshWakeupPolicy, number> = {
   passive_index: 0,
   when_idle: 1,
   urgent: 2,
+}
+
+const MESH_NEVER_ALLOWED_TOPICS: ReadonlySet<string> = new Set([
+  'platform.agent_reply',
+  'owner.iteration_request',
+])
+const PEER_ALLOWED_TOPIC_SET: ReadonlySet<string> = new Set(PEER_MESH_ALLOWED_TOPICS)
+const EXTERNAL_ALLOWED_TOPIC_SET: ReadonlySet<string> = new Set(EXTERNAL_SOURCE_MESH_TOPICS)
+const PLATFORM_OR_SYSTEM_ALLOWED_TOPICS: ReadonlySet<string> = new Set([
+  ...CANONICAL_MESH_TOPICS.filter((t) => t !== 'external.ingest.batch'),
+  'ops.supply_alert',
+])
+
+export function normalizeRateLimitEndpointKey(parsed: ParsedEndpointUri): string {
+  if (parsed.kind === 'project_agent') {
+    return `agent://project/${parsed.projectId}`
+  }
+  return parsed.uri
+}
+
+export function assertAllowedMeshTopic(
+  topic: string,
+  from: ParsedEndpointUri,
+  caller: MeshCallerAuth,
+): void {
+  if (MESH_NEVER_ALLOWED_TOPICS.has(topic)) {
+    throw new HttpError(
+      403,
+      'mesh_topic_forbidden',
+      `Topic "${topic}" is forbidden on the AgentEvents mesh`,
+    )
+  }
+  if (from.kind === 'project_agent' || caller.kind === 'bridge') {
+    if (!PEER_ALLOWED_TOPIC_SET.has(topic)) {
+      throw new HttpError(
+        403,
+        'mesh_topic_forbidden',
+        `Project/bridge mesh senders may only emit ${PEER_MESH_ALLOWED_TOPICS.join(', ')} (got "${topic}")`,
+      )
+    }
+    return
+  }
+  if (from.kind === 'external_source') {
+    if (!EXTERNAL_ALLOWED_TOPIC_SET.has(topic)) {
+      throw new HttpError(
+        403,
+        'mesh_topic_forbidden',
+        `External source mesh senders may only emit ${EXTERNAL_SOURCE_MESH_TOPICS.join(', ')} (got "${topic}")`,
+      )
+    }
+    return
+  }
+  if (from.kind === 'platform_agent' || from.kind === 'system') {
+    if (!PLATFORM_OR_SYSTEM_ALLOWED_TOPICS.has(topic)) {
+      throw new HttpError(
+        403,
+        'mesh_topic_forbidden',
+        `Topic "${topic}" is not permitted for ${from.kind} mesh senders`,
+      )
+    }
+  }
 }
 
 export function clampWakeupPolicy(
@@ -141,7 +205,7 @@ export async function authorizeMeshRouteTx(
   const { from, to, topic, severity, requestedWakeupPolicy, caller } = input
   const sameTenantPolicy: MeshSameTenantPolicy = input.sameTenantPolicy ?? 'explicit_links_only'
 
-  // 1. Hard Sender Identity / Privilege Separation Guards (PR #97)
+  // 1. Hard Sender Identity / Privilege Separation Guards (PR #97) & Topic Allowlists
   if (from.kind === 'external_source') {
     if (caller.kind !== 'internal') {
       throw new HttpError(
@@ -173,6 +237,7 @@ export async function authorizeMeshRouteTx(
       'Direct sending from human:// URIs is not permitted on the agent mesh',
     )
   }
+  assertAllowedMeshTopic(topic, from, caller)
 
   // 2. Route Matrix Evaluation
   // Case A: project_agent -> project_agent
@@ -433,6 +498,15 @@ const MAX_TRACKED_KEYS = 2_000
 export class MeshRateLimiter {
   private readonly pairWindows = new Map<string, number[]>()
   private readonly senderWindows = new Map<string, number[]>()
+  private readonly maxTrackedKeys: number
+
+  constructor(maxTrackedKeys = MAX_TRACKED_KEYS) {
+    this.maxTrackedKeys = Math.max(1, Math.floor(maxTrackedKeys))
+  }
+
+  getTrackedKeyCounts(): { pairs: number; senders: number } {
+    return { pairs: this.pairWindows.size, senders: this.senderWindows.size }
+  }
 
   private pruneAndCheck(
     store: Map<string, number[]>,
@@ -440,15 +514,20 @@ export class MeshRateLimiter {
     limit: number,
     nowMs: number,
   ): { ok: true; timestamps: number[] } | { ok: false; retryAfterSeconds: number } {
-    if (store.size > MAX_TRACKED_KEYS) {
-      const cutoff = nowMs - RATE_WINDOW_MS
+    const cutoff = nowMs - RATE_WINDOW_MS
+    if (store.size >= this.maxTrackedKeys && !store.has(key)) {
       for (const [k, arr] of store.entries()) {
         if (arr.length === 0 || arr[arr.length - 1]! <= cutoff) {
           store.delete(k)
         }
       }
+      // Hard cap: evict oldest active buckets if still at/above ceiling
+      while (store.size >= this.maxTrackedKeys) {
+        const oldestKey = store.keys().next().value
+        if (oldestKey === undefined) break
+        store.delete(oldestKey)
+      }
     }
-    const cutoff = nowMs - RATE_WINDOW_MS
     const prev = store.get(key) ?? []
     const recent = prev.filter((ts) => ts > cutoff)
     if (recent.length >= limit) {
@@ -461,39 +540,42 @@ export class MeshRateLimiter {
   }
 
   consumeOrThrow(
-    fromUri: string,
-    toUri: string,
+    fromKey: string,
+    toKey: string,
     options: { pairPerMin?: number; senderPerMin?: number; nowMs?: number } = {},
   ): void {
     const nowMs = options.nowMs ?? Date.now()
     const pairLimit = Math.max(1, Math.floor(options.pairPerMin ?? 20))
     const senderLimit = Math.max(pairLimit, Math.floor(options.senderPerMin ?? Math.max(60, pairLimit * 3)))
-    const pairKey = `${fromUri}\0${toUri}`
+    const pairKey = `${fromKey}\0${toKey}`
 
     const pairCheck = this.pruneAndCheck(this.pairWindows, pairKey, pairLimit, nowMs)
     if (!pairCheck.ok) {
       throw new HttpError(
         429,
         'mesh_rate_limited',
-        `Mesh pair rate limit exceeded (${pairLimit}/min for ${fromUri} -> ${toUri})`,
+        `Mesh pair rate limit exceeded (${pairLimit}/min for ${fromKey} -> ${toKey})`,
         { retryAfterSeconds: pairCheck.retryAfterSeconds, limit: pairLimit, scope: 'pair' },
       )
     }
 
-    const senderCheck = this.pruneAndCheck(this.senderWindows, fromUri, senderLimit, nowMs)
+    const senderCheck = this.pruneAndCheck(this.senderWindows, fromKey, senderLimit, nowMs)
     if (!senderCheck.ok) {
       throw new HttpError(
         429,
         'mesh_rate_limited',
-        `Mesh sender rate limit exceeded (${senderLimit}/min for ${fromUri})`,
+        `Mesh sender rate limit exceeded (${senderLimit}/min for ${fromKey})`,
         { retryAfterSeconds: senderCheck.retryAfterSeconds, limit: senderLimit, scope: 'sender' },
       )
     }
 
     pairCheck.timestamps.push(nowMs)
     senderCheck.timestamps.push(nowMs)
+    // Refresh insertion order for LRU-like bounded eviction
+    this.pairWindows.delete(pairKey)
     this.pairWindows.set(pairKey, pairCheck.timestamps)
-    this.senderWindows.set(fromUri, senderCheck.timestamps)
+    this.senderWindows.delete(fromKey)
+    this.senderWindows.set(fromKey, senderCheck.timestamps)
   }
 
   reset(): void {

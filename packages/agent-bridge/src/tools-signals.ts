@@ -5,7 +5,10 @@
 // Defines wire-identical Zod schemas matching `CONTRACT.md` Section 1.1 & 3.1 so `packages/agent-bridge`
 // builds and tests standalone in parallel with `packages/container-protocol`.
 import { z } from 'zod'
-import { ThreadRichBlockSchema } from '@agentrouter-top/container-protocol'
+import {
+  CANONICAL_MESH_TOPICS,
+  ThreadRichBlockSchema,
+} from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from './client.ts'
 import { redactSecrets } from './edge-filter.ts'
 
@@ -26,6 +29,7 @@ export type CanonicalPlatformSignalTopic = z.infer<typeof CanonicalPlatformSigna
 export const AGENT_FORBIDDEN_SIGNAL_TOPICS = [
   'platform.agent_reply',
   'owner.iteration_request',
+  ...CANONICAL_MESH_TOPICS,
 ] as const
 
 export const PLATFORM_SIGNAL_TOPIC_REGEX = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}$/
@@ -325,7 +329,7 @@ export const ContainerEmitSignalInputSchema = z.object({
     (topic) => !(AGENT_FORBIDDEN_SIGNAL_TOPICS as readonly string[]).includes(topic),
     {
       message:
-        'Agents cannot emit platform.agent_reply or owner.iteration_request signals directly',
+        'Agents cannot emit privileged platform or reserved mesh topics directly (use container_mesh_send for peer A2A messages)',
     },
   ),
   title: z.string().trim().min(1).max(200),

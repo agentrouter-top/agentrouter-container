@@ -65,16 +65,16 @@ import { BRIDGE_MCP_TOOL_COUNT } from './tools.ts'
 import { fetchVerifiedBundleInstructions } from './watch/bundle-ssrf.ts'
 import {
   WATCH_MESH_TOPICS,
-  enqueueMeshItemAtomic,
-  evaluateMeshItemWakeup,
-  hasWakeableMeshItems,
-  markMeshItemsConsumedAtomic,
-  parseMeshSignalToInboxItem,
   readPendingMeshItems,
-  recordMeshItemAttemptAtomic,
-  writeWatchMeshCursorAtomic,
   type PendingMeshInboxItem,
 } from './watch/mesh-inbox.ts'
+import {
+  checkPostClaimMeshWakeup,
+  processIncomingMeshSignal,
+  settleTurnMeshItemsFailure,
+  settleTurnMeshItemsSuccess,
+  tryTriggerPendingMeshTurn,
+} from './watch/mesh-runtime.ts'
 import {
   PLATFORM_REPLY_TOPIC,
   enqueuePlatformReplyAtomic,
@@ -241,6 +241,7 @@ export * from './watch/voice.ts'
 export * from './watch/handoff.ts'
 export * from './watch/platform-reply-inbox.ts'
 export * from './watch/mesh-inbox.ts'
+export * from './watch/mesh-runtime.ts'
 export * from './watch/prompt-safety.ts'
 export * from './watch/prompt-builders.ts'
 export * from './watch/slash-isolation.ts'
@@ -2251,6 +2252,15 @@ export class AgentWatchDaemon {
       return { status: 'stopping' }
     }
 
+    if (
+      signal.actorRole === 'agent' ||
+      signal.actorRole === 'customer' ||
+      signal.source === 'agent_mcp'
+    ) {
+      await this.advancePlatformReplyCursor(signal.seq)
+      return { status: 'ignored_untrusted_actor' }
+    }
+
     const parsed = parsePlatformReplySignalToInboxItem(signal, {
       secrets: this.secretsToRedact,
     })
@@ -2393,157 +2403,33 @@ export class AgentWatchDaemon {
     signal: PlatformSignal,
     options: { deferSchedule?: boolean } = {},
   ): Promise<{ status: string; dedupeKey?: string }> {
-    if (this.stopping || this.draining) {
-      return { status: 'stopping' }
-    }
-
-    const parsed = parseMeshSignalToInboxItem(signal, {
-      secrets: this.secretsToRedact,
-    })
-    if (!parsed) {
-      await this.advancePlatformReplyCursor(signal.seq)
-      return { status: 'ignored' }
-    }
-
-    const { item } = parsed
-    let project = this.knownProjects.get(item.projectId)
-    if (!project && typeof this.client.listProjects === 'function') {
-      try {
-        const refreshed = await this.client.listProjects({ limit: 100 })
-        for (const p of refreshed.projects) {
-          this.knownProjects.set(p.id, p)
-        }
-        project = this.knownProjects.get(item.projectId)
-      } catch {
-        // Non-fatal
-      }
-    }
-
-    if (!project) {
-      await this.advancePlatformReplyCursor(signal.seq)
-      return { status: 'ignored_unknown_project', dedupeKey: item.dedupeKey }
-    }
-
-    if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
-      await this.advancePlatformReplyCursor(signal.seq)
-      return { status: 'ignored_terminal', dedupeKey: item.dedupeKey }
-    }
-
-    const nowMs = Date.now()
-    const ownedByOther =
-      project.claimedBy !== null &&
-      (project.claimedBy !== this.client.agentId ||
-        (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== this.executorId)) &&
-      !isLeaseExpired(project.leaseExpiresAt, nowMs)
-    if (ownedByOther) {
-      await this.advancePlatformReplyCursor(signal.seq)
-      return { status: 'ignored_other_agent', dedupeKey: item.dedupeKey }
-    }
-
-    if (parsed.hopClamped) {
-      this.log('WARN', 'mesh_hop_clamped', {
-        projectId: item.projectId,
-        signalId: item.signalId,
-        traceId: item.traceId,
-        hopCount: item.hopCount,
-        maxHops: item.maxHops,
-      })
-    }
-    if (parsed.wakeupClamped) {
-      this.log('WARN', 'mesh_wakeup_clamped', {
-        projectId: item.projectId,
-        signalId: item.signalId,
-        trustLevel: item.trustLevel,
-        wakeupPolicy: item.wakeupPolicy,
-      })
-    }
-
-    const sandboxDir = this.resolveProjectSandboxDir(item.projectId)
-    const enqueueRes = await enqueueMeshItemAtomic(sandboxDir, item)
-    await this.advancePlatformReplyCursor(signal.seq)
-    await writeWatchMeshCursorAtomic(this.config.workDir, signal.seq).catch(() => {})
-
-    if (!enqueueRes.enqueued) {
-      this.log('INFO', 'mesh_item_duplicate_skipped', {
-        projectId: item.projectId,
-        signalId: item.signalId,
-        dedupeKey: item.dedupeKey,
-      })
-      return { status: 'duplicate', dedupeKey: item.dedupeKey }
-    }
-
-    const wakeupDecision = evaluateMeshItemWakeup(item, project)
-    if (wakeupDecision === 'passive_index') {
-      this.log('INFO', 'mesh_item_passive_indexed', {
-        projectId: item.projectId,
-        signalId: item.signalId,
-        kind: item.kind,
-        topic: item.topic,
-      })
-      return { status: 'passive_indexed', dedupeKey: item.dedupeKey }
-    }
-
-    if (wakeupDecision === 'deferred_quota') {
-      this.log('INFO', 'mesh_item_deferred_quota', {
-        projectId: item.projectId,
-        signalId: item.signalId,
-        kind: item.kind,
-        wakeupPolicy: item.wakeupPolicy,
-        workerQuotaState: project.usageSummary?.laneQuota?.workerQuotaState ?? 'unknown',
-      })
-      if (item.deliveryId && typeof this.client.ackMeshDelivery === 'function') {
-        await this.client
-          .ackMeshDelivery(item.deliveryId, {
-            status: 'deferred_quota',
-            errorCode:
-              project.deliveryReleaseMode === 'manual_release'
-                ? 'manual_release'
-                : 'reserve_only',
-          })
-          .catch(() => {})
-      }
-      return { status: 'deferred_quota', dedupeKey: item.dedupeKey }
-    }
-
-    if (options.deferSchedule) {
-      return { status: 'enqueued_wakeup', dedupeKey: item.dedupeKey }
-    }
-
-    if (this.stopping || this.draining) {
-      return { status: 'stopping', dedupeKey: item.dedupeKey }
-    }
-
-    if (await this.isProjectDrainingOnPeer(item.projectId)) {
-      this.log('INFO', 'mesh_item_deferred_draining_peer', {
-        projectId: item.projectId,
-        signalId: item.signalId,
-        dedupeKey: item.dedupeKey,
-      })
-      return { status: 'deferred_draining_peer', dedupeKey: item.dedupeKey }
-    }
-
-    if (
-      this.frontdeskActiveRuns.has(item.projectId) ||
-      this.frontdeskEvaluating.has(item.projectId)
-    ) {
-      this.frontdeskPendingRecheck.add(item.projectId)
-      this.log('INFO', 'mesh_item_queued_busy', {
-        projectId: item.projectId,
-        signalId: item.signalId,
-        dedupeKey: item.dedupeKey,
-      })
-      return { status: 'queued_busy', dedupeKey: item.dedupeKey }
-    }
-
-    this.log('INFO', 'mesh_wakeup_scheduled', {
-      projectId: item.projectId,
-      signalId: item.signalId,
-      kind: item.kind,
-      wakeupPolicy: item.wakeupPolicy,
-      decision: wakeupDecision,
-    })
-    void this.handleSseWakeup(item.projectId)
-    return { status: 'wakeup_scheduled', dedupeKey: item.dedupeKey }
+    return processIncomingMeshSignal(
+      {
+        stopping: this.stopping,
+        draining: this.draining,
+        agentId: this.client.agentId,
+        executorId: this.executorId,
+        workDir: this.config.workDir,
+        secretsToRedact: this.secretsToRedact,
+        maxConcurrentFrontdesk: this.maxConcurrentFrontdesk,
+        frontdeskActiveRuns: this.frontdeskActiveRuns,
+        frontdeskEvaluating: this.frontdeskEvaluating,
+        frontdeskPendingRecheck: this.frontdeskPendingRecheck,
+        knownProjects: this.knownProjects,
+        client: this.client,
+        log: (level, event, fields) => this.log(level, event, fields),
+        resolveProjectSandboxDir: (projectId) => this.resolveProjectSandboxDir(projectId),
+        advancePlatformReplyCursor: (seq) => this.advancePlatformReplyCursor(seq),
+        isProjectDrainingOnPeer: (projectId) => this.isProjectDrainingOnPeer(projectId),
+        scheduleWakeup: (projectId) => {
+          void this.handleSseWakeup(projectId)
+        },
+        isTerminalProjectStatus: (status) => TERMINAL_PROJECT_STATUSES.has(status),
+        isLeaseExpired: (leaseExpiresAt, nowMs) => isLeaseExpired(leaseExpiresAt, nowMs),
+      },
+      signal,
+      options,
+    )
   }
 
   private async runSseSubscriptionLoop(
@@ -2971,25 +2857,24 @@ export class AgentWatchDaemon {
               })
               return { status: 'triggered', promise, sseCursor: latestAgentSeq }
             }
-            const pendingMesh = await readPendingMeshItems(
-              this.resolveProjectSandboxDir(project.id),
-            )
-            if (
-              hasWakeableMeshItems(pendingMesh, project) &&
-              !this.stopping &&
-              !this.draining &&
-              this.frontdeskActiveRuns.size < this.maxConcurrentFrontdesk
-            ) {
-              const promise = this.launchFrontdeskTurn({
-                project,
-                state: seededState,
-                reason: 'mesh_event',
-                newCustomerEvents: [],
-                targetSeq: latestAgentSeq,
-                meshItems: pendingMesh,
-              })
-              return { status: 'triggered', promise, sseCursor: latestAgentSeq }
-            }
+            const meshTurn = await tryTriggerPendingMeshTurn({
+              sandboxDir: this.resolveProjectSandboxDir(project.id),
+              project,
+              stopping: this.stopping,
+              draining: this.draining,
+              activeRuns: this.frontdeskActiveRuns.size,
+              maxConcurrentRuns: this.maxConcurrentFrontdesk,
+              launch: (meshItems) =>
+                this.launchFrontdeskTurn({
+                  project,
+                  state: seededState,
+                  reason: 'mesh_event',
+                  newCustomerEvents: [],
+                  targetSeq: latestAgentSeq,
+                  meshItems,
+                }),
+            })
+            if (meshTurn) return { status: 'triggered', promise: meshTurn, sseCursor: latestAgentSeq }
             return { status: 'seeded_idle', sseCursor: latestAgentSeq }
           }
 
@@ -3076,25 +2961,24 @@ export class AgentWatchDaemon {
               })
               return { status: 'triggered', promise, sseCursor: maxSeq }
             }
-            const pendingMesh = await readPendingMeshItems(
-              this.resolveProjectSandboxDir(project.id),
-            )
-            if (
-              hasWakeableMeshItems(pendingMesh, project) &&
-              !this.stopping &&
-              !this.draining &&
-              this.frontdeskActiveRuns.size < this.maxConcurrentFrontdesk
-            ) {
-              const promise = this.launchFrontdeskTurn({
-                project,
-                state: seededBlankState,
-                reason: 'mesh_event',
-                newCustomerEvents: [],
-                targetSeq: maxSeq,
-                meshItems: pendingMesh,
-              })
-              return { status: 'triggered', promise, sseCursor: maxSeq }
-            }
+            const meshTurn = await tryTriggerPendingMeshTurn({
+              sandboxDir: this.resolveProjectSandboxDir(project.id),
+              project,
+              stopping: this.stopping,
+              draining: this.draining,
+              activeRuns: this.frontdeskActiveRuns.size,
+              maxConcurrentRuns: this.maxConcurrentFrontdesk,
+              launch: (meshItems) =>
+                this.launchFrontdeskTurn({
+                  project,
+                  state: seededBlankState,
+                  reason: 'mesh_event',
+                  newCustomerEvents: [],
+                  targetSeq: maxSeq,
+                  meshItems,
+                }),
+            })
+            if (meshTurn) return { status: 'triggered', promise: meshTurn, sseCursor: maxSeq }
             return { status: 'seeded_idle', sseCursor: maxSeq }
           }
         }
@@ -3212,25 +3096,24 @@ export class AgentWatchDaemon {
           })
           return { status: 'triggered', promise, sseCursor: state.lastHandledSeq }
         }
-        const pendingMesh = await readPendingMeshItems(sandboxDir)
-        if (hasWakeableMeshItems(pendingMesh, project)) {
-          if (
-            this.stopping ||
-            this.draining ||
-            this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk
-          ) {
-            return { status: 'idle', sseCursor: state.lastHandledSeq }
-          }
-          const promise = this.launchFrontdeskTurn({
-            project,
-            state,
-            reason: 'mesh_event',
-            newCustomerEvents: [],
-            targetSeq: state.lastHandledSeq,
-            meshItems: pendingMesh,
-          })
-          return { status: 'triggered', promise, sseCursor: state.lastHandledSeq }
-        }
+        const meshTurn = await tryTriggerPendingMeshTurn({
+          sandboxDir,
+          project,
+          stopping: this.stopping,
+          draining: this.draining,
+          activeRuns: this.frontdeskActiveRuns.size,
+          maxConcurrentRuns: this.maxConcurrentFrontdesk,
+          launch: (meshItems) =>
+            this.launchFrontdeskTurn({
+              project,
+              state,
+              reason: 'mesh_event',
+              newCustomerEvents: [],
+              targetSeq: state.lastHandledSeq,
+              meshItems,
+            }),
+        })
+        if (meshTurn) return { status: 'triggered', promise: meshTurn, sseCursor: state.lastHandledSeq }
         return { status: 'idle', sseCursor: state.lastHandledSeq }
       }
 
@@ -3273,25 +3156,24 @@ export class AgentWatchDaemon {
           })
           return { status: 'triggered', promise, sseCursor: maxDeltaSeq }
         }
-        const pendingMesh = await readPendingMeshItems(sandboxDir)
-        if (hasWakeableMeshItems(pendingMesh, project)) {
-          if (
-            this.stopping ||
-            this.draining ||
-            this.frontdeskActiveRuns.size >= this.maxConcurrentFrontdesk
-          ) {
-            return { status: 'idle', sseCursor: maxDeltaSeq }
-          }
-          const promise = this.launchFrontdeskTurn({
-            project,
-            state: { ...state, lastHandledSeq: Math.max(state.lastHandledSeq, maxDeltaSeq) },
-            reason: 'mesh_event',
-            newCustomerEvents: [],
-            targetSeq: Math.max(state.lastHandledSeq, maxDeltaSeq),
-            meshItems: pendingMesh,
-          })
-          return { status: 'triggered', promise, sseCursor: maxDeltaSeq }
-        }
+        const meshTurn = await tryTriggerPendingMeshTurn({
+          sandboxDir,
+          project,
+          stopping: this.stopping,
+          draining: this.draining,
+          activeRuns: this.frontdeskActiveRuns.size,
+          maxConcurrentRuns: this.maxConcurrentFrontdesk,
+          launch: (meshItems) =>
+            this.launchFrontdeskTurn({
+              project,
+              state: { ...state, lastHandledSeq: Math.max(state.lastHandledSeq, maxDeltaSeq) },
+              reason: 'mesh_event',
+              newCustomerEvents: [],
+              targetSeq: Math.max(state.lastHandledSeq, maxDeltaSeq),
+              meshItems,
+            }),
+        })
+        if (meshTurn) return { status: 'triggered', promise: meshTurn, sseCursor: maxDeltaSeq }
         return { status: 'idle', sseCursor: maxDeltaSeq }
       }
 
@@ -3623,6 +3505,19 @@ export class AgentWatchDaemon {
           quotaStatus: claimed.project.usageSummary?.quotaStatus ?? 'blocked',
         })
         return
+      }
+      if (reason === 'mesh_event') {
+        const postClaimMesh = await checkPostClaimMeshWakeup({
+          claimedProject: claimed.project,
+          sandboxDir: turnSandboxDir,
+          lane,
+          client: this.client,
+          log: (level, event, fields) => this.log(level, event, fields),
+        })
+        if (!postClaimMesh.shouldProceed) {
+          this.heartbeats.stop(project.id)
+          return
+        }
       }
       this.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
 
@@ -4219,18 +4114,12 @@ export class AgentWatchDaemon {
         if (injectedReplyKeys.length > 0) {
           await markPlatformRepliesConsumedAtomic(syncResult.sandboxDir, injectedReplyKeys)
         }
-        if (injectedMeshKeys.length > 0) {
-          await markMeshItemsConsumedAtomic(syncResult.sandboxDir, injectedMeshKeys)
-          if (typeof this.client.ackMeshDelivery === 'function') {
-            for (const item of injectedMeshItems) {
-              if (item.deliveryId) {
-                await this.client
-                  .ackMeshDelivery(item.deliveryId, { status: 'acked' })
-                  .catch(() => {})
-              }
-            }
-          }
-        }
+        await settleTurnMeshItemsSuccess({
+          sandboxDir: syncResult.sandboxDir,
+          items: injectedMeshItems,
+          dedupeKeys: injectedMeshKeys,
+          client: this.client,
+        })
 
         let safeHandledSeq = Math.max(state.lastHandledSeq, targetSeq)
         let sawAgentTextReplyAfterTarget = false
@@ -4469,28 +4358,13 @@ export class AgentWatchDaemon {
             })
           }
         }
-        if (injectedMeshKeys.length > 0) {
-          const { dropped } = await recordMeshItemAttemptAtomic(
-            syncResult.sandboxDir,
-            injectedMeshKeys,
-          )
-          for (const item of dropped) {
-            this.log('ERROR', 'mesh_item_dropped_max_attempts', {
-              projectId: project.id,
-              signalId: item.signalId,
-              dedupeKey: item.dedupeKey,
-              attempts: item.attempts,
-            })
-            if (item.deliveryId && typeof this.client.ackMeshDelivery === 'function') {
-              await this.client
-                .ackMeshDelivery(item.deliveryId, {
-                  status: 'dropped',
-                  errorCode: 'max_attempts',
-                })
-                .catch(() => {})
-            }
-          }
-        }
+        await settleTurnMeshItemsFailure({
+          projectId: project.id,
+          sandboxDir: syncResult.sandboxDir,
+          dedupeKeys: injectedMeshKeys,
+          client: this.client,
+          log: (level, event, fields) => this.log(level, event, fields),
+        })
         const errorText = redactSecrets(
           result.errorMessage ||
             result.stderrSummary ||
@@ -4571,25 +4445,13 @@ export class AgentWatchDaemon {
           })
         }
       }
-      if (injectedMeshKeys.length > 0) {
-        const { dropped } = await recordMeshItemAttemptAtomic(
-          turnSandboxDir,
-          injectedMeshKeys,
-        ).catch(() => ({ dropped: [] as PendingMeshInboxItem[] }))
-        for (const item of dropped) {
-          this.log('ERROR', 'mesh_item_dropped_max_attempts', {
-            projectId: project.id,
-            signalId: item.signalId,
-            dedupeKey: item.dedupeKey,
-            attempts: item.attempts,
-          })
-          if (item.deliveryId && typeof this.client.ackMeshDelivery === 'function') {
-            await this.client
-              .ackMeshDelivery(item.deliveryId, { status: 'dropped', errorCode: 'max_attempts' })
-              .catch(() => {})
-          }
-        }
-      }
+      await settleTurnMeshItemsFailure({
+        projectId: project.id,
+        sandboxDir: turnSandboxDir,
+        dedupeKeys: injectedMeshKeys,
+        client: this.client,
+        log: (level, event, fields) => this.log(level, event, fields),
+      })
       this.recordRetryBackoff(this.frontdeskRetryState, project.id)
       this.log('ERROR', 'run_exception', {
         projectId: project.id,

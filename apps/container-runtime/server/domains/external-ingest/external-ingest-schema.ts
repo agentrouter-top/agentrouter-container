@@ -73,6 +73,10 @@ export const EXTERNAL_INGEST_SCHEMA_STATEMENTS: string[] = [
      ON external_ingest_batches (status, flush_after_at ASC)
      WHERE status = 'collecting'`,
 
+  `CREATE INDEX IF NOT EXISTS idx_external_ingest_batches_flushing_stale
+     ON external_ingest_batches (status, updated_at ASC)
+     WHERE status = 'flushing'`,
+
   `CREATE INDEX IF NOT EXISTS idx_external_ingest_batches_owner
      ON external_ingest_batches (owner_subject, created_at DESC)`,
 
@@ -93,9 +97,15 @@ export const EXTERNAL_INGEST_SCHEMA_STATEMENTS: string[] = [
     status TEXT NOT NULL DEFAULT 'staged'
       CHECK (status IN ('staged', 'archived', 'deduped', 'failed')),
     error_code TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (endpoint_id, external_msg_id)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+
+  `ALTER TABLE external_ingest_items
+     DROP CONSTRAINT IF EXISTS external_ingest_items_endpoint_id_external_msg_id_key`,
+
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_external_ingest_items_active_msg_id
+     ON external_ingest_items (endpoint_id, external_msg_id)
+     WHERE status <> 'failed'`,
 
   `CREATE INDEX IF NOT EXISTS idx_external_ingest_items_batch
      ON external_ingest_items (batch_id, created_at ASC)`,

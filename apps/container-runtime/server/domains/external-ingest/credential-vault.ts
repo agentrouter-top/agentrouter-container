@@ -2,9 +2,9 @@
 // - Tenant/endpoint/kind AAD binding (`${endpointId}\0${ownerSubject}\0${kind}\0v1`) prevents cross-tenant swap.
 // - Production / OIDC hard guard: fails closed with HTTP 503 (`credential_vault_unconfigured`) when
 //   `EXTERNAL_ENDPOINT_MASTER_KEY` is unset (ZERO silent fallback to weak keys!).
-// - Supports zero-downtime key rotation via `EXTERNAL_ENDPOINT_PREVIOUS_MASTER_KEYS` (`kid:key,...`).
+// - True zero-downtime key rotation via fingerprinted `kid` (`k_<sha256_8>`) + `EXTERNAL_ENDPOINT_PREVIOUS_MASTER_KEYS`.
 // - NEVER logs or includes plaintext secrets, master keys, or ciphertext in errors or DTOs.
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto'
 import type { ExternalEndpointKind } from '../../../../../packages/container-protocol/src/external-ingest.ts'
 import { HttpError } from '../../errors.ts'
 
@@ -34,6 +34,7 @@ export interface EncryptedCredentialEnvelope {
 
 export interface CredentialVaultOptions {
   masterKey?: string | null
+  masterKeyId?: string | null
   previousMasterKeys?: string | null
   sessionSecret?: string | null
   authMode?: 'dev_header' | 'local_account' | 'oidc'
@@ -62,6 +63,15 @@ function deriveAes256Key(rawKey: string, info: Buffer): Buffer {
   return Buffer.from(derived)
 }
 
+function computeKeyFingerprintKid(derivedKey: Buffer): string {
+  const fp = createHash('sha256')
+    .update('xuzhang:vault-kid:v1:')
+    .update(derivedKey)
+    .digest('hex')
+    .slice(0, 12)
+  return `k_${fp}`
+}
+
 function buildAadBuffer(ctx: CredentialVaultAadContext): Buffer {
   const endpointId = String(ctx.endpointId ?? '').trim()
   const ownerSubject = String(ctx.ownerSubject ?? '').trim()
@@ -79,20 +89,35 @@ function buildAadBuffer(ctx: CredentialVaultAadContext): Buffer {
   return Buffer.from(`${endpointId}\0${ownerSubject}\0${kind}\0v1`, 'utf8')
 }
 
-function parsePreviousKeyRing(rawList: string | null | undefined): Map<string, Buffer> {
-  const ring = new Map<string, Buffer>()
-  if (!rawList || !rawList.trim()) return ring
+function parsePreviousKeyRing(rawList: string | null | undefined): {
+  byKid: Map<string, Buffer>
+  orderedKeys: Buffer[]
+} {
+  const byKid = new Map<string, Buffer>()
+  const orderedKeys: Buffer[] = []
+  if (!rawList || !rawList.trim()) return { byKid, orderedKeys }
   for (const rawEntry of rawList.split(',')) {
     const entry = rawEntry.trim()
     if (!entry) continue
     const sepIdx = entry.indexOf(':')
-    if (sepIdx <= 0 || sepIdx === entry.length - 1) continue
-    const kid = entry.slice(0, sepIdx).trim()
-    const keyVal = entry.slice(sepIdx + 1).trim()
-    if (!kid || !keyVal || kid.length > 64) continue
-    ring.set(kid, deriveAes256Key(keyVal, HKDF_INFO_PRIMARY))
+    let kid: string | null = null
+    let keyVal: string
+    if (sepIdx > 0 && sepIdx < entry.length - 1) {
+      kid = entry.slice(0, sepIdx).trim()
+      keyVal = entry.slice(sepIdx + 1).trim()
+    } else {
+      keyVal = entry
+    }
+    if (!keyVal) continue
+    const derived = deriveAes256Key(keyVal, HKDF_INFO_PRIMARY)
+    const fpKid = computeKeyFingerprintKid(derived)
+    byKid.set(fpKid, derived)
+    if (kid && kid.length <= 64) {
+      byKid.set(kid, derived)
+    }
+    orderedKeys.push(derived)
   }
-  return ring
+  return { byKid, orderedKeys }
 }
 
 /**
@@ -125,10 +150,35 @@ export function inspectEncryptedCredentialMeta(rawJson: string | null | undefine
   return { hasCredentials: true, credentialKid: null }
 }
 
+function tryGcmDecryptWithKey(
+  key: Buffer,
+  iv: Buffer,
+  tag: Buffer,
+  ct: Buffer,
+  aad: Buffer,
+): Record<string, unknown> | null {
+  try {
+    const decipher = createDecipheriv(ENVELOPE_ALG, key, iv, {
+      authTagLength: AUTH_TAG_BYTES,
+    })
+    decipher.setAAD(aad)
+    decipher.setAuthTag(tag)
+    const plaintext = Buffer.concat([decipher.update(ct), decipher.final()])
+    const parsed = JSON.parse(plaintext.toString('utf8')) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null
+    }
+    return parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
 export class ExternalCredentialVault {
   private readonly primaryKid: string | null
   private readonly primaryKey: Buffer | null
   private readonly decryptKeys: Map<string, Buffer>
+  private readonly previousKeys: Buffer[]
   private readonly strictProductionMode: boolean
 
   constructor(options: CredentialVaultOptions = {}) {
@@ -142,7 +192,7 @@ export class ExternalCredentialVault {
     const isOidc = options.authMode === 'oidc'
     this.strictProductionMode = Boolean(isProd || isOidc)
 
-    const decryptKeys = parsePreviousKeyRing(options.previousMasterKeys)
+    const { byKid, orderedKeys } = parsePreviousKeyRing(options.previousMasterKeys)
     const configuredMaster = options.masterKey?.trim() || ''
 
     if (configuredMaster) {
@@ -152,9 +202,13 @@ export class ExternalCredentialVault {
         )
       }
       const key = deriveAes256Key(configuredMaster, HKDF_INFO_PRIMARY)
-      this.primaryKid = 'primary'
+      const fpKid = computeKeyFingerprintKid(key)
+      const explicitKid = options.masterKeyId?.trim()
+      const activeKid = explicitKid && explicitKid.length <= 64 ? explicitKid : fpKid
+      this.primaryKid = activeKid
       this.primaryKey = key
-      decryptKeys.set('primary', key)
+      byKid.set(activeKid, key)
+      byKid.set(fpKid, key)
     } else if (this.strictProductionMode) {
       this.primaryKid = null
       this.primaryKey = null
@@ -166,13 +220,14 @@ export class ExternalCredentialVault {
       const devKey = deriveAes256Key(devSeed, HKDF_INFO_DEV_FALLBACK)
       this.primaryKid = 'dev-fallback'
       this.primaryKey = devKey
-      decryptKeys.set('dev-fallback', devKey)
+      byKid.set('dev-fallback', devKey)
       warn(
         'DEV-ONLY: EXTERNAL_ENDPOINT_MASTER_KEY unset; using HKDF dev-fallback key derived from sessionSecret. Set EXTERNAL_ENDPOINT_MASTER_KEY before production deployment.',
       )
     }
 
-    this.decryptKeys = decryptKeys
+    this.decryptKeys = byKid
+    this.previousKeys = orderedKeys
   }
 
   isConfigured(): boolean {
@@ -248,15 +303,6 @@ export class ExternalCredentialVault {
       throw new HttpError(400, 'credential_envelope_invalid', 'Stored credential envelope is malformed')
     }
 
-    const key = this.decryptKeys.get(envelope.kid)
-    if (!key) {
-      throw new HttpError(
-        503,
-        'credential_vault_key_unavailable',
-        `Credential encryption key "${envelope.kid}" is unavailable`,
-      )
-    }
-
     const aad = buildAadBuffer(aadCtx)
     const iv = Buffer.from(envelope.iv, 'base64url')
     const tag = Buffer.from(envelope.tag, 'base64url')
@@ -265,25 +311,39 @@ export class ExternalCredentialVault {
       throw new HttpError(400, 'credential_envelope_invalid', 'Stored credential envelope has invalid nonce/tag')
     }
 
-    try {
-      const decipher = createDecipheriv(ENVELOPE_ALG, key, iv, {
-        authTagLength: AUTH_TAG_BYTES,
-      })
-      decipher.setAAD(aad)
-      decipher.setAuthTag(tag)
-      const plaintext = Buffer.concat([decipher.update(ct), decipher.final()])
-      const parsed = JSON.parse(plaintext.toString('utf8')) as unknown
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('decrypted payload is not an object')
+    // Build ordered deduplicated candidate key list:
+    // 1. Exact kid match (covers fingerprinted `k_...` and named rotation kids)
+    // 2. For legacy `kid === 'primary'` envelopes, try active primaryKey + all previousMasterKeys
+    const candidates: Buffer[] = []
+    const exact = this.decryptKeys.get(envelope.kid)
+    if (exact) candidates.push(exact)
+    if (envelope.kid === 'primary') {
+      if (this.primaryKey && !candidates.includes(this.primaryKey)) {
+        candidates.push(this.primaryKey)
       }
-      return parsed as Record<string, unknown>
-    } catch {
-      // Strictly generic error — NEVER leaks plaintext, key, or crypto internals!
+      for (const prev of this.previousKeys) {
+        if (!candidates.includes(prev)) candidates.push(prev)
+      }
+    }
+
+    if (candidates.length === 0) {
       throw new HttpError(
-        403,
-        'credential_aad_mismatch_or_corrupt',
-        'Failed to authenticate stored endpoint credentials',
+        503,
+        'credential_vault_key_unavailable',
+        `Credential encryption key "${envelope.kid}" is unavailable`,
       )
     }
+
+    for (const candidateKey of candidates) {
+      const decrypted = tryGcmDecryptWithKey(candidateKey, iv, tag, ct, aad)
+      if (decrypted) return decrypted
+    }
+
+    // Strictly generic error — NEVER leaks plaintext, key, or crypto internals!
+    throw new HttpError(
+      403,
+      'credential_aad_mismatch_or_corrupt',
+      'Failed to authenticate stored endpoint credentials',
+    )
   }
 }

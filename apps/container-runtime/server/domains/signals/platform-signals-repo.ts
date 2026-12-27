@@ -6,6 +6,7 @@ import type { EventEmitter } from 'node:events'
 import type { Pool, PoolClient } from 'pg'
 import {
   AckPlatformSignalRequestSchema,
+  CANONICAL_MESH_TOPICS,
   EmitPlatformSignalRequestSchema,
   PlatformSignalActorRoleSchema,
   PlatformSignalSeveritySchema,
@@ -369,9 +370,12 @@ export interface InsertPlatformSignalTxInput {
   preScrubbed?: boolean
 }
 
+export const MESH_RESERVED_SIGNAL_TOPICS: ReadonlySet<string> = new Set(CANONICAL_MESH_TOPICS)
+
 export const AGENT_FORBIDDEN_SIGNAL_TOPICS: ReadonlySet<string> = new Set([
   'platform.agent_reply',
   'owner.iteration_request',
+  ...CANONICAL_MESH_TOPICS,
 ])
 
 export function assertAllowedSignalTopicForActor(
@@ -379,6 +383,13 @@ export function assertAllowedSignalTopicForActor(
   actorRole: PlatformSignalActorRole,
   source: PlatformSignalSource,
 ): void {
+  if (MESH_RESERVED_SIGNAL_TOPICS.has(topic)) {
+    throw new HttpError(
+      403,
+      'forbidden_signal_topic',
+      `Mesh/external-ingest topic "${topic}" must be emitted via /api/bridge/v1/mesh/send or the internal ingest substrate`,
+    )
+  }
   if (
     (actorRole === 'agent' || source === 'agent_mcp') &&
     AGENT_FORBIDDEN_SIGNAL_TOPICS.has(topic)

@@ -174,13 +174,27 @@ describe('container-protocol agent-mesh URI grammar & schemas', () => {
       }).success,
     ).toBe(false)
 
-    // Validates CreateMeshPeerLinkRequest defaults
+    // Validates CreateMeshPeerLinkRequest defaults & rejects wildcard/privileged topics (P0-2)
     const linkReq = CreateMeshPeerLinkRequestSchema.parse({
       sourceProjectId: 'prj_a',
       targetProjectId: 'prj_b',
     })
     expect(linkReq.bidirectional).toBe(true)
     expect(linkReq.maxWakeupPolicy).toBe('when_idle')
+    expect(
+      CreateMeshPeerLinkRequestSchema.safeParse({
+        sourceProjectId: 'prj_a',
+        targetProjectId: 'prj_b',
+        allowedTopics: ['*'],
+      }).success,
+    ).toBe(false)
+    expect(
+      CreateMeshPeerLinkRequestSchema.safeParse({
+        sourceProjectId: 'prj_a',
+        targetProjectId: 'prj_b',
+        allowedTopics: ['platform.agent_reply'],
+      }).success,
+    ).toBe(false)
 
     // Backward-compatible PlatformSignal parsing (both legacy without mesh cols and enriched with mesh cols)
     const now = '2026-12-27T04:00:00.000Z'

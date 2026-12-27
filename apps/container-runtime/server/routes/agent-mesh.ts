@@ -2,7 +2,11 @@
 // - Bridge / Operator plane (`/api/bridge/v1/mesh/*`) with strict PR #97 token privilege separation
 // - Customer same-tenant peer-link management (`/api/container/v1/mesh/links*`)
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { MeshDeliveryStatusSchema, type MeshDeliveryStatus } from '@agentrouter-top/container-protocol'
+import {
+  MeshDeliveryStatusSchema,
+  parseEndpointUri,
+  type MeshDeliveryStatus,
+} from '@agentrouter-top/container-protocol'
 import {
   ackMeshDelivery,
   createMeshPeerLink,
@@ -147,6 +151,13 @@ export async function tryRouteBridgeMesh(
     if (!projectId) {
       throw new HttpError(400, 'missing_project_id', 'Query parameter projectId is required')
     }
+    if (caller.kind === 'bridge' && caller.scopedProjectId && projectId !== caller.scopedProjectId) {
+      throw new HttpError(
+        403,
+        'mesh_project_scope_mismatch',
+        `Bridge caller scoped to ${caller.scopedProjectId} cannot list peers for ${projectId}`,
+      )
+    }
     const result = await listMeshPeers(ctx.store.pool, projectId, {
       sameTenantPolicy: ctx.config.meshSameTenantPolicy,
     })
@@ -159,6 +170,26 @@ export async function tryRouteBridgeMesh(
       throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
     }
     const query = parseDeliveriesQuery(url)
+    if (caller.kind === 'bridge' && caller.scopedProjectId) {
+      if (query.projectId && query.projectId !== caller.scopedProjectId) {
+        throw new HttpError(
+          403,
+          'mesh_project_scope_mismatch',
+          `Bridge caller scoped to ${caller.scopedProjectId} cannot query deliveries for ${query.projectId}`,
+        )
+      }
+      if (query.toUri) {
+        const parsedTo = parseEndpointUri(query.toUri)
+        if (parsedTo.kind !== 'project_agent' || parsedTo.projectId !== caller.scopedProjectId) {
+          throw new HttpError(
+            403,
+            'mesh_project_scope_mismatch',
+            `Bridge caller scoped to ${caller.scopedProjectId} cannot query deliveries for ${query.toUri}`,
+          )
+        }
+      }
+      query.projectId = caller.scopedProjectId
+    }
     const result = await listMeshDeliveries(ctx.store.pool, query)
     sendJson(res, 200, result)
     return true
@@ -170,7 +201,9 @@ export async function tryRouteBridgeMesh(
     }
     const deliveryId = decodePathParam(ackMatch[1]!)
     const rawBody = await readJsonBody(req)
-    const result = await ackMeshDelivery(ctx.store.pool, deliveryId, rawBody)
+    const result = await ackMeshDelivery(ctx.store.pool, deliveryId, rawBody, {
+      scopedProjectId: caller.kind === 'bridge' ? caller.scopedProjectId : null,
+    })
     sendJson(res, 200, result)
     return true
   }

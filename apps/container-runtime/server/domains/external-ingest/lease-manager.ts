@@ -169,6 +169,7 @@ export class PollerLeaseManager {
   private scanTimer: ReturnType<typeof setInterval> | null = null
   private stopping = false
   private scanning = false
+  private inFlightScanPromise: Promise<number> | null = null
   private hooks: PollerRunnerHooks | null = null
   private connectors: ReadonlyMap<ExternalEndpointKind, IngestConnector> = new Map()
 
@@ -283,6 +284,7 @@ export class PollerLeaseManager {
          AND lease_owner = $2
          AND lease_fencing_token = $3
          AND status = 'active'
+         AND lease_expires_at > $5::timestamptz
        RETURNING lease_expires_at`,
       [endpointId, this.leaseOwner, fencingToken, expiresAtIso, nowIso],
     )
@@ -429,20 +431,42 @@ export class PollerLeaseManager {
     if (capacity <= 0) return 0
 
     this.scanning = true
-    try {
-      const claimed = await this.claimAvailableLeases(pollableKinds, capacity)
-      for (const item of claimed) {
-        const connector = this.connectors.get(item.endpoint.kind)
-        if (!connector || typeof connector.runPoller !== 'function') {
-          await this.releaseLease(item.endpoint.id, item.fencingToken).catch(() => {})
-          continue
+    let runPromise: Promise<number> | null = null
+    runPromise = (async () => {
+      try {
+        const claimed = await this.claimAvailableLeases(pollableKinds, capacity)
+        // Guard against shutdown race: if stop() began mid-claim, release immediately and never spawn!
+        if (this.stopping) {
+          await Promise.allSettled(
+            claimed.map((c) => this.releaseLease(c.endpoint.id, c.fencingToken)),
+          )
+          return 0
         }
-        this.spawnPoller(item, connector, this.hooks)
+        let spawned = 0
+        for (const item of claimed) {
+          if (this.stopping || !this.hooks) {
+            await this.releaseLease(item.endpoint.id, item.fencingToken).catch(() => {})
+            continue
+          }
+          const connector = this.connectors.get(item.endpoint.kind)
+          if (!connector || typeof connector.runPoller !== 'function') {
+            await this.releaseLease(item.endpoint.id, item.fencingToken).catch(() => {})
+            continue
+          }
+          this.spawnPoller(item, connector, this.hooks)
+          spawned += 1
+        }
+        return spawned
+      } finally {
+        this.scanning = false
+        if (this.inFlightScanPromise === runPromise) {
+          this.inFlightScanPromise = null
+        }
       }
-      return claimed.length
-    } finally {
-      this.scanning = false
-    }
+    })()
+
+    this.inFlightScanPromise = runPromise
+    return runPromise
   }
 
   private spawnPoller(
@@ -539,6 +563,14 @@ export class PollerLeaseManager {
     if (this.scanTimer) {
       clearInterval(this.scanTimer)
       this.scanTimer = null
+    }
+    if (this.inFlightScanPromise) {
+      await runWithTimeout(
+        async () => {
+          await this.inFlightScanPromise?.catch(() => {})
+        },
+        this.onLeaseReleaseTimeoutMs,
+      )
     }
     await this.releaseAllForOwner()
   }

@@ -647,8 +647,8 @@ describe('AgentEvents Universal Agent-to-Agent Mesh (PR-M1)', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Subject': 'alice' },
       body: JSON.stringify({
-        kind: 'webhook',
-        displayName: 'Alice Webhook Inbox',
+        kind: 'url_ingest',
+        displayName: 'Alice URL Inbox',
         defaultProjectId: prjAlice,
         wakeupPolicy: 'passive_index',
       }),
@@ -707,7 +707,7 @@ describe('AgentEvents Universal Agent-to-Agent Mesh (PR-M1)', () => {
       title: string
       summary: string
     }
-    expect(sig.fromUri).toBe(`source://alice/webhook/${ep.id}`)
+    expect(sig.fromUri).toBe(`source://alice/url_ingest/${ep.id}`)
     expect(sig.toUri).toBe(`agent://project/${prjAlice}/frontdesk`)
     expect(sig.trustLevel).toBe('untrusted_external')
     expect(sig.wakeupPolicy).toBe('passive_index')

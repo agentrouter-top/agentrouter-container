@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import type { EventEmitter } from 'node:events'
 import type { Pool, PoolClient } from 'pg'
 import {
+  CANONICAL_MESH_TOPICS,
   EmitPlatformSignalRequestSchema,
   MAX_A2A_AUTO_HOPS,
   ReplyPlatformSignalRequestSchema,
@@ -58,6 +59,7 @@ const NO_AUTOLINK_SIGNAL_TOPICS: ReadonlySet<string> = new Set([
   'platform.agent_reply',
   'coordinator.solo_drift',
   'frontdesk.solo_drift',
+  ...CANONICAL_MESH_TOPICS,
 ])
 
 const mapSeverityToPriority = (severity: PlatformSignalSeverity): PlatformThreadPriority =>

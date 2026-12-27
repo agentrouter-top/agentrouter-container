@@ -104,6 +104,7 @@ export function createContainerRuntimeServer(options: {
             eventsBus: store.eventsBus,
             sameTenantPolicy: config.meshSameTenantPolicy,
             pairRateLimitPerMin: config.meshRateLimitPairPerMin,
+            allowUrgentFromExternal: evt.allowUrgentWakeup === true,
           },
         )
         return { signalId: res.signal.id, deduplicated: res.deduplicated }

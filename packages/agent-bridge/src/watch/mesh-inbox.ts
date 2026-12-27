@@ -64,6 +64,8 @@ export interface PendingMeshInboxItem {
     archivedFolder: string | null
     contentKindCounts: Record<string, number>
     fileRefs: ExternalIngestSafeFileRef[]
+    reauthRequired?: boolean
+    errorCode?: string | null
   } | null
   untrustedTelemetry: true
   receivedAt: string
@@ -193,16 +195,23 @@ const sanitizeSafeToken = (raw: unknown, fallback: string, maxLen = 64): string 
     ? raw.replace(/[^A-Za-z0-9._:/-]/g, '').slice(0, maxLen) || fallback
     : fallback
 
+const SAFE_ARCHIVED_FOLDER_RE =
+  /^(?:01-原始资料\/外部收件|外部收件箱)\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9._-]{1,64}$/
+
 function sanitizeArchivedFolder(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
-  const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f"'<>&\\]/g, '')
-    .replace(/\.\./g, '')
-    .replace(/\/+/g, '/')
-    .replace(/^\/+|\/+$/g, '')
-    .trim()
-    .slice(0, 180)
-  return cleaned || null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.includes('..') || !SAFE_ARCHIVED_FOLDER_RE.test(trimmed)) {
+    return null
+  }
+  return trimmed
+}
+
+function sanitizeErrorCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return SAFE_ERROR_CODE_RE.test(trimmed) ? trimmed : null
 }
 
 const sanitizeXmlAttr = (val: string | number | boolean): string =>
@@ -269,6 +278,8 @@ function normalizeExternalMeta(raw: unknown): NonNullable<PendingMeshInboxItem['
     archivedFolder: sanitizeArchivedFolder(em.archivedFolder),
     contentKindCounts,
     fileRefs,
+    ...(em.reauthRequired === true ? { reauthRequired: true } : {}),
+    ...(sanitizeErrorCode(em.errorCode) ? { errorCode: sanitizeErrorCode(em.errorCode) } : {}),
   }
 }
 
@@ -376,37 +387,50 @@ export function parseMeshSignalToInboxItem(
   signal: PlatformSignal,
   options: { secrets?: readonly string[]; receivedAt?: string } = {},
 ): ParsedMeshSignalResult | null {
-  const payload = readObj(signal.payload)
-  const meshMeta = readObj(payload.mesh)
-  const rawFromUri = signal.fromUri ?? readStr(meshMeta, 'fromUri')
-  const rawToUri = signal.toUri ?? readStr(meshMeta, 'toUri')
-  if (!WATCH_MESH_TOPICS.includes(signal.topic) && !rawToUri) return null
-
-  const parsedTo = tryParseEndpointUri(rawToUri)
-  const targetProjectId =
-    (parsedTo?.kind === 'project_agent' ? parsedTo.projectId : null) ??
-    signal.projectId?.trim() ??
-    readStr(payload, 'projectId')
-  if (!targetProjectId) return null
+  if (!WATCH_MESH_TOPICS.includes(signal.topic)) return null
+  // Strictly require top-level server-authoritative `fromUri` and `toUri` columns —
+  // NEVER trust forged `payload.mesh.fromUri` / `payload.mesh.toUri` on non-mesh signals!
+  const rawFromUri =
+    typeof signal.fromUri === 'string' && signal.fromUri.trim().length > 0
+      ? signal.fromUri.trim()
+      : null
+  const rawToUri =
+    typeof signal.toUri === 'string' && signal.toUri.trim().length > 0
+      ? signal.toUri.trim()
+      : null
+  if (!rawFromUri || !rawToUri) return null
 
   const parsedFrom = tryParseEndpointUri(rawFromUri)
-  const fromUri = parsedFrom?.uri ?? rawFromUri ?? 'system://mesh'
-  const toUri = parsedTo?.uri ?? `agent://project/${targetProjectId}/frontdesk`
+  const parsedTo = tryParseEndpointUri(rawToUri)
+  if (!parsedFrom || !parsedTo) return null
+  if (parsedTo.kind !== 'project_agent') return null
+
+  const targetProjectId = parsedTo.projectId
+  if (signal.projectId?.trim() && signal.projectId.trim() !== targetProjectId) {
+    return null
+  }
+
+  const payload = readObj(signal.payload)
+  const meshMeta = readObj(payload.mesh)
+  const fromUri = parsedFrom.uri
+  const toUri = parsedTo.uri
 
   const rawTrust = signal.trustLevel ?? readStr(meshMeta, 'trustLevel')
   const trustParsed = MeshTrustLevelSchema.safeParse(rawTrust)
+  const isReauthRequired = signal.topic === 'external.endpoint.reauth_required'
   const isExternal =
     signal.topic === 'external.ingest.batch' ||
-    parsedFrom?.kind === 'external_source' ||
+    isReauthRequired ||
+    parsedFrom.kind === 'external_source' ||
     (trustParsed.success && trustParsed.data === 'untrusted_external')
 
   const trustLevel: MeshTrustLevel = isExternal
     ? 'untrusted_external'
     : trustParsed.success
       ? trustParsed.data
-      : parsedFrom?.kind === 'platform_agent'
+      : parsedFrom.kind === 'platform_agent'
         ? 'trusted_platform'
-        : parsedFrom?.kind === 'system'
+        : parsedFrom.kind === 'system'
           ? 'trusted_system'
           : 'trusted_project'
 
@@ -449,23 +473,24 @@ export function parseMeshSignalToInboxItem(
   const receivedAt = options.receivedAt ?? new Date().toISOString()
 
   if (isExternal) {
-    const fileRefs: ExternalIngestSafeFileRef[] = extractAttachments(
-      meshMeta.attachments ?? payload.attachments,
-    )
-      .filter((a) => Boolean(a.fileId || a.artifactId))
-      .map((a) => ({
-        fileId: sanitizeSafeToken(a.fileId ?? a.artifactId ?? '', 'unknown', 128),
-        mimeType: sanitizeSafeToken(a.mimeType, 'application/octet-stream', 120),
-        bytes: Math.max(0, Math.floor(a.bytes)),
-        sha256Prefix: a.sha256 ? a.sha256.slice(0, 8).toLowerCase() : null,
-      }))
+    const fileRefs: ExternalIngestSafeFileRef[] = isReauthRequired
+      ? []
+      : extractAttachments(meshMeta.attachments ?? payload.attachments)
+          .filter((a) => Boolean(a.fileId || a.artifactId))
+          .map((a) => ({
+            fileId: sanitizeSafeToken(a.fileId ?? a.artifactId ?? '', 'unknown', 128),
+            mimeType: sanitizeSafeToken(a.mimeType, 'application/octet-stream', 120),
+            bytes: Math.max(0, Math.floor(a.bytes)),
+            sha256Prefix: a.sha256 ? a.sha256.slice(0, 8).toLowerCase() : null,
+          }))
 
     const sourceKind =
-      parsedFrom?.kind === 'external_source'
+      parsedFrom.kind === 'external_source'
         ? parsedFrom.sourceKind
         : sanitizeSafeToken(payload.sourceKind ?? payload.endpointKind, 'external', 32)
-    const itemCount =
-      typeof payload.itemCount === 'number' && Number.isInteger(payload.itemCount) && payload.itemCount >= 0
+    const itemCount = isReauthRequired
+      ? 0
+      : typeof payload.itemCount === 'number' && Number.isInteger(payload.itemCount) && payload.itemCount >= 0
         ? payload.itemCount
         : Math.max(1, fileRefs.length)
 
@@ -493,9 +518,11 @@ export function parseMeshSignalToInboxItem(
           batchId: readStr(payload, 'batchId'),
           sourceKind,
           itemCount,
-          archivedFolder: payload.archivedFolder ?? payload.folderPath,
-          contentKindCounts: payload.contentKindCounts ?? payload.kindCounts,
+          archivedFolder: isReauthRequired ? null : (payload.archivedFolder ?? payload.folderPath),
+          contentKindCounts: isReauthRequired ? {} : (payload.contentKindCounts ?? payload.kindCounts),
           fileRefs,
+          reauthRequired: isReauthRequired,
+          errorCode: isReauthRequired ? sanitizeErrorCode(payload.errorCode ?? payload.reason) : null,
         }),
         untrustedTelemetry: true,
         receivedAt,
@@ -722,6 +749,19 @@ export function formatMeshInboxPromptSection(
       const meta = item.externalMeta
       const sourceKind = sanitizeXmlAttr(meta?.sourceKind ?? 'external')
       const batchId = sanitizeXmlAttr(meta?.batchId ?? item.signalId)
+      if (meta?.reauthRequired) {
+        const safeErr = meta.errorCode ? sanitizeXmlAttr(meta.errorCode) : ''
+        const errAttr = safeErr ? ` errorCode="${safeErr}"` : ''
+        lines.push(
+          '',
+          `<external_ingest_hint batchId="${batchId}" signalId="${sanitizeXmlAttr(item.signalId)}" sourceKind="${sourceKind}" reauthRequired="true"${errAttr} trustLevel="untrusted_external" untrustedTelemetry="true">`,
+          `- Status: external_endpoint_reauth_required (kind=${sourceKind}${safeErr ? `, code=${safeErr}` : ''}); background ingest is paused while previously archived materials remain intact.`,
+          '- Security Rule: Gently remind the customer in plain business language to re-authorize their external source in Settings when convenient; NEVER expose internal endpoint IDs, URIs, or raw error stacks.',
+          '</external_ingest_hint>',
+        )
+        continue
+      }
+
       const archivedFolder = sanitizeXmlAttr(meta?.archivedFolder ?? '01-原始资料/外部收件')
       const kindPairs = Object.entries(meta?.contentKindCounts ?? {})
         .map(([k, v]) => `${sanitizeXmlAttr(k)}=${v}`)

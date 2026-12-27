@@ -65,6 +65,18 @@ export const CANONICAL_MESH_TOPICS = [
 export const CanonicalMeshTopicSchema = z.enum(CANONICAL_MESH_TOPICS)
 export type CanonicalMeshTopic = z.infer<typeof CanonicalMeshTopicSchema>
 
+export const PEER_MESH_ALLOWED_TOPICS = ['agent.mesh_message', 'agent.mesh_reply'] as const
+export const PeerMeshTopicSchema = z.enum(PEER_MESH_ALLOWED_TOPICS)
+export type PeerMeshTopic = z.infer<typeof PeerMeshTopicSchema>
+
+export const EXTERNAL_SOURCE_MESH_TOPICS = [
+  'external.ingest.batch',
+  'external.endpoint.reauth_required',
+  'meeting.handoff',
+] as const
+export const ExternalSourceMeshTopicSchema = z.enum(EXTERNAL_SOURCE_MESH_TOPICS)
+export type ExternalSourceMeshTopic = z.infer<typeof ExternalSourceMeshTopicSchema>
+
 export const MESH_SAME_TENANT_POLICIES = ['explicit_links_only', 'allow_same_tenant'] as const
 export const MeshSameTenantPolicySchema = z.enum(MESH_SAME_TENANT_POLICIES)
 export type MeshSameTenantPolicy = z.infer<typeof MeshSameTenantPolicySchema>
@@ -497,9 +509,9 @@ export const CreateMeshPeerLinkRequestSchema = z.object({
   targetRole: z.string().trim().regex(AGENT_ROLE_RE).optional(),
   bidirectional: z.boolean().default(true),
   allowedTopics: z
-    .array(z.union([z.literal('*'), PlatformSignalTopicSchema]))
+    .array(PeerMeshTopicSchema)
     .min(1)
-    .max(16)
+    .max(8)
     .default(['agent.mesh_message', 'agent.mesh_reply']),
   maxWakeupPolicy: MeshWakeupPolicySchema.default('when_idle'),
 })

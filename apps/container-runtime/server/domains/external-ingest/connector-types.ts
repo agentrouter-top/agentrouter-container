@@ -169,6 +169,7 @@ export interface ExternalIngestMeshEventInput {
   }
   attachments: ExternalIngestMeshAttachment[]
   wakeupPolicy: ExternalIngestWakeupPolicy
+  allowUrgentWakeup?: boolean
   trustLevel: 'untrusted_external'
   ownerSubject: string
   targetProjectId: string | null

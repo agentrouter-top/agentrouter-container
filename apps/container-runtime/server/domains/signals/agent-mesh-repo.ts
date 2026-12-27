@@ -2,45 +2,43 @@
 // - `sendMeshMessage`: ACL + authoritative hop/trace/rate/16KB guards + transactional signal & delivery insert + live SSE emit
 // - `listMeshPeers`: same-tenant peer discovery (`mesh_peer_links` + `project_external_refs` + platform endpoints)
 // - `listMeshDeliveries` & `ackMeshDelivery`: durable per-recipient Watch catch-up & monotonic acks
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { EventEmitter } from 'node:events'
-import type { Pool } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import {
-  AckMeshDeliveryRequestSchema,
   MESH_ENVELOPE_MAX_BYTES,
   MESH_MAX_HOPS_HARD_CAP,
   MESH_MAX_TRACE_MESSAGES,
-  MeshDeliveryStatusSchema,
   MeshSendRequestSchema,
-  formatEndpointUri,
   parseEndpointUri,
-  parseMeshPeerLinkUri,
-  type AckMeshDeliveryResponse,
-  type ListMeshDeliveriesResponse,
-  type ListMeshPeersResponse,
+  tryParseEndpointUri,
   type MeshAttachmentRef,
-  type MeshDelivery,
-  type MeshDeliveryStatus,
-  type MeshPeerDescriptor,
   type MeshSameTenantPolicy,
   type MeshSendResponse,
   type MeshTrustLevel,
   type MeshWakeupPolicy,
-  type PlatformSignal,
+  type ParsedEndpointUri,
   type PlatformSignalActorRole,
   type PlatformSignalSource,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { sanitizeFeedbackText } from '../feedback/feedback-sanitizer.ts'
-import { toIso, toIsoOrNull } from '../shared/mappers.ts'
 import { ensureAgentMeshSchema } from './agent-mesh-schema.ts'
+import {
+  ackMeshDelivery,
+  listMeshDeliveries,
+  listMeshPeers,
+  mapMeshDeliveryRow,
+  type ListMeshDeliveriesQuery,
+} from './agent-mesh-queries.ts'
 import {
   authorizeMeshRouteTx,
   createMeshPeerLink,
   deleteMeshPeerLink,
   getMeshRateLimiter,
   listMeshPeerLinks,
+  normalizeRateLimitEndpointKey,
   type MeshCallerAuth,
 } from './mesh-acl.ts'
 import {
@@ -50,51 +48,17 @@ import {
   sanitizeSignalPayload,
 } from './platform-signals-repo.ts'
 
-export { createMeshPeerLink, deleteMeshPeerLink, listMeshPeerLinks }
+export {
+  ackMeshDelivery,
+  createMeshPeerLink,
+  deleteMeshPeerLink,
+  listMeshDeliveries,
+  listMeshPeerLinks,
+  listMeshPeers,
+  type ListMeshDeliveriesQuery,
+}
 
 const MESH_PAYLOAD_MAX_CHARS = 12_000
-const DELIVERY_STATUS_RANK: Record<MeshDeliveryStatus, number> = {
-  pending: 0,
-  deferred_quota: 1,
-  delivered: 2,
-  acked: 3,
-  dropped: 3,
-}
-const WAKEUP_RANK: Record<MeshWakeupPolicy, number> = {
-  passive_index: 0,
-  when_idle: 1,
-  urgent: 2,
-}
-const PEER_SOURCE_PRIORITY: Record<MeshPeerDescriptor['linkSource'], number> = {
-  explicit_link: 4,
-  external_ref: 3,
-  same_tenant_policy: 2,
-  same_project: 1,
-  platform: 0,
-}
-
-function mapMeshDeliveryRow(row: Record<string, unknown>, signal?: PlatformSignal): MeshDelivery {
-  return {
-    id: String(row.id),
-    signalId: String(row.signal_id),
-    signalSeq: Number(row.signal_seq),
-    traceId: String(row.trace_id),
-    fromUri: String(row.from_uri),
-    toUri: String(row.to_uri),
-    targetProjectId: row.target_project_id ? String(row.target_project_id) : null,
-    ownerSubject: row.owner_subject ? String(row.owner_subject) : null,
-    wakeupPolicy: String(row.wakeup_policy) as MeshWakeupPolicy,
-    trustLevel: String(row.trust_level) as MeshTrustLevel,
-    status: String(row.status) as MeshDeliveryStatus,
-    attempts: Number(row.attempts ?? 0),
-    deliveredAt: toIsoOrNull(row.delivered_at),
-    ackedAt: toIsoOrNull(row.acked_at),
-    errorCode: row.error_code !== null && row.error_code !== undefined ? String(row.error_code) : null,
-    createdAt: toIso(row.created_at),
-    updatedAt: toIso(row.updated_at),
-    ...(signal ? { signal } : {}),
-  }
-}
 
 function sanitizeAttachmentRefs(
   attachments: readonly MeshAttachmentRef[],
@@ -127,6 +91,79 @@ const mapFromKindToActorRole = (
   kind: ReturnType<typeof parseEndpointUri>['kind'],
 ): PlatformSignalActorRole =>
   kind === 'platform_agent' ? 'platform_agent' : kind === 'project_agent' ? 'agent' : 'system'
+
+function computeAdvisoryLockKeys(namespace: string, value: string): [number, number] {
+  const digest = createHash('sha256').update(`${namespace}\0${value}`).digest()
+  return [digest.readInt32BE(0), digest.readInt32BE(4)]
+}
+
+function buildTenantScopedIdempotencyKey(
+  rawKey: string | null,
+  ownerSubject: string | null,
+  callerKind: MeshCallerAuth['kind'],
+): string | null {
+  if (!rawKey) return null
+  const scope = ownerSubject ?? `caller:${callerKind}`
+  const direct = `mesh:${scope}:${rawKey}`
+  if (direct.length <= 128) return direct
+  const hash = createHash('sha256').update(`${scope}\0${rawKey}`).digest('hex').slice(0, 48)
+  return `mesh:h:${hash}`
+}
+
+function isMatchingSenderForParentRecipient(
+  sender: ParsedEndpointUri,
+  parentToUri: string,
+): boolean {
+  const parentTo = tryParseEndpointUri(parentToUri)
+  if (!parentTo) return false
+  if (sender.uri === parentTo.uri) return true
+  return (
+    sender.kind === 'project_agent' &&
+    parentTo.kind === 'project_agent' &&
+    sender.projectId === parentTo.projectId
+  )
+}
+
+async function enforceDbBurstRateLimitTx(
+  client: PoolClient,
+  from: ParsedEndpointUri,
+  to: ParsedEndpointUri,
+  pairLimit: number,
+  senderLimit: number,
+): Promise<void> {
+  const windowStartIso = new Date(Date.now() - 60_000).toISOString()
+  const fromPattern = from.kind === 'project_agent' ? `agent://project/${from.projectId}/%` : from.uri
+  const toPattern = to.kind === 'project_agent' ? `agent://project/${to.projectId}/%` : to.uri
+  const fromOp = from.kind === 'project_agent' ? 'LIKE' : '='
+  const toOp = to.kind === 'project_agent' ? 'LIKE' : '='
+
+  const counts = await client.query(
+    `SELECT
+       COUNT(*)::int AS sender_cnt,
+       COUNT(*) FILTER (WHERE to_uri ${toOp} $3)::int AS pair_cnt
+     FROM platform_signals
+     WHERE from_uri ${fromOp} $1 AND created_at >= $2::timestamptz`,
+    [fromPattern, windowStartIso, toPattern],
+  )
+  const pairCnt = Number(counts.rows[0]?.pair_cnt ?? 0)
+  if (pairCnt >= pairLimit) {
+    throw new HttpError(
+      429,
+      'mesh_rate_limited',
+      `Mesh pair rate limit exceeded (${pairLimit}/min)`,
+      { retryAfterSeconds: 60, limit: pairLimit, scope: 'pair' },
+    )
+  }
+  const senderCnt = Number(counts.rows[0]?.sender_cnt ?? 0)
+  if (senderCnt >= senderLimit) {
+    throw new HttpError(
+      429,
+      'mesh_rate_limited',
+      `Mesh sender rate limit exceeded (${senderLimit}/min)`,
+      { retryAfterSeconds: 60, limit: senderLimit, scope: 'sender' },
+    )
+  }
+}
 
 export interface SendMeshMessageOptions {
   caller: MeshCallerAuth
@@ -166,8 +203,12 @@ export async function sendMeshMessage(
   }
 
   await ensureAgentMeshSchema(pool)
-  const idemKey = cleanOptionalId(parsed.idempotencyKey, 128)
+  const rawIdemKey = cleanOptionalId(parsed.idempotencyKey, 128)
   const rateLimiter = getMeshRateLimiter(pool)
+  const fromRateKey = normalizeRateLimitEndpointKey(from)
+  const toRateKey = normalizeRateLimitEndpointKey(to)
+  const pairLimit = Math.max(1, Math.floor(options.pairRateLimitPerMin ?? 20))
+  const senderLimit = Math.max(pairLimit, Math.max(60, pairLimit * 3))
 
   const txResult = await withTransaction(pool, async (client) => {
     const acl = await authorizeMeshRouteTx(client, {
@@ -181,39 +222,54 @@ export async function sendMeshMessage(
       allowUrgentFromExternal: options.allowUrgentFromExternal,
     })
 
-    if (idemKey) {
+    const idemKey = buildTenantScopedIdempotencyKey(rawIdemKey, acl.ownerSubject, options.caller.kind)
+
+    const resolveExistingIdempotentTx = async (key: string) => {
       const existingSigRes = await client.query(
         `SELECT * FROM platform_signals WHERE idempotency_key = $1`,
-        [idemKey],
+        [key],
       )
-      if (existingSigRes.rows[0]) {
-        const existingSig = mapPlatformSignalRow(existingSigRes.rows[0])
-        if (existingSig.fromUri !== from.uri || existingSig.toUri !== to.uri) {
-          throw new HttpError(
-            409,
-            'mesh_idempotency_conflict',
-            `Idempotency key ${idemKey} is already bound to a different mesh route`,
-          )
-        }
-        const delRes = await client.query(
-          `SELECT * FROM mesh_deliveries WHERE signal_id = $1 AND to_uri = $2 LIMIT 1`,
-          [existingSig.id, to.uri],
+      if (!existingSigRes.rows[0]) return null
+      const existingSig = mapPlatformSignalRow(existingSigRes.rows[0])
+      if (existingSig.fromUri !== from.uri || existingSig.toUri !== to.uri) {
+        throw new HttpError(
+          409,
+          'mesh_idempotency_conflict',
+          `Idempotency key is already bound to a different mesh route`,
         )
-        if (delRes.rows[0]) {
-          return {
-            signal: existingSig,
-            delivery: mapMeshDeliveryRow(delRes.rows[0]),
-            traceId: existingSig.traceId ?? String(delRes.rows[0].trace_id),
-            hopCount: existingSig.hopCount ?? 0,
-            maxHops: existingSig.maxHops ?? MESH_MAX_HOPS_HARD_CAP,
-            deduplicated: true,
-          }
-        }
+      }
+      const delRes = await client.query(
+        `SELECT * FROM mesh_deliveries WHERE signal_id = $1 AND to_uri = $2 LIMIT 1`,
+        [existingSig.id, to.uri],
+      )
+      if (!delRes.rows[0]) {
+        throw new HttpError(
+          409,
+          'mesh_idempotency_conflict',
+          `Idempotency key conflicts with an existing non-matching delivery`,
+        )
+      }
+      return {
+        signal: existingSig,
+        delivery: mapMeshDeliveryRow(delRes.rows[0]),
+        traceId: existingSig.traceId ?? String(delRes.rows[0].trace_id),
+        hopCount: existingSig.hopCount ?? 0,
+        maxHops: existingSig.maxHops ?? MESH_MAX_HOPS_HARD_CAP,
+        deduplicated: true,
       }
     }
 
+    if (idemKey) {
+      const existing = await resolveExistingIdempotentTx(idemKey)
+      if (existing) return existing
+    }
+
     if (!options.bypassRateLimit) {
-      rateLimiter.consumeOrThrow(from.uri, to.uri, { pairPerMin: options.pairRateLimitPerMin })
+      rateLimiter.consumeOrThrow(fromRateKey, toRateKey, {
+        pairPerMin: pairLimit,
+        senderPerMin: senderLimit,
+      })
+      await enforceDbBurstRateLimitTx(client, from, to, pairLimit, senderLimit)
     }
 
     let traceId: string
@@ -222,7 +278,8 @@ export async function sendMeshMessage(
 
     if (parsed.replyToSignalId) {
       const parentRes = await client.query(
-        `SELECT id, trace_id, hop_count, max_hops, subject FROM platform_signals WHERE id = $1 FOR UPDATE`,
+        `SELECT id, trace_id, hop_count, max_hops, subject, from_uri, to_uri
+         FROM platform_signals WHERE id = $1 FOR UPDATE`,
         [parsed.replyToSignalId],
       )
       const parent = parentRes.rows[0]
@@ -233,21 +290,30 @@ export async function sendMeshMessage(
           `Parent mesh signal not found: ${parsed.replyToSignalId}`,
         )
       }
-      if (
-        options.caller.kind === 'bridge' &&
-        parent.subject &&
-        acl.ownerSubject &&
-        String(parent.subject) !== acl.ownerSubject
-      ) {
+      if (!parent.from_uri || !parent.to_uri || !parent.trace_id) {
         throw new HttpError(
-          403,
-          'mesh_cross_tenant_denied',
-          'Cannot reply to a mesh signal belonging to another tenant',
+          400,
+          'mesh_invalid_parent_signal',
+          `Signal ${parsed.replyToSignalId} is not a valid AgentEvents mesh signal`,
         )
       }
-      traceId = parent.trace_id
-        ? String(parent.trace_id)
-        : `trc_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+      if (options.caller.kind === 'bridge') {
+        if (!parent.subject || !acl.ownerSubject || String(parent.subject) !== acl.ownerSubject) {
+          throw new HttpError(
+            403,
+            'mesh_cross_tenant_denied',
+            'Cannot reply to a mesh signal belonging to another tenant',
+          )
+        }
+      }
+      if (!isMatchingSenderForParentRecipient(from, String(parent.to_uri))) {
+        throw new HttpError(
+          403,
+          'mesh_invalid_reply_sender',
+          `Sender ${from.uri} was not the recipient (${String(parent.to_uri)}) of parent signal ${parsed.replyToSignalId}`,
+        )
+      }
+      traceId = String(parent.trace_id)
       hopCount = Number(parent.hop_count ?? 0) + 1
       effectiveMaxHops = Math.min(
         Number(parent.max_hops ?? MESH_MAX_HOPS_HARD_CAP),
@@ -262,8 +328,57 @@ export async function sendMeshMessage(
           { hopCount, maxHops: effectiveMaxHops, traceId },
         )
       }
+    } else if (parsed.traceId) {
+      traceId = parsed.traceId
     } else {
-      traceId = parsed.traceId ?? `trc_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+      traceId = `trc_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+    }
+
+    // Serialize trace-level hop continuation & fan-out budget checks atomically across concurrent TXs
+    const [lockK1, lockK2] = computeAdvisoryLockKeys('mesh_trace', traceId)
+    await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [lockK1, lockK2])
+
+    // Prevent hop reset when reusing an existing traceId without replyToSignalId
+    if (!parsed.replyToSignalId && parsed.traceId) {
+      if (options.caller.kind === 'bridge' && acl.ownerSubject) {
+        const foreignTraceRes = await client.query(
+          `SELECT 1 FROM platform_signals
+           WHERE trace_id = $1 AND subject IS DISTINCT FROM $2 LIMIT 1`,
+          [traceId, acl.ownerSubject],
+        )
+        if (foreignTraceRes.rows.length > 0) {
+          throw new HttpError(
+            403,
+            'mesh_cross_tenant_denied',
+            'Cannot attach messages to a trace belonging to another tenant',
+          )
+        }
+      }
+      const fromMatchPattern =
+        from.kind === 'project_agent' ? `agent://project/${from.projectId}/%` : from.uri
+      const fromMatchOp = from.kind === 'project_agent' ? 'LIKE' : '='
+      const priorRes = await client.query(
+        `SELECT MAX(hop_count)::int AS max_hop, MIN(max_hops)::int AS min_max_hops
+         FROM platform_signals
+         WHERE trace_id = $1 AND to_uri ${fromMatchOp} $2`,
+        [traceId, fromMatchPattern],
+      )
+      if (priorRes.rows[0]?.max_hop !== null && priorRes.rows[0]?.max_hop !== undefined) {
+        hopCount = Number(priorRes.rows[0].max_hop) + 1
+        effectiveMaxHops = Math.min(
+          Number(priorRes.rows[0].min_max_hops ?? MESH_MAX_HOPS_HARD_CAP),
+          parsed.maxHops,
+          MESH_MAX_HOPS_HARD_CAP,
+        )
+        if (hopCount > effectiveMaxHops) {
+          throw new HttpError(
+            429,
+            'mesh_hop_limit_exceeded',
+            `Mesh hop limit exceeded (${hopCount}/${effectiveMaxHops}) on trace ${traceId}`,
+            { hopCount, maxHops: effectiveMaxHops, traceId },
+          )
+        }
+      }
     }
 
     const effectiveExpectReply = hopCount >= effectiveMaxHops ? false : parsed.expectReply
@@ -359,23 +474,11 @@ export async function sendMeshMessage(
 
     const inserted = await client.query(insertSql, insertParams)
     if (!inserted.rows[0] && idemKey) {
-      const existing = await client.query(
-        `SELECT * FROM platform_signals WHERE idempotency_key = $1`,
-        [idemKey],
-      )
-      const existingSig = mapPlatformSignalRow(existing.rows[0]!)
-      const delRes = await client.query(
-        `SELECT * FROM mesh_deliveries WHERE signal_id = $1 AND to_uri = $2 LIMIT 1`,
-        [existingSig.id, to.uri],
-      )
-      return {
-        signal: existingSig,
-        delivery: mapMeshDeliveryRow(delRes.rows[0]!),
-        traceId: existingSig.traceId ?? traceId,
-        hopCount: existingSig.hopCount ?? hopCount,
-        maxHops: existingSig.maxHops ?? effectiveMaxHops,
-        deduplicated: true,
+      const existing = await resolveExistingIdempotentTx(idemKey)
+      if (!existing) {
+        throw new HttpError(409, 'mesh_idempotency_conflict', 'Concurrent idempotency conflict')
       }
+      return existing
     }
 
     const signal = mapPlatformSignalRow(inserted.rows[0]!)
@@ -426,289 +529,4 @@ export async function sendMeshMessage(
     remainingHops: Math.max(0, txResult.maxHops - txResult.hopCount),
     deduplicated: txResult.deduplicated,
   }
-}
-
-// ---- Peer Discovery (Strictly Same-Tenant Scoped) -------------------------------------------------------
-
-export async function listMeshPeers(
-  pool: Pool,
-  projectId: string,
-  options: { sameTenantPolicy?: MeshSameTenantPolicy } = {},
-): Promise<ListMeshPeersResponse> {
-  await ensureAgentMeshSchema(pool)
-  const sameTenantPolicy = options.sameTenantPolicy ?? 'explicit_links_only'
-
-  const projRes = await pool.query(
-    `SELECT id, subject, title FROM projects WHERE id = $1 AND purged_at IS NULL`,
-    [projectId],
-  )
-  const projRow = projRes.rows[0]
-  if (!projRow) {
-    throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
-  }
-
-  const ownerSubject = String(projRow.subject)
-  const selfUri = formatEndpointUri({ kind: 'project_agent', projectId, role: 'frontdesk' })
-  const sibRes = await pool.query(
-    `SELECT id, title FROM projects WHERE subject = $1 AND purged_at IS NULL AND id <> $2`,
-    [ownerSubject, projectId],
-  )
-  const siblingTitleById = new Map<string, string>(
-    sibRes.rows.map((r) => [String(r.id), String(r.title ?? '')]),
-  )
-
-  const peerMap = new Map<string, MeshPeerDescriptor>()
-  const upsertPeer = (candidate: MeshPeerDescriptor) => {
-    const existing = peerMap.get(candidate.uri)
-    if (!existing) {
-      peerMap.set(candidate.uri, candidate)
-      return
-    }
-    const existingPrio = PEER_SOURCE_PRIORITY[existing.linkSource]
-    const candPrio = PEER_SOURCE_PRIORITY[candidate.linkSource]
-    if (
-      candPrio > existingPrio ||
-      (candPrio === existingPrio &&
-        WAKEUP_RANK[candidate.maxWakeupPolicy] > WAKEUP_RANK[existing.maxWakeupPolicy])
-    ) {
-      peerMap.set(candidate.uri, candidate)
-    }
-  }
-
-  const linksRes = await pool.query(
-    `SELECT source_uri, target_uri, bidirectional, allowed_topics_json, max_wakeup_policy
-     FROM mesh_peer_links WHERE owner_subject = $1 AND enabled = TRUE`,
-    [ownerSubject],
-  )
-  for (const row of linksRes.rows) {
-    let srcParsed: ReturnType<typeof parseMeshPeerLinkUri>
-    let tgtParsed: ReturnType<typeof parseMeshPeerLinkUri>
-    try {
-      srcParsed = parseMeshPeerLinkUri(String(row.source_uri))
-      tgtParsed = parseMeshPeerLinkUri(String(row.target_uri))
-    } catch {
-      continue
-    }
-    const allowedTopics = Array.isArray(row.allowed_topics_json)
-      ? row.allowed_topics_json.filter((t: unknown): t is string => typeof t === 'string' && t.length > 0)
-      : ['agent.mesh_message', 'agent.mesh_reply']
-    const maxWakeupPolicy = String(row.max_wakeup_policy) as MeshWakeupPolicy
-
-    const registerPeer = (peerPat: ReturnType<typeof parseMeshPeerLinkUri>) => {
-      if (peerPat.kind === 'project_pattern') {
-        if (peerPat.projectId === projectId) return
-        const title = siblingTitleById.get(peerPat.projectId)
-        if (title === undefined) return
-        const role = peerPat.role === '*' ? 'frontdesk' : peerPat.role
-        upsertPeer({
-          uri: formatEndpointUri({ kind: 'project_agent', projectId: peerPat.projectId, role }),
-          kind: 'project_agent',
-          projectId: peerPat.projectId,
-          projectTitle: title,
-          role,
-          agentId: null,
-          linkSource: 'explicit_link',
-          maxWakeupPolicy,
-          allowedTopics,
-        })
-      } else {
-        upsertPeer({
-          uri: peerPat.uri,
-          kind: 'platform_agent',
-          projectId: null,
-          projectTitle: null,
-          role: null,
-          agentId: peerPat.agentId,
-          linkSource: 'explicit_link',
-          maxWakeupPolicy,
-          allowedTopics,
-        })
-      }
-    }
-
-    if (srcParsed.kind === 'project_pattern' && srcParsed.projectId === projectId) {
-      registerPeer(tgtParsed)
-    }
-    if (Boolean(row.bidirectional) && tgtParsed.kind === 'project_pattern' && tgtParsed.projectId === projectId) {
-      registerPeer(srcParsed)
-    }
-  }
-
-  const extTbl = await pool.query(`SELECT to_regclass('public.project_external_refs') AS tbl`)
-  if (extTbl.rows[0]?.tbl) {
-    const extRes = await pool.query(
-      `SELECT DISTINCT CASE WHEN project_id = $2 THEN source_project_id ELSE project_id END AS peer_project_id
-       FROM project_external_refs
-       WHERE owner_subject = $1 AND source_kind = 'project' AND source_project_id IS NOT NULL
-         AND (project_id = $2 OR source_project_id = $2)`,
-      [ownerSubject, projectId],
-    )
-    for (const r of extRes.rows) {
-      const peerPid = r.peer_project_id ? String(r.peer_project_id) : ''
-      const title = siblingTitleById.get(peerPid)
-      if (!peerPid || peerPid === projectId || title === undefined) continue
-      upsertPeer({
-        uri: formatEndpointUri({ kind: 'project_agent', projectId: peerPid, role: 'frontdesk' }),
-        kind: 'project_agent',
-        projectId: peerPid,
-        projectTitle: title,
-        role: 'frontdesk',
-        agentId: null,
-        linkSource: 'external_ref',
-        maxWakeupPolicy: 'when_idle',
-        allowedTopics: ['agent.mesh_message', 'agent.mesh_reply'],
-      })
-    }
-  }
-
-  if (sameTenantPolicy === 'allow_same_tenant') {
-    for (const [peerPid, title] of siblingTitleById.entries()) {
-      upsertPeer({
-        uri: formatEndpointUri({ kind: 'project_agent', projectId: peerPid, role: 'frontdesk' }),
-        kind: 'project_agent',
-        projectId: peerPid,
-        projectTitle: title,
-        role: 'frontdesk',
-        agentId: null,
-        linkSource: 'same_tenant_policy',
-        maxWakeupPolicy: 'when_idle',
-        allowedTopics: ['agent.mesh_message', 'agent.mesh_reply'],
-      })
-    }
-  }
-
-  for (const agentId of ['ops', 'coordinator'] as const) {
-    upsertPeer({
-      uri: formatEndpointUri({ kind: 'platform_agent', agentId }),
-      kind: 'platform_agent',
-      projectId: null,
-      projectTitle: null,
-      role: null,
-      agentId,
-      linkSource: 'platform',
-      maxWakeupPolicy: 'when_idle',
-      allowedTopics: ['agent.mesh_message', 'agent.mesh_reply'],
-    })
-  }
-
-  const peers = [...peerMap.values()].sort(
-    (a, b) =>
-      PEER_SOURCE_PRIORITY[b.linkSource] - PEER_SOURCE_PRIORITY[a.linkSource] ||
-      a.uri.localeCompare(b.uri),
-  )
-
-  return { ok: true, projectId, selfUri, peers }
-}
-
-// ---- Deliveries Catch-Up & Monotonic Ack ----------------------------------------------------------------
-
-export interface ListMeshDeliveriesQuery {
-  toUri?: string
-  projectId?: string
-  statuses?: MeshDeliveryStatus[]
-  afterSeq?: number
-  limit?: number
-}
-
-export async function listMeshDeliveries(
-  pool: Pool,
-  query: ListMeshDeliveriesQuery = {},
-): Promise<ListMeshDeliveriesResponse> {
-  await ensureAgentMeshSchema(pool)
-  const afterSeq = Math.max(0, Math.floor(query.afterSeq ?? 0))
-  const limit = Math.max(1, Math.min(200, Math.floor(query.limit ?? 50)))
-
-  const conditions: string[] = ['d.signal_seq > $1']
-  const params: unknown[] = [afterSeq]
-  const pushParam = (val: unknown): string => {
-    params.push(val)
-    return `$${params.length}`
-  }
-
-  if (query.toUri) conditions.push(`d.to_uri = ${pushParam(parseEndpointUri(query.toUri).uri)}`)
-  if (query.projectId) conditions.push(`d.target_project_id = ${pushParam(query.projectId)}`)
-  if (query.statuses && query.statuses.length > 0) {
-    const validated = query.statuses.map((s) => MeshDeliveryStatusSchema.parse(s))
-    conditions.push(`d.status = ANY(${pushParam(validated)}::text[])`)
-  }
-
-  const limitParam = pushParam(limit + 1)
-  const { rows } = await pool.query(
-    `SELECT d.*, row_to_json(s.*) AS signal_row
-     FROM mesh_deliveries d
-     JOIN platform_signals s ON s.id = d.signal_id
-     WHERE ${conditions.join(' AND ')}
-     ORDER BY d.signal_seq ASC
-     LIMIT ${limitParam}`,
-    params,
-  )
-
-  const hasMore = rows.length > limit
-  const pageRows = hasMore ? rows.slice(0, limit) : rows
-  const deliveries = pageRows.map((row) => {
-    const sigRow =
-      row.signal_row && typeof row.signal_row === 'object'
-        ? (row.signal_row as Record<string, unknown>)
-        : null
-    return mapMeshDeliveryRow(row, sigRow ? mapPlatformSignalRow(sigRow) : undefined)
-  })
-  const lastSeq = deliveries.length > 0 ? deliveries[deliveries.length - 1]!.signalSeq : afterSeq
-
-  return { ok: true, deliveries, lastSeq, hasMore }
-}
-
-export async function ackMeshDelivery(
-  pool: Pool,
-  deliveryId: string,
-  rawBody: unknown,
-): Promise<AckMeshDeliveryResponse> {
-  const parsed = AckMeshDeliveryRequestSchema.parse(rawBody ?? {})
-  await ensureAgentMeshSchema(pool)
-  const safeErrorCode = parsed.errorCode ? cleanOptionalId(parsed.errorCode, 128) : null
-
-  const txRes = await withTransaction(pool, async (client) => {
-    const existingRes = await client.query(
-      `SELECT * FROM mesh_deliveries WHERE id = $1 FOR UPDATE`,
-      [deliveryId],
-    )
-    const row = existingRes.rows[0]
-    if (!row) {
-      throw new HttpError(404, 'mesh_delivery_not_found', `Mesh delivery not found: ${deliveryId}`)
-    }
-
-    const currentStatus = String(row.status) as MeshDeliveryStatus
-    const targetStatus = parsed.status
-    if (
-      currentStatus === 'acked' ||
-      currentStatus === 'dropped' ||
-      DELIVERY_STATUS_RANK[targetStatus] < DELIVERY_STATUS_RANK[currentStatus] ||
-      (currentStatus === targetStatus && targetStatus !== 'deferred_quota')
-    ) {
-      return { delivery: mapMeshDeliveryRow(row), changed: false }
-    }
-
-    const incAttempts = targetStatus === 'delivered' || targetStatus === 'deferred_quota' ? 1 : 0
-    const updated = await client.query(
-      `UPDATE mesh_deliveries
-       SET status = $2,
-           attempts = attempts + $3,
-           delivered_at = CASE WHEN $4 THEN COALESCE(delivered_at, date_trunc('milliseconds', NOW())) ELSE delivered_at END,
-           acked_at = CASE WHEN $5 THEN COALESCE(acked_at, date_trunc('milliseconds', NOW())) ELSE acked_at END,
-           error_code = COALESCE($6, error_code),
-           updated_at = date_trunc('milliseconds', NOW())
-       WHERE id = $1 RETURNING *`,
-      [
-        deliveryId,
-        targetStatus,
-        incAttempts,
-        targetStatus === 'delivered' || targetStatus === 'acked',
-        targetStatus === 'acked',
-        safeErrorCode,
-      ],
-    )
-
-    return { delivery: mapMeshDeliveryRow(updated.rows[0]!), changed: true }
-  })
-
-  return { ok: true, delivery: txRes.delivery, changed: txRes.changed }
 }
