@@ -437,7 +437,7 @@ export class WechatIlinkProtocolClient {
   readonly botAgent: string
   readonly maxResponseBytes: number
   readonly allowedOriginsForTest?: ReadonlySet<string>
-  private readonly fetchImpl: typeof fetch
+  readonly fetchImpl: typeof fetch
 
   constructor(options: WechatIlinkProtocolClientOptions = {}) {
     this.allowedOriginsForTest = options.allowedOriginsForTest

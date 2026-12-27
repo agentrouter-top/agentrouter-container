@@ -163,19 +163,70 @@ export function normalizePublicBaseUrl(rawBaseUrl: string | null | undefined): s
 }
 
 export function computeReplyIdempotencyPayloadHash(parsed: {
-  text: string
+  text?: string
   shareArtifactIds?: string[]
   shareFileIds?: string[]
+  attachFileIds?: string[]
+  attachArtifactIds?: string[]
+  fallbackToShareLink?: boolean
 }): string {
   return createHash('sha256')
     .update(
       JSON.stringify({
-        text: parsed.text,
+        text: parsed.text ?? '',
         shareArtifactIds: parsed.shareArtifactIds ?? [],
         shareFileIds: parsed.shareFileIds ?? [],
+        attachFileIds: parsed.attachFileIds ?? [],
+        attachArtifactIds: parsed.attachArtifactIds ?? [],
+        fallbackToShareLink: parsed.fallbackToShareLink ?? true,
       }),
     )
     .digest('hex')
+}
+
+export function composeOutboundWechatReplyText(input: {
+  rawText: string
+  sharedLinks: ReadonlyArray<{ artifactId: string; title: string; url: string }>
+  fallbackSection: string
+  runtimeSecrets: readonly string[]
+  maxChars: number
+}): { finalMessageText: string; scrubApplied: boolean } {
+  const hasUserText = input.rawText.trim().length > 0
+  const stripped = hasUserText ? stripMarkdownForWechat(input.rawText) : ''
+  const scrubbed = hasUserText
+    ? scrubOutboundWechatText(stripped, input.runtimeSecrets)
+    : { text: '', scrubApplied: false }
+  const cleanBody = hasUserText ? scrubbed.text || '（消息内容已脱敏）' : ''
+
+  let linkSection = ''
+  let linkTitleScrubbed = false
+  if (input.sharedLinks.length > 0) {
+    const linkLines: string[] = hasUserText ? ['', '相关成果链接：'] : ['相关成果链接：']
+    for (const item of input.sharedLinks) {
+      const cleanTitle = scrubOutboundWechatText(item.title, input.runtimeSecrets)
+      if (cleanTitle.scrubApplied) linkTitleScrubbed = true
+      linkLines.push(`• ${cleanTitle.text || '查看成果'}`, item.url)
+    }
+    linkSection = linkLines.join('\n')
+  }
+
+  const combinedLinkSections = `${linkSection}${input.fallbackSection}`
+  let finalMessageText = ''
+  if (cleanBody) {
+    const maxBodyChars = Math.max(120, input.maxChars - combinedLinkSections.length)
+    const boundedBody =
+      cleanBody.length > maxBodyChars
+        ? `${cleanBody.slice(0, maxBodyChars - 1).trimEnd()}…`
+        : cleanBody
+    finalMessageText = `${boundedBody}${combinedLinkSections}`
+  } else if (combinedLinkSections) {
+    finalMessageText = combinedLinkSections.slice(0, input.maxChars)
+  }
+
+  return {
+    finalMessageText,
+    scrubApplied: scrubbed.scrubApplied || linkTitleScrubbed,
+  }
 }
 
 export class ChannelReplyRateLimiter {

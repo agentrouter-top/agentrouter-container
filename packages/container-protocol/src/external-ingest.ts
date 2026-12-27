@@ -99,6 +99,11 @@ export const EXTERNAL_INGEST_DEFAULTS = Object.freeze({
   EXTERNAL_REPLY_RATE_LIMIT_PER_MIN: 10,
   EXTERNAL_REPLY_RATE_LIMIT_PER_DAY: 100,
   EXTERNAL_REPLY_IDEMPOTENCY_TTL_MS: 5 * 60 * 1000, // 5 min dedupe TTL
+  WECHAT_OUTBOUND_FILE_MAX_BYTES: 20 * 1024 * 1024, // 20 MiB default single-file attachment cap
+  WECHAT_OUTBOUND_FILE_HARD_MAX_BYTES: 50 * 1024 * 1024, // 50 MiB hard ceiling
+  WECHAT_OUTBOUND_MAX_ATTACHMENTS: 3, // default max attachments per reply
+  WECHAT_OUTBOUND_HARD_MAX_ATTACHMENTS: 5, // hard max attachments per reply
+  WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS: 30_000, // 30s upload timeout
 })
 
 // ---- External Endpoint DTOs (Zero Secret Material Ever Exposed) -----------------------------------------
@@ -304,13 +309,35 @@ export type WechatQrStatusResponse = z.infer<typeof WechatQrStatusResponseSchema
 
 // ---- Bidirectional Outbound External Channel Reply DTOs (ZERO Secret/Token Exposure!) -------------------
 
-export const ExternalChannelReplyRequestSchema = z.object({
+export const ExternalChannelReplyRequestBaseSchema = z.object({
   projectId: z.string().trim().min(1).max(128),
-  text: z.string().trim().min(1).max(2000),
+  text: z.string().trim().max(2000).optional().default(''),
   shareArtifactIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
   shareFileIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
+  attachFileIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
+  attachArtifactIds: z.array(z.string().trim().min(1).max(128)).max(5).optional(),
+  fallbackToShareLink: z.boolean().optional(),
   idempotencyKey: z.string().trim().min(1).max(128).optional(),
 })
+
+export const hasExternalChannelReplyContent = (data: {
+  text?: string
+  attachFileIds?: readonly string[]
+  attachArtifactIds?: readonly string[]
+}): boolean =>
+  Boolean(
+    (data.text && data.text.trim().length > 0) ||
+      (data.attachFileIds && data.attachFileIds.length > 0) ||
+      (data.attachArtifactIds && data.attachArtifactIds.length > 0),
+  )
+
+export const ExternalChannelReplyRequestSchema = ExternalChannelReplyRequestBaseSchema.refine(
+  hasExternalChannelReplyContent,
+  {
+    message: 'Either non-empty text or at least one attachFileIds / attachArtifactIds entry is required',
+    path: ['text'],
+  },
+)
 export type ExternalChannelReplyRequest = z.input<typeof ExternalChannelReplyRequestSchema>
 
 export const ExternalChannelSharedLinkSchema = z.object({
@@ -325,6 +352,32 @@ export const ExternalChannelSharedLinkSchema = z.object({
 })
 export type ExternalChannelSharedLink = z.infer<typeof ExternalChannelSharedLinkSchema>
 
+export const EXTERNAL_CHANNEL_ATTACHMENT_DELIVERY_MODES = [
+  'native_attachment',
+  'share_link_fallback',
+  'skipped',
+] as const
+export const ExternalChannelAttachmentDeliveryModeSchema = z.enum(
+  EXTERNAL_CHANNEL_ATTACHMENT_DELIVERY_MODES,
+)
+export type ExternalChannelAttachmentDeliveryMode = z.infer<
+  typeof ExternalChannelAttachmentDeliveryModeSchema
+>
+
+export const ExternalChannelAttachmentResultSchema = z.object({
+  fileId: z.string().min(1).max(128),
+  artifactId: z.string().min(1).max(128).optional(),
+  filename: z.string().min(1).max(260),
+  bytes: z.number().int().nonnegative().optional(),
+  mode: ExternalChannelAttachmentDeliveryModeSchema,
+  reason: z.string().min(1).max(200).optional(),
+  shareUrl: z.string().min(1).max(2048).optional(),
+  shareId: z.string().min(1).max(128).optional(),
+})
+export type ExternalChannelAttachmentResult = z.infer<
+  typeof ExternalChannelAttachmentResultSchema
+>
+
 export const ExternalChannelReplyResponseSchema = z.object({
   ok: z.literal(true),
   endpointId: z.string().min(1).max(64),
@@ -333,6 +386,7 @@ export const ExternalChannelReplyResponseSchema = z.object({
   deduplicated: z.boolean().default(false),
   scrubApplied: z.boolean().default(false),
   sharedLinks: z.array(ExternalChannelSharedLinkSchema).default([]),
+  attachments: z.array(ExternalChannelAttachmentResultSchema).default([]),
   textPreviewLength: z.number().int().nonnegative(),
 })
 export type ExternalChannelReplyResponse = z.infer<typeof ExternalChannelReplyResponseSchema>

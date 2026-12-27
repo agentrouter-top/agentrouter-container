@@ -46,6 +46,7 @@ import {
   WechatIlinkProtocolClient,
   type WechatIlinkProtocolClientOptions,
 } from './wechat-ilink-protocol.ts'
+import type { WechatCdnUploadSecurityOptions } from './wechat-ilink-upload.ts'
 import { WechatIlinkQrService } from './wechat-ilink-qr-service.ts'
 
 export {
@@ -120,6 +121,13 @@ export {
   type ChannelReplyServiceOptions,
   type DispatchExternalChannelReplyInput,
 } from './channel-reply-service.ts'
+export {
+  formatFallbackLinksTextSection,
+  isDisallowedOutboundAttachmentFile,
+  sanitizeOutboundAttachmentFilename,
+  validateRequestedAttachmentTargets,
+  type ValidatedAttachmentTarget,
+} from './channel-reply-attachments.ts'
 export {
   ExternalIngestService,
   type ExternalIngestServiceOptions,
@@ -208,6 +216,23 @@ export {
   type WechatIlinkStoredCredentials,
 } from './wechat-ilink-connector.ts'
 export {
+  ILINK_UPLOAD_MEDIA_TYPE,
+  WECHAT_OUTBOUND_CDN_MAX_RETRIES,
+  WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS,
+  aesEcbPaddedSize,
+  buildWechatCdnUploadUrl,
+  encodeWechatMediaAesKeyBase64,
+  encryptWechatAes128Ecb,
+  sendWechatIlinkFileMessage,
+  uploadWechatIlinkFile,
+  validateWechatCdnUploadUrl,
+  type IlinkGetUploadUrlResponse,
+  type SendWechatIlinkFileMessageInput,
+  type UploadWechatIlinkFileInput,
+  type UploadedWechatIlinkFile,
+  type WechatCdnUploadSecurityOptions,
+} from './wechat-ilink-upload.ts'
+export {
   WECHAT_QR_SESSION_TTL_MS,
   WechatIlinkQrService,
   type WechatIlinkQrServiceOptions,
@@ -220,6 +245,8 @@ export interface ExternalIngestConfig {
   urlIngestMaxBytes: number
   urlIngestTimeoutMs: number
   urlIngestAllowedPorts: Set<number>
+  wechatOutboundFileMaxBytes?: number
+  wechatOutboundMaxAttachments?: number
   isProduction: boolean
   authMode?: AuthMode
   sessionSecret?: string
@@ -281,6 +308,20 @@ export function loadExternalIngestConfig(
       120_000,
     ),
     urlIngestAllowedPorts: parseAllowedPortsEnv(env.URL_INGEST_ALLOWED_PORTS),
+    wechatOutboundFileMaxBytes: parseBoundedIntEnv(
+      env,
+      'WECHAT_OUTBOUND_FILE_MAX_BYTES',
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_FILE_MAX_BYTES,
+      1_024,
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_FILE_HARD_MAX_BYTES,
+    ),
+    wechatOutboundMaxAttachments: parseBoundedIntEnv(
+      env,
+      'WECHAT_OUTBOUND_MAX_ATTACHMENTS',
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_MAX_ATTACHMENTS,
+      1,
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_HARD_MAX_ATTACHMENTS,
+    ),
     isProduction: runtimeHints.isProduction ?? env.NODE_ENV === 'production',
     authMode: runtimeHints.authMode,
     sessionSecret: runtimeHints.sessionSecret,
@@ -291,6 +332,10 @@ export interface WechatIlinkRuntimeOptions {
   protocol?: WechatIlinkProtocolClientOptions
   cdnBaseUrl?: string
   cdnDownloadOptions?: WechatCdnDownloadOptions
+  cdnUploadOptions?: WechatCdnUploadSecurityOptions
+  outboundFileMaxBytes?: number
+  outboundMaxAttachments?: number
+  outboundUploadTimeoutMs?: number
   decodeSilkToWav?: (silkBytes: Uint8Array) => Promise<Uint8Array>
   getUpdatesTimeoutMs?: number
   qrStatusTimeoutMs?: number
@@ -355,6 +400,13 @@ export class ExternalIngestDomain {
         : {}),
       ...('urlIngestAllowedPorts' in cfgObj && cfgObj.urlIngestAllowedPorts !== undefined
         ? { urlIngestAllowedPorts: cfgObj.urlIngestAllowedPorts }
+        : {}),
+      ...('wechatOutboundFileMaxBytes' in cfgObj && cfgObj.wechatOutboundFileMaxBytes !== undefined
+        ? { wechatOutboundFileMaxBytes: cfgObj.wechatOutboundFileMaxBytes }
+        : {}),
+      ...('wechatOutboundMaxAttachments' in cfgObj &&
+      cfgObj.wechatOutboundMaxAttachments !== undefined
+        ? { wechatOutboundMaxAttachments: cfgObj.wechatOutboundMaxAttachments }
         : {}),
     }
     this.config = resolvedConfig
@@ -448,11 +500,18 @@ export class ExternalIngestDomain {
     this.channelReply = new ChannelReplyService({
       pool: options.pool,
       store: options.store,
+      storage: options.storage,
       vault: this.vault,
       wechatProtocol: this.wechatProtocol,
       getEndpointById: async (endpointId) => this.channelAuthority.getChannelRecordById(endpointId),
       onStaleToken: (ep, code) => this.ingestService.markEndpointReauthRequired(ep, code),
       rateLimiter: options.replyRateLimiter,
+      outboundFileMaxBytes: wxOpts.outboundFileMaxBytes ?? resolvedConfig.wechatOutboundFileMaxBytes,
+      outboundMaxAttachments:
+        wxOpts.outboundMaxAttachments ?? resolvedConfig.wechatOutboundMaxAttachments,
+      outboundUploadTimeoutMs: wxOpts.outboundUploadTimeoutMs,
+      cdnBaseUrl: wxOpts.cdnBaseUrl,
+      cdnUploadOptions: wxOpts.cdnUploadOptions,
       extraSecrets,
       now: options.now,
     })
