@@ -1,6 +1,7 @@
-// 20s Sliding / 90s Capped Debounce Batcher & Background Worker (`ingest-batcher.ts`).
+// 5s Sliding / 90s Capped Debounce Batcher & Event-Driven Background Worker (`ingest-batcher.ts`).
 // - Concurrency-safe staging: isolated immediate batches for `flushImmediately: true`, atomic
 //   `ON CONFLICT ... DO UPDATE` for debounced batches, idempotent `external_msg_id` race handling.
+// - Exact earliest-due `setTimeout` wake alongside safety-net polling so batches flush at exact due time.
 // - Crash-resilient flush recovery: reclaims stale `'flushing'` batches after pod restarts.
 // - Clean shutdown drain: awaits bounded in-flight flush ticks before returning from `stop()`.
 import { createHash, randomUUID } from 'node:crypto'
@@ -57,6 +58,7 @@ export interface ExternalIngestServiceOptions {
   emitMeshEvent?: EmitExternalMeshEventFn
   maxProjectStorageBytes?: number
   maxUploadBytes?: number
+  defaultDebounceWindowMs?: number
   batchPollIntervalMs?: number
   debounceMaxCapMs?: number
   earlyFlushItemCount?: number
@@ -86,7 +88,11 @@ export class ExternalIngestService {
   private channelAuthority?: ChannelAuthority
 
   private flushTimer: ReturnType<typeof setInterval> | null = null
+  private dueFlushTimer: ReturnType<typeof setTimeout> | null = null
+  private dueFlushAtMs: number | null = null
   private inFlightFlushPromise: Promise<void> | null = null
+  private flushRerunRequested = false
+  private started = false
   private stopped = false
 
   constructor(options: ExternalIngestServiceOptions) {
@@ -97,32 +103,13 @@ export class ExternalIngestService {
     this.leaseManager = options.leaseManager
     this.emitMeshEvent = options.emitMeshEvent
     this.maxProjectStorageBytes = Math.max(0, Number(options.maxProjectStorageBytes ?? 0))
-    this.maxUploadBytes = Math.max(
-      1024,
-      Number(options.maxUploadBytes ?? options.store.container.bridgePolicy.maxFileBytes),
-    )
-    this.batchPollIntervalMs = Math.max(
-      0,
-      Math.floor(options.batchPollIntervalMs ?? EXTERNAL_INGEST_DEFAULTS.BATCH_POLL_INTERVAL_MS),
-    )
-    this.debounceMaxCapMs = Math.max(
-      1_000,
-      Math.floor(options.debounceMaxCapMs ?? EXTERNAL_INGEST_DEFAULTS.DEBOUNCE_MAX_CAP_MS),
-    )
-    this.earlyFlushItemCount = Math.max(
-      1,
-      Math.floor(options.earlyFlushItemCount ?? EXTERNAL_INGEST_DEFAULTS.BATCH_MAX_ITEMS_EARLY_FLUSH),
-    )
-    this.staleFlushingMs = Math.max(
-      1_000,
-      Math.floor(options.staleFlushingMs ?? DEFAULT_STALE_FLUSHING_MS),
-    )
+    this.maxUploadBytes = Math.max(1024, Number(options.maxUploadBytes ?? options.store.container.bridgePolicy.maxFileBytes))
+    this.batchPollIntervalMs = Math.max(0, Math.floor(options.batchPollIntervalMs ?? EXTERNAL_INGEST_DEFAULTS.BATCH_POLL_INTERVAL_MS))
+    this.debounceMaxCapMs = Math.max(1_000, Math.floor(options.debounceMaxCapMs ?? EXTERNAL_INGEST_DEFAULTS.DEBOUNCE_MAX_CAP_MS))
+    this.earlyFlushItemCount = Math.max(1, Math.floor(options.earlyFlushItemCount ?? EXTERNAL_INGEST_DEFAULTS.BATCH_MAX_ITEMS_EARLY_FLUSH))
+    this.staleFlushingMs = Math.max(1_000, Math.floor(options.staleFlushingMs ?? DEFAULT_STALE_FLUSHING_MS))
     this.nowFn = options.now ?? (() => new Date())
-    this.log =
-      options.onLog ??
-      ((msg: string) => {
-        process.stderr.write(`[external-ingest:batcher] ${msg}\n`)
-      })
+    this.log = options.onLog ?? ((msg: string) => { process.stderr.write(`[external-ingest:batcher] ${msg}\n`) })
     this.endpoints = new ExternalEndpointsRepo({
       pool: this.pool,
       vault: this.vault,
@@ -164,24 +151,20 @@ export class ExternalIngestService {
           currentUsage: activeWechatCount,
         })
         if (!decision.allowed) {
-          throw new HttpError(
-            403,
-            'entitlement_required',
-            this.store.formatEntitlementBlockedMessage(decision),
-            {
-              featureKey: 'wechatChannelsLimit',
-              currentUsage: activeWechatCount,
-              limit: decision.currentValue,
-              currentPlanId: resolved.planId,
-              currentPlanName: resolved.planName,
-              requiredPlanId: decision.requiredPlanId,
-              requiredPlanName: decision.requiredPlanName,
-              upgradeSuggested: decision.upgradeSuggested,
-            },
-          )
+          throw new HttpError(403, 'entitlement_required', this.store.formatEntitlementBlockedMessage(decision), {
+            featureKey: 'wechatChannelsLimit',
+            currentUsage: activeWechatCount,
+            limit: decision.currentValue,
+            currentPlanId: resolved.planId,
+            currentPlanName: resolved.planName,
+            requiredPlanId: decision.requiredPlanId,
+            requiredPlanName: decision.requiredPlanName,
+            upgradeSuggested: decision.upgradeSuggested,
+          })
         }
       },
       now: this.nowFn,
+      defaultDebounceWindowMs: options.defaultDebounceWindowMs,
     })
   }
 
@@ -358,19 +341,11 @@ export class ExternalIngestService {
            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, 'deduped', $13::timestamptz)
            ON CONFLICT (endpoint_id, external_msg_id) WHERE status <> 'failed' DO NOTHING`,
           [
-            dedupeItemId,
-            existing.batch_id ? String(existing.batch_id) : null,
-            endpoint.id,
-            input.ownerSubject,
-            input.externalMsgId,
-            input.contentKind,
-            sha256,
-            mimeType,
-            bytes,
+            dedupeItemId, existing.batch_id ? String(existing.batch_id) : null, endpoint.id, input.ownerSubject,
+            input.externalMsgId, input.contentKind, sha256, mimeType, bytes,
             existing.storage_rel_path ? String(existing.storage_rel_path) : null,
             existing.archived_file_id ? String(existing.archived_file_id) : null,
-            JSON.stringify({ ...(input.rawMeta ?? {}), dedupeOfItemId: String(existing.id) }),
-            nowIso,
+            JSON.stringify({ ...(input.rawMeta ?? {}), dedupeOfItemId: String(existing.id) }), nowIso,
           ],
         )
         .catch(() => {})
@@ -417,12 +392,14 @@ export class ExternalIngestService {
     let stagedBatchId: string
     let alreadyClaimedForFlush = false
     let shouldFlushCollectingBatch = false
+    let stagedFlushAtMs: number | null = null
 
     try {
       const txOut = await withTransaction(this.pool, async (client) => {
         let batchId: string
         let claimedDirectly = false
         let triggerEarlyFlush = false
+        let nextFlushAtMs: number | null = null
 
         if (input.flushImmediately) {
           // Isolated immediate batch created directly in `'flushing'` -> zero contention between
@@ -451,15 +428,7 @@ export class ExternalIngestService {
                item_count = external_ingest_batches.item_count + 1,
                updated_at = EXCLUDED.updated_at
              RETURNING id, item_count, created_at`,
-            [
-              candidateBatchId,
-              endpoint.id,
-              input.ownerSubject,
-              route.targetProjectId,
-              route.batchKey,
-              initialFlushIso,
-              nowIso,
-            ],
+            [candidateBatchId, endpoint.id, input.ownerSubject, route.targetProjectId, route.batchKey, initialFlushIso, nowIso],
           )
           const batchRow = upsertRes.rows[0]!
           batchId = String(batchRow.id)
@@ -469,6 +438,7 @@ export class ExternalIngestService {
           const slidingMs = now.getTime() + effectiveWindowMs
           triggerEarlyFlush = nextCount >= this.earlyFlushItemCount
           const nextFlushMs = triggerEarlyFlush ? now.getTime() : Math.min(maxCapMs, slidingMs)
+          nextFlushAtMs = nextFlushMs
 
           await client.query(
             `UPDATE external_ingest_batches SET flush_after_at = $2::timestamptz WHERE id = $1`,
@@ -486,30 +456,21 @@ export class ExternalIngestService {
            ON CONFLICT (endpoint_id, external_msg_id) WHERE status <> 'failed' DO NOTHING
            RETURNING id`,
           [
-            itemId,
-            batchId,
-            endpoint.id,
-            input.ownerSubject,
-            input.externalMsgId,
-            input.contentKind,
-            sha256,
-            mimeType,
-            bytes,
-            stagingKey,
-            JSON.stringify(itemMeta),
-            nowIso,
+            itemId, batchId, endpoint.id, input.ownerSubject, input.externalMsgId,
+            input.contentKind, sha256, mimeType, bytes, stagingKey, JSON.stringify(itemMeta), nowIso,
           ],
         )
         if (insItemRes.rows.length === 0) {
           throw new DuplicateMsgIdRaceError()
         }
 
-        return { batchId, claimedDirectly, triggerEarlyFlush }
+        return { batchId, claimedDirectly, triggerEarlyFlush, nextFlushAtMs }
       })
 
       stagedBatchId = txOut.batchId
       alreadyClaimedForFlush = txOut.claimedDirectly
       shouldFlushCollectingBatch = txOut.triggerEarlyFlush
+      stagedFlushAtMs = txOut.nextFlushAtMs
     } catch (err) {
       await this.storage.deleteStoredFile(stagingKey).catch(() => {})
       if (err instanceof DuplicateMsgIdRaceError) {
@@ -540,6 +501,10 @@ export class ExternalIngestService {
         sha256,
         bytes,
       }
+    }
+
+    if (stagedFlushAtMs !== null) {
+      this.scheduleDueFlushWake(stagedFlushAtMs)
     }
 
     return {
@@ -663,23 +628,72 @@ export class ExternalIngestService {
     }
   }
 
+  private clearDueFlushTimer(): void {
+    if (this.dueFlushTimer) {
+      clearTimeout(this.dueFlushTimer)
+      this.dueFlushTimer = null
+    }
+    this.dueFlushAtMs = null
+  }
+
+  private scheduleDueFlushWake(flushAtMs: number): void {
+    if (!this.started || this.stopped || !Number.isFinite(flushAtMs)) return
+    if (this.dueFlushAtMs !== null && this.dueFlushAtMs <= flushAtMs) return
+    this.clearDueFlushTimer()
+    this.dueFlushAtMs = flushAtMs
+    const delayMs = Math.max(0, Math.ceil(flushAtMs - this.nowFn().getTime()))
+    this.dueFlushTimer = setTimeout(() => {
+      this.dueFlushTimer = null
+      this.dueFlushAtMs = null
+      this.triggerFlushTick()
+    }, delayMs)
+    this.dueFlushTimer.unref?.()
+  }
+
+  private async rescheduleNextDueBatchFromDb(): Promise<void> {
+    if (!this.started || this.stopped) return
+    await ensureExternalIngestSchema(this.pool)
+    const res = await this.pool.query(
+      `SELECT MIN(flush_after_at) AS next_flush_at FROM external_ingest_batches WHERE status = 'collecting'`,
+    )
+    const nextVal = res.rows[0]?.next_flush_at
+    if (nextVal) {
+      this.scheduleDueFlushWake(new Date(toIso(nextVal)).getTime())
+    }
+  }
+
+  private triggerFlushTick(): void {
+    if (!this.started || this.stopped) return
+    if (this.inFlightFlushPromise) {
+      this.flushRerunRequested = true
+      return
+    }
+    const tick = this.flushDueBatchesOnce()
+      .then(() => {})
+      .catch((err) => this.log(`batch poll error: ${err instanceof Error ? err.message : String(err)}`))
+      .finally(() => {
+        if (this.inFlightFlushPromise === tick) {
+          this.inFlightFlushPromise = null
+        }
+        if (!this.started || this.stopped) return
+        if (this.flushRerunRequested) {
+          this.flushRerunRequested = false
+          this.triggerFlushTick()
+        } else {
+          void this.rescheduleNextDueBatchFromDb().catch(() => {})
+        }
+      })
+    this.inFlightFlushPromise = tick
+  }
+
   start(): void {
     this.stopped = false
+    this.started = true
     if (!this.flushTimer && this.batchPollIntervalMs > 0) {
-      this.flushTimer = setInterval(() => {
-        if (this.stopped || this.inFlightFlushPromise) return
-        const tick = this.flushDueBatchesOnce()
-          .then(() => {})
-          .catch((err) => this.log(`batch poll error: ${err instanceof Error ? err.message : String(err)}`))
-          .finally(() => {
-            if (this.inFlightFlushPromise === tick) {
-              this.inFlightFlushPromise = null
-            }
-          })
-        this.inFlightFlushPromise = tick
-      }, this.batchPollIntervalMs)
+      this.flushTimer = setInterval(() => this.triggerFlushTick(), this.batchPollIntervalMs)
       this.flushTimer.unref?.()
     }
+    void this.rescheduleNextDueBatchFromDb().catch(() => {})
 
     this.leaseManager.start(this.connectors, {
       decryptCredentials: (ep) => this.decryptEndpointCredentials(ep),
@@ -719,6 +733,9 @@ export class ExternalIngestService {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.started = false
+    this.flushRerunRequested = false
+    this.clearDueFlushTimer()
     if (this.flushTimer) {
       clearInterval(this.flushTimer)
       this.flushTimer = null

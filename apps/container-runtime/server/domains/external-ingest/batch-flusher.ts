@@ -429,9 +429,20 @@ export async function executeClaimedBatchFlush(
       Boolean(meshSignalId) &&
       !agentTargetDeferred
 
-    // Best-effort 1-line connector receipt (NEVER fails or reverts archival!)
+    // Best-effort non-blocking typing indicator (`status: 1`) when waking an active Agent to reply
     let receiptSent = false
     const connector = deps.getConnector(endpoint.kind)
+    if (suppressAutoReceipt && connector?.sendTypingIndicator && archivedItems.length > 0) {
+      void connector
+        .sendTypingIndicator({
+          endpoint,
+          credentials: deps.decryptEndpointCredentials(endpoint),
+          status: 1,
+        })
+        .catch(() => {})
+    }
+
+    // Best-effort 1-line connector receipt (NEVER fails or reverts archival!)
     if (!suppressAutoReceipt && connector?.sendBatchReceipt && archivedItems.length > 0) {
       try {
         const rec = await connector.sendBatchReceipt({

@@ -138,6 +138,9 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
     expect(replyTool).toBeDefined()
     expect(replyTool!.description).toContain('attachFileIds')
     expect(replyTool!.description).toContain('attachArtifactIds')
+    expect(replyTool!.description).toContain('.png')
+    expect(replyTool!.description).toContain('.gif')
+    expect(replyTool!.description).toContain('image_item')
 
     const props = (replyTool!.jsonSchema as { properties?: Record<string, unknown> }).properties ?? {}
     expect(props).toHaveProperty('attachFileIds')
@@ -304,5 +307,65 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
       usageSummary: null,
     } as unknown as Pick<Project, 'deliveryReleaseMode' | 'usageSummary'>
     expect(evaluateMeshItemWakeup(parsed.item, normalProject)).toBe('wake_when_idle')
+  })
+
+  it('grants >=90s attachment timeout on AgentBridgeClient.replyExternalChannel while preserving short requestTimeoutMs for text-only replies (sig_c4a42f4fda66)', async () => {
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        setTimeout(() => {
+          if (res.writableEnded) return
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              ok: true,
+              endpointId: 'eep_wx_slow',
+              channelKind: 'wechat_ilink',
+              deliveredAt: '2026-12-27T15:20:00.000Z',
+              deduplicated: false,
+              scrubApplied: false,
+              sharedLinks: [],
+              attachments: [
+                {
+                  fileId: 'fil_big_docx',
+                  filename: '方案终稿.docx',
+                  bytes: 1_750_000,
+                  mode: 'native_attachment',
+                },
+              ],
+              textPreviewLength: 10,
+            }),
+          )
+        }, 250)
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+    const port = (server.address() as AddressInfo).port
+
+    const client = new AgentBridgeClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: 'ar_brg_timeout_test',
+      agentId: 'test-frontdesk',
+      requestTimeoutMs: 100,
+    })
+
+    // Plain-text reply respects short 100ms timeout and aborts before 250ms server delay
+    await expect(
+      client.replyExternalChannel('eep_wx_slow', {
+        projectId: 'prj_slow_1',
+        text: '纯文本短超时测试',
+      }),
+    ).rejects.toThrow(/aborted/i)
+
+    // Attachment reply gets >= 90_000ms timeout and succeeds cleanly past 250ms server delay
+    const withAttachment = await client.replyExternalChannel('eep_wx_slow', {
+      projectId: 'prj_slow_1',
+      text: '附件直传长超时测试',
+      attachFileIds: ['fil_big_docx'],
+    })
+    expect(withAttachment.ok).toBe(true)
+    expect(withAttachment.attachments[0]!.mode).toBe('native_attachment')
   })
 })

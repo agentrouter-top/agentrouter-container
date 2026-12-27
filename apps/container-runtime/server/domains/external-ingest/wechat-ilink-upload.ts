@@ -1,23 +1,27 @@
-// Empirical Tencent WeChat ClawBot iLink Outbound File Attachment Upload & Send Client.
+// Empirical Tencent WeChat ClawBot iLink Outbound File & Image Attachment Upload & Send Client.
 // Wire contract empirically verified byte-for-byte against `@tencent-weixin/openclaw-weixin@2.4.10`:
 // 1. `POST /ilink/bot/getuploadurl`:
-//    - Request: `{ filekey, media_type: 3 (FILE), to_user_id, rawsize, rawfilemd5, filesize,
-//      no_need_thumb: true, aeskey: <32-char lowercase hex>, base_info }`
+//    - Request: `{ filekey, media_type: 1 (IMAGE) | 3 (FILE), to_user_id, rawsize, rawfilemd5,
+//      filesize, no_need_thumb: true, aeskey: <32-char lowercase hex>, base_info }`
 //    - Response: `{ upload_full_url?, upload_param?, thumb_upload_param?, ret?, errcode?, errmsg? }`
 // 2. AES-128-ECB + PKCS#7 encryption (`filesize === Math.ceil((rawsize + 1) / 16) * 16`):
-//    - `POST` encrypted ciphertext (`Content-Type: application/octet-stream`, NEVER manual `Content-Length`)
+//    - `POST` encrypted ciphertext (`Content-Type: application/octet-stream`, explicit `Content-Length`
+//      on DNS-pinned `https.request` so >64KB payloads NEVER downgrade to `Transfer-Encoding: chunked`)
 //      to `upload_full_url` (or `${cdnBaseUrl}/c2c/upload?encrypted_query_param=...&filekey=...`)
-//    - Response `200` header `x-encrypted-param` becomes `file_item.media.encrypt_query_param`.
+//    - Response `200` header `x-encrypted-param` becomes `media.encrypt_query_param`.
 // 3. `POST /ilink/bot/sendmessage`:
-//    - Separate call per message item (text caption first if present, then each FILE bubble)
-//    - `item_list: [{ type: 4, file_item: { media: { encrypt_query_param, aes_key: base64(32-char-ascii-hex),
-//      encrypt_type: 1 }, file_name, len: String(rawsize) } }]`
+//    - Separate call per message item (text caption first if present, then each IMAGE/FILE bubble)
+//    - IMAGE (`type: 2`): `image_item: { media: { encrypt_query_param, aes_key: base64(32-char-hex),
+//      encrypt_type: 1 }, mid_size: ciphertextSize }`
+//    - FILE (`type: 4`): `file_item: { media: { encrypt_query_param, aes_key: base64(32-char-hex),
+//      encrypt_type: 1 }, file_name, len: String(rawsize) }`
 // 4. Hard SSRF Defense: CDN upload URL strictly allowlisted to `https://` `*.weixin.qq.com` / `*.qpic.cn`
 //    (blocks IP literals, `http://`, userinfo, non-443 ports, non-public DNS targets, and 3xx redirects).
 import { createCipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
 import { isIP } from 'node:net'
+import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { EXTERNAL_INGEST_DEFAULTS } from '../../../../../packages/container-protocol/src/external-ingest.ts'
 import { HttpError } from '../../errors.ts'
@@ -27,12 +31,12 @@ import {
   type ValidatedHopTarget,
 } from './ssrf-fetch.ts'
 import { isAllowedWechatCdnHost } from './wechat-ilink-cdn.ts'
+import { detectWechatMediaMagic, hasDangerousHtmlOrSvgMagic } from './wechat-ilink-media.ts'
 import {
   DEFAULT_ILINK_CDN_BASE_URL,
   ILINK_DEFAULT_API_TIMEOUT_MS,
   ILINK_MESSAGE_ITEM_TYPE,
   isStaleTokenResponse,
-  parseWeixinApiJson,
   type IlinkSendMessageResult,
   type WechatIlinkProtocolClient,
 } from './wechat-ilink-protocol.ts'
@@ -51,6 +55,45 @@ export const WECHAT_OUTBOUND_CDN_MAX_RETRIES = 3
 const ALLOWED_HTTPS_PORTS = new Set([443])
 const HEX_32_RE = /^[a-f0-9]{32}$/i
 const CONTROL_OR_WS_RE = /[\u0000-\u001f\u007f\s]/
+
+const OUTBOUND_IMAGE_EXT_TO_MIME: ReadonlyMap<string, string> = new Map([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.webp', 'image/webp'],
+  ['.gif', 'image/gif'],
+])
+
+/**
+ * Classifies an outbound WeChat attachment as native `image` (`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`)
+ * ONLY when verified raster magic bytes strictly match its declared extension.
+ * Rejects HTML/SVG or non-image bytes spoofed under an image extension with HTTP 415.
+ */
+export function classifyOutboundWechatAttachmentKind(
+  filename: string,
+  plaintext: Uint8Array,
+): 'image' | 'file' {
+  const ext = path.extname(String(filename ?? '').trim()).toLowerCase()
+  const expectedMime = OUTBOUND_IMAGE_EXT_TO_MIME.get(ext)
+  if (!expectedMime) return 'file'
+
+  if (hasDangerousHtmlOrSvgMagic(plaintext)) {
+    throw new HttpError(
+      415,
+      'invalid_image_magic',
+      `Refused spoofed HTML/SVG payload disguised as "${ext}" image`,
+    )
+  }
+  const magic = detectWechatMediaMagic(plaintext)
+  if (magic.category !== 'image' || magic.mimeType !== expectedMime) {
+    throw new HttpError(
+      415,
+      'invalid_image_magic',
+      `Image attachment "${ext}" failed matching raster magic-byte verification`,
+    )
+  }
+  return 'image'
+}
 
 export interface IlinkGetUploadUrlResponse {
   ret?: number
@@ -96,6 +139,8 @@ export interface UploadWechatIlinkFileInput {
   botToken: string
   toUserId: string
   plaintext: Uint8Array
+  /** Upload media type: `1` (IMAGE) or `3` (FILE, default). */
+  mediaType?: number
   baseUrlOverride?: string | null
   cdnBaseUrl?: string | null
   maxBytes?: number
@@ -113,6 +158,21 @@ export interface SendWechatIlinkFileMessageInput {
   uploaded: Pick<
     UploadedWechatIlinkFile,
     'downloadEncryptedQueryParam' | 'mediaAesKeyBase64' | 'rawSize'
+  >
+  clientId?: string
+  baseUrlOverride?: string | null
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export interface SendWechatIlinkImageMessageInput {
+  protocolClient: WechatIlinkProtocolClient
+  botToken: string
+  toUserId: string
+  contextToken: string
+  uploaded: Pick<
+    UploadedWechatIlinkFile,
+    'downloadEncryptedQueryParam' | 'mediaAesKeyBase64' | 'ciphertextSize'
   >
   clientId?: string
   baseUrlOverride?: string | null
@@ -280,6 +340,7 @@ function executePinnedCdnPost(
 
     const isHttps = hop.url.protocol === 'https:'
     const requestFn = isHttps ? https.request : http.request
+    const bodyBuf = Buffer.from(opts.body.buffer, opts.body.byteOffset, opts.body.byteLength)
     const pinnedLookup: http.ClientRequestArgs['lookup'] = (_host, lookupOpts, cb) => {
       const callback =
         typeof lookupOpts === 'function'
@@ -308,6 +369,7 @@ function executePinnedCdnPost(
         headers: {
           Host: hop.url.host,
           'Content-Type': 'application/octet-stream',
+          'Content-Length': String(bodyBuf.byteLength),
           'User-Agent': 'XuZhang-WechatIlink/1.0',
           Connection: 'close',
         },
@@ -323,6 +385,13 @@ function executePinnedCdnPost(
         }
         res.resume()
         res.on('end', () => finishOk({ statusCode, headers: flatHeaders }))
+        res.on('close', () => {
+          if (!res.complete) {
+            finishErr(
+              new HttpError(502, 'wechat_cdn_upload_server_error', 'WeChat CDN connection closed prematurely'),
+            )
+          }
+        })
         res.on('error', (err) =>
           finishErr(
             new HttpError(502, 'wechat_cdn_upload_server_error', `WeChat CDN response error: ${err.message}`),
@@ -343,119 +412,18 @@ function executePinnedCdnPost(
         new HttpError(502, 'wechat_cdn_upload_server_error', `WeChat CDN request failed: ${err.message}`),
       )
     })
-    req.end(opts.body)
+    req.end(bodyBuf)
   })
 }
 
-// ---- Bounded JSON Helper Sharing `WechatIlinkProtocolClient` --------------------------------------------
-
-async function postIlinkJson<T>(input: {
-  protocolClient: WechatIlinkProtocolClient
-  pathAndQuery: string
-  botToken: string
-  body: Record<string, unknown>
-  baseUrlOverride?: string | null
-  timeoutMs: number
-  signal?: AbortSignal
-}): Promise<T> {
-  const base =
-    input.baseUrlOverride && input.baseUrlOverride.trim()
-      ? input.protocolClient.validateBaseUrl(input.baseUrlOverride)
-      : input.protocolClient.baseUrl
-  const url = `${base}${input.pathAndQuery.startsWith('/') ? '' : '/'}${input.pathAndQuery}`
-  const headers = input.protocolClient.buildHeaders({ method: 'POST', botToken: input.botToken })
-
-  const timeoutSignal = AbortSignal.timeout(Math.max(100, Math.floor(input.timeoutMs)))
-  const combinedSignal = input.signal
-    ? AbortSignal.any([input.signal, timeoutSignal])
-    : timeoutSignal
-
-  const response = await input.protocolClient.fetchImpl(url, {
-    method: 'POST',
-    headers,
-    redirect: 'manual',
-    body: JSON.stringify(input.body),
-    signal: combinedSignal,
-  })
-
-  if (response.status >= 300 && response.status < 400) {
-    await response.body?.cancel().catch(() => {})
-    throw new HttpError(
-      400,
-      'wechat_ilink_redirect_blocked',
-      `Blocked unexpected HTTP ${response.status} redirect from WeChat iLink upstream`,
-    )
-  }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {})
-    throw new HttpError(
-      502,
-      'wechat_ilink_upstream_http_error',
-      `WeChat iLink upstream returned HTTP ${response.status}`,
-      { upstreamStatus: response.status },
-    )
-  }
-
-  const maxBytes = input.protocolClient.maxResponseBytes
-  const declaredLen = Number(response.headers.get('content-length') ?? '')
-  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    await response.body?.cancel().catch(() => {})
-    throw new HttpError(
-      502,
-      'wechat_ilink_response_too_large',
-      `WeChat iLink response exceeds maximum allowed size (${maxBytes} bytes)`,
-    )
-  }
-
-  let rawText: string
-  if (response.body) {
-    const reader = response.body.getReader()
-    const chunks: Uint8Array[] = []
-    let totalBytes = 0
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (!value) continue
-        totalBytes += value.byteLength
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => {})
-          throw new HttpError(
-            502,
-            'wechat_ilink_response_too_large',
-            `WeChat iLink response exceeded maximum allowed size (${maxBytes} bytes)`,
-          )
-        }
-        chunks.push(value)
-      }
-    } finally {
-      reader.releaseLock()
-    }
-    rawText = Buffer.concat(
-      chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
-    ).toString('utf8')
-  } else {
-    rawText = await response.text()
-    if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
-      throw new HttpError(
-        502,
-        'wechat_ilink_response_too_large',
-        `WeChat iLink response exceeded maximum allowed size (${maxBytes} bytes)`,
-      )
-    }
-  }
-
-  return parseWeixinApiJson<T>(rawText)
-}
-
-// ---- Outbound Upload & File-Message Wire Operations ------------------------------------------------------
+// ---- Outbound Upload & File/Image Message Wire Operations -----------------------------------------------
 
 /**
- * Step 1 + 2 of outbound file delivery:
+ * Step 1 + 2 of outbound media delivery (`FILE` or `IMAGE`):
  * Encrypts `plaintext` with a fresh 16-byte AES-128-ECB key, calls `POST /ilink/bot/getuploadurl`
- * (`media_type: 3`), strictly validates the returned CDN upload URL against the Tencent CDN SSRF
- * allowlist, and uploads the ciphertext (`POST`, `application/octet-stream`, no manual `Content-Length`)
- * with up to 3 retries on transient 5xx/network errors.
+ * (`media_type: 1` for IMAGE or `3` for FILE), strictly validates the returned CDN upload URL against
+ * the Tencent CDN SSRF allowlist, and uploads the ciphertext via DNS-pinned socket with explicit
+ * `Content-Length` (no `Transfer-Encoding: chunked`) under a strict end-to-end deadline.
  */
 export async function uploadWechatIlinkFile(
   input: UploadWechatIlinkFileInput,
@@ -474,7 +442,9 @@ export async function uploadWechatIlinkFile(
     )
   }
 
+  const mediaType = input.mediaType ?? ILINK_UPLOAD_MEDIA_TYPE.FILE
   const timeoutMs = Math.max(500, Math.floor(input.timeoutMs ?? WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS))
+  const uploadDeadlineMs = Date.now() + timeoutMs
   const rawFileMd5 = createHash('md5').update(input.plaintext).digest('hex')
   const filekey = randomBytes(16).toString('hex')
   const aesKeyRaw = randomBytes(16)
@@ -482,17 +452,16 @@ export async function uploadWechatIlinkFile(
   const ciphertext = encryptWechatAes128Ecb(input.plaintext, aesKeyRaw)
   const ciphertextSize = ciphertext.byteLength
 
-  // 1. Request pre-signed CDN upload URL from iLink
-  const uploadUrlResp = await postIlinkJson<IlinkGetUploadUrlResponse>({
-    protocolClient: input.protocolClient,
+  // 1. Request pre-signed CDN upload URL from iLink (bounded inside overall uploadDeadlineMs)
+  const uploadUrlResp = await input.protocolClient.postJson<IlinkGetUploadUrlResponse>({
     pathAndQuery: '/ilink/bot/getuploadurl',
     botToken: input.botToken,
     baseUrlOverride: input.baseUrlOverride,
-    timeoutMs: Math.min(timeoutMs, ILINK_DEFAULT_API_TIMEOUT_MS),
+    timeoutMs: Math.min(Math.max(500, uploadDeadlineMs - Date.now()), ILINK_DEFAULT_API_TIMEOUT_MS),
     signal: input.signal,
     body: {
       filekey,
-      media_type: ILINK_UPLOAD_MEDIA_TYPE.FILE,
+      media_type: mediaType,
       to_user_id: input.toUserId,
       rawsize: rawSize,
       rawfilemd5: rawFileMd5,
@@ -544,7 +513,7 @@ export async function uploadWechatIlinkFile(
   const validatedHop = await validateWechatCdnUploadUrl(candidateUploadUrl, {
     allowedOriginsForTest,
     lookupFn: input.cdnUploadOptions?.lookupFn,
-    timeoutMs,
+    timeoutMs: Math.max(500, uploadDeadlineMs - Date.now()),
   })
   const connectTarget = input.cdnUploadOptions?.connectAddressMapper
     ? input.cdnUploadOptions.connectAddressMapper(
@@ -570,7 +539,6 @@ export async function uploadWechatIlinkFile(
 
   let downloadEncryptedQueryParam = ''
   let lastError: unknown
-  const uploadDeadlineMs = Date.now() + timeoutMs
 
   for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
     if (input.signal?.aborted) {
@@ -686,6 +654,13 @@ export async function uploadWechatIlinkFile(
   }
 }
 
+/** Convenience wrapper uploading a verified raster image with `media_type: 1` (`IMAGE`). */
+export function uploadWechatIlinkImage(
+  input: Omit<UploadWechatIlinkFileInput, 'mediaType'>,
+): Promise<UploadedWechatIlinkFile> {
+  return uploadWechatIlinkFile({ ...input, mediaType: ILINK_UPLOAD_MEDIA_TYPE.IMAGE })
+}
+
 /**
  * Step 3 of outbound file delivery:
  * Sends a single native WeChat `FILE` message bubble (`type: 4`) via `POST /ilink/bot/sendmessage`
@@ -696,8 +671,7 @@ export async function sendWechatIlinkFileMessage(
 ): Promise<IlinkSendMessageResult> {
   const clientId =
     input.clientId?.trim() || `xz_file_${randomUUID().replace(/-/g, '').slice(0, 16)}`
-  const data = await postIlinkJson<{ ret?: number; errcode?: number; errmsg?: string }>({
-    protocolClient: input.protocolClient,
+  const data = await input.protocolClient.postJson<{ ret?: number; errcode?: number; errmsg?: string }>({
     pathAndQuery: '/ilink/bot/sendmessage',
     botToken: input.botToken,
     baseUrlOverride: input.baseUrlOverride,
@@ -721,6 +695,62 @@ export async function sendWechatIlinkFileMessage(
               },
               file_name: input.fileName,
               len: String(input.uploaded.rawSize),
+            },
+          },
+        ],
+        context_token: input.contextToken,
+      },
+      base_info: input.protocolClient.buildBaseInfo(),
+    },
+  })
+
+  const ret = typeof data.ret === 'number' ? data.ret : 0
+  const errcode = typeof data.errcode === 'number' ? data.errcode : undefined
+  const staleToken = isStaleTokenResponse({ ret, errcode })
+  const ok = ret === 0 && (errcode === undefined || errcode === 0)
+  return {
+    ok,
+    ret,
+    ...(errcode !== undefined ? { errcode } : {}),
+    ...(typeof data.errmsg === 'string' && data.errmsg ? { errmsg: data.errmsg } : {}),
+    staleToken,
+  }
+}
+
+/**
+ * Step 3 of outbound image/sticker delivery:
+ * Sends a single native WeChat `IMAGE` bubble (`type: 2`) via `POST /ilink/bot/sendmessage`
+ * matching `@tencent-weixin/openclaw-weixin@2.4.10` (`image_item.media.aes_key = base64(hex32)`,
+ * `encrypt_type: 1`, `mid_size: ciphertextSize`).
+ */
+export async function sendWechatIlinkImageMessage(
+  input: SendWechatIlinkImageMessageInput,
+): Promise<IlinkSendMessageResult> {
+  const clientId =
+    input.clientId?.trim() || `xz_img_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+  const data = await input.protocolClient.postJson<{ ret?: number; errcode?: number; errmsg?: string }>({
+    pathAndQuery: '/ilink/bot/sendmessage',
+    botToken: input.botToken,
+    baseUrlOverride: input.baseUrlOverride,
+    timeoutMs: input.timeoutMs ?? ILINK_DEFAULT_API_TIMEOUT_MS,
+    signal: input.signal,
+    body: {
+      msg: {
+        from_user_id: '',
+        to_user_id: input.toUserId,
+        client_id: clientId,
+        message_type: 2,
+        message_state: 2,
+        item_list: [
+          {
+            type: ILINK_MESSAGE_ITEM_TYPE.IMAGE,
+            image_item: {
+              media: {
+                encrypt_query_param: input.uploaded.downloadEncryptedQueryParam,
+                aes_key: input.uploaded.mediaAesKeyBase64,
+                encrypt_type: 1,
+              },
+              mid_size: input.uploaded.ciphertextSize,
             },
           },
         ],

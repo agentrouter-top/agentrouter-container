@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import {
   CreateExternalEndpointRequestSchema,
+  EXTERNAL_INGEST_DEFAULTS,
   UpdateExternalEndpointRequestSchema,
   type ExternalEndpointAppScope,
   type ExternalEndpointKind,
@@ -52,6 +53,7 @@ export interface ExternalEndpointsRepoOptions {
     ownerSubject: string,
     activeWechatCount: number,
   ) => Promise<void>
+  defaultDebounceWindowMs?: number
   now?: () => Date
 }
 
@@ -95,6 +97,7 @@ export class ExternalEndpointsRepo {
   private readonly getConnector: (kind: ExternalEndpointKind) => IngestConnector | undefined
   private readonly onWechatEndpointBound?: ExternalEndpointsRepoOptions['onWechatEndpointBound']
   private readonly assertWechatChannelLimitTx?: ExternalEndpointsRepoOptions['assertWechatChannelLimitTx']
+  private readonly defaultDebounceWindowMs: number
   private readonly nowFn: () => Date
 
   constructor(options: ExternalEndpointsRepoOptions) {
@@ -104,6 +107,13 @@ export class ExternalEndpointsRepo {
     this.getConnector = options.getConnector
     this.onWechatEndpointBound = options.onWechatEndpointBound
     this.assertWechatChannelLimitTx = options.assertWechatChannelLimitTx
+    this.defaultDebounceWindowMs = Math.max(
+      0,
+      Math.min(
+        EXTERNAL_INGEST_DEFAULTS.DEBOUNCE_MAX_WINDOW_MS,
+        Math.floor(options.defaultDebounceWindowMs ?? EXTERNAL_INGEST_DEFAULTS.DEBOUNCE_WINDOW_MS),
+      ),
+    )
     this.nowFn = options.now ?? (() => new Date())
   }
 
@@ -252,26 +262,24 @@ export class ExternalEndpointsRepo {
     credentials?: Record<string, unknown> | null,
   ): Promise<ExternalEndpointSummary> {
     await ensureExternalIngestSchema(this.pool)
+    const hasExplicitDebounce =
+      Boolean(rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) &&
+      (rawBody as Record<string, unknown>).debounceWindowMs !== undefined
     const body = CreateExternalEndpointRequestSchema.parse(rawBody)
+    const resolvedDebounceWindowMs = hasExplicitDebounce
+      ? body.debounceWindowMs
+      : this.defaultDebounceWindowMs
     const appScope: ExternalEndpointAppScope =
       body.appScope ??
       (body.config?.appScope === 'app_local' ? 'app_local' : 'platform_shared')
-    const rawWxBotId =
-      body.kind === 'wechat_ilink' && credentials
-        ? typeof credentials.ilink_bot_id === 'string'
-          ? credentials.ilink_bot_id
-          : typeof credentials.ilinkBotId === 'string'
-            ? credentials.ilinkBotId
-            : null
-        : null
-    const rawWxUserId =
-      body.kind === 'wechat_ilink' && credentials
-        ? typeof credentials.ilink_user_id === 'string'
-          ? credentials.ilink_user_id
-          : typeof credentials.ilinkUserId === 'string'
-            ? credentials.ilinkUserId
-            : null
-        : null
+    const readCredStr = (a: string, b: string): string | null =>
+      typeof credentials?.[a] === 'string'
+        ? (credentials[a] as string)
+        : typeof credentials?.[b] === 'string'
+          ? (credentials[b] as string)
+          : null
+    const rawWxBotId = body.kind === 'wechat_ilink' ? readCredStr('ilink_bot_id', 'ilinkBotId') : null
+    const rawWxUserId = body.kind === 'wechat_ilink' ? readCredStr('ilink_user_id', 'ilinkUserId') : null
     const inferredWxFingerprint =
       body.kind === 'wechat_ilink' && credentials
         ? computeWechatBotFingerprint(rawWxBotId?.trim().toLowerCase() || null, rawWxUserId?.trim().toLowerCase() || null)
@@ -281,13 +289,12 @@ export class ExternalEndpointsRepo {
         ? computeWechatBotFingerprint(null, rawWxUserId.trim().toLowerCase())
         : null
     const cleanCallerConfig: Record<string, unknown> = { ...(body.config ?? {}) }
-    delete cleanCallerConfig.ilinkBotFingerprint
-    delete cleanCallerConfig.ilinkUserFingerprint
-    delete cleanCallerConfig.ilinkBotId
-    delete cleanCallerConfig.ilink_bot_id
-    delete cleanCallerConfig.ilinkUserId
-    delete cleanCallerConfig.ilink_user_id
-    delete cleanCallerConfig.boundAt
+    for (const k of [
+      'ilinkBotFingerprint', 'ilinkUserFingerprint', 'ilinkBotId', 'ilink_bot_id',
+      'ilinkUserId', 'ilink_user_id', 'boundAt',
+    ]) {
+      delete cleanCallerConfig[k]
+    }
     const mergedConfig: Record<string, unknown> = {
       ...cleanCallerConfig,
       appScope,
@@ -362,7 +369,7 @@ export class ExternalEndpointsRepo {
           [
             endpointId, ownerSubject, body.kind, body.displayName, status, encryptedCredentials,
             JSON.stringify(mergedConfig), resolvedBinding.defaultTargetUri, resolvedBinding.defaultProjectId,
-            body.wakeupPolicy, body.debounceWindowMs, nowIso,
+            body.wakeupPolicy, resolvedDebounceWindowMs, nowIso,
           ],
         )
         return mapExternalEndpointSummary(mapExternalEndpointRecord(res.rows[0]!))
@@ -388,21 +395,16 @@ export class ExternalEndpointsRepo {
     const baseConfig = body.config !== undefined ? { ...body.config } : { ...existing.config }
     if (body.config !== undefined) {
       // Never let callers wipe or spoof server-owned channel identity metadata via PATCH { config }
-      delete baseConfig.ilinkBotFingerprint
-      delete baseConfig.ilinkUserFingerprint
-      delete baseConfig.ilinkBotId
-      delete baseConfig.ilink_bot_id
-      delete baseConfig.ilinkUserId
-      delete baseConfig.ilink_user_id
-      delete baseConfig.boundAt
-      if (typeof existing.config.ilinkBotFingerprint === 'string') {
-        baseConfig.ilinkBotFingerprint = existing.config.ilinkBotFingerprint
+      for (const k of [
+        'ilinkBotFingerprint', 'ilinkUserFingerprint', 'ilinkBotId', 'ilink_bot_id',
+        'ilinkUserId', 'ilink_user_id', 'boundAt',
+      ]) {
+        delete baseConfig[k]
       }
-      if (typeof existing.config.ilinkUserFingerprint === 'string') {
-        baseConfig.ilinkUserFingerprint = existing.config.ilinkUserFingerprint
-      }
-      if (typeof existing.config.boundAt === 'string') {
-        baseConfig.boundAt = existing.config.boundAt
+      for (const k of ['ilinkBotFingerprint', 'ilinkUserFingerprint', 'boundAt', 'debounceDefaultV2']) {
+        if (typeof existing.config[k] === 'string' || typeof existing.config[k] === 'boolean') {
+          baseConfig[k] = existing.config[k]
+        }
       }
     }
     const resolvedAppScope: ExternalEndpointAppScope =
@@ -742,7 +744,7 @@ export class ExternalEndpointsRepo {
           endpointId, input.ownerSubject, input.displayName?.trim() || '微信助手',
           encrypted, JSON.stringify(nonSecretMeta), nextBinding.defaultTargetUri,
           nextBinding.defaultProjectId, input.wakeupPolicy ?? 'when_idle',
-          input.debounceWindowMs ?? 20_000, nowIso,
+          input.debounceWindowMs ?? this.defaultDebounceWindowMs, nowIso,
         ],
       )
       return mapExternalEndpointSummary(mapExternalEndpointRecord(insRes.rows[0]!))
