@@ -31,9 +31,11 @@ export const AGY_EFFORT_RANK: Readonly<Record<AgyEffortLevel, number>> = Object.
   none: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5,
 })
 export const DEFAULT_RESERVE_EFFORT_LEVEL: AgyEffortLevel = 'medium'
-export const DEFAULT_RESERVE_EFFORT_APPLY_STRATEGY: ReserveEffortStrategy = 'cli_flag_respawn'
+export const DEFAULT_RESERVE_EFFORT_APPLY_STRATEGY: ReserveEffortStrategy = 'prompt_only_no_respawn'
 export const DEFAULT_FRONTDESK_UPGRADE_ADVISOR_NOTE =
   DEFAULT_LANE_QUOTA_MESSAGES.frontdeskUpgradeAdvisorNote
+
+const CANONICAL_BASE_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/
 
 export function normalizeEffortLevel(raw: unknown): AgyEffortLevel | null {
   const t = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
@@ -43,10 +45,26 @@ export function normalizeReserveEffortStrategy(raw: unknown): ReserveEffortStrat
   const t = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
   return t === 'cli_flag_respawn' || t === 'prompt_only_no_respawn' || t === 'disabled' ? t : null
 }
-/** Infer implicit effort baked into aliases like `Gemini Helium (Low)` without altering `--model`. */
+/** Infer implicit effort baked into display names (`Gemini Helium (Low)`) or slug IDs (`gemini-helium-low`). */
 export function inferImplicitModelEffort(model: string | undefined | null): AgyEffortLevel | null {
-  const m = typeof model === 'string' ? model.match(/\((none|low|medium|high|xhigh|max)\)\s*$/i) : null
+  const m =
+    typeof model === 'string'
+      ? model.trim().match(/(?:\(|-)(none|low|medium|high|xhigh|max)\)?\s*$/i)
+      : null
   return m?.[1] ? normalizeEffortLevel(m[1]) : null
+}
+
+/**
+ * Guard against `agy 1.6.4` EXIT 1 (`--effort is not supported` / `conflicts with --effort=...`):
+ * `--effort <level>` may ONLY be passed when `effectiveModel` is omitted OR is a canonical
+ * lowercase base slug without an embedded effort suffix (never display names like `Gemini Neon (High)`
+ * or suffixed slugs like `gemini-4-neon-high`).
+ */
+export function canPassAgyEffortFlag(effectiveModel: string | undefined | null): boolean {
+  const trimmed = typeof effectiveModel === 'string' ? effectiveModel.trim() : ''
+  if (!trimmed) return true
+  if (inferImplicitModelEffort(trimmed) !== null) return false
+  return CANONICAL_BASE_SLUG_RE.test(trimmed)
 }
 
 export interface ResolveEffectiveTurnEffortInput {

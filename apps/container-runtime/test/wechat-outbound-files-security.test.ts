@@ -153,7 +153,12 @@ describe('WeChat Outbound File Attachments — Security Gates, SSRF Defense & Li
       validateWechatCdnUploadUrl('https://novac2c.cdn.weixin.qq.com/c2c/upload?a=1', {
         lookupFn: async () => [{ address: '101.226.103.1', family: 4 }],
       }),
-    ).resolves.toBe('https://novac2c.cdn.weixin.qq.com/c2c/upload?a=1')
+    ).resolves.toMatchObject({
+      hostname: 'novac2c.cdn.weixin.qq.com',
+      port: 443,
+      pinnedAddress: '101.226.103.1',
+      pinnedFamily: 4,
+    })
 
     let hostileUploadFullUrl = 'http://127.0.0.1:9999/steal'
     const redirectServer = await startFakeServer((_req, res) => {

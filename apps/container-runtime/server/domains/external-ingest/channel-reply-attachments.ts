@@ -580,6 +580,14 @@ export async function dispatchUploadedReplyAttachments(input: {
           clientId: input.idemHash ? `xz_afb_${input.idemHash}_${item.index}` : undefined,
           baseUrlOverride: input.creds.baseurl,
         })
+        if (fbSend.staleToken) {
+          await input.onStaleToken?.(input.endpoint, 'ilink_stale_token_-14').catch(() => {})
+          throw new HttpError(
+            409,
+            'external_channel_reauth_required',
+            'WeChat channel session has expired and requires re-authorization',
+          )
+        }
         if (fbSend.ok) {
           input.attachmentResults[item.index] = fb.result
           input.fallbackLinks.push({
@@ -589,7 +597,10 @@ export async function dispatchUploadedReplyAttachments(input: {
           })
           continue
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof HttpError && err.code === 'external_channel_reauth_required') {
+          throw err
+        }
         // Fall through to skipped status if follow-up text also fails
       }
     }

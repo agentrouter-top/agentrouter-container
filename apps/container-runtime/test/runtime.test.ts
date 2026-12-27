@@ -1304,6 +1304,7 @@ describe('container-runtime persistent PostgreSQL + real Agent Bridge MCP E2E', 
         BRIDGE_TOKEN: 'ar_brg_hydration_test',
         CONTAINER_RECIPE: 'bid-delivery-v1',
         SSE_POLL_INTERVAL_MS: '200',
+        ENV_ENTITLEMENTS_OVERRIDES_JSON: JSON.stringify({ liveTeamBoard: true }),
       })
       cleanups.push(() => runtime.close())
       const baseUrl = runtime.baseUrl

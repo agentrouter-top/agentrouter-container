@@ -69,7 +69,7 @@ export const DEFAULT_ENTITLEMENT_CONFIG = Object.freeze({
       monthlyPrice: 980, annualPrice: 820, monthlyQuota: 100000, swarmEnabled: true,
       entitlements: [
         { lead: '100,000', text: ' 月度协同额度', ok: true },
-        { text: 'Swarm 专家团优先并发算力通道', ok: true },
+        { text: 'Swarm 专家团优先并发算力席位', ok: true },
         { text: '团队共享知识库与全链路审计', ok: true },
         { text: '独立容器隔离与自定义模型路由', ok: true },
         { text: '专属架构支持与企业级发票对公', ok: true },
@@ -548,7 +548,7 @@ export function createPlansViewController({
           h('span', { id: 'v5x-qr-shared-balance', class: 'v5x-qr-bal-val', text: `¥ ${config.usage.sharedBalanceCny}` }, [], d),
         ], d),
         h('div', { class: 'v5x-qr-foot' }, [
-          h('span', { class: 'v5x-mono', text: `${allProjects.length} 项目 · ${totals.turns} 轮 · ${formatTokensCompact(totalRawTokens)} tokens` }, [], d),
+          h('span', { class: 'v5x-mono', text: `${allProjects.length} 项目 · ${totals.turns} 轮 · ${formatTokensCompact(totalRawTokens)} 算力` }, [], d),
           h('button', { type: 'button', class: 'v5x-qr-link', text: '账单与充值 ↗', on: { click: () => onOpenBillingPortal?.({ tab: 'wallet' }) } }, [], d),
         ], d),
       ], d),
@@ -560,7 +560,7 @@ export function createPlansViewController({
         ], d),
         h('div', { class: 'v5x-qr-cache-val' }, [
           h('span', { class: 'v5x-mono v5x-qr-cache-big', text: formatTokensCompact(totals.cache) }, [], d),
-          h('span', { class: 'v5x-qr-cache-unit', text: '缓存复用 tokens' }, [], d),
+          h('span', { class: 'v5x-qr-cache-unit', text: '缓存复用算力' }, [], d),
         ], d),
         h('div', { class: 'v5x-qr-foot' }, [
           h('span', { class: 'v5x-mono', text: `输入 ${formatTokensCompact(totals.input)} · 输出 ${formatTokensCompact(totals.output)}` }, [], d),
@@ -593,7 +593,7 @@ export function createPlansViewController({
     const ledgerToolbar = h('div', { class: 'v5x-ledger-toolbar' }, [
       h('div', { class: 'v5x-ledger-title-wrap' }, [
         h('h2', { class: 'v5x-ledger-h2', text: '按项目透明账单' }, [], d),
-        h('span', { class: 'v5x-ledger-meta', text: '点击项目行展开 Token / 缓存 / 费用明细，外框 0px 跳动' }, [], d),
+        h('span', { class: 'v5x-ledger-meta', text: '点击项目行展开算力、缓存与费用明细' }, [], d),
       ], d),
       h('div', { class: 'v5x-ledger-filters' }, [
         h('button', { type: 'button', class: `v5x-ledger-chip${ledgerFilter === 'all' ? ' is-active' : ''}`, dataset: { ledgerFilter: 'all' }, text: `全部项目 (${allProjects.length})`, on: { click: () => { ledgerFilter = 'all'; render(hostEl) } } }, [], d),

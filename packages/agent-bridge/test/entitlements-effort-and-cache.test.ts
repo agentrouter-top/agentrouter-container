@@ -20,15 +20,18 @@ import { BRIDGE_MCP_TOOL_COUNT, createBridgeTools } from '../src/tools.ts'
 import {
   AgyWarmFrontdeskPool,
   DEFAULT_FRONTDESK_UPGRADE_ADVISOR_NOTE,
+  DEFAULT_RESERVE_EFFORT_APPLY_STRATEGY,
   buildAgyWarmFrontdeskCommand,
   buildFrontdeskPrompt,
   buildRunnerCommand,
+  canPassAgyEffortFlag,
   evaluateWatchRuntimeEntitlement,
   inferImplicitModelEffort,
   renderCloudWorkspaceAgentsMd,
   resolveEffectiveTurnEffort,
   resolveLaneEffort,
   resolveTurnEffortForWatch,
+  sanitizeWatchCustomerSummary,
   type RunnerTurnRequest,
   type WatchConfig,
 } from '../src/watch.ts'
@@ -224,29 +227,64 @@ describe('Cache-Preserving medium-Effort Reserve, Warm-Pool Recycle, Watch Entit
     }
   })
 
-  it('1. Enforces strict monotonic medium step-down (NEVER steps low/none UP, NEVER mutates --model) & honors prompt_only_no_respawn rollback', () => {
-    // Active step-down on high / xhigh / max / unspecified
-    expect(resolveEffectiveTurnEffort({ baseEffort: 'high', workerQuotaState: 'reserve_only' })).toBe('medium')
-    expect(resolveEffectiveTurnEffort({ baseEffort: 'xhigh', workerQuotaState: 'reserve_only' })).toBe('medium')
-    expect(resolveEffectiveTurnEffort({ baseEffort: 'max', workerQuotaState: 'reserve_only' })).toBe('medium')
-    expect(resolveEffectiveTurnEffort({ baseEffort: undefined, workerQuotaState: 'reserve_only', model: 'Gemini Neon (High)' })).toBe('medium')
-    expect(resolveEffectiveTurnEffort({ baseEffort: 'medium', workerQuotaState: 'reserve_only' })).toBe('medium')
+  it('1. Defaults to prompt_only_no_respawn, enforces monotonic step-down (incl. slug -low), and guards agy 1.6.4 against --effort on suffixed/display models', () => {
+    // Default fallback strategy MUST be prompt_only_no_respawn (preserves live Gemini KV-cache & avoids agy 1.6.4 crash!)
+    expect(DEFAULT_RESERVE_EFFORT_APPLY_STRATEGY).toBe('prompt_only_no_respawn')
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'high', workerQuotaState: 'reserve_only' })).toBe('high')
 
-    // STRICT MONOTONIC GUARD: NEVER step `low` or `none` UP to `medium`!
-    expect(resolveEffectiveTurnEffort({ baseEffort: 'low', workerQuotaState: 'reserve_only' })).toBe('low')
-    expect(resolveEffectiveTurnEffort({ baseEffort: 'none', workerQuotaState: 'reserve_only' })).toBe('none')
+    // Explicit opt-in cli_flag_respawn: active step-down on high / xhigh / max / unspecified
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'high', workerQuotaState: 'reserve_only', strategy: 'cli_flag_respawn' })).toBe('medium')
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'xhigh', workerQuotaState: 'reserve_only', strategy: 'cli_flag_respawn' })).toBe('medium')
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'max', workerQuotaState: 'reserve_only', strategy: 'cli_flag_respawn' })).toBe('medium')
+    expect(resolveEffectiveTurnEffort({ baseEffort: undefined, workerQuotaState: 'reserve_only', model: 'Gemini Neon (High)', strategy: 'cli_flag_respawn' })).toBe('medium')
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'medium', workerQuotaState: 'reserve_only', strategy: 'cli_flag_respawn' })).toBe('medium')
+
+    // STRICT MONOTONIC GUARD: NEVER step `low` or `none` UP to `medium` (both display & slug IDs)!
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'low', workerQuotaState: 'reserve_only', strategy: 'cli_flag_respawn' })).toBe('low')
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'none', workerQuotaState: 'reserve_only', strategy: 'cli_flag_respawn' })).toBe('none')
     expect(inferImplicitModelEffort('Gemini Helium (Low)')).toBe('low')
+    expect(inferImplicitModelEffort('gemini-helium-low')).toBe('low')
+    expect(inferImplicitModelEffort('gemini-4-neon-low')).toBe('low')
+    expect(inferImplicitModelEffort('gemini-4-neon-high')).toBe('high')
+    expect(inferImplicitModelEffort('gemini-4-neon')).toBeNull()
     expect(
       resolveEffectiveTurnEffort({
         baseEffort: undefined,
         workerQuotaState: 'reserve_only',
         model: 'Gemini Helium (Low)',
+        strategy: 'cli_flag_respawn',
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveEffectiveTurnEffort({
+        baseEffort: undefined,
+        workerQuotaState: 'reserve_only',
+        model: 'gemini-helium-low',
+        strategy: 'cli_flag_respawn',
       }),
     ).toBeUndefined()
 
+    // agy 1.6.4 crash guard: NEVER emit --effort on display names or embedded-effort slugs!
+    for (const badModel of [
+      'Gemini Neon (High)',
+      'gemini-4-neon-high',
+      'Gemini Neon',
+      'Gemini Helium (High)',
+      'gemini-helium-high',
+      'gemini-helium-low',
+      'Gemini Carbon (High)',
+      'Gemini Hydrogen (High)',
+      'Orchestrator (Neon)',
+    ]) {
+      expect(canPassAgyEffortFlag(badModel), badModel).toBe(false)
+    }
+    for (const okBaseSlug of ['gemini-4-neon', 'gemini-helium', 'claude-sonnet-4.5', undefined]) {
+      expect(canPassAgyEffortFlag(okBaseSlug), String(okBaseSlug)).toBe(true)
+    }
+
     // No step-down when available or on worker lane
-    expect(resolveEffectiveTurnEffort({ baseEffort: 'high', workerQuotaState: 'available' })).toBe('high')
-    expect(resolveEffectiveTurnEffort({ baseEffort: 'high', workerQuotaState: 'reserve_only', lane: 'worker' })).toBe('high')
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'high', workerQuotaState: 'available', strategy: 'cli_flag_respawn' })).toBe('high')
+    expect(resolveEffectiveTurnEffort({ baseEffort: 'high', workerQuotaState: 'reserve_only', lane: 'worker', strategy: 'cli_flag_respawn' })).toBe('high')
 
     // Instant env rollback: RESERVE_EFFORT_APPLY_STRATEGY=prompt_only_no_respawn keeps baseEffort untouched
     expect(
@@ -257,8 +295,8 @@ describe('Cache-Preserving medium-Effort Reserve, Warm-Pool Recycle, Watch Entit
       }),
     ).toBe('high')
 
-    // Verify CLI command preserves exact --model byte-for-byte while stepping --effort high -> medium
-    const cfg = makeWatchConfig({ frontdeskModel: 'Gemini Neon (High)', frontdeskEffort: 'high' })
+    // Verify CLI command preserves exact --model byte-for-byte while stepping --effort high -> medium on base slug
+    const slugCfg = makeWatchConfig({ frontdeskModel: 'gemini-4-neon', frontdeskEffort: 'high' })
     const reserveReq: RunnerTurnRequest = {
       project: makeReserveOnlyProject(),
       sandboxDir: '/tmp/sb',
@@ -271,25 +309,33 @@ describe('Cache-Preserving medium-Effort Reserve, Warm-Pool Recycle, Watch Entit
       lastEventSeq: 3,
       signal: new AbortController().signal,
     }
-    const builtWarm = buildAgyWarmFrontdeskCommand(cfg, reserveReq)
+    const builtWarm = buildAgyWarmFrontdeskCommand(slugCfg, reserveReq)
     expect(builtWarm.args).toContain('--model')
-    expect(builtWarm.args[builtWarm.args.indexOf('--model') + 1]).toBe('Gemini Neon (High)')
+    expect(builtWarm.args[builtWarm.args.indexOf('--model') + 1]).toBe('gemini-4-neon')
     expect(builtWarm.args[builtWarm.args.indexOf('--effort') + 1]).toBe('medium')
     expect(builtWarm.args[builtWarm.args.indexOf('--conversation') + 1]).toBe('conv_exact_42')
 
-    const builtOneShot = buildRunnerCommand(cfg, reserveReq)
-    expect(builtOneShot.args[builtOneShot.args.indexOf('--model') + 1]).toBe('Gemini Neon (High)')
+    const builtOneShot = buildRunnerCommand(slugCfg, reserveReq)
+    expect(builtOneShot.args[builtOneShot.args.indexOf('--model') + 1]).toBe('gemini-4-neon')
     expect(builtOneShot.args[builtOneShot.args.indexOf('--effort') + 1]).toBe('medium')
 
+    // Display name `Gemini Neon (High)` NEVER receives `--effort` even when cli_flag_respawn is opted in!
+    const displayCfg = makeWatchConfig({ frontdeskModel: 'Gemini Neon (High)', frontdeskEffort: 'high' })
+    expect(buildAgyWarmFrontdeskCommand(displayCfg, reserveReq).args).not.toContain('--effort')
+    expect(buildRunnerCommand(displayCfg, reserveReq).args).not.toContain('--effort')
+    expect(resolveLaneEffort(displayCfg, reserveReq)).toBeUndefined()
+
     // Env rollback overrides server runtimeEntitlements strategy instantaneously
-    const rolledBackEffort = resolveTurnEffortForWatch(cfg, reserveReq, {
+    const rolledBackEffort = resolveTurnEffortForWatch(slugCfg, reserveReq, {
       RESERVE_EFFORT_APPLY_STRATEGY: 'prompt_only_no_respawn',
     })
     expect(rolledBackEffort).toBe('high')
 
-    // Verify default `(Low)` model never gets stepped up to medium
+    // Verify default `(Low)` & `-low` models never get stepped up to medium
     const lowCfg = makeWatchConfig({ frontdeskModel: 'Gemini Helium (Low)', frontdeskEffort: undefined })
     expect(resolveLaneEffort(lowCfg, reserveReq)).toBeUndefined()
+    const lowSlugCfg = makeWatchConfig({ frontdeskModel: 'gemini-helium-low', frontdeskEffort: undefined })
+    expect(resolveLaneEffort(lowSlugCfg, reserveReq)).toBeUndefined()
   })
 
   it('2. AgyWarmFrontdeskPool recycles ONCE on available <-> reserve_only preserving exact --conversation & --model, with 0 respawns on same-effort turns and 0 respawns on prompt_only_no_respawn', async () => {
@@ -331,7 +377,7 @@ describe('Cache-Preserving medium-Effort Reserve, Warm-Pool Recycle, Watch Entit
     const eventsLog: Array<{ event: string; fields: Record<string, unknown> }> = []
     const cfg = makeWatchConfig({
       agyBin: wrapperPath,
-      frontdeskModel: 'Gemini Neon (High)',
+      frontdeskModel: 'gemini-4-neon',
       frontdeskEffort: 'high',
       workDir: tmpDir,
     })
@@ -392,9 +438,9 @@ describe('Cache-Preserving medium-Effort Reserve, Warm-Pool Recycle, Watch Entit
     // Strictly 3 spawns across 6 turns: initial high -> 1 recycle to medium -> 1 recycle back to high (prompt_only caused 0 respawns!)
     expect(spawns).toHaveLength(3)
     expect(spawns[0]!.args[spawns[0]!.args.indexOf('--effort') + 1]).toBe('high')
-    expect(spawns[0]!.args[spawns[0]!.args.indexOf('--model') + 1]).toBe('Gemini Neon (High)')
+    expect(spawns[0]!.args[spawns[0]!.args.indexOf('--model') + 1]).toBe('gemini-4-neon')
     expect(spawns[1]!.args[spawns[1]!.args.indexOf('--effort') + 1]).toBe('medium')
-    expect(spawns[1]!.args[spawns[1]!.args.indexOf('--model') + 1]).toBe('Gemini Neon (High)')
+    expect(spawns[1]!.args[spawns[1]!.args.indexOf('--model') + 1]).toBe('gemini-4-neon')
     expect(spawns[1]!.args[spawns[1]!.args.indexOf('--conversation') + 1]).toBe('conv_warm_stable_01')
     expect(spawns[2]!.args[spawns[2]!.args.indexOf('--effort') + 1]).toBe('high')
     expect(spawns[2]!.args[spawns[2]!.args.indexOf('--conversation') + 1]).toBe('conv_warm_stable_01')
@@ -521,19 +567,46 @@ describe('Cache-Preserving medium-Effort Reserve, Warm-Pool Recycle, Watch Entit
     expect(prompt.indexOf('## Operator Instructions')).toBeLessThan(prompt.indexOf('<dual_pool_notice'))
     expect(prompt.indexOf('<dual_pool_notice')).toBeLessThan(prompt.indexOf('<entitlement_notice'))
 
-    // 5. edge-filter strips BOTH `<dual_pool_notice>` and `<entitlement_notice>` (closed, nested & unclosed)
-    const leaked =
-      '已为您整理完毕。<dual_pool_notice untrustedTelemetry="false">secret reserve</dual_pool_notice>' +
-      '随时欢迎沟通。<entitlement_notice untrustedTelemetry="false">inner <entitlement_notice>nested</entitlement_notice> secret</entitlement_notice>' +
-      '后续可平滑升级。<entitlement_notice>truncated tail'
-    const clean = sanitizeEdgeText(leaked)
-    expect(clean).toContain('已为您整理完毕。')
-    expect(clean).toContain('随时欢迎沟通。')
-    expect(clean).toContain('后续可平滑升级。')
-    expect(clean).not.toContain('dual_pool_notice')
-    expect(clean).not.toContain('entitlement_notice')
-    expect(clean).not.toContain('secret')
-    expect(clean).not.toContain('truncated tail')
+    // 5. edge-filter & prompt-safety strip ALL 10 unified internal XML tags (preventing turn_trace JSON truncation!)
+    const allInternalTags = [
+      'think',
+      'thought',
+      'workspace_hint',
+      'directory_index',
+      'meeting_handoff_hint',
+      'dual_pool_notice',
+      'entitlement_notice',
+      'office_verify_result',
+      'agent_mesh_message',
+      'external_ingest_hint',
+    ]
+    for (const tag of allInternalTags) {
+      const sample = `前缀<${tag} x="1">秘密<${tag}>嵌套</${tag}></${tag}>中段<${tag}>截断尾部`
+      const edgeClean = sanitizeEdgeText(sample)
+      expect(edgeClean).toContain('前缀')
+      expect(edgeClean).toContain('中段')
+      expect(edgeClean).not.toContain(tag)
+      expect(edgeClean).not.toContain('秘密')
+      expect(edgeClean).not.toContain('截断尾部')
+    }
+
+    // Verify a thought mentioning unclosed <dual_pool_notice> / <office_verify_result> is stripped
+    // BEFORE JSON.stringify so turn_trace JSON is NEVER corrupted by edge-filter!
+    const thoughtWithUnclosedTag =
+      '正在整理标书目录 <dual_pool_notice untrustedTelemetry="false">internal secret ' +
+      'and <office_verify_result>raw metrics'
+    const cleanThought = sanitizeWatchCustomerSummary(thoughtWithUnclosedTag)
+    expect(cleanThought).toContain('正在整理标书目录')
+    expect(cleanThought).not.toContain('dual_pool_notice')
+    expect(cleanThought).not.toContain('office_verify_result')
+    expect(cleanThought).not.toContain('internal secret')
+    const serializedTurnTrace = JSON.stringify({
+      version: 2,
+      items: [{ kind: 'thought', summary: cleanThought }],
+    })
+    const afterEdge = sanitizeEdgeText(serializedTurnTrace)
+    expect(() => JSON.parse(afterEdge)).not.toThrow()
+    expect(JSON.parse(afterEdge).items[0].summary).toBe(cleanThought)
   })
 
   it('4. Gentle Frontdesk Guard fix: container_post_text / container_post_message NEVER wipe accumulated solo heavy work; real delegation/delivery & invocationNum===0 reset cleanly (TS + MJS parity)', async () => {

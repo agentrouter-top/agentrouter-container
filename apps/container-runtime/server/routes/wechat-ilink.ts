@@ -18,6 +18,7 @@ import {
   type ExternalIngestRouteContext,
 } from './external-ingest.ts'
 import {
+  computeIsGuest,
   decodePathParam,
   headerStr,
   isSubjectWechatBindEligible,
@@ -128,15 +129,35 @@ export async function tryRouteWechatIlink(
       rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
         ? (rawBody as Record<string, unknown>)
         : null
-    const isExplicitRebind = Boolean(rawObj?.rebind === true || rawObj?.rebindEndpointId)
-    if (!isExplicitRebind && typeof ctx.store?.evaluateAccountEntitlement === 'function') {
+    const rebindEndpointId =
+      typeof rawObj?.rebindEndpointId === 'string' && rawObj.rebindEndpointId.trim()
+        ? rawObj.rebindEndpointId.trim()
+        : null
+    if (rebindEndpointId) {
+      const targetEndpoint = await domain.getEndpoint(ownerSubject, rebindEndpointId)
+      if (targetEndpoint.kind !== 'wechat_ilink') {
+        throw new HttpError(
+          400,
+          'invalid_rebind_endpoint',
+          `Endpoint ${rebindEndpointId} is not a WeChat channel`,
+        )
+      }
+      if (targetEndpoint.status === 'revoked') {
+        throw new HttpError(
+          409,
+          'endpoint_revoked',
+          `WeChat channel ${rebindEndpointId} has been revoked and cannot be rebound`,
+        )
+      }
+    } else if (typeof ctx.store?.evaluateAccountEntitlement === 'function') {
       const existingList = await domain.listEndpoints(ownerSubject)
       const activeWechatCount = existingList.filter((e) => e.kind === 'wechat_ilink').length
+      const isGuest = await computeIsGuest(ctx, identity)
       const isExplicitOperator =
-        !ownerSubject.startsWith('gst_') && ctx.config.operatorSubjects.includes(ownerSubject)
+        !isGuest && !ownerSubject.startsWith('gst_') && ctx.config.operatorSubjects.includes(ownerSubject)
       const { resolved, decision } = await ctx.store.evaluateAccountEntitlement({
         subject: ownerSubject,
-        isGuest: ownerSubject.startsWith('gst_'),
+        isGuest,
         isExplicitOperator,
         key: 'wechatChannelsLimit',
         currentUsage: activeWechatCount,
@@ -189,6 +210,17 @@ export async function tryRouteWechatIlink(
         signal,
       })
       sendJson(res, 200, result)
+    } catch (err) {
+      if (err instanceof HttpError && err.code === 'entitlement_required') {
+        sendJson(res, 403, {
+          error: 'entitlement_required',
+          code: 'entitlement_required',
+          ...(err.details ?? {}),
+          message: err.message,
+        })
+        return true
+      }
+      throw err
     } finally {
       cleanup()
     }

@@ -721,7 +721,7 @@ export class MeetingsDomain {
     sessionId: string,
     expectedAccess: string | ProjectAccessContext,
     rawBody: unknown,
-    options: { sessionSecret: string; maxProjectStorageBytes?: number },
+    options: { sessionSecret: string; maxProjectStorageBytes?: number; entitlementMaxMinutes?: number },
   ) => ReturnType<typeof completeMeetingImportPresign> = (...args) =>
     completeMeetingImportPresign(this.ingestHost, ...args)
 
@@ -763,6 +763,7 @@ export class MeetingsDomain {
     sessionId: string,
     expectedAccess: string | ProjectAccessContext,
     rawBody: unknown,
+    options?: { entitlementMaxMinutes?: number },
   ) => ReturnType<typeof retryMeetingSession> = (...args) =>
     retryMeetingSession(this.lifecycleHost, ...args)
 

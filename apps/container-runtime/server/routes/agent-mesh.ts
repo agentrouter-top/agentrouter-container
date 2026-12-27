@@ -237,59 +237,57 @@ export async function tryRouteCustomerMesh(
     }
     if (method === 'POST') {
       const rawBody = await readJsonBody(req)
-      if (typeof ctx.store?.evaluateAccountEntitlement === 'function') {
-        const existing = await listMeshPeerLinks(ctx.store.pool, customer.subject)
-        const activeLinks = existing.links.filter((l) => l.enabled)
-        const rawObj =
-          rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
-            ? (rawBody as Record<string, unknown>)
-            : null
-        const candidateSrcUri =
-          typeof rawObj?.sourceProjectId === 'string'
-            ? `agent://project/${rawObj.sourceProjectId}/${typeof rawObj.sourceRole === 'string' ? rawObj.sourceRole : '*'}`
-            : null
-        const candidateTgtUri =
-          typeof rawObj?.targetProjectId === 'string'
-            ? `agent://project/${rawObj.targetProjectId}/${typeof rawObj.targetRole === 'string' ? rawObj.targetRole : '*'}`
-            : null
-        const isUpsertOfExisting =
-          Boolean(candidateSrcUri && candidateTgtUri) &&
-          activeLinks.some(
-            (l) => l.sourceUri === candidateSrcUri && l.targetUri === candidateTgtUri,
-          )
-        if (!isUpsertOfExisting) {
-          const { resolved, decision } = await ctx.store.evaluateAccountEntitlement({
-            subject: customer.subject,
-            isGuest: customer.isGuest,
-            isExplicitOperator: customer.isExplicitOperator,
-            key: 'peerAgentContactsLimit',
-            currentUsage: activeLinks.length,
+      try {
+        const result = await createMeshPeerLink(
+          ctx.store.pool,
+          customer.subject,
+          rawBody,
+          customer.subject,
+          typeof ctx.store?.evaluateAccountEntitlement === 'function'
+            ? {
+                assertPeerLimitTx: async (client, activeCount) => {
+                  const { resolved, decision } = await ctx.store.evaluateAccountEntitlement({
+                    subject: customer.subject,
+                    isGuest: customer.isGuest,
+                    isExplicitOperator: customer.isExplicitOperator,
+                    queryable: client,
+                    key: 'peerAgentContactsLimit',
+                    currentUsage: activeCount,
+                  })
+                  if (!decision.allowed) {
+                    throw new HttpError(
+                      403,
+                      'entitlement_required',
+                      ctx.store.formatEntitlementBlockedMessage(decision),
+                      {
+                        featureKey: 'peerAgentContactsLimit',
+                        currentUsage: activeCount,
+                        limit: decision.currentValue,
+                        currentPlanId: resolved.planId,
+                        currentPlanName: resolved.planName,
+                        requiredPlanId: decision.requiredPlanId,
+                        requiredPlanName: decision.requiredPlanName,
+                        upgradeSuggested: decision.upgradeSuggested,
+                      },
+                    )
+                  }
+                },
+              }
+            : undefined,
+        )
+        sendJson(res, 201, result)
+      } catch (err) {
+        if (err instanceof HttpError && err.code === 'entitlement_required') {
+          sendJson(res, 403, {
+            error: 'entitlement_required',
+            code: 'entitlement_required',
+            ...(err.details ?? {}),
+            message: err.message,
           })
-          if (!decision.allowed) {
-            sendJson(res, 403, {
-              error: 'entitlement_required',
-              code: 'entitlement_required',
-              featureKey: 'peerAgentContactsLimit',
-              currentUsage: activeLinks.length,
-              limit: decision.currentValue,
-              currentPlanId: resolved.planId,
-              currentPlanName: resolved.planName,
-              requiredPlanId: decision.requiredPlanId,
-              requiredPlanName: decision.requiredPlanName,
-              upgradeSuggested: decision.upgradeSuggested,
-              message: ctx.store.formatEntitlementBlockedMessage(decision),
-            })
-            return true
-          }
+          return true
         }
+        throw err
       }
-      const result = await createMeshPeerLink(
-        ctx.store.pool,
-        customer.subject,
-        rawBody,
-        customer.subject,
-      )
-      sendJson(res, 201, result)
       return true
     }
     throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)

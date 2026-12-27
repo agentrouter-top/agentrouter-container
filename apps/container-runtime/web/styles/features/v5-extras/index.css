@@ -754,3 +754,21 @@
 }
 .v5x-ent-upgrade-link:hover { text-decoration: underline; text-underline-offset: 2px; }
 
+@media (max-width: 640px) {
+  .v5x-billing-scrim { padding: 10px; }
+  .v5x-billing-modal, .v5x-plans-sheet { width: calc(100vw - 20px); max-width: 100%; height: min(88vh, 760px); }
+  .v5x-bm-head { padding: 12px 14px 10px; flex-wrap: wrap; gap: 8px; }
+  .v5x-bm-head-r { width: 100%; justify-content: space-between; }
+  .v5x-bm-body { padding: 12px 14px 14px; gap: 11px; }
+  .v5x-tier-grid, .v5x-ent-grid { grid-template-columns: 1fr; }
+  .v5x-bm-foot { padding: 10px 14px; flex-wrap: wrap; gap: 8px; }
+  .v5x-bm-foot-l { flex: 1 1 100%; }
+  .v5x-bm-foot-r { width: 100%; justify-content: space-between; }
+  .v5x-bm-foot-copy { white-space: normal; overflow: visible; }
+  .v5x-bm-alert, .v5x-ent-guidance, .v5x-qr-foot { flex-wrap: wrap; }
+  .v5x-ledger-proj-head { padding: 10px 12px; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 8px; }
+  .v5x-ledger-col-num { display: none; }
+  .v5x-ledger-details { padding: 10px 12px; }
+  .v5x-detail-table { display: block; overflow-x: auto; }
+}
+

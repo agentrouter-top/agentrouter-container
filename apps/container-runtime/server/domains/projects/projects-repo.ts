@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import {
   ClaimProjectRequestSchema,
@@ -38,6 +38,11 @@ import {
   type ProjectBillingOverlay,
   type StoreDomainContext,
 } from '../shared/types.ts'
+
+function computeAdvisoryLockKeys(namespace: string, value: string): [number, number] {
+  const digest = createHash('sha256').update(`${namespace}\0${value}`).digest()
+  return [digest.readInt32BE(0), digest.readInt32BE(4)]
+}
 
 export class ProjectsDomain {
   private readonly ctx: StoreDomainContext
@@ -263,6 +268,18 @@ export class ProjectsDomain {
     const isExplicitOp =
       typeof expectedAccess === 'object' && Boolean(expectedAccess.isExplicitOperator)
     const { updatedRow, projectQuota } = await withTransaction(this.ctx.pool, async (client) => {
+      const subjectLookup = await client.query(`SELECT subject FROM projects WHERE id = $1`, [
+        projectId,
+      ])
+      if (!subjectLookup.rows[0]) {
+        throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      }
+      const [lk1, lk2] = computeAdvisoryLockKeys(
+        'subject_active_projects',
+        String(subjectLookup.rows[0].subject),
+      )
+      await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [lk1, lk2])
+
       const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
         projectId,
       ])
@@ -437,6 +454,8 @@ export class ProjectsDomain {
     }
     try {
       createdResult = await withTransaction(this.ctx.pool, async (client) => {
+        const [lk1, lk2] = computeAdvisoryLockKeys('subject_active_projects', subject)
+        await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [lk1, lk2])
         const activeBilling = await this.ctx.resolveActiveBillingAccountTx(client, subject, displayName, {
           grantStarter: true,
         })
