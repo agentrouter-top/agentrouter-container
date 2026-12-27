@@ -132,7 +132,7 @@ export type CreateExternalEndpointRequest = z.input<typeof CreateExternalEndpoin
 
 export const UpdateExternalEndpointRequestSchema = z.object({
   displayName: z.string().trim().min(1).max(160).optional(),
-  status: z.enum(['active', 'paused']).optional(),
+  status: z.enum(['active', 'paused', 'revoked']).optional(),
   defaultProjectId: z.string().trim().min(1).max(128).nullable().optional(),
   defaultTargetUri: z.string().trim().min(1).max(256).nullable().optional(),
   wakeupPolicy: ExternalIngestWakeupPolicySchema.optional(),
@@ -227,3 +227,64 @@ export const UrlIngestResponseSchema = z.object({
   directoryIndexSignature: z.string().min(1).max(64).nullable().optional(),
 })
 export type UrlIngestResponse = z.infer<typeof UrlIngestResponseSchema>
+
+// ---- WeChat ClawBot iLink QR Bind & Endpoint Summary DTOs (ZERO Secret/Token Fields!) --------------------
+
+/** All 8 empirical QR status values returned by Tencent `/ilink/bot/get_qrcode_status`. */
+export const WECHAT_ILINK_QR_RAW_STATUSES = [
+  'wait',
+  'scaned',
+  'scaned_but_redirect',
+  'need_verifycode',
+  'verify_code_blocked',
+  'binded_redirect',
+  'expired',
+  'confirmed',
+] as const
+export const WechatIlinkQrRawStatusSchema = z.enum(WECHAT_ILINK_QR_RAW_STATUSES)
+export type WechatIlinkQrRawStatus = z.infer<typeof WechatIlinkQrRawStatusSchema>
+
+/** Normalized customer-facing UX status derived from the 8 empirical iLink states. */
+export const WECHAT_QR_UX_STATUSES = [
+  'waiting',
+  'scanned',
+  'needs_verify_code',
+  'blocked',
+  'expired',
+  'confirmed',
+] as const
+export const WechatQrUxStatusSchema = z.enum(WECHAT_QR_UX_STATUSES)
+export type WechatQrUxStatus = z.infer<typeof WechatQrUxStatusSchema>
+
+export const WechatQrStartRequestSchema = z
+  .object({
+    defaultProjectId: z.string().trim().min(1).max(128).nullable().optional(),
+    displayName: z.string().trim().min(1).max(160).optional(),
+    wakeupPolicy: z.enum(['passive_index', 'when_idle']).optional(),
+    debounceWindowMs: z.number().int().min(0).max(300_000).optional(),
+  })
+  .default({})
+export type WechatQrStartRequest = z.input<typeof WechatQrStartRequestSchema>
+
+export const WechatQrStartResponseSchema = z.object({
+  sessionId: z.string().min(1).max(64),
+  qrUrl: z.string().min(1).max(2048),
+  expiresAt: z.string().datetime(),
+})
+export type WechatQrStartResponse = z.infer<typeof WechatQrStartResponseSchema>
+
+/** Sanitized WeChat endpoint summary strictly inheriting ZERO secret/token exposure guarantees. */
+export const WechatEndpointSummarySchema = ExternalEndpointSummarySchema.extend({
+  kind: z.literal('wechat_ilink'),
+})
+export type WechatEndpointSummary = z.infer<typeof WechatEndpointSummarySchema>
+
+export const WechatQrStatusResponseSchema = z.object({
+  sessionId: z.string().min(1).max(64),
+  status: WechatQrUxStatusSchema,
+  rawStatus: WechatIlinkQrRawStatusSchema,
+  expiresAt: z.string().datetime(),
+  endpoint: WechatEndpointSummarySchema.nullable().default(null),
+  alreadyBound: z.boolean().optional(),
+})
+export type WechatQrStatusResponse = z.infer<typeof WechatQrStatusResponseSchema>

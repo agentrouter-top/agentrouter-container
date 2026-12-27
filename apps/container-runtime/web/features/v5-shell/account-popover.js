@@ -78,10 +78,12 @@ export function renderAccountPopoverInto(
   {
     doc = null,
     commerceKit = null,
+    wechatEndpoint = null,
     onClose = null,
     onOpenIdentityDialog = null,
     onOpenBillingModal = null,
     onOpenAccountDrawer = null,
+    onOpenWechatBindModal = null,
     onOpenChangelogModal = null,
     onSignOut = null,
   } = {},
@@ -199,6 +201,44 @@ export function renderAccountPopoverInto(
       }, [
         h('span', { text: '账号与企业资料库' }, [], d),
         h('span', { class: 'v5-acct-arrow', text: '↗' }, [], d),
+      ], d),
+    )
+  }
+
+  if (typeof onOpenWechatBindModal === 'function') {
+    const wxStatus = authenticated && !isGuest ? (wechatEndpoint?.status || '') : ''
+    const wxRightEl =
+      wxStatus === 'active'
+        ? h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status is-connected' }, [
+            h('span', { class: 'v5-acct-wx-dot', 'aria-hidden': 'true' }, [], d),
+            h('span', { text: '已连接' }, [], d),
+          ], d)
+        : wxStatus === 'reauth_required'
+          ? h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status is-reauth' }, [
+              h('span', { class: 'v5-acct-wx-dot is-reauth', 'aria-hidden': 'true' }, [], d),
+              h('span', { text: '需重新扫码' }, [], d),
+            ], d)
+          : wxStatus === 'paused'
+            ? h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status', text: '已暂停' }, [], d)
+            : h('span', { id: 'v5-acct-wx-status', class: 'v5-acct-wx-status' }, [
+                h('span', { text: '连接微信' }, [], d),
+                h('span', { class: 'v5-acct-arrow', text: '→' }, [], d),
+              ], d)
+
+    menuItems.push(
+      h('button', {
+        id: 'v5-acct-btn-wechat',
+        type: 'button',
+        class: 'v5-acct-menu-btn',
+        on: {
+          click: () => {
+            onClose?.()
+            onOpenWechatBindModal({ source: 'account_popover' })
+          },
+        },
+      }, [
+        h('span', { text: '微信收件' }, [], d),
+        wxRightEl,
       ], d),
     )
   }

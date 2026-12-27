@@ -25,6 +25,7 @@ import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
 import { routeBridge } from './routes/bridge.ts'
 import { tryRouteExternalIngest } from './routes/external-ingest.ts'
+import { tryRouteWechatIlink } from './routes/wechat-ilink.ts'
 import { tryRouteFeedback } from './routes/feedback.ts'
 import {
   computeIsGuest,
@@ -70,9 +71,11 @@ export function createContainerRuntimeServer(options: {
   const { config, store, auth } = options
   registerSignalEventsBus(store.pool, store.eventsBus)
   let externalIngestInstance: ExternalIngestDomain | undefined = options.externalIngest
+  let ownsExternalIngestInstance = false
   const getOrCreateExternalIngest = (): ExternalIngestDomain | undefined => {
     if (externalIngestInstance) return externalIngestInstance
     if (!store?.pool || !store?.storage) return undefined
+    ownsExternalIngestInstance = true
     externalIngestInstance = createExternalIngestDomain({
       pool: store.pool,
       store,
@@ -83,6 +86,14 @@ export function createContainerRuntimeServer(options: {
         sessionSecret: config.sessionSecret,
         maxUploadBytes: config.maxUploadBytes ?? 104_857_600,
         maxProjectStorageBytes: config.maxProjectStorageBytes ?? 0,
+      },
+      asrConfig: {
+        enabled: Boolean(config.asrEnabled),
+        baseUrl: config.asrBaseUrl ?? '',
+        apiKey: config.asrApiKey ?? '',
+        model: config.asrModel ?? '',
+        timeoutMs: config.asrTimeoutMs,
+        maxDurationSec: config.asrMaxDurationSec,
       },
       emitMeshEvent: async (evt: ExternalIngestMeshEventInput) => {
         const res = await sendMeshMessage(
@@ -286,8 +297,20 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (
+        (pathname.startsWith('/api/external-endpoints/wechat/') ||
+          pathname.startsWith('/api/container/v1/external-endpoints/wechat/')) &&
+        (await tryRouteWechatIlink(ctx, method, pathname, url, req, res, {
+          domain: getOrCreateExternalIngest(),
+        }))
+      ) {
+        return
+      }
+
+      if (
         (pathname === '/api/ingest/url' ||
           pathname === '/api/container/v1/ingest/url' ||
+          pathname === '/api/external-endpoints' ||
+          pathname.startsWith('/api/external-endpoints/') ||
           pathname === '/api/container/v1/external-endpoints' ||
           pathname.startsWith('/api/container/v1/external-endpoints/') ||
           pathname === '/api/container/v1/external-ingest/batches') &&
@@ -479,6 +502,10 @@ export function createContainerRuntimeServer(options: {
           cleanup({ immediate: true, restarting: true, retryMs: 300, reason })
         }
         activeSseCleanups.clear()
+
+        if (ownsExternalIngestInstance && externalIngestInstance) {
+          await externalIngestInstance.stop().catch(() => {})
+        }
 
         if (!boundUrl) return
         boundUrl = null

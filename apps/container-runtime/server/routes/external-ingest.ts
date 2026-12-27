@@ -27,7 +27,7 @@ export interface ExternalIngestRateLimiter {
   reset(): void
 }
 
-const ENDPOINT_ID_RE = /^\/api\/container\/v1\/external-endpoints\/([^/]+)$/
+const ENDPOINT_ID_RE = /^\/api(?:\/container\/v1)?\/external-endpoints\/([^/]+)$/
 
 /** Bounded sliding-window per-subject rate limiter (default 10 URL ingests / 60s). */
 export function createSubjectSlidingRateLimiter(
@@ -145,12 +145,21 @@ export async function tryRouteExternalIngest(
   } = {},
 ): Promise<boolean> {
   const isUrlIngest = pathname === '/api/container/v1/ingest/url' || pathname === '/api/ingest/url'
-  const isEndpointsCollection = pathname === '/api/container/v1/external-endpoints'
+  const isEndpointsCollection =
+    pathname === '/api/container/v1/external-endpoints' || pathname === '/api/external-endpoints'
   const endpointIdMatch = pathname.match(ENDPOINT_ID_RE)
   const isBatchesCollection = pathname === '/api/container/v1/external-ingest/batches'
 
   if (!isUrlIngest && !isEndpointsCollection && !endpointIdMatch && !isBatchesCollection) {
     return false
+  }
+
+  if (ctx.auth.isBridgeRequest(req)) {
+    throw new HttpError(
+      401,
+      'bridge_token_forbidden',
+      'Customer authentication is required for external ingest endpoints',
+    )
   }
 
   const domain = resolveDomain(ctx, options.domain)

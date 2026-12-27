@@ -569,6 +569,38 @@ export class ExternalIngestService {
     return executeClaimedBatchFlush(this.flusherDeps(), batchId)
   }
 
+  /** Marks an endpoint `reauth_required`, aborts its local poller, clears lease, and emits mesh signal. */
+  async markEndpointReauthRequired(
+    ep: ExternalEndpointRecord,
+    errorCode: string,
+  ): Promise<void> {
+    await this.pool.query(
+      `UPDATE external_endpoints
+       SET status = 'reauth_required', lease_owner = NULL, lease_expires_at = NULL,
+           last_error_code = $2, last_error_at = NOW(), updated_at = NOW()
+       WHERE id = $1`,
+      [ep.id, errorCode],
+    )
+    this.leaseManager.revokeLocalPoller(ep.id, errorCode)
+    if (this.emitMeshEvent) {
+      await this.emitMeshEvent({
+        fromUri: buildSourceEndpointUri(ep.ownerSubject, ep.kind, ep.id),
+        toUri: buildTargetEndpointUri(ep.defaultProjectId, ep.ownerSubject),
+        topic: 'external.endpoint.reauth_required',
+        severity: 'high',
+        title: `外部信息源需要重新授权（${ep.kind}）`,
+        summary: `外部端点 ${ep.id} 触发授权失效（${errorCode}），已自动暂停拉取并保留已归档资料。`,
+        payload: { endpointId: ep.id, sourceKind: ep.kind, targetProjectId: ep.defaultProjectId, errorCode },
+        attachments: [],
+        wakeupPolicy: 'passive_index',
+        trustLevel: 'untrusted_external',
+        ownerSubject: ep.ownerSubject,
+        targetProjectId: ep.defaultProjectId,
+        idempotencyKey: `ext_reauth:${ep.id}:${errorCode}:${Math.floor(Date.now() / 60_000)}`,
+      }).catch(() => {})
+    }
+  }
+
   start(): void {
     this.stopped = false
     if (!this.flushTimer && this.batchPollIntervalMs > 0) {
@@ -619,33 +651,7 @@ export class ExternalIngestService {
           throw new HttpError(409, 'lease_fencing_lost', 'Lost or expired endpoint lease before updating credentials')
         }
       },
-      markReauthRequired: async (ep, errorCode) => {
-        await this.pool.query(
-          `UPDATE external_endpoints
-           SET status = 'reauth_required', lease_owner = NULL, lease_expires_at = NULL,
-               last_error_code = $2, last_error_at = NOW(), updated_at = NOW()
-           WHERE id = $1`,
-          [ep.id, errorCode],
-        )
-        this.leaseManager.revokeLocalPoller(ep.id, errorCode)
-        if (this.emitMeshEvent) {
-          await this.emitMeshEvent({
-            fromUri: buildSourceEndpointUri(ep.ownerSubject, ep.kind, ep.id),
-            toUri: buildTargetEndpointUri(ep.defaultProjectId, ep.ownerSubject),
-            topic: 'external.endpoint.reauth_required',
-            severity: 'high',
-            title: `外部信息源需要重新授权（${ep.kind}）`,
-            summary: `外部端点 ${ep.id} 触发授权失效（${errorCode}），已自动暂停拉取并保留已归档资料。`,
-            payload: { endpointId: ep.id, sourceKind: ep.kind, targetProjectId: ep.defaultProjectId, errorCode },
-            attachments: [],
-            wakeupPolicy: 'passive_index',
-            trustLevel: 'untrusted_external',
-            ownerSubject: ep.ownerSubject,
-            targetProjectId: ep.defaultProjectId,
-            idempotencyKey: `ext_reauth:${ep.id}:${errorCode}:${Math.floor(Date.now() / 60_000)}`,
-          }).catch(() => {})
-        }
-      },
+      markReauthRequired: (ep, errorCode) => this.markEndpointReauthRequired(ep, errorCode),
     })
   }
 

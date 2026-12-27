@@ -193,6 +193,14 @@ export async function startContainerRuntime(
         maxProjectStorageBytes: config.maxProjectStorageBytes,
       },
       env,
+      asrConfig: {
+        enabled: config.asrEnabled,
+        baseUrl: config.asrBaseUrl,
+        apiKey: config.asrApiKey,
+        model: config.asrModel,
+        timeoutMs: config.asrTimeoutMs,
+        maxDurationSec: config.asrMaxDurationSec,
+      },
       emitMeshEvent: async (evt: ExternalIngestMeshEventInput) => {
         const res = await sendMeshMessage(
           pool,

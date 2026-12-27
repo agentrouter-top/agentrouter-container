@@ -231,6 +231,38 @@ function hasDangerousExecutableMagic(buf: Uint8Array, baseMime: string): boolean
   return false
 }
 
+function hasDisguisedHtmlOrSvgMagic(buf: Uint8Array, baseMime: string): boolean {
+  if (
+    baseMime !== 'application/octet-stream' &&
+    baseMime !== 'application/xml' &&
+    baseMime !== 'text/xml' &&
+    !baseMime.startsWith('image/') &&
+    !baseMime.startsWith('audio/') &&
+    !baseMime.startsWith('video/')
+  ) {
+    return false
+  }
+  const head = Buffer.from(buf.subarray(0, 512))
+    .toString('utf8')
+    .replace(/^\uFEFF/, '')
+    .trimStart()
+    .toLowerCase()
+  if (!head) return false
+  if (
+    head.startsWith('<!doctype html') ||
+    head.startsWith('<html') ||
+    head.startsWith('<script') ||
+    head.startsWith('<svg') ||
+    head.startsWith('<iframe')
+  ) {
+    return true
+  }
+  return (
+    (head.startsWith('<?xml') || head.startsWith('<!--')) &&
+    /<(?:!doctype\s+html|html|svg|script|iframe)\b/i.test(head)
+  )
+}
+
 export function verifyExternalFileMagicBytes(mimeType: string, data: Uint8Array): void {
   const baseMime = mimeType.split(';')[0]?.trim().toLowerCase() ?? ''
   if (hasDangerousExecutableMagic(data, baseMime)) {
@@ -238,6 +270,13 @@ export function verifyExternalFileMagicBytes(mimeType: string, data: Uint8Array)
       415,
       'disallowed_file_magic',
       'Executable binary payloads are not permitted in external ingest',
+    )
+  }
+  if (hasDisguisedHtmlOrSvgMagic(data, baseMime)) {
+    throw new HttpError(
+      415,
+      'disallowed_file_magic',
+      'HTML/SVG payloads disguised as binary or media files are not permitted in external ingest',
     )
   }
 

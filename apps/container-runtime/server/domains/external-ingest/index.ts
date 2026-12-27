@@ -6,6 +6,8 @@ import {
   type ExternalEndpointSummary,
   type ExternalIngestBatchSummary,
   type UrlIngestResponse,
+  type WechatQrStartResponse,
+  type WechatQrStatusResponse,
 } from '../../../../../packages/container-protocol/src/external-ingest.ts'
 import type { AuthMode, RuntimeConfig } from '../../config.ts'
 import type { SandboxStorage } from '../../storage.ts'
@@ -25,6 +27,16 @@ import { ExternalIngestService, type FlushBatchResult } from './ingest-batcher.t
 import { PollerLeaseManager } from './lease-manager.ts'
 import { parseAllowedPortsEnv, type SsrfFetchOptions } from './ssrf-fetch.ts'
 import { UrlIngestAdapter } from './url-ingest-adapter.ts'
+import {
+  WechatIlinkConnector,
+  type WechatIlinkConnectorOptions,
+} from './wechat-ilink-connector.ts'
+import type { WechatAsrRuntimeConfig, WechatCdnDownloadOptions } from './wechat-ilink-media.ts'
+import {
+  WechatIlinkProtocolClient,
+  type WechatIlinkProtocolClientOptions,
+} from './wechat-ilink-protocol.ts'
+import { WechatIlinkQrService } from './wechat-ilink-qr-service.ts'
 
 export {
   EXTERNAL_INGEST_SCHEMA_STATEMENTS,
@@ -101,7 +113,73 @@ export {
   type HtmlExtractionInput,
   type HtmlExtractionResult,
 } from './html-to-markdown.ts'
-export { UrlIngestAdapter, type UrlIngestAdapterOptions } from './url-ingest-adapter.ts'
+export {
+  UrlIngestAdapter,
+  type ExtractedUrlMaterial,
+  type UrlIngestAdapterOptions,
+} from './url-ingest-adapter.ts'
+export {
+  ILINK_MAX_JSON_RESPONSE_BYTES,
+  DEFAULT_ILINK_BASE_URL,
+  DEFAULT_ILINK_CDN_BASE_URL,
+  ILINK_APP_ID,
+  ILINK_CLIENT_VERSION,
+  ILINK_MESSAGE_ITEM_TYPE,
+  ILINK_STALE_TOKEN_ERRCODE,
+  WechatIlinkProtocolClient,
+  generateWechatUinHeader,
+  isAllowedWechatIlinkHost,
+  isStaleTokenResponse,
+  mapRawQrStatusToUxStatus,
+  normalizeWechatQrRawStatus,
+  parseWeixinApiJson,
+  preQuoteUint64JsonFields,
+  resolveValidatedRedirectBaseUrl,
+  validateWechatIlinkBaseUrl,
+  type IlinkGetUpdatesResponse,
+  type IlinkMediaRef,
+  type IlinkMessageItem,
+  type IlinkQrStatusApiResponse,
+  type IlinkSendMessageResult,
+  type IlinkWeixinMessage,
+  type WechatIlinkProtocolClientOptions,
+} from './wechat-ilink-protocol.ts'
+export {
+  WECHAT_CDN_DEFAULT_TIMEOUT_MS,
+  createWechatAsrUsageGuard,
+  decryptWechatAes128Ecb,
+  decryptWechatItemBytes,
+  detectWechatMediaMagic,
+  downloadAndDecryptFileItem,
+  downloadAndDecryptImageItem,
+  downloadAndDecryptVideoItem,
+  downloadWechatCdnBytes,
+  hasDangerousHtmlOrSvgMagic,
+  isAllowedWechatCdnHost,
+  processWechatVoiceItem,
+  resolveWechatItemAes128Key,
+  resolveWechatMediaDownloadUrl,
+  type DetectedMagicFormat,
+  type ProcessedWechatVoiceResult,
+  type WechatAsrRuntimeConfig,
+  type WechatAsrUsageGuard,
+  type WechatCdnDownloadOptions,
+} from './wechat-ilink-media.ts'
+export {
+  MAX_AUTO_URLS_PER_WECHAT_MESSAGE,
+  WechatIlinkConnector,
+  extractHttpUrlsFromText,
+  formatWechatBatchReceiptText,
+  parseWechatStoredCredentials,
+  resolveWechatMessageId,
+  type WechatIlinkConnectorOptions,
+  type WechatIlinkStoredCredentials,
+} from './wechat-ilink-connector.ts'
+export {
+  WECHAT_QR_SESSION_TTL_MS,
+  WechatIlinkQrService,
+  type WechatIlinkQrServiceOptions,
+} from './wechat-ilink-qr-service.ts'
 
 export interface ExternalIngestConfig {
   masterKey: string | null
@@ -177,6 +255,18 @@ export function loadExternalIngestConfig(
   }
 }
 
+export interface WechatIlinkRuntimeOptions {
+  protocol?: WechatIlinkProtocolClientOptions
+  cdnBaseUrl?: string
+  cdnDownloadOptions?: WechatCdnDownloadOptions
+  decodeSilkToWav?: (silkBytes: Uint8Array) => Promise<Uint8Array>
+  getUpdatesTimeoutMs?: number
+  qrStatusTimeoutMs?: number
+  qrSessionTtlMs?: number
+  errorBackoffBaseMs?: number
+  errorBackoffMaxMs?: number
+}
+
 export interface CreateExternalIngestDomainOptions {
   pool: Pool
   store: ContainerStore
@@ -188,6 +278,8 @@ export interface CreateExternalIngestDomainOptions {
   claimScanIntervalMs?: number
   now?: () => Date
   fetchOptions?: SsrfFetchOptions
+  asrConfig?: WechatAsrRuntimeConfig | null
+  wechatIlink?: WechatIlinkRuntimeOptions
   onWarn?: (message: string) => void
 }
 
@@ -197,6 +289,9 @@ export class ExternalIngestDomain {
   readonly leaseManager: PollerLeaseManager
   readonly ingestService: ExternalIngestService
   readonly urlIngest: UrlIngestAdapter
+  readonly wechatProtocol: WechatIlinkProtocolClient
+  readonly wechatIlink: WechatIlinkConnector
+  readonly wechatQr: WechatIlinkQrService
 
   constructor(options: CreateExternalIngestDomainOptions) {
     const env = options.env ?? process.env
@@ -277,6 +372,38 @@ export class ExternalIngestDomain {
     })
 
     this.ingestService.registerConnector(this.urlIngest)
+
+    const wxOpts = options.wechatIlink ?? {}
+    this.wechatProtocol = new WechatIlinkProtocolClient({
+      skRouteTag: env.WECHAT_ILINK_SK_ROUTE_TAG?.trim() || null,
+      ...wxOpts.protocol,
+    })
+
+    const wxConnectorOpts: WechatIlinkConnectorOptions = {
+      protocolClient: this.wechatProtocol,
+      urlIngest: this.urlIngest,
+      maxUploadBytes,
+      cdnBaseUrl: wxOpts.cdnBaseUrl,
+      asrConfig: options.asrConfig,
+      cdnDownloadOptions: wxOpts.cdnDownloadOptions,
+      decodeSilkToWav: wxOpts.decodeSilkToWav,
+      getUpdatesTimeoutMs: wxOpts.getUpdatesTimeoutMs,
+      errorBackoffBaseMs: wxOpts.errorBackoffBaseMs,
+      errorBackoffMaxMs: wxOpts.errorBackoffMaxMs,
+      onStaleToken: (ep, code) => this.ingestService.markEndpointReauthRequired(ep, code),
+      now: options.now,
+    }
+    this.wechatIlink = new WechatIlinkConnector(wxConnectorOpts)
+    this.ingestService.registerConnector(this.wechatIlink)
+
+    this.wechatQr = new WechatIlinkQrService({
+      ingestService: this.ingestService,
+      protocolClient: this.wechatProtocol,
+      cdnBaseUrl: wxOpts.cdnBaseUrl,
+      sessionTtlMs: wxOpts.qrSessionTtlMs,
+      qrStatusTimeoutMs: wxOpts.qrStatusTimeoutMs,
+      now: options.now,
+    })
   }
 
   registerConnector(connector: IngestConnector): void {
@@ -288,10 +415,27 @@ export class ExternalIngestDomain {
   }
 
   async stop(): Promise<void> {
+    this.wechatQr.clearAllSessions()
     await this.ingestService.stop()
   }
 
   // ---- Convenience Facade Methods -----------------------------------------------------------------------
+
+  startWechatQrSession(
+    ownerSubject: string,
+    rawBody?: unknown,
+    signal?: AbortSignal,
+  ): Promise<WechatQrStartResponse> {
+    return this.wechatQr.startQrSession(ownerSubject, rawBody, signal)
+  }
+
+  pollWechatQrStatus(
+    ownerSubject: string,
+    sessionId: string,
+    options?: { verifyCode?: string; signal?: AbortSignal },
+  ): Promise<WechatQrStatusResponse> {
+    return this.wechatQr.pollQrStatus(ownerSubject, sessionId, options)
+  }
 
   ingestUrl(
     ownerSubject: string,

@@ -110,11 +110,28 @@ export function mapExternalEndpointRecord(row: Record<string, unknown>): Externa
   }
 }
 
+const REDACTED_ENDPOINT_CONFIG_KEYS = new Set([
+  'ilinkBotId',
+  'ilink_bot_id',
+  'botToken',
+  'bot_token',
+  'contextToken',
+  'context_token',
+  'aesKey',
+  'aes_key',
+])
+
 /**
- * Public-safe DTO mapper: NEVER exposes `encryptedCredentialsJson`, `cursorState`, or secret tokens.
+ * Public-safe DTO mapper: NEVER exposes `encryptedCredentialsJson`, `cursorState`, or secret/bot IDs.
  */
 export function mapExternalEndpointSummary(record: ExternalEndpointRecord): ExternalEndpointSummary {
   const credMeta = inspectEncryptedCredentialMeta(record.encryptedCredentialsJson)
+  const safeConfig: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(record.config)) {
+    if (!REDACTED_ENDPOINT_CONFIG_KEYS.has(k)) {
+      safeConfig[k] = v
+    }
+  }
   return {
     id: record.id,
     ownerSubject: record.ownerSubject,
@@ -123,7 +140,7 @@ export function mapExternalEndpointSummary(record: ExternalEndpointRecord): Exte
     status: record.status,
     hasCredentials: credMeta.hasCredentials,
     credentialKid: credMeta.credentialKid,
-    config: { ...record.config },
+    config: safeConfig,
     defaultTargetUri: record.defaultTargetUri,
     defaultProjectId: record.defaultProjectId,
     wakeupPolicy: record.wakeupPolicy,
