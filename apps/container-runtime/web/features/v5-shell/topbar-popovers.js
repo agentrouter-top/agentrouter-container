@@ -6,12 +6,13 @@ import * as api from '../../modules/api.js'
 import {
   getPreviewFiles,
   getPreviewProject,
-  markAllCrossProjectNotificationsRead,
   markCrossProjectNotificationRead,
   state,
 } from '../../modules/state.js'
 import { renderAccountPopoverInto } from './account-popover.js'
 import { createChangelogModalController } from './changelog-modal.js'
+import { createImContactsModalController } from './im-contacts-modal.js'
+import { renderNotifyPopoverInto } from './notify-popover.js'
 import { createUpdatePillController } from './update-pill.js'
 import { createWechatBindModalController, isWechatBindEligible } from './wechat-bind-modal.js'
 import {
@@ -19,7 +20,6 @@ import {
   createBellSvg,
   createBrandMarkSvg,
   deriveUserMonogram,
-  formatRelativeTimeZh,
   h,
   resolveDoc,
   resolveWin,
@@ -86,6 +86,8 @@ export function createTopbarPopoversController({
   let wechatEndpoint = null
   let wechatEndpoints = []
   let wechatEndpointSubject = ''
+  let imPendingInboundCount = 0
+  let imContactsSubject = ''
 
   const changelogModal = createChangelogModalController({
     doc,
@@ -116,6 +118,19 @@ export function createTopbarPopoversController({
     },
   })
 
+  const imContactsModal = createImContactsModalController({
+    doc,
+    win,
+    fetchImpl,
+    onShowToast,
+    onOpenIdentityDialog,
+    onPendingCountChange: (nextCount) => {
+      imPendingInboundCount = Math.max(0, Number(nextCount) || 0)
+      imContactsSubject = String(state.me?.subject || '')
+      if (accountOpen) renderAccountPopover()
+    },
+  })
+
   function openChangelogModal(openOpts = {}) {
     closePopovers()
     return changelogModal.open(openOpts)
@@ -124,6 +139,21 @@ export function createTopbarPopoversController({
   function openWechatBindModal(openOpts = {}) {
     closePopovers()
     return wechatBindModal.open(openOpts)
+  }
+
+  function openImContactsModal(openOpts = {}) {
+    closePopovers()
+    return imContactsModal.open(openOpts)
+  }
+
+  function maybeRefreshImContactsStatus() {
+    if (!state.me?.authenticated || state.me?.isGuest) {
+      imPendingInboundCount = 0
+      imContactsSubject = ''
+      return
+    }
+    if (typeof fetchImpl !== 'function' && typeof getWin()?.fetch !== 'function') return
+    void imContactsModal.refreshPendingCount().catch(() => {})
   }
 
   function maybeRefreshWechatStatus() {
@@ -307,6 +337,10 @@ export function createTopbarPopoversController({
     void openWechatBindModal(evt?.detail || {})
   }
 
+  function handleOpenImContactsEvent(evt) {
+    void openImContactsModal(evt?.detail || {})
+  }
+
   function handleCommsUnreadEvent(evt) {
     if (evt?.detail && typeof evt.detail.unreadTotal === 'number') {
       setCommsUnreadCount(evt.detail.unreadTotal)
@@ -475,7 +509,10 @@ export function createTopbarPopoversController({
           e.stopPropagation?.()
           notifyOpen = false
           accountOpen = !accountOpen
-          if (accountOpen) maybeRefreshWechatStatus()
+          if (accountOpen) {
+            maybeRefreshWechatStatus()
+            maybeRefreshImContactsStatus()
+          }
           renderTopbar()
           renderNotifyPopover()
           renderAccountPopover()
@@ -507,78 +544,21 @@ export function createTopbarPopoversController({
   }
 
   function renderNotifyPopover() {
-    const d = getDoc()
     const host = getNotifyHost()
-    if (!d || !host) return
+    if (!host) return
     if (!notifyOpen) {
       if (host.childNodes?.length > 0) clearEl(host)
       return
     }
-    clearEl(host)
-
-    const list = Array.isArray(state.crossProjectNotifications) ? state.crossProjectNotifications : []
-    const hasUnread = list.some((n) => n && !n.read)
-
-    const headEl = h('div', { class: 'v5-np-head' }, [
-      h('span', { class: 'v5-np-title', text: '跨项目动态' }, [], d),
-      hasUnread
-        ? h('button', {
-            id: 'v5-btn-notify-mark-all',
-            type: 'button',
-            class: 'v5-np-mark-read',
-            text: '全部已读',
-            on: { click: () => { markAllCrossProjectNotificationsRead(); renderTopbar(); renderNotifyPopover() } },
-          }, [], d)
-        : null,
-    ], d)
-
-    const listBody = list.length === 0
-      ? h('div', { class: 'v5-np-empty' }, [
-          h('p', { class: 'v5-np-empty-title', text: '暂无后台完成动态' }, [], d),
-          h('p', { class: 'v5-np-empty-sub', text: '当你浏览其他工程仓库或个人空间时，后台完成的任务会在此静默汇总。' }, [], d),
-        ], d)
-      : h('div', { class: 'v5-np-list' }, list.slice(0, 12).map((item) => h('div', {
-          class: `v5-np-item${item.read ? '' : ' is-unread'}`,
-          dataset: { notifId: item.id, unread: item.read ? '0' : '1' },
-        }, [
-          h('span', { class: 'v5-np-ind', 'aria-hidden': 'true' }, [], d),
-          h('div', { class: 'v5-np-content' }, [
-            h('div', { class: 'v5-np-row-top' }, [
-              h('span', { class: 'v5-np-proj', text: item.projectTitle || '后台工程' }, [], d),
-              h('span', { class: 'v5-np-time', text: formatRelativeTimeZh(item.createdAt) || '刚刚' }, [], d),
-            ], d),
-            h('p', { class: 'v5-np-msg', text: item.summary || '后台任务已完成' }, [], d),
-            h('div', { class: 'v5-np-link-row' }, [
-              h('button', {
-                type: 'button',
-                class: 'v5-np-link',
-                text: item.targetView === 'doc' ? '查看成稿 →' : '查看工程 →',
-                on: {
-                  click: () => {
-                    markCrossProjectNotificationRead(item.id)
-                    closePopovers()
-                    onSwitchPreviewProject?.(item.projectId, {
-                      tab: item.targetView || 'brief',
-                      fileId: item.targetFileId || null,
-                    })
-                  },
-                },
-              }, [], d),
-            ], d),
-          ], d),
-        ], d)), d)
-
-    host.appendChild(h('aside', {
-      id: 'v5-notify-popover',
-      class: 'v5-notify-popover',
-      role: 'dialog',
-      'aria-label': '跨项目后台通知',
-      on: { click: (e) => e.stopPropagation?.() },
-    }, [
-      headEl,
-      listBody,
-      h('div', { class: 'v5-np-foot', text: '仅在后台长任务完成或需确认时静默提醒，不打断当前输入' }, [], d),
-    ], d))
+    renderNotifyPopoverInto(host, {
+      doc,
+      onClose: closePopovers,
+      onRefresh: () => {
+        renderTopbar()
+        renderNotifyPopover()
+      },
+      onSwitchPreviewProject,
+    })
   }
 
   function renderAccountPopover() {
@@ -588,25 +568,33 @@ export function createTopbarPopoversController({
       if (host.childNodes?.length > 0) clearEl(host)
       return
     }
-    const subjectMatch = !wechatEndpointSubject || wechatEndpointSubject === String(state.me?.subject || '')
+    const curSubject = String(state.me?.subject || '')
+    const subjectMatch = !wechatEndpointSubject || wechatEndpointSubject === curSubject
     const canShowWechat = isWechatBindEligible(state.me) && state.me?.wechatVaultConfigured !== false && subjectMatch
     const effectiveWechatEp = canShowWechat ? wechatEndpoint : null
     const effectiveWechatList = canShowWechat ? wechatEndpoints : []
     if (!effectiveWechatEp) { wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = '' }
+    const imSubjectMatch = Boolean(state.me?.authenticated && !state.me?.isGuest) && (!imContactsSubject || imContactsSubject === curSubject)
+    const effectiveImPending = imSubjectMatch ? imPendingInboundCount : 0
+    if (!imSubjectMatch) { imPendingInboundCount = 0; imContactsSubject = '' }
     renderAccountPopoverInto(host, {
       doc,
       commerceKit,
       wechatEndpoint: effectiveWechatEp,
       wechatEndpoints: effectiveWechatList,
+      imPendingInboundCount: effectiveImPending,
       onClose: closePopovers,
       onOpenIdentityDialog,
       onOpenBillingModal,
       onOpenAccountDrawer,
       onOpenWechatBindModal: (openOpts) => void openWechatBindModal(openOpts),
+      onOpenImContactsModal: (openOpts) => void openImContactsModal(openOpts),
       onOpenChangelogModal: (openOpts) => void openChangelogModal(openOpts),
       onSignOut: async () => {
         wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = ''
+        imPendingInboundCount = 0; imContactsSubject = ''
         wechatBindModal.close()
+        imContactsModal.close()
         await onSignOut?.()
       },
     })
@@ -725,6 +713,7 @@ export function createTopbarPopoversController({
     getWin()?.addEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
     getWin()?.addEventListener?.('xuzhang:open-changelog-modal', handleOpenChangelogEvent)
     getWin()?.addEventListener?.('xuzhang:open-wechat-bind-modal', handleOpenWechatBindEvent)
+    getWin()?.addEventListener?.('xuzhang:open-im-contacts-modal', handleOpenImContactsEvent)
     getWin()?.addEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
   }
 
@@ -735,6 +724,7 @@ export function createTopbarPopoversController({
     getWin()?.removeEventListener?.('xuzhang:app-update-available', handleAppUpdateEvent)
     getWin()?.removeEventListener?.('xuzhang:open-changelog-modal', handleOpenChangelogEvent)
     getWin()?.removeEventListener?.('xuzhang:open-wechat-bind-modal', handleOpenWechatBindEvent)
+    getWin()?.removeEventListener?.('xuzhang:open-im-contacts-modal', handleOpenImContactsEvent)
     getWin()?.removeEventListener?.('xuzhang:comms-unread-change', handleCommsUnreadEvent)
     clearToastTimer()
   }
@@ -749,7 +739,7 @@ export function createTopbarPopoversController({
     bind,
     unbind,
     sync,
-    openAccountPopover: () => { notifyOpen = false; accountOpen = true; maybeRefreshWechatStatus(); sync() },
+    openAccountPopover: () => { notifyOpen = false; accountOpen = true; maybeRefreshWechatStatus(); maybeRefreshImContactsStatus(); sync() },
     openNotifyPopover: () => { accountOpen = false; notifyOpen = true; sync() },
     closePopovers,
     showCrossProjectToast,
@@ -777,8 +767,11 @@ export function createTopbarPopoversController({
     openWechatBindModal,
     closeWechatBindModal: () => wechatBindModal.close(),
     wechatBindModal,
+    openImContactsModal,
+    closeImContactsModal: () => imContactsModal.close(),
+    imContactsModal,
     isAccountOpen: () => accountOpen,
     isNotifyOpen: () => notifyOpen,
-    destroy: () => { unbind(); updatePill.destroy(); changelogModal.destroy(); wechatBindModal.destroy(); closePopovers(); dismissCrossToast() },
+    destroy: () => { unbind(); updatePill.destroy(); changelogModal.destroy(); wechatBindModal.destroy(); imContactsModal.destroy(); closePopovers(); dismissCrossToast() },
   }
 }

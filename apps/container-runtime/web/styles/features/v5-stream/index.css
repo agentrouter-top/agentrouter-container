@@ -168,6 +168,19 @@
 .v5-ans-link { color: var(--v5-indigo, #5B4D96); text-decoration: underline; text-underline-offset: 2px; }
 .v5-ans-link:hover { color: var(--v5-indigo-deep, #3D3073); }
 
+/* Porcelain Native Inline Audio Playback Bar (`kind: 'audio'` / `audio/*`) */
+.v5-audio-bar-list { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; max-width: 100%; }
+.v5-audio-bar {
+  display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; max-width: 360px; width: 100%;
+  box-sizing: border-box; border-radius: 10px; background: #FAF9FC; border: 1px solid rgba(91, 77, 150, 0.16);
+}
+.v5-audio-bar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.v5-audio-bar-meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }
+.v5-audio-bar-ico { width: 13.5px; height: 13.5px; color: var(--v5-indigo, #5B4D96); flex-shrink: 0; display: block; }
+.v5-audio-bar-title { font-size: 11.8px; font-weight: 580; color: #2B2542; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v5-audio-bar-dur { font-family: var(--v5-font-mono, var(--font-mono)); font-variant-numeric: tabular-nums; font-size: 10.6px; color: #76718B; flex-shrink: 0; }
+.v5-audio-player { width: 100%; max-width: 100%; height: 32px; display: block; outline: 0; }
+
 /* F1 Open Porcelain Interactive Decision Strip & Q&A Stepper */
 .v5-decision-strip { margin-top: 6px; padding-top: 10px; border-top: 1px solid #F1EFF7; display: flex; flex-direction: column; gap: 6px; }
 .v5-decision-strip.is-submitting { opacity: 0.65; pointer-events: none; }
