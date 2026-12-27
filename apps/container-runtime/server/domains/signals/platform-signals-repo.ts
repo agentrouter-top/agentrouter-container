@@ -6,6 +6,7 @@ import type { EventEmitter } from 'node:events'
 import type { Pool, PoolClient } from 'pg'
 import {
   AckPlatformSignalRequestSchema,
+  CANONICAL_MESH_TOPICS,
   EmitPlatformSignalRequestSchema,
   PlatformSignalActorRoleSchema,
   PlatformSignalSeveritySchema,
@@ -15,6 +16,8 @@ import {
   type AckPlatformSignalResponse,
   type EmitPlatformSignalResponse,
   type ListPlatformSignalsResponse,
+  type MeshTrustLevel,
+  type MeshWakeupPolicy,
   type PlatformSignal,
   type PlatformSignalActorRole,
   type PlatformSignalSeverity,
@@ -329,6 +332,20 @@ export function mapPlatformSignalRow(row: Record<string, unknown>): PlatformSign
     resolvedBy: row.resolved_by ? String(row.resolved_by) : null,
     resolvedAt: toIsoOrNull(row.resolved_at),
     ackNote: row.ack_note !== null && row.ack_note !== undefined ? String(row.ack_note) : null,
+    fromUri: row.from_uri ? String(row.from_uri) : null,
+    toUri: row.to_uri ? String(row.to_uri) : null,
+    traceId: row.trace_id ? String(row.trace_id) : null,
+    hopCount:
+      row.hop_count !== null && row.hop_count !== undefined ? Number(row.hop_count) : 0,
+    maxHops: row.max_hops !== null && row.max_hops !== undefined ? Number(row.max_hops) : 3,
+    wakeupPolicy: (row.wakeup_policy === 'when_idle' || row.wakeup_policy === 'urgent'
+      ? row.wakeup_policy
+      : 'passive_index') as MeshWakeupPolicy,
+    trustLevel: (row.trust_level === 'trusted_platform' ||
+    row.trust_level === 'trusted_project' ||
+    row.trust_level === 'trusted_system'
+      ? row.trust_level
+      : 'untrusted_external') as MeshTrustLevel,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }
@@ -353,9 +370,12 @@ export interface InsertPlatformSignalTxInput {
   preScrubbed?: boolean
 }
 
+export const MESH_RESERVED_SIGNAL_TOPICS: ReadonlySet<string> = new Set(CANONICAL_MESH_TOPICS)
+
 export const AGENT_FORBIDDEN_SIGNAL_TOPICS: ReadonlySet<string> = new Set([
   'platform.agent_reply',
   'owner.iteration_request',
+  ...CANONICAL_MESH_TOPICS,
 ])
 
 export function assertAllowedSignalTopicForActor(
@@ -363,6 +383,13 @@ export function assertAllowedSignalTopicForActor(
   actorRole: PlatformSignalActorRole,
   source: PlatformSignalSource,
 ): void {
+  if (MESH_RESERVED_SIGNAL_TOPICS.has(topic)) {
+    throw new HttpError(
+      403,
+      'forbidden_signal_topic',
+      `Mesh/external-ingest topic "${topic}" must be emitted via /api/bridge/v1/mesh/send or the internal ingest substrate`,
+    )
+  }
   if (
     (actorRole === 'agent' || source === 'agent_mcp') &&
     AGENT_FORBIDDEN_SIGNAL_TOPICS.has(topic)

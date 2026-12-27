@@ -1,0 +1,461 @@
+// Tenant-Scoped External Endpoints & Batches Repository (`endpoints-repo.ts`).
+// Handles CRUD for `external_endpoints`, atomic credential encryption/wiping, and batch queries
+// while strictly ensuring zero plaintext or ciphertext credentials ever escape into DTOs.
+import { randomUUID } from 'node:crypto'
+import type { Pool } from 'pg'
+import {
+  CreateExternalEndpointRequestSchema,
+  UpdateExternalEndpointRequestSchema,
+  type ExternalEndpointKind,
+  type ExternalEndpointSummary,
+  type ExternalIngestBatchSummary,
+} from '../../../../../packages/container-protocol/src/external-ingest.ts'
+import { HttpError } from '../../errors.ts'
+import { toIso, toIsoOrNull } from '../shared/mappers.ts'
+import type { ExternalEndpointRecord, IngestConnector } from './connector-types.ts'
+import type { ExternalCredentialVault } from './credential-vault.ts'
+import { ensureExternalIngestSchema } from './external-ingest-schema.ts'
+import {
+  mapExternalEndpointRecord,
+  mapExternalEndpointSummary,
+  type PollerLeaseManager,
+} from './lease-manager.ts'
+
+export const MAX_ENDPOINTS_PER_TENANT = 16
+export const MAX_ENDPOINT_CONFIG_BYTES = 8_192
+
+const PROJECT_TARGET_URI_RE = /^agent:\/\/project\/([A-Za-z0-9_-]{1,128})\/([a-z][a-z0-9_-]{0,47})$/
+const HUMAN_TARGET_URI_RE = /^human:\/\/([^/\s]{1,200})\/(web|mobile|wechat|cli)$/
+
+export interface ExternalEndpointsRepoOptions {
+  pool: Pool
+  vault: ExternalCredentialVault
+  leaseManager: PollerLeaseManager
+  getConnector: (kind: ExternalEndpointKind) => IngestConnector | undefined
+  now?: () => Date
+}
+
+function parseJsonArrayStrings(val: unknown): string[] {
+  if (Array.isArray(val)) return val.map((x) => String(x))
+  if (typeof val === 'string' && val.trim()) {
+    try {
+      const parsed = JSON.parse(val)
+      if (Array.isArray(parsed)) return parsed.map((x) => String(x))
+    } catch {
+      // ignore
+    }
+  }
+  return []
+}
+
+export function mapBatchSummary(row: Record<string, unknown>): ExternalIngestBatchSummary {
+  const targetProjectId = row.target_project_id ? String(row.target_project_id) : null
+  return {
+    id: String(row.id),
+    endpointId: String(row.endpoint_id),
+    ownerSubject: String(row.owner_subject),
+    targetKind: targetProjectId ? 'project' : 'personal_space',
+    targetProjectId,
+    batchKey: String(row.batch_key),
+    status: String(row.status) as ExternalIngestBatchSummary['status'],
+    itemCount: Number(row.item_count ?? 0),
+    flushAfterAt: toIso(row.flush_after_at),
+    archivedPaths: parseJsonArrayStrings(row.archived_paths_json),
+    meshSignalId: row.mesh_signal_id ? String(row.mesh_signal_id) : null,
+    receiptSentAt: toIsoOrNull(row.receipt_sent_at),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  }
+}
+
+export class ExternalEndpointsRepo {
+  private readonly pool: Pool
+  private readonly vault: ExternalCredentialVault
+  private readonly leaseManager: PollerLeaseManager
+  private readonly getConnector: (kind: ExternalEndpointKind) => IngestConnector | undefined
+  private readonly nowFn: () => Date
+
+  constructor(options: ExternalEndpointsRepoOptions) {
+    this.pool = options.pool
+    this.vault = options.vault
+    this.leaseManager = options.leaseManager
+    this.getConnector = options.getConnector
+    this.nowFn = options.now ?? (() => new Date())
+  }
+
+  private async verifyOwnedProject(ownerSubject: string, projectId: string): Promise<void> {
+    const res = await this.pool.query(
+      `SELECT id, subject, purged_at FROM projects WHERE id = $1`,
+      [projectId],
+    )
+    const row = res.rows[0]
+    if (!row) {
+      throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+    }
+    if (String(row.subject) !== ownerSubject) {
+      throw new HttpError(403, 'forbidden', 'Project belongs to a different subject')
+    }
+    if (row.purged_at) {
+      throw new HttpError(409, 'project_purged', `Project ${projectId} has been purged`)
+    }
+  }
+
+  private assertConfigSizeSafe(config: Record<string, unknown>): void {
+    const bytes = Buffer.byteLength(JSON.stringify(config ?? {}), 'utf8')
+    if (bytes > MAX_ENDPOINT_CONFIG_BYTES) {
+      throw new HttpError(
+        413,
+        'endpoint_config_too_large',
+        `Endpoint config exceeds maximum allowed size (${MAX_ENDPOINT_CONFIG_BYTES} bytes)`,
+      )
+    }
+  }
+
+  private async validateSameTenantTargetUri(
+    ownerSubject: string,
+    rawUri: string | null | undefined,
+  ): Promise<string | null> {
+    if (rawUri === undefined || rawUri === null) return null
+    const trimmed = rawUri.trim()
+    if (!trimmed) return null
+    if (trimmed.length > 256 || /[\u0000-\u001f\u007f\s]/.test(trimmed) || trimmed.includes('..')) {
+      throw new HttpError(400, 'invalid_default_target_uri', 'Invalid defaultTargetUri format')
+    }
+
+    const projMatch = trimmed.match(PROJECT_TARGET_URI_RE)
+    if (projMatch?.[1]) {
+      await this.verifyOwnedProject(ownerSubject, projMatch[1])
+      return trimmed
+    }
+
+    const humanMatch = trimmed.match(HUMAN_TARGET_URI_RE)
+    if (humanMatch?.[1]) {
+      let decodedSub: string
+      try {
+        decodedSub = decodeURIComponent(humanMatch[1])
+      } catch {
+        throw new HttpError(400, 'invalid_default_target_uri', 'Malformed human target URI encoding')
+      }
+      if (decodedSub !== ownerSubject) {
+        throw new HttpError(
+          403,
+          'forbidden',
+          'defaultTargetUri cannot target a different tenant subject',
+        )
+      }
+      return trimmed
+    }
+
+    throw new HttpError(
+      400,
+      'invalid_default_target_uri',
+      'defaultTargetUri must be a same-tenant agent://project/<id>/<role> or human://<subject>/<channel> URI',
+    )
+  }
+
+  async ensureBuiltInUrlIngestEndpoint(ownerSubject: string): Promise<ExternalEndpointRecord> {
+    await ensureExternalIngestSchema(this.pool)
+    const existingRes = await this.pool.query(
+      `SELECT * FROM external_endpoints
+       WHERE owner_subject = $1 AND kind = 'url_ingest' AND status <> 'revoked'
+       LIMIT 1`,
+      [ownerSubject],
+    )
+    if (existingRes.rows[0]) {
+      return mapExternalEndpointRecord(existingRes.rows[0])
+    }
+
+    const endpointId = `eep_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const nowIso = this.nowFn().toISOString()
+    try {
+      const insRes = await this.pool.query(
+        `INSERT INTO external_endpoints (
+           id, owner_subject, kind, display_name, status,
+           wakeup_policy, debounce_window_ms, created_at, updated_at
+         ) VALUES ($1, $2, 'url_ingest', '网页链接采集', 'active', 'passive_index', 0, $3::timestamptz, $3::timestamptz)
+         RETURNING *`,
+        [endpointId, ownerSubject, nowIso],
+      )
+      return mapExternalEndpointRecord(insRes.rows[0]!)
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        const retry = await this.pool.query(
+          `SELECT * FROM external_endpoints
+           WHERE owner_subject = $1 AND kind = 'url_ingest' AND status <> 'revoked'
+           LIMIT 1`,
+          [ownerSubject],
+        )
+        if (retry.rows[0]) return mapExternalEndpointRecord(retry.rows[0])
+      }
+      throw err
+    }
+  }
+
+  async listEndpoints(ownerSubject: string): Promise<ExternalEndpointSummary[]> {
+    await ensureExternalIngestSchema(this.pool)
+    const res = await this.pool.query(
+      `SELECT * FROM external_endpoints
+       WHERE owner_subject = $1 AND status <> 'revoked'
+       ORDER BY updated_at DESC, created_at DESC`,
+      [ownerSubject],
+    )
+    return res.rows.map((r) => mapExternalEndpointSummary(mapExternalEndpointRecord(r)))
+  }
+
+  async getEndpointSummary(ownerSubject: string, endpointId: string): Promise<ExternalEndpointSummary> {
+    const rec = await this.getEndpointRecordOrThrow(ownerSubject, endpointId)
+    return mapExternalEndpointSummary(rec)
+  }
+
+  async getEndpointRecordOrThrow(
+    ownerSubject: string,
+    endpointId: string,
+  ): Promise<ExternalEndpointRecord> {
+    await ensureExternalIngestSchema(this.pool)
+    const res = await this.pool.query(`SELECT * FROM external_endpoints WHERE id = $1`, [endpointId])
+    const row = res.rows[0]
+    if (!row) {
+      throw new HttpError(404, 'endpoint_not_found', `External endpoint not found: ${endpointId}`)
+    }
+    if (String(row.owner_subject) !== ownerSubject) {
+      throw new HttpError(403, 'forbidden', 'External endpoint belongs to a different subject')
+    }
+    return mapExternalEndpointRecord(row)
+  }
+
+  async createEndpoint(
+    ownerSubject: string,
+    rawBody: unknown,
+    credentials?: Record<string, unknown> | null,
+  ): Promise<ExternalEndpointSummary> {
+    await ensureExternalIngestSchema(this.pool)
+    const body = CreateExternalEndpointRequestSchema.parse(rawBody)
+    this.assertConfigSizeSafe(body.config ?? {})
+
+    if (body.wakeupPolicy === 'urgent' && body.config?.allowUrgentWakeup !== true) {
+      throw new HttpError(
+        403,
+        'urgent_wakeup_not_enabled',
+        'Urgent wakeup for external endpoints requires config.allowUrgentWakeup=true',
+      )
+    }
+    if (body.kind !== 'url_ingest' && body.status === 'active' && !credentials) {
+      throw new HttpError(
+        400,
+        'credentials_required_for_active_endpoint',
+        `Endpoint kind "${body.kind}" cannot be activated without bound credentials`,
+      )
+    }
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::int AS cnt FROM external_endpoints WHERE owner_subject = $1 AND status <> 'revoked'`,
+      [ownerSubject],
+    )
+    if (Number(countRes.rows[0]?.cnt ?? 0) >= MAX_ENDPOINTS_PER_TENANT) {
+      throw new HttpError(
+        409,
+        'endpoint_limit_exceeded',
+        `Account has reached the maximum of ${MAX_ENDPOINTS_PER_TENANT} active external endpoints`,
+      )
+    }
+
+    if (body.defaultProjectId) {
+      await this.verifyOwnedProject(ownerSubject, body.defaultProjectId)
+    }
+    const validatedTargetUri = await this.validateSameTenantTargetUri(
+      ownerSubject,
+      body.defaultTargetUri,
+    )
+
+    const endpointId = `eep_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const encryptedCredentials = credentials
+      ? this.vault.encryptEndpointCredentials(credentials, {
+          endpointId,
+          ownerSubject,
+          kind: body.kind,
+        })
+      : null
+    const status = body.status ?? (body.kind === 'url_ingest' || credentials ? 'active' : 'pending_bind')
+    const nowIso = this.nowFn().toISOString()
+
+    try {
+      const res = await this.pool.query(
+        `INSERT INTO external_endpoints (
+           id, owner_subject, kind, display_name, status,
+           encrypted_credentials_json, config_json, default_target_uri,
+           default_project_id, wakeup_policy, debounce_window_ms,
+           created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12::timestamptz, $12::timestamptz)
+         RETURNING *`,
+        [
+          endpointId,
+          ownerSubject,
+          body.kind,
+          body.displayName,
+          status,
+          encryptedCredentials,
+          JSON.stringify(body.config ?? {}),
+          validatedTargetUri,
+          body.defaultProjectId ?? null,
+          body.wakeupPolicy,
+          body.debounceWindowMs,
+          nowIso,
+        ],
+      )
+      return mapExternalEndpointSummary(mapExternalEndpointRecord(res.rows[0]!))
+    } catch (err) {
+      if ((err as { code?: string })?.code === '23505') {
+        throw new HttpError(409, 'endpoint_already_exists', `Endpoint of kind "${body.kind}" already exists`)
+      }
+      throw err
+    }
+  }
+
+  async updateEndpoint(
+    ownerSubject: string,
+    endpointId: string,
+    rawBody: unknown,
+  ): Promise<ExternalEndpointSummary> {
+    const existing = await this.getEndpointRecordOrThrow(ownerSubject, endpointId)
+    if (existing.status === 'revoked') {
+      throw new HttpError(409, 'endpoint_revoked', `External endpoint ${endpointId} has been revoked`)
+    }
+    const body = UpdateExternalEndpointRequestSchema.parse(rawBody)
+    const nextConfig = body.config !== undefined ? body.config : existing.config
+    this.assertConfigSizeSafe(nextConfig)
+    const nextWakeup = body.wakeupPolicy ?? existing.wakeupPolicy
+    if (nextWakeup === 'urgent' && nextConfig.allowUrgentWakeup !== true) {
+      throw new HttpError(
+        403,
+        'urgent_wakeup_not_enabled',
+        'Urgent wakeup for external endpoints requires config.allowUrgentWakeup=true',
+      )
+    }
+
+    const nextDefaultProjectId =
+      body.defaultProjectId !== undefined ? body.defaultProjectId : existing.defaultProjectId
+    if (nextDefaultProjectId) {
+      await this.verifyOwnedProject(ownerSubject, nextDefaultProjectId)
+    }
+    const nextTargetUri =
+      body.defaultTargetUri !== undefined
+        ? await this.validateSameTenantTargetUri(ownerSubject, body.defaultTargetUri)
+        : existing.defaultTargetUri
+
+    const nextStatus = body.status ?? existing.status
+    if (
+      existing.kind !== 'url_ingest' &&
+      nextStatus === 'active' &&
+      !existing.encryptedCredentialsJson
+    ) {
+      throw new HttpError(
+        400,
+        'credentials_required_for_active_endpoint',
+        `Endpoint kind "${existing.kind}" cannot be activated without bound credentials`,
+      )
+    }
+    const clearLease = nextStatus === 'paused'
+    if (clearLease) {
+      this.leaseManager.revokeLocalPoller(endpointId, 'endpoint_paused')
+    }
+
+    const res = await this.pool.query(
+      `UPDATE external_endpoints
+       SET display_name = $3,
+           status = $4,
+           default_project_id = $5,
+           default_target_uri = $6,
+           wakeup_policy = $7,
+           debounce_window_ms = $8,
+           config_json = $9::jsonb,
+           lease_owner = CASE WHEN $10::boolean THEN NULL ELSE lease_owner END,
+           lease_expires_at = CASE WHEN $10::boolean THEN NULL ELSE lease_expires_at END,
+           updated_at = $11::timestamptz
+       WHERE id = $1 AND owner_subject = $2
+       RETURNING *`,
+      [
+        endpointId,
+        ownerSubject,
+        body.displayName ?? existing.displayName,
+        nextStatus,
+        nextDefaultProjectId,
+        nextTargetUri,
+        nextWakeup,
+        body.debounceWindowMs ?? existing.debounceWindowMs,
+        JSON.stringify(nextConfig),
+        clearLease,
+        this.nowFn().toISOString(),
+      ],
+    )
+    return mapExternalEndpointSummary(mapExternalEndpointRecord(res.rows[0]!))
+  }
+
+  /** Atomically revokes an endpoint and wipes encrypted credentials, cursor state, and poller lease. */
+  async revokeEndpoint(
+    ownerSubject: string,
+    endpointId: string,
+  ): Promise<{ ok: true; id: string; status: 'revoked' }> {
+    const existing = await this.getEndpointRecordOrThrow(ownerSubject, endpointId)
+    this.leaseManager.revokeLocalPoller(endpointId, 'endpoint_revoked')
+
+    const connector = this.getConnector(existing.kind)
+    if (connector?.onLeaseRelease && existing.encryptedCredentialsJson) {
+      try {
+        const creds = this.decryptEndpointCredentials(existing)
+        await connector.onLeaseRelease(existing, creds)
+      } catch {
+        // best-effort remote presence stop
+      }
+    }
+
+    await this.pool.query(
+      `UPDATE external_endpoints
+       SET status = 'revoked',
+           encrypted_credentials_json = NULL,
+           cursor_state_json = '{}'::jsonb,
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           updated_at = $3::timestamptz
+       WHERE id = $1 AND owner_subject = $2`,
+      [endpointId, ownerSubject, this.nowFn().toISOString()],
+    )
+    return { ok: true, id: endpointId, status: 'revoked' }
+  }
+
+  decryptEndpointCredentials(endpoint: ExternalEndpointRecord): Record<string, unknown> | null {
+    if (!endpoint.encryptedCredentialsJson) return null
+    return this.vault.decryptEndpointCredentials(endpoint.encryptedCredentialsJson, {
+      endpointId: endpoint.id,
+      ownerSubject: endpoint.ownerSubject,
+      kind: endpoint.kind,
+    })
+  }
+
+  async listBatches(
+    ownerSubject: string,
+    filters: { endpointId?: string; targetProjectId?: string; limit?: number } = {},
+  ): Promise<ExternalIngestBatchSummary[]> {
+    await ensureExternalIngestSchema(this.pool)
+    const params: unknown[] = [ownerSubject]
+    const clauses = ['owner_subject = $1']
+    if (filters.endpointId) {
+      params.push(filters.endpointId)
+      clauses.push(`endpoint_id = $${params.length}`)
+    }
+    if (filters.targetProjectId) {
+      params.push(filters.targetProjectId)
+      clauses.push(`target_project_id = $${params.length}`)
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(filters.limit ?? 50)))
+    params.push(limit)
+
+    const res = await this.pool.query(
+      `SELECT * FROM external_ingest_batches
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY created_at DESC
+       LIMIT $${params.length}`,
+      params,
+    )
+    return res.rows.map(mapBatchSummary)
+  }
+}

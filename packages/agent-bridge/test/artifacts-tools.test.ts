@@ -51,8 +51,8 @@ describe('Agent Bridge Artifact Substrate MCP Tools (31 tools)', () => {
 
   it('registers exactly 31 MCP tools including container_artifact_upsert/list/archive', async () => {
     const { tools, toolMap } = await setupHarness()
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(31)
-    expect(tools).toHaveLength(31)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(33)
+    expect(tools).toHaveLength(33)
     expect(toolMap.has('container_artifact_upsert')).toBe(true)
     expect(toolMap.has('container_artifact_list')).toBe(true)
     expect(toolMap.has('container_artifact_archive')).toBe(true)

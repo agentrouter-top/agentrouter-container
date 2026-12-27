@@ -15,6 +15,12 @@ import { createSandboxStorage } from './storage.ts'
 import { ContainerStore } from './store.ts'
 import { startApprovalCallbackWorker } from './signals.ts'
 import { startTelemetryWorker } from './telemetry.ts'
+import {
+  createExternalIngestDomain,
+  type ExternalIngestDomain,
+  type ExternalIngestMeshEventInput,
+} from './domains/external-ingest/index.ts'
+import { sendMeshMessage } from './domains/signals/agent-mesh-repo.ts'
 import { startTrashReaperWorker, type TrashReaperWorker } from './domains/spaces/trash-reaper.ts'
 
 export interface RunningContainerRuntime {
@@ -23,6 +29,7 @@ export interface RunningContainerRuntime {
   accessGate: AiAccessGateService
   businessSyncReporter: StoreBusinessSyncReporter
   trashReaper: TrashReaperWorker
+  externalIngest: ExternalIngestDomain
   server: ContainerRuntimeServer
   baseUrl: string
   close: (options?: GracefulStopOptions) => Promise<void>
@@ -171,18 +178,66 @@ export async function startContainerRuntime(
       oidc: config.oidc,
     })
 
+    const isVitestDefaultPoll =
+      process.env.VITEST === 'true' && env.EXTERNAL_INGEST_BATCH_POLL_MS === undefined
+    const externalIngest = createExternalIngestDomain({
+      pool,
+      store,
+      storage,
+      config: {
+        ...config.externalIngest,
+        ...(isVitestDefaultPoll ? { batchPollIntervalMs: 0 } : {}),
+        authMode: config.authMode,
+        sessionSecret: config.sessionSecret,
+        maxUploadBytes: config.maxUploadBytes,
+        maxProjectStorageBytes: config.maxProjectStorageBytes,
+      },
+      env,
+      emitMeshEvent: async (evt: ExternalIngestMeshEventInput) => {
+        const res = await sendMeshMessage(
+          pool,
+          {
+            fromUri: evt.fromUri,
+            toUri: evt.toUri,
+            topic: evt.topic,
+            severity: evt.severity,
+            title: evt.title,
+            summary: evt.summary,
+            payload: evt.payload as Record<string, unknown>,
+            attachments: evt.attachments,
+            wakeupPolicy: evt.wakeupPolicy,
+            idempotencyKey: evt.idempotencyKey,
+          },
+          {
+            caller: { kind: 'internal', actorId: evt.fromUri },
+            eventsBus: store.eventsBus,
+            sameTenantPolicy: config.meshSameTenantPolicy,
+            pairRateLimitPerMin: config.meshRateLimitPairPerMin,
+            allowUrgentFromExternal: evt.allowUrgentWakeup === true,
+          },
+        )
+        return { signalId: res.signal.id, deduplicated: res.deduplicated }
+      },
+    })
+
     const server = createContainerRuntimeServer({
       config,
       store,
       auth,
       accessGate,
       businessSyncReporter,
+      externalIngest,
     })
     const baseUrl = await server.start()
     const telemetryWorker = startTelemetryWorker(pool, config)
     businessSyncReporter.start()
     const approvalCallbackWorker = startApprovalCallbackWorker(pool, config, store)
     const trashReaper = startTrashReaperWorker(pool, storage, env)
+    let externalIngestStarted = false
+    if (!isVitestDefaultPoll) {
+      externalIngest.start()
+      externalIngestStarted = true
+    }
 
     let closed = false
     return {
@@ -191,6 +246,7 @@ export async function startContainerRuntime(
       accessGate,
       businessSyncReporter,
       trashReaper,
+      externalIngest,
       server,
       baseUrl,
       close: async (stopOptions?: GracefulStopOptions) => {
@@ -199,6 +255,9 @@ export async function startContainerRuntime(
         server.beginDrain()
         accessGate.stop()
         trashReaper.stop()
+        if (externalIngestStarted) {
+          await externalIngest.stop().catch(() => {})
+        }
         approvalCallbackWorker.stop()
         businessSyncReporter.stop()
         telemetryWorker.stop()
