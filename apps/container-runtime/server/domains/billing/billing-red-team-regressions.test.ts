@@ -412,6 +412,7 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     const rtPlat = await startContainerRuntime(makeEnv(db1.databaseUrl, dir1, {
       BILLING_AUTHORITY_MODE: 'platform_shared', STORE_BILLING_BASE_URL: stub.baseUrl, STORE_BILLING_APP_ID: stub.appId,
       STORE_BILLING_APP_SECRET: stub.appSecret, STORE_BILLING_WEBHOOK_SECRET: webhookSecret,
+      MAX_ACTIVE_PROJECTS_PER_ACCOUNT: '1',
     }))
     cleanups.push(() => rtPlat.close())
 
@@ -424,13 +425,20 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     expect(convSnap.storeAccountId).toBe('acc_gst_conv1')
     expect(convSnap.wallet.platformBalancePoints).toBe(5000)
 
-    // P0-8 + #871 P0 (A) + #871 P1 #3: Store Pro with 0 cash wallet + 5000 pool MUST be unblocked, available, pass bulk-write & hydrate EntitlementsService!
+    // P0-8 + #871 P0 (A) + #871 P1 #3: Store Pro with 0 cash wallet + 5000 pool MUST be unblocked, available, pass bulk-write & create Project #2 even when MAX_ACTIVE_PROJECTS_PER_ACCOUNT=1!
     const swarmEval = await rtPlat.store.evaluateAccountEntitlement({ subject: 'usr_pro', key: 'collaborationModes', requestedValue: 'swarm' })
     expect(swarmEval.decision.allowed).toBe(true)
     const directEntEval = await rtPlat.store['entitlementsService'].evaluateForSubject({ subject: 'usr_pro', key: 'maxActiveProjects', currentUsage: 1 })
     expect(directEntEval.decision.allowed).toBe(true)
 
-    const { project: proProj } = await rtPlat.store.createProject('usr_pro', { title: 'Store Pro Project', workflowMode: 'direct' })
+    const { project: proProj } = await rtPlat.store.createProject('usr_pro', { title: 'Store Pro Project 1', workflowMode: 'direct' })
+    // Cold-cache createProject MUST prefetch Store snapshot BEFORE TX (only 1 snapshot call total, zero HTTP under FOR UPDATE!)
+    rtPlat.store.billingAuthority.invalidateStoreAccountCache('acc_usr_pro')
+    const snapsBeforeCreate2 = stub.snapshotCalls.length
+    const { project: proProj2 } = await rtPlat.store.createProject('usr_pro', { title: 'Store Pro Project 2', workflowMode: 'direct' })
+    expect(proProj2.id).toBeTruthy()
+    expect(stub.snapshotCalls.length).toBe(snapsBeforeCreate2 + 1)
+    await rtPlat.store.archiveProject(proProj2.id, 'usr_pro')
     const proSummary = await rtPlat.store.getBillingSummary('usr_pro')
     expect(proSummary.workerQuotaState).toBe('available')
     const watchProjects = await rtPlat.store.listProjectsForBridge(null)
@@ -508,7 +516,11 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     })
     expect(hookRes.status).toBe(200)
     expect(stub.debitCalls.length).toBe(1)
-    expect(stub.debitCalls[0]).toMatchObject({ allowProtectedFloorDraw: false, meters: [{ meterKey: 'worker_arrears_settlement', quantity: 4999 }] })
+    expect(stub.debitCalls[0]).toMatchObject({
+      idempotencyKey: `arrears:${proProj.id}:4999`,
+      allowProtectedFloorDraw: false,
+      meters: [{ meterKey: 'worker_arrears_settlement', quantity: 4999 }],
+    })
     expect(stub.accounts.get('acc_usr_pro')!.walletBalancePoints).toBe(95_001)
     const proAfterHook = (await rtPlat.store.pool.query(`SELECT quota_status, worker_arrears_credits, worker_quota_paused_at FROM projects WHERE id = $1`, [proProj.id])).rows[0]!
     expect(['normal', 'metered_overage']).toContain(proAfterHook.quota_status)
@@ -588,5 +600,49 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     expect(hybAuth.evaluateResilienceForLane({ snapshot: localWithBal, freshness: unavailableFreshness, lane: 'worker', lanePolicy: DEFAULT_LANE_QUOTA_POLICY })).toMatchObject({ allowed: true, reason: 'hybrid_local_covered' })
     const noOverflowSnap = { ...localFundedSnap, wallet: { ...localFundedSnap.wallet, localBalancePoints: 0, autoPlatformOverflow: false } }
     expect(hybAuth.evaluateResilienceForLane({ snapshot: noOverflowSnap, freshness: unavailableFreshness, lane: 'worker', lanePolicy: DEFAULT_LANE_QUOTA_POLICY })).toMatchObject({ allowed: true, reason: 'hybrid_local_only' })
+
+    // #878 P1: Hybrid local top-up settles worker_arrears_credits=200 ONCE locally (ZERO Store debit -> NOT 400!),
+    // and autoPlatformOverflow=false NEVER debits Store for arrears!
+    stub.accounts.set('acc_hyb_p05', { walletBalancePoints: 2000, pools: [], activePlan: null })
+    await rtHyb.store.pool.query(`UPDATE credit_accounts SET balance_credits = 0 WHERE subject = 'usr_h5'`)
+    await rtHyb.store.pool.query(`UPDATE billing_accounts SET auto_platform_overflow = TRUE WHERE id = $1`, [h5Acc.id])
+    await rtHyb.store.pool.query(
+      `UPDATE projects SET worker_arrears_credits = 200, worker_quota_paused_at = NOW() WHERE id = $1`,
+      [h5Proj.id],
+    )
+    stub.debitCalls.length = 0
+    await rtHyb.store.topUpCredits('usr_h5', { amountCredits: 1200, reason: 'Hybrid local arrears settle', idempotencyKey: 'h5_arr_loc_1' })
+    expect(stub.debitCalls.length).toBe(0)
+    expect(stub.accounts.get('acc_hyb_p05')!.walletBalancePoints).toBe(2000)
+    expect(Number((await rtHyb.store.pool.query(`SELECT balance_credits FROM credit_accounts WHERE subject = 'usr_h5'`)).rows[0]!.balance_credits)).toBe(1000)
+    expect(Number((await rtHyb.store.pool.query(`SELECT worker_arrears_credits FROM projects WHERE id = $1`, [h5Proj.id])).rows[0]!.worker_arrears_credits)).toBe(0)
+
+    // autoPlatformOverflow = false -> Store NEVER debited even when local wallet has 0 above floor!
+    await rtHyb.store.pool.query(`UPDATE billing_accounts SET auto_platform_overflow = FALSE WHERE id = $1`, [h5Acc.id])
+    await rtHyb.store.pool.query(`UPDATE projects SET worker_arrears_credits = 200, worker_quota_paused_at = NOW() WHERE id = $1`, [h5Proj.id])
+    stub.debitCalls.length = 0
+    await rtHyb.store.reconcileBlockedProjectsForBillingAccount(h5Acc.id)
+    expect(stub.debitCalls.length).toBe(0)
+    expect(stub.accounts.get('acc_hyb_p05')!.walletBalancePoints).toBe(2000)
+    expect(Number((await rtHyb.store.pool.query(`SELECT worker_arrears_credits FROM projects WHERE id = $1`, [h5Proj.id])).rows[0]!.worker_arrears_credits)).toBe(200)
+
+    // Store-only buffer: autoPlatformOverflow = true + local=1000 (0 above floor) + Store=1000 (0 above floor) -> 0 Store calls;
+    // then Store=2000 (1000 above floor) -> settles 200 ONCE on Store with idempotencyKey `arrears:${h5Proj.id}:200`!
+    await rtHyb.store.pool.query(`UPDATE billing_accounts SET auto_platform_overflow = TRUE WHERE id = $1`, [h5Acc.id])
+    stub.accounts.set('acc_hyb_p05', { walletBalancePoints: 1000, pools: [], activePlan: null })
+    rtHyb.store.billingAuthority.invalidateStoreAccountCache('acc_hyb_p05')
+    stub.debitCalls.length = 0
+    await rtHyb.store.reconcileBlockedProjectsForBillingAccount(h5Acc.id)
+    expect(stub.debitCalls.length).toBe(0)
+    expect(Number((await rtHyb.store.pool.query(`SELECT worker_arrears_credits FROM projects WHERE id = $1`, [h5Proj.id])).rows[0]!.worker_arrears_credits)).toBe(200)
+
+    stub.accounts.set('acc_hyb_p05', { walletBalancePoints: 2000, pools: [], activePlan: null })
+    rtHyb.store.billingAuthority.invalidateStoreAccountCache('acc_hyb_p05')
+    stub.debitCalls.length = 0
+    await rtHyb.store.reconcileBlockedProjectsForBillingAccount(h5Acc.id)
+    expect(stub.debitCalls.length).toBe(1)
+    expect(stub.debitCalls[0]).toMatchObject({ idempotencyKey: `arrears:${h5Proj.id}:200`, meters: [{ meterKey: 'worker_arrears_settlement', quantity: 200 }] })
+    expect(stub.accounts.get('acc_hyb_p05')!.walletBalancePoints).toBe(1800)
+    expect(Number((await rtHyb.store.pool.query(`SELECT worker_arrears_credits FROM projects WHERE id = $1`, [h5Proj.id])).rows[0]!.worker_arrears_credits)).toBe(0)
   })
 })

@@ -79,6 +79,7 @@ export interface BillingAuthority {
   getBillingSnapshot(subject: string, ctx?: BillingAuthorityContext): Promise<BillingSnapshot>
   getSnapshotWithFreshness(subject: string, ctx?: BillingAuthorityContext): Promise<RemoteSnapshotWithFreshness>
   runWithPrefetchedProjectSnapshot<T>(projectId: string, fn: () => Promise<T>): Promise<T>
+  runWithPrefetchedSubjectSnapshot<T>(subject: string, billingAccountId: string | null, fn: () => Promise<T>): Promise<T>
   getCachedSnapshotForTx(subject: string, account: BillingAccountRow): RemoteSnapshotWithFreshness | null
   hydrateSnapshotsForPairs(
     pairs: ReadonlyArray<{ subject: string; billingAccountId?: string | null }>,
@@ -290,6 +291,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
   }
 
   runWithPrefetchedProjectSnapshot<T>(_projectId: string, fn: () => Promise<T>): Promise<T> { return fn() }
+  runWithPrefetchedSubjectSnapshot<T>(_subject: string, _billingAccountId: string | null, fn: () => Promise<T>): Promise<T> { return fn() }
   getCachedSnapshotForTx(_subject: string, _account: BillingAccountRow): RemoteSnapshotWithFreshness | null { return null }
   async hydrateSnapshotsForPairs(_pairs: ReadonlyArray<{ subject: string; billingAccountId?: string | null }>): Promise<Map<string, BillingSnapshot>> { return new Map() }
 
@@ -416,17 +418,22 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     return `acc_${subject}`
   }
 
+  override async runWithPrefetchedSubjectSnapshot<T>(subject: string, billingAccountId: string | null, fn: () => Promise<T>): Promise<T> {
+    if (!this.storeClient) return fn()
+    const fetched = await this.getSnapshotWithFreshness(subject, { billingAccountId })
+    const map = new Map(this.prefetchedStore.getStore() ?? [])
+    map.set(`${subject}::${fetched.snapshot.billingAccountId}`, fetched)
+    map.set(`${subject}::`, fetched)
+    return this.prefetchedStore.run(map, fn)
+  }
+
   override async runWithPrefetchedProjectSnapshot<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
     if (!this.storeClient) return fn()
     const pRes = await this.pool.query(`SELECT subject, billing_account_id FROM projects WHERE id = $1 LIMIT 1`, [projectId])
     if (!pRes.rows[0]) return fn()
     const subject = String(pRes.rows[0].subject)
     const billingAccountId = pRes.rows[0].billing_account_id ? String(pRes.rows[0].billing_account_id) : null
-    const fetched = await this.getSnapshotWithFreshness(subject, { billingAccountId })
-    const map = new Map(this.prefetchedStore.getStore() ?? [])
-    map.set(`${subject}::${fetched.snapshot.billingAccountId}`, fetched)
-    map.set(`${subject}::`, fetched)
-    return this.prefetchedStore.run(map, fn)
+    return this.runWithPrefetchedSubjectSnapshot(subject, billingAccountId, fn)
   }
 
   override getCachedSnapshotForTx(subject: string, account: BillingAccountRow): RemoteSnapshotWithFreshness | null {
@@ -503,6 +510,11 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
   }
 
   override async getSnapshotWithFreshness(subject: string, ctx: BillingAuthorityContext = {}): Promise<RemoteSnapshotWithFreshness> {
+    if (ctx.queryable && ctx.queryable !== this.pool && !ctx.bypassCache) {
+      const prefetched = this.prefetchedStore.getStore()
+      const hit = prefetched?.get(`${subject}::${ctx.billingAccountId ?? ''}`) ?? prefetched?.get(`${subject}::`)
+      if (hit) return hit
+    }
     const queryable = ctx.queryable ?? this.pool
     const local = await this.readLocalLedgerState(subject, ctx)
     const effectiveIsGuest = await this.resolveEffectiveIsGuest(queryable, subject, ctx.isGuest)
@@ -571,15 +583,25 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
 
   override async settleRemoteWorkerArrears(input: { projectId: string; subject: string; billingAccountId: string; storeAccountId?: string | null; arrearsCredits: number; lanePolicy: LaneQuotaPolicy; snapshot: BillingSnapshot }): Promise<{ settledPoints: number; receiptId: string | null }> {
     const owed = Math.max(0, Math.floor(input.arrearsCredits))
-    if (owed <= 0 || !this.storeClient) return { settledPoints: 0, receiptId: null }
+    if (owed <= 0 || !this.storeClient || input.snapshot.wallet.autoPlatformOverflow === false) return { settledPoints: 0, receiptId: null }
     const storeAccountId = input.storeAccountId ?? input.snapshot.storeAccountId ?? this.resolveStoreAccountId(input.subject)
     if (!storeAccountId) return { settledPoints: 0, receiptId: null }
-    const settleTarget = Math.min(owed, computeCachedWorkerBufferPoints(input.snapshot, input.lanePolicy, 0))
+    let storePoolWorkerPoints = 0
+    for (const pool of input.snapshot.pools) {
+      if (pool.sourceAuthority !== 'platform_store' || pool.unit !== 'points' || pool.remainingAmount <= 0 || pool.workerFrozenReason) continue
+      let avail = pool.remainingAmount
+      if (pool.workerPoolCapAmount !== null && pool.workerPoolCapAmount !== undefined) avail = Math.min(avail, Math.max(0, pool.workerPoolCapAmount - pool.workerPoolUsedAmount))
+      if (pool.dailyAppCapPoints !== null && pool.dailyAppCapPoints !== undefined) avail = Math.min(avail, Math.max(0, pool.dailyAppCapPoints - pool.dailyAppUsedPoints))
+      storePoolWorkerPoints += Math.max(0, avail)
+    }
+    const storeBal = Math.max(0, Math.floor(input.snapshot.wallet.platformBalancePoints))
+    const protectedFloorPoints = computeWalletTargetReserveCredits(storeBal, input.snapshot.payerType, input.lanePolicy)
+    const storeWalletSpendable = input.lanePolicy.enabled ? Math.max(0, storeBal - protectedFloorPoints) : storeBal
+    const settleTarget = Math.min(owed, storePoolWorkerPoints + storeWalletSpendable)
     if (settleTarget <= 0) return { settledPoints: 0, receiptId: null }
-    const protectedFloorPoints = computeWalletTargetReserveCredits(input.snapshot.wallet.platformBalancePoints, input.snapshot.payerType, input.lanePolicy)
     try {
       const receipt = await this.storeClient.debitUsage({
-        idempotencyKey: `arrears:${input.projectId}:${owed}:${settleTarget}`, account: storeAccountId, projectId: input.projectId, lane: 'worker',
+        idempotencyKey: `arrears:${input.projectId}:${owed}`, account: storeAccountId, projectId: input.projectId, lane: 'worker',
         occurredAt: new Date().toISOString(), allowProtectedFloorDraw: false, protectedFloorPoints,
         meters: [{ meterKey: 'worker_arrears_settlement', quantity: settleTarget, breakdown: { projectId: input.projectId, arrearsCredits: owed } }],
       })
@@ -625,6 +647,11 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
   }
 
   override async getSnapshotWithFreshness(subject: string, ctx: BillingAuthorityContext = {}): Promise<RemoteSnapshotWithFreshness> {
+    if (ctx.queryable && ctx.queryable !== this.pool && !ctx.bypassCache) {
+      const prefetched = this.prefetchedStore.getStore()
+      const hit = prefetched?.get(`${subject}::${ctx.billingAccountId ?? ''}`) ?? prefetched?.get(`${subject}::`)
+      if (hit) return hit
+    }
     const queryable = ctx.queryable ?? this.pool
     const local = await this.readLocalLedgerState(subject, ctx)
     const effectiveIsGuest = await this.resolveEffectiveIsGuest(queryable, subject, ctx.isGuest)

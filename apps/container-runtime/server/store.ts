@@ -676,12 +676,15 @@ export class ContainerStore {
   listProjectsBySubject: ProjectsDomain['listProjectsBySubject'] = (...a) => this.projectsDomain.listProjectsBySubject(...a)
   listProjectsForAccess: ProjectsDomain['listProjectsForAccess'] = (...a) => this.projectsDomain.listProjectsForAccess(...a)
   getProjectQuotaForAccess: ProjectsDomain['getProjectQuotaForAccess'] = (...a) => this.projectsDomain.getProjectQuotaForAccess(...a)
-  archiveProject: ProjectsDomain['archiveProject'] = (...a) => this.projectsDomain.archiveProject(...a)
-  unarchiveProject: ProjectsDomain['unarchiveProject'] = (...a) => this.projectsDomain.unarchiveProject(...a)
+  archiveProject: ProjectsDomain['archiveProject'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.projectsDomain.archiveProject(...a))
+  unarchiveProject: ProjectsDomain['unarchiveProject'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.projectsDomain.unarchiveProject(...a))
   listProjectsForOperator: OperatorReleaseDomain['listProjectsForOperator'] = (...a) => this.operatorReleaseDomain.listProjectsForOperator(...a)
   listProjectsForBridge: ProjectsDomain['listProjectsForBridge'] = (...a) => this.projectsDomain.listProjectsForBridge(...a)
   getProjectOrThrow: ProjectsDomain['getProjectOrThrow'] = (...a) => this.projectsDomain.getProjectOrThrow(...a)
-  createProject: ProjectsDomain['createProject'] = (...a) => this.projectsDomain.createProject(...a)
+  createProject: ProjectsDomain['createProject'] = (...a) => {
+    const subj = typeof a[0] === 'string' ? a[0] : a[0].subject
+    return this.billingAuthority.runWithPrefetchedSubjectSnapshot(subj, null, () => this.projectsDomain.createProject(...a))
+  }
   updateProjectTitle: ProjectsDomain['updateProjectTitle'] = (...a) => this.projectsDomain.updateProjectTitle(...a)
   updateProjectReleaseMode: OperatorReleaseDomain['updateProjectReleaseMode'] = (...a) => this.operatorReleaseDomain.updateProjectReleaseMode(...a)
   publishOperatorRelease: OperatorReleaseDomain['publishOperatorRelease'] = (...a) => this.operatorReleaseDomain.publishOperatorRelease(...a)
