@@ -137,7 +137,7 @@ export function createWechatBindModalController({
     return data
   }
 
-  let openState = false, embeddedMode = false, viewMode = 'loading', endpoints = []
+  let openState = false, embeddedMode = false, viewMode = 'loading', endpoints = [], loadedSubject = ''
   let qrSessionId = '', qrUrl = '', qrExpiresAt = '', qrState = 'loading', verifyCodeDraft = ''
   let qrFlowMode = 'initial', qrTargetEndpoint = null
   let inlineError = '', busyAction = '', savedEndpointId = '', disconnectConfirmId = ''
@@ -460,14 +460,19 @@ export function createWechatBindModalController({
 
   function renderConnectedView(d) {
     const atCap = endpoints.length >= MAX_WECHAT_CHANNELS
+    const footCopy = atCap
+      ? WECHAT_COPY.channelCapReached
+      : embeddedMode
+        ? '全平台共享绑定 · 暂不支持微信合并转发聊天记录'
+        : WECHAT_COPY.poolHint
     return [
       h('div', { id: 'v5-wx-channel-list', class: 'v5-wx-channel-list' }, endpoints.map((ep, idx) => renderChannelCard(d, ep, idx)), d),
       h('p', { class: 'v5-wx-helper', text: WECHAT_COPY.routingHint }, [], d),
       inlineError ? h('p', { id: 'v5-wx-inline-err', class: 'v5-wx-inline-err', text: inlineError }, [], d) : null,
       h('div', { class: 'v5-wx-pool-foot' }, [
-        h('span', { class: 'v5-wx-helper', text: atCap ? WECHAT_COPY.channelCapReached : WECHAT_COPY.poolHint }, [], d),
+        h('span', { class: 'v5-wx-helper', text: footCopy }, [], d),
         h('button', {
-          id: 'v5-wx-add-account-btn', type: 'button', class: 'v5-wx-btn-ghost',
+          id: 'v5-wx-add-account-btn', type: 'button', class: embeddedMode ? 'v5-wx-btn-ghost v5-sc-btn-soft' : 'v5-wx-btn-ghost',
           disabled: atCap || Boolean(busyAction), text: WECHAT_COPY.addAnotherLabel,
           on: { click: () => void startQrSession({ mode: 'add' }) },
         }, [], d),
@@ -531,15 +536,20 @@ export function createWechatBindModalController({
       ]
     } else nodes = renderQrView(d)
     for (const child of nodes) if (child) bodyEl.appendChild(child)
-    if (embeddedMode) {
+    if (embeddedMode && viewMode !== 'connected') {
       bodyEl.appendChild(h('p', { class: 'v5-sc-embed-foot', text: WECHAT_COPY.footer }, [], d))
     }
   }
 
   async function refreshStatus() {
-    if (!isWechatBindEligible(state.me) || state.me?.wechatVaultConfigured === false) { setEndpoints([]); return null }
+    const reqSubject = String(state.me?.subject || '')
+    if (!isWechatBindEligible(state.me) || state.me?.wechatVaultConfigured === false || !reqSubject) {
+      loadedSubject = ''; setEndpoints([]); return null
+    }
     try {
       const list = filterWechatEndpoints((await requestJson(ENDPOINTS_URL))?.endpoints)
+      if (reqSubject !== String(state.me?.subject || '')) return null
+      loadedSubject = reqSubject
       setEndpoints(list)
       return selectPrimaryEndpoint(list)
     } catch { return selectPrimaryEndpoint(endpoints) }
@@ -682,6 +692,10 @@ export function createWechatBindModalController({
   }
 
   async function hydrateOpenFlow() {
+    const reqSubject = String(state.me?.subject || '')
+    if (loadedSubject && loadedSubject !== reqSubject) {
+      endpoints = []; verifyCodeDraft = ''; loadedSubject = ''
+    }
     if (!isWechatBindEligible(state.me)) { viewMode = 'guest'; render(); return }
     if (state.me?.wechatVaultConfigured === false) { setEndpoints([]); viewMode = 'unavailable'; render(); return }
     viewMode = 'loading'; render()
@@ -689,6 +703,8 @@ export function createWechatBindModalController({
     try {
       const list = filterWechatEndpoints((await requestJson(ENDPOINTS_URL))?.endpoints)
       if (!openState || gen !== activeGeneration) return
+      if (reqSubject && reqSubject !== String(state.me?.subject || '')) return
+      loadedSubject = reqSubject
       setEndpoints(list)
       if (list.length === 0) await startQrSession({ mode: 'initial' })
       else { viewMode = resolveListViewMode(); render() }
@@ -698,6 +714,13 @@ export function createWechatBindModalController({
       else if (err?.status === 401 || err?.status === 403) { viewMode = 'guest'; render() }
       else await startQrSession({ mode: 'initial' })
     }
+  }
+
+  function resetSessionState() {
+    close()
+    loadedSubject = ''; verifyCodeDraft = ''; qrSessionId = ''; qrUrl = ''; qrExpiresAt = ''
+    inlineError = ''
+    setEndpoints([])
   }
 
   async function mountEmbedded(containerEl) {
@@ -743,7 +766,7 @@ export function createWechatBindModalController({
   }
 
   return {
-    open, close, mountEmbedded, unmountEmbedded, handleEscape,
+    open, close, mountEmbedded, unmountEmbedded, handleEscape, resetSessionState,
     isOpen: () => openState, refreshStatus, startQrSession,
     getEndpoint: () => selectPrimaryEndpoint(endpoints),
     getEndpoints: () => endpoints.slice(),
@@ -759,6 +782,6 @@ export function createWechatBindModalController({
         disconnectConfirmId, editingNameId,
       }
     },
-    destroy: () => { close(); endpoints = [] },
+    destroy: () => { resetSessionState() },
   }
 }

@@ -96,7 +96,7 @@ export function renderBillingSettingsPanel(
   const billingOn = isBillingEnabled(state.definition)
   const quota = resolveAccountQuotaSnapshot()
   const swarmEnabled = resolveSwarmEntitlement(commerceKit)
-  const barTone = quota.pct >= 100 ? ' is-zero' : quota.pct >= 90 ? ' is-low' : ''
+  const barTone = quota.barTone ? ` ${quota.barTone}` : ''
 
   const heroChildren = [
     h('div', { class: 'v5-sc-hero-top' }, [
@@ -104,15 +104,17 @@ export function renderBillingSettingsPanel(
         h('span', { id: 'v5-sc-billing-plan-name', class: 'v5-sc-hero-title', text: quota.planName }, [], d),
         h('span', {
           id: 'v5-sc-billing-cycle-pill',
-          class: 'v5-sc-micro-tag',
-          text: quota.cycleLabel,
+          class: 'v5-sc-inline-cycle',
+          text: `· ${quota.cycleLabel}`,
         }, [], d),
       ], d),
       h('span', {
         id: 'v5-sc-billing-swarm-badge',
-        class: `v5-sc-status-pill${swarmEnabled ? ' is-emerald' : ' is-quiet'}`,
-        text: swarmEnabled ? '专家团协同已开启' : '基础协同模式',
-      }, [], d),
+        class: `v5-sc-inline-status${swarmEnabled ? ' is-emerald' : ' is-quiet'}`,
+      }, [
+        swarmEnabled ? h('span', { class: 'v5-sc-pill-dot', 'aria-hidden': 'true' }, [], d) : null,
+        h('span', { text: swarmEnabled ? '专家团协同已开启' : '基础协同模式' }, [], d),
+      ], d),
     ], d),
     h('div', { class: 'v5-sc-quota-metric-row' }, [
       h('span', { id: 'v5-sc-billing-headline', class: 'v5-sc-quota-metric-main', text: quota.headlineLeft }, [], d),
@@ -137,7 +139,7 @@ export function renderBillingSettingsPanel(
     const packDesc =
       quota.packCount > 0
         ? `当前可用余额 ${quota.balanceText} · 已启用 ${quota.packCount} 个项目加量包，额度平滑衔接。`
-        : `当前可用余额 ${quota.balanceText} · 统一钱包底座，支持按需充值或增购项目加量包。`
+        : `当前可用余额 ${quota.balanceText} · 支持按需充值或增购项目加量包`
     rows.push(
       h('div', { class: 'v5-sc-kv-row' }, [
         h('div', { class: 'v5-sc-kv-copy' }, [
@@ -292,13 +294,13 @@ export function renderAccountSettingsPanel(
       h('div', { class: 'v5-sc-kv-row' }, [
         h('div', { class: 'v5-sc-kv-copy' }, [
           h('div', { class: 'v5-sc-kv-title', text: '个人与企业资料库' }, [], d),
-          h('div', { class: 'v5-sc-kv-sub', text: '管理常驻企业资质、历史标书片段与公司介绍，写作时自动复用。' }, [], d),
+          h('div', { class: 'v5-sc-kv-sub', text: '管理企业资质、历史标书片段与公司介绍，写作时自动复用。' }, [], d),
         ], d),
         h('button', {
           id: 'v5-sc-btn-open-vault',
           type: 'button',
           class: 'v5-sc-btn-soft',
-          text: '管理个人与企业资料库 →',
+          text: '打开资料库 →',
           on: {
             click: () => {
               onClose?.()

@@ -54,7 +54,7 @@ function resolveWindowReassurance(pools, sub, nowMs = Date.now()) {
   if (rem <= 0) {
     return {
       state: 'capped',
-      shortText: hhmm ? `5h 窗口 ${hhmm} 恢复` : '5h 窗口恢复中',
+      shortText: hhmm ? `5 小时窗口 ${hhmm} 恢复` : '5 小时窗口恢复中',
       detailText: `5 小时高频窗口已暂歇${hhmm ? `（${hhmm} 自动恢复）` : ''}，主顾问日常对话不受影响。`,
       remainingPct: 0,
     }
@@ -62,7 +62,7 @@ function resolveWindowReassurance(pools, sub, nowMs = Date.now()) {
   if (remPct <= 20) {
     return {
       state: 'low',
-      shortText: `5h 窗口余 ${remPct}%`,
+      shortText: `5 小时窗口余 ${remPct}%`,
       detailText: `5 小时高频窗口剩余 ${remPct}%${hhmm ? `（${hhmm} 自动恢复）` : ''}，主顾问对话持续畅通。`,
       remainingPct: remPct,
     }
@@ -175,6 +175,8 @@ export function resolveAccountQuotaSnapshot() {
     return {
       mode: 'weekly',
       isWeekly: true,
+      isUsagePct: true,
+      barTone: pct >= 100 ? 'is-zero' : pct >= 90 ? 'is-low' : '',
       planName,
       quotaLabel: '本周已用',
       headlineLeft: `本周已用 ${pct}%`,
@@ -205,6 +207,8 @@ export function resolveAccountQuotaSnapshot() {
     return {
       mode: planKind,
       isWeekly: false,
+      isUsagePct: true,
+      barTone: pct >= 100 ? 'is-zero' : pct >= 90 ? 'is-low' : '',
       planName: primaryPool.planLabel || (planKind === 'project_pack' ? '项目加量包' : '新人体验方案'),
       quotaLabel: label,
       headlineLeft: `${label} ${pct}%`,
@@ -234,6 +238,8 @@ export function resolveAccountQuotaSnapshot() {
     return {
       mode: 'monthly',
       isWeekly: false,
+      isUsagePct: true,
+      barTone: pct >= 100 ? 'is-zero' : pct >= 90 ? 'is-low' : '',
       planName: sub.planLabel || '专业协同方案',
       quotaLabel: '本周期已用',
       headlineLeft: `本周期已用 ${formatCompactTokens(used)} / ${formatCompactTokens(total)}`,
@@ -257,6 +263,8 @@ export function resolveAccountQuotaSnapshot() {
     return {
       mode: 'project_cap',
       isWeekly: false,
+      isUsagePct: true,
+      barTone: pct >= 100 ? 'is-zero' : pct >= 90 ? 'is-low' : '',
       planName: activeAcc?.type === 'organization' ? `企业协同 · ${activeAcc.name}` : '按量协作账户',
       quotaLabel: '当前项目额度',
       headlineLeft: `当前项目额度 ${pct}%`,
@@ -276,6 +284,8 @@ export function resolveAccountQuotaSnapshot() {
   return {
     mode: billingOn ? 'payg' : 'workspace',
     isWeekly: false,
+    isUsagePct: false,
+    barTone: billingOn ? (balanceCredits <= 0 ? 'is-zero' : 'is-healthy') : 'is-healthy',
     planName: !billingOn
       ? '协作工作空间'
       : activeAcc?.type === 'organization'
@@ -440,14 +450,16 @@ export function renderAccountPopoverInto(
     )
   }
 
-  const barTone = quota.pct >= 100 ? ' is-zero' : quota.pct >= 90 ? ' is-low' : ''
+  const barTone = quota.barTone ? ` ${quota.barTone}` : ''
   const quotaSec = h('div', { class: 'v5-acct-sec v5-acct-quota-sec' }, [
     h('div', { class: 'v5-acct-plan-meta' }, [
       h('span', { class: 'v5-acct-plan-name', text: quota.planName }, [], d),
       h('span', {
         class: `v5-acct-swarm-tag${swarmEnabled ? '' : ' is-basic'}`,
-        text: swarmEnabled ? '专家团协同已开启' : '基础协同模式',
-      }, [], d),
+      }, [
+        swarmEnabled ? h('span', { class: 'v5-acct-swarm-dot', 'aria-hidden': 'true' }, [], d) : null,
+        h('span', { text: swarmEnabled ? '专家团协同已开启' : '基础协同模式' }, [], d),
+      ], d),
     ], d),
     h('div', { class: 'v5-acct-row' }, [
       h('span', { id: 'v5-acct-quota-headline', class: 'v5-acct-quota-headline', text: quota.headlineLeft }, [], d),

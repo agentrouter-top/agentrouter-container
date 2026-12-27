@@ -144,7 +144,7 @@ describe('Plan A · 4-Item Topbar, Slim Weekly-Quota Account Popover & Unified 4
     const files = [
       ['settings-center-modal.js', path.join(WEB_DIR, 'features/v5-shell/settings-center-modal.js'), 400],
       ['settings-center-panels.js', path.join(WEB_DIR, 'features/v5-shell/settings-center-panels.js'), 400],
-      ['settings-center.css', path.join(WEB_DIR, 'styles/features/v5-shell/settings-center.css'), 420],
+      ['settings-center.css', path.join(WEB_DIR, 'styles/features/v5-shell/settings-center.css'), 500],
       ['account-popover.js', path.join(WEB_DIR, 'features/v5-shell/account-popover.js'), 650],
       ['topbar-popovers.js', path.join(WEB_DIR, 'features/v5-shell/topbar-popovers.js'), 700],
       ['notify-popover.js', path.join(WEB_DIR, 'features/v5-shell/notify-popover.js'), 200],
@@ -173,6 +173,16 @@ describe('Plan A · 4-Item Topbar, Slim Weekly-Quota Account Popover & Unified 4
     expect(css).toContain('height: min(560px, 84vh)')
     expect(css).toContain('grid-template-columns: 192px minmax(0, 1fr)')
     expect(css).toContain('@media (max-width: 680px)')
+    // #1: Scoped resets defeat upload-fields.css min-height: 44px on compact modal inputs & selects
+    expect(css).toMatch(/#v5-sc-overlay\s+select\.v5-wx-select/)
+    expect(css).toMatch(/#v5-sc-overlay\s+input\[type="text"\]\.v5-imc-input/)
+    // #4: Mobile 680px topbar grid prevents left/right overlap
+    expect(css).toContain('grid-template-columns: minmax(0, 1fr) auto auto')
+    // #11: Toast z-index floats above Settings Center (1245) & custom compact scrollbar covers stage body
+    expect(css).toContain('.v5-sc-stage-body::-webkit-scrollbar')
+    const toastCss = await readFile(path.join(WEB_DIR, 'styles/features/workroom/composer-toast.css'), 'utf8')
+    const zMatch = toastCss.match(/\.studio-toast\s*\{[\s\S]*?z-index:\s*(\d+)/)
+    expect(Number(zMatch?.[1] || 0)).toBeGreaterThanOrEqual(1350)
 
     const res = await build({
       entryPoints: [
@@ -246,7 +256,8 @@ describe('Plan A · 4-Item Topbar, Slim Weekly-Quota Account Popover & Unified 4
 
     topbar.setCommsUnreadCount(1)
     expect(env.doc.getElementById('v5-notify-dot')?.classList.contains('is-hidden')).toBe(false)
-    expect(env.doc.getElementById('v5-avatar-status-dot')?.classList.contains('is-indigo')).toBe(true)
+    // #9: Bell owns commsUnread; Avatar dot stays hidden until IM pending or WeChat status hydrates
+    expect(env.doc.getElementById('v5-avatar-status-dot')).toBeNull()
 
     // Notify popover exposes calm unread platform reply strip when commsUnread > 0
     topbar.openNotifyPopover()
@@ -274,7 +285,7 @@ describe('Plan A · 4-Item Topbar, Slim Weekly-Quota Account Popover & Unified 4
     await vi.waitFor(() => expect(topbar.settingsCenter.isOpen()).toBe(true))
     expect(topbar.settingsCenter.getActiveTab()).toBe('billing')
     expect(env.doc.getElementById('v5-sc-billing-headline')?.textContent).toBe('本周已用 34%')
-    expect(env.doc.getElementById('v5-sc-billing-cycle-pill')?.textContent).toBe('每 7 天滚动刷新')
+    expect(env.doc.getElementById('v5-sc-billing-cycle-pill')?.textContent).toContain('每 7 天滚动刷新')
     expect(BANNED_JARGON_RE.test(env.doc.getElementById('v5-sc-modal')!.textContent)).toBe(false)
 
     topbar.destroy()
@@ -355,7 +366,7 @@ describe('Plan A · 4-Item Topbar, Slim Weekly-Quota Account Popover & Unified 4
     const modalText = env.doc.getElementById('v5-sc-modal')!.textContent
     expect(modalText).toContain('陈工')
     expect(modalText).toContain('已安全绑定 AgentRouter')
-    expect(modalText).toContain('管理个人与企业资料库 →')
+    expect(modalText).toContain('打开资料库 →')
     expect(BANNED_JARGON_RE.test(modalText)).toBe(false)
 
     env.doc.getElementById('v5-sc-btn-open-vault')?.click()
@@ -366,6 +377,144 @@ describe('Plan A · 4-Item Topbar, Slim Weekly-Quota Account Popover & Unified 4
     env.doc.getElementById('v5-sc-btn-signout')?.click()
     await vi.waitFor(() => expect(signOutSpy).toHaveBeenCalledTimes(1))
     expect(topbar.settingsCenter.isOpen()).toBe(false)
+
+    topbar.destroy()
+  })
+
+  it('4. Renders healthy emerald barTone for PAYG & non-billing workspaces (never crimson is-zero!) (#2)', () => {
+    // Healthy PAYG with positive balance
+    state.definition = { primitives: [{ id: 'billing_credits', enabled: true }] }
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_payg', name: '周工' }
+    state.billing = { creditsPerYuan: 100, activeAccount: { type: 'personal', name: '周工', balanceCredits: 2500 } }
+    const paygHealthy = resolveAccountQuotaSnapshot()
+    expect(paygHealthy.mode).toBe('payg')
+    expect(paygHealthy.isUsagePct).toBe(false)
+    expect(paygHealthy.barTone).toBe('is-healthy')
+
+    // Depleted PAYG (0 balance) legitimately triggers is-zero
+    state.billing = { creditsPerYuan: 100, activeAccount: { type: 'personal', name: '周工', balanceCredits: 0 } }
+    const paygEmpty = resolveAccountQuotaSnapshot()
+    expect(paygEmpty.barTone).toBe('is-zero')
+
+    // Non-billing workspace mode gets healthy emerald barTone
+    state.definition = { primitives: [{ id: 'billing_credits', enabled: false }] }
+    state.billing = null
+    const wsHealthy = resolveAccountQuotaSnapshot()
+    expect(wsHealthy.mode).toBe('workspace')
+    expect(wsHealthy.barTone).toBe('is-healthy')
+    state.definition = null
+  })
+
+  it('5. Enforces complete cross-account session hygiene on sign-out & in-flight races across all 4 leak vectors (#3, #11)', async () => {
+    const env = createDomEnv()
+    state.me = {
+      authenticated: true, isGuest: false, subject: 'usr_alice', name: 'Alice',
+      wechatBindEligible: true, wechatVaultConfigured: true,
+    }
+
+    const deferred: { wechat?: (v: unknown) => void; contacts?: (v: unknown) => void } = {}
+    let mode: 'alice' | 'race' | 'bob_500' = 'alice'
+    let endpointFetchCount = 0
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/api/container/v1/external-endpoints') {
+        endpointFetchCount += 1
+        if (mode === 'race') {
+          return new Promise((r) => { deferred.wechat = r })
+        }
+        if (mode === 'alice') {
+          return jsonResp(200, {
+            endpoints: [{ id: 'eep_alice', kind: 'wechat_ilink', displayName: 'Alice 微信', status: 'active', appScope: 'platform_shared', hasCredentials: true }],
+          })
+        }
+        return jsonResp(500, { error: 'boom' })
+      }
+      if (url === '/api/container/v1/im/contacts') {
+        if (mode === 'race') {
+          return new Promise((r) => { deferred.contacts = r })
+        }
+        if (mode === 'alice') {
+          return jsonResp(200, {
+            ok: true,
+            contacts: [
+              { id: 'imc_a_self', ownerSubject: 'usr_alice', contactUri: 'human://web/usr_alice', contactKind: 'human', alias: '爱丽丝殿下', isOwnerSelf: true, isAgentSelf: false, muted: false, blocked: false, friendshipStatus: 'none', revision: 1 },
+              { id: 'imc_a_pend', ownerSubject: 'usr_alice', contactUri: 'agent://owner/usr_x/concierge', contactKind: 'peer_agent', displayName: '秘密联系人', isOwnerSelf: false, isAgentSelf: false, muted: false, blocked: false, friendshipStatus: 'pending_inbound', revision: 1 },
+            ],
+          })
+        }
+        return jsonResp(500, { error: 'temporary_outage' })
+      }
+      return jsonResp(404, {})
+    })
+
+    const topbar = createTopbarPopoversController({
+      topbarMountEl: env.topbarHost, accountMountEl: env.acctHost, notifyMountEl: env.notifyHost,
+      doc: env.doc, win: env.win, fetchImpl: fetchMock,
+    })
+    topbar.bind()
+
+    // #11: Opening Tab 2 (`wechat`) does NOT double-fetch `/external-endpoints`
+    endpointFetchCount = 0
+    await topbar.openSettingsCenter({ tab: 'wechat' })
+    expect(endpointFetchCount).toBe(1)
+
+    // #11: Overlay click after mousedown INSIDE modal (text-selection drag-out) does NOT close Settings Center
+    const overlay = env.doc.getElementById('v5-sc-overlay')!
+    const modal = env.doc.getElementById('v5-sc-modal')!
+    overlay.dispatchEvent({ type: 'mousedown', target: modal })
+    overlay.dispatchEvent({ type: 'click', target: overlay })
+    expect(topbar.settingsCenter.isOpen()).toBe(true)
+    // Clicking directly on scrim (mousedown + click both on overlay) DOES close Settings Center
+    overlay.dispatchEvent({ type: 'mousedown', target: overlay })
+    overlay.dispatchEvent({ type: 'click', target: overlay })
+    expect(topbar.settingsCenter.isOpen()).toBe(false)
+
+    // Populate Alice's commsUnread, WeChat, and IM contacts
+    topbar.setCommsUnreadCount(4)
+    await topbar.openSettingsCenter({ tab: 'assistant' })
+    expect(topbar.imContactsModal.getContacts().length).toBe(2)
+    expect(topbar.getCommsUnreadCount()).toBe(4)
+
+    // Start in-flight refreshes for Alice, then immediately sign out via resetForSignOut()!
+    mode = 'race'
+    const lateWechatPromise = topbar.wechatBindModal.refreshStatus()
+    const lateContactsPromise = topbar.imContactsModal.refreshPendingCount()
+
+    // Sign out Alice (also simulates `handleSignOut` clearing `state.me`)
+    topbar.resetForSignOut()
+    state.me = { authenticated: false, isGuest: true, subject: '' }
+    topbar.sync()
+
+    // Vector 1: commsUnread is immediately 0 (even before User B logs in)
+    expect(topbar.getCommsUnreadCount()).toBe(0)
+    expect(state.platformCommsUnreadCount).toBe(0)
+    expect(env.doc.getElementById('v5-notify-dot')?.classList.contains('is-hidden')).toBe(true)
+    expect(env.doc.getElementById('v5-avatar-status-dot')).toBeNull()
+
+    // Vector 4: In-flight Alice responses resolving while logged out (`subject: ''`) are dropped (no '' wildcard leak!)
+    deferred.wechat?.(jsonResp(200, {
+      endpoints: [{ id: 'eep_alice_late', kind: 'wechat_ilink', displayName: 'Alice 迟到微信', status: 'active', appScope: 'platform_shared', hasCredentials: true }],
+    }))
+    deferred.contacts?.(jsonResp(200, {
+      ok: true,
+      contacts: [{ id: 'imc_a_late', ownerSubject: 'usr_alice', contactUri: 'agent://owner/usr_x/concierge', contactKind: 'peer_agent', displayName: '迟到申请', isOwnerSelf: false, isAgentSelf: false, muted: false, blocked: false, friendshipStatus: 'pending_inbound', revision: 1 }],
+    }))
+    await Promise.all([lateWechatPromise, lateContactsPromise])
+    expect(topbar.wechatBindModal.getEndpoints()).toEqual([])
+    expect(topbar.imContactsModal.getContacts()).toEqual([])
+
+    // Now Bob logs in; backend suffers a transient 500 on `/im/contacts` — Bob MUST NEVER see Alice's contacts/alias/WeChat/comms!
+    mode = 'bob_500'
+    state.me = { authenticated: true, isGuest: false, subject: 'usr_bob', name: 'Bob', wechatBindEligible: true, wechatVaultConfigured: true }
+    topbar.sync()
+    expect(topbar.getCommsUnreadCount()).toBe(0)
+    expect(env.doc.getElementById('v5-avatar-status-dot')).toBeNull()
+
+    await topbar.openSettingsCenter({ tab: 'assistant' })
+    const bobStageText = env.doc.getElementById('v5-sc-modal')!.textContent
+    expect(bobStageText).not.toContain('爱丽丝殿下')
+    expect(bobStageText).not.toContain('秘密联系人')
+    expect(topbar.imContactsModal.getContacts()).toEqual([])
 
     topbar.destroy()
   })

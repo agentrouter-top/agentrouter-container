@@ -381,6 +381,8 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     state.personalSpaceTotalBytes = 0
     state.personalSpaceUploadErrors = []
     state.crossProjectNotifications = []
+    state.platformCommsUnreadCount = 0
+    topbarPopovers.resetForSignOut?.()
     syncChatAndPreviewProject({ project: null, files: [], annotations: [], masterDoc: null })
     if (typeof ctx.refreshSessionData === 'function') {
       await ctx.refreshSessionData().catch(() => {})

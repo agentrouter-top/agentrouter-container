@@ -92,7 +92,7 @@ export function createImContactsModalController({
   }
 
   let openState = false, embeddedMode = false, viewMode = 'loading', contacts = [], ownerSelfContacts = [], agentSelfContact = null
-  let pendingInboundCount = 0, busyAction = '', inlineError = '', resetConfirmed = false
+  let pendingInboundCount = 0, loadedSubject = '', busyAction = '', inlineError = '', resetConfirmed = false
   let editingId = '', editDraft = {}, unfriendConfirmId = '', failedAvatarIds = new Set()
   let cachedCard = '', cachedCardSubject = '', cardCopied = false, cardFeedback = '', cardFeedbackTone = '', cardNeedsLogin = false
   let cardInputDraft = '', greetingDraft = '', reqFeedback = '', reqFeedbackTone = ''
@@ -285,17 +285,27 @@ export function createImContactsModalController({
   }
 
   async function loadContacts(gen = activeGeneration) {
+    const reqSubject = String(state.me?.subject || '')
     const data = await requestJson(CONTACTS_URL)
     if (gen !== activeGeneration) return data
+    if (!reqSubject || reqSubject !== String(state.me?.subject || '')) return null
+    loadedSubject = reqSubject
     applyContactsPayload(data)
     return data
   }
 
   async function refreshPendingCount() {
-    if (!state.me?.authenticated || state.me?.isGuest) {
+    const reqSubject = String(state.me?.subject || '')
+    if (!state.me?.authenticated || state.me?.isGuest || !reqSubject) {
       pendingInboundCount = 0; onPendingCountChange?.(0); return 0
     }
-    try { applyContactsPayload(await requestJson(CONTACTS_URL)); return pendingInboundCount } catch { return pendingInboundCount }
+    try {
+      const data = await requestJson(CONTACTS_URL)
+      if (reqSubject !== String(state.me?.subject || '')) return pendingInboundCount
+      loadedSubject = reqSubject
+      applyContactsPayload(data)
+      return pendingInboundCount
+    } catch { return pendingInboundCount }
   }
 
   async function handleResetOwnerDefaults() {
@@ -439,13 +449,31 @@ export function createImContactsModalController({
 
   function resetOpenSessionState() {
     clearTimers()
-    if (String(state.me?.subject || '') !== cachedCardSubject) clearCachedCard()
+    const curSubject = String(state.me?.subject || '')
+    if (curSubject !== cachedCardSubject) clearCachedCard()
+    if (loadedSubject && loadedSubject !== curSubject) {
+      contacts = []; ownerSelfContacts = []; agentSelfContact = null
+      pendingInboundCount = 0; loadedSubject = ''
+      cardInputDraft = ''; greetingDraft = ''
+    }
     activeGeneration += 1
     openState = true; busyAction = ''; inlineError = ''; resetConfirmed = false
     editingId = ''; editDraft = {}; unfriendConfirmId = ''; failedAvatarIds = new Set()
     cardCopied = false; cardFeedback = ''; cardFeedbackTone = ''; cardNeedsLogin = false
     reqFeedback = ''; reqFeedbackTone = ''
     return activeGeneration
+  }
+
+  function resetSessionState() {
+    close()
+    activeGeneration += 1
+    contacts = []; ownerSelfContacts = []; agentSelfContact = null
+    pendingInboundCount = 0; loadedSubject = ''
+    cardInputDraft = ''; greetingDraft = ''
+    inlineError = ''; cardCopied = false; cardFeedback = ''; cardFeedbackTone = ''; cardNeedsLogin = false
+    reqFeedback = ''; reqFeedbackTone = ''
+    clearCachedCard()
+    onPendingCountChange?.(0)
   }
 
   async function mountEmbedded(containerEl) {
@@ -491,7 +519,7 @@ export function createImContactsModalController({
   }
 
   return {
-    open, close, mountEmbedded, unmountEmbedded, handleEscape, clearCachedCard,
+    open, close, mountEmbedded, unmountEmbedded, handleEscape, clearCachedCard, resetSessionState,
     isOpen: () => openState, refreshPendingCount,
     getPendingCount: () => pendingInboundCount,
     getOwnerAliasSummary,
@@ -500,8 +528,6 @@ export function createImContactsModalController({
       open: openState, embedded: embeddedMode, viewMode, contactCount: contacts.length, pendingInboundCount,
       editingId, unfriendConfirmId, resetConfirmed, cardCopied, cardFeedback, reqFeedback,
     }),
-    destroy: () => {
-      close(); contacts = []; ownerSelfContacts = []; agentSelfContact = null; pendingInboundCount = 0; clearCachedCard()
-    },
+    destroy: () => { resetSessionState() },
   }
 }

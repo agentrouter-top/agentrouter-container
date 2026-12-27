@@ -56,6 +56,7 @@ export function createTopbarPopoversController({
   let toastRemainingMs = CROSS_TOAST_DURATION_MS, toastStartedAt = 0
   let availableUpdateHash = null, dismissedUpdateHash = null
   let commsUnreadCount = Math.max(0, Number(state.platformCommsUnreadCount || 0) || 0)
+  let commsUnreadSubject = commsUnreadCount > 0 ? String(state.me?.subject || '') : ''
   let hasExplicitCommsUnread = false, lastTopbarSig = '', lastUpdateSig = ''
   let wechatEndpoint = null, wechatEndpoints = [], wechatEndpointSubject = ''
   let imPendingInboundCount = 0, imContactsSubject = '', ownerAliasSummary = null
@@ -68,14 +69,27 @@ export function createTopbarPopoversController({
   const getToastHost = () =>
     toastHostEl || getDoc()?.getElementById?.('v5-shell-toast-host') || getDoc()?.getElementById?.('v5-canvas-toast-mount') || null
 
-  const getEffectiveCommsUnread = () =>
-    hasExplicitCommsUnread ? commsUnreadCount : Math.max(0, Number(state.platformCommsUnreadCount || 0) || 0)
+  function getEffectiveCommsUnread() {
+    const curSubject = String(state.me?.subject || '')
+    if (!state.me?.authenticated || !curSubject) {
+      commsUnreadCount = 0; commsUnreadSubject = ''; hasExplicitCommsUnread = false
+      return 0
+    }
+    if (hasExplicitCommsUnread) {
+      if (!commsUnreadSubject || commsUnreadSubject !== curSubject) {
+        commsUnreadCount = 0; commsUnreadSubject = ''; hasExplicitCommsUnread = false
+        return 0
+      }
+      return commsUnreadCount
+    }
+    return Math.max(0, Number(state.platformCommsUnreadCount || 0) || 0)
+  }
 
   function resolveScopedWechatState() {
     const curSubject = String(state.me?.subject || '')
-    const match = !wechatEndpointSubject || wechatEndpointSubject === curSubject
+    const match = Boolean(curSubject && wechatEndpointSubject && wechatEndpointSubject === curSubject)
     if (!isWechatBindEligible(state.me) || state.me?.wechatVaultConfigured === false || !match) {
-      wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = ''
+      if (!match) { wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = '' }
       return { endpoint: null, list: [], badgeState: 'none' }
     }
     const list = Array.isArray(wechatEndpoints) && wechatEndpoints.length > 0
@@ -88,16 +102,19 @@ export function createTopbarPopoversController({
 
   function resolveScopedImPending() {
     const curSubject = String(state.me?.subject || '')
-    const match = Boolean(state.me?.authenticated && !state.me?.isGuest) && (!imContactsSubject || imContactsSubject === curSubject)
+    const match = Boolean(state.me?.authenticated && !state.me?.isGuest && curSubject && imContactsSubject && imContactsSubject === curSubject)
     if (!match) {
-      imPendingInboundCount = 0; imContactsSubject = ''; ownerAliasSummary = null
+      if (!curSubject || (imContactsSubject && imContactsSubject !== curSubject)) {
+        imPendingInboundCount = 0; imContactsSubject = ''; ownerAliasSummary = null
+      }
       return 0
     }
     return imPendingInboundCount
   }
 
   function resolveAvatarDotTone() {
-    if (resolveScopedImPending() > 0 || getEffectiveCommsUnread() > 0) return 'indigo'
+    // Bell owns cross-project notifications + platform comms unread; Avatar dot owns assistant/identity status ONLY.
+    if (resolveScopedImPending() > 0) return 'indigo'
     const wx = resolveScopedWechatState()
     if (wx.badgeState === 'reauth') return 'amber'
     if (wx.badgeState === 'active') return 'emerald'
@@ -129,9 +146,14 @@ export function createTopbarPopoversController({
     doc, win, fetchImpl, onShowToast, onOpenIdentityDialog,
     onRequestHostClose: () => settingsCenter?.close?.(),
     onStatusChange: (nextEp, nextList = null) => {
-      wechatEndpoint = nextEp || null
-      wechatEndpoints = Array.isArray(nextList) ? nextList : nextEp ? [nextEp] : []
-      wechatEndpointSubject = nextEp ? String(state.me?.subject || '') : ''
+      const curSubject = String(state.me?.subject || '')
+      if (!curSubject || !isWechatBindEligible(state.me)) {
+        wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = ''
+      } else {
+        wechatEndpoint = nextEp || null
+        wechatEndpoints = Array.isArray(nextList) ? nextList : nextEp ? [nextEp] : []
+        wechatEndpointSubject = nextEp ? curSubject : ''
+      }
       renderTopbar()
       if (accountOpen) renderAccountPopover()
       settingsCenter?.syncBadges?.()
@@ -142,28 +164,44 @@ export function createTopbarPopoversController({
     doc, win, fetchImpl, onShowToast, onOpenIdentityDialog,
     onRequestHostClose: () => settingsCenter?.close?.(),
     onPendingCountChange: (nextCount) => {
-      imPendingInboundCount = Math.max(0, Number(nextCount) || 0)
-      imContactsSubject = String(state.me?.subject || '')
+      const curSubject = String(state.me?.subject || '')
+      if (!state.me?.authenticated || state.me?.isGuest || !curSubject) {
+        imPendingInboundCount = 0; imContactsSubject = ''
+      } else {
+        imPendingInboundCount = Math.max(0, Number(nextCount) || 0)
+        imContactsSubject = curSubject
+      }
       renderTopbar()
       if (accountOpen) renderAccountPopover()
       settingsCenter?.syncBadges?.()
     },
     onStateChange: (detail) => {
-      ownerAliasSummary = detail?.ownerAlias || null
-      imContactsSubject = String(state.me?.subject || '')
+      const curSubject = String(state.me?.subject || '')
+      if (!state.me?.authenticated || state.me?.isGuest || !curSubject) {
+        ownerAliasSummary = null; imContactsSubject = ''
+      } else {
+        ownerAliasSummary = detail?.ownerAlias || null
+        imContactsSubject = curSubject
+      }
       if (accountOpen) renderAccountPopover()
       settingsCenter?.syncBadges?.()
     },
   })
 
-  async function handleSignOutCleanup() {
+  function resetForSignOut() {
+    settingsCenter?.close?.()
+    wechatBindModal.resetSessionState?.()
+    imContactsModal.resetSessionState?.()
     wechatEndpoint = null; wechatEndpoints = []; wechatEndpointSubject = ''
     imPendingInboundCount = 0; imContactsSubject = ''; ownerAliasSummary = null
-    settingsCenter?.close?.()
-    wechatBindModal.close()
-    imContactsModal.close()
-    imContactsModal.clearCachedCard?.()
-    renderTopbar()
+    commsUnreadCount = 0; commsUnreadSubject = ''; hasExplicitCommsUnread = false
+    state.platformCommsUnreadCount = 0
+    closePopovers()
+    renderTopbar({ force: true })
+  }
+
+  async function handleSignOutCleanup() {
+    resetForSignOut()
     await onSignOut?.()
   }
 
@@ -184,17 +222,14 @@ export function createTopbarPopoversController({
 
   const openChangelogModal = (openOpts = {}) => { closePopovers(); return changelogModal.open(openOpts) }
   const openSettingsCenter = (openOpts = {}) => {
-    closePopovers(); maybeRefreshWechatStatus(); maybeRefreshImContactsStatus()
+    closePopovers()
+    const targetTab = String(openOpts?.tab || 'assistant').toLowerCase()
+    if (targetTab !== 'wechat') maybeRefreshWechatStatus()
+    if (targetTab !== 'assistant') maybeRefreshImContactsStatus()
     return settingsCenter.open(openOpts)
   }
-  const openWechatBindModal = (openOpts = {}) => {
-    closePopovers(); maybeRefreshImContactsStatus()
-    return settingsCenter.open({ ...(openOpts || {}), tab: 'wechat' })
-  }
-  const openImContactsModal = (openOpts = {}) => {
-    closePopovers(); maybeRefreshWechatStatus()
-    return settingsCenter.open({ ...(openOpts || {}), tab: 'assistant' })
-  }
+  const openWechatBindModal = (openOpts = {}) => openSettingsCenter({ ...(openOpts || {}), tab: 'wechat' })
+  const openImContactsModal = (openOpts = {}) => openSettingsCenter({ ...(openOpts || {}), tab: 'assistant' })
 
   function maybeRefreshImContactsStatus() {
     if (!state.me?.authenticated || state.me?.isGuest) {
@@ -318,9 +353,11 @@ export function createTopbarPopoversController({
 
   function setCommsUnreadCount(nextCount) {
     const normalized = Math.max(0, Number(nextCount) || 0)
-    if (hasExplicitCommsUnread && normalized === commsUnreadCount) return
+    const curSubject = String(state.me?.subject || '')
+    if (hasExplicitCommsUnread && normalized === commsUnreadCount && commsUnreadSubject === curSubject) return
     hasExplicitCommsUnread = true
     commsUnreadCount = normalized
+    commsUnreadSubject = curSubject
     renderTopbar()
     if (accountOpen) renderAccountPopover()
     if (notifyOpen) renderNotifyPopover()
@@ -524,8 +561,8 @@ export function createTopbarPopoversController({
     bind, unbind, sync,
     openAccountPopover: () => { notifyOpen = false; accountOpen = true; maybeRefreshWechatStatus(); maybeRefreshImContactsStatus(); sync() },
     openNotifyPopover: () => { accountOpen = false; notifyOpen = true; sync() },
-    closePopovers, showCrossProjectToast, dismissCrossToast, showUpdateAvailable, dismissUpdate, setCommsUnreadCount,
-    getCommsUnreadCount: () => commsUnreadCount,
+    closePopovers, showCrossProjectToast, dismissCrossToast, showUpdateAvailable, dismissUpdate, setCommsUnreadCount, resetForSignOut,
+    getCommsUnreadCount: () => getEffectiveCommsUnread(),
     getUpdateState: () => {
       const hash = resolveEffectiveUpdateHash()
       return {

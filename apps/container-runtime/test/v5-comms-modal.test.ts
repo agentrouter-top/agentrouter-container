@@ -1223,10 +1223,10 @@ describe('XuZhang V5 Universal Platform Comms Fixed-Geometry Modal (920x640) & 8
       autoHydrateComms: true,
     })
 
-    // Unread count hydrates from GET /api/container/v1/threads -> lights up Bell whisper dot & Avatar indigo dot!
+    // Unread count hydrates from GET /api/container/v1/threads -> lights up Bell whisper dot (Avatar dot stays decoupled for IM/WeChat status only!)
     await vi.waitFor(() => expect(topbar.getCommsUnreadCount()).toBe(3))
     expect(env.doc.getElementById('v5-notify-dot')?.classList.contains('is-hidden')).toBe(false)
-    expect(env.doc.getElementById('v5-avatar-status-dot')?.classList.contains('is-indigo')).toBe(true)
+    expect(env.doc.getElementById('v5-avatar-status-dot')).toBeNull()
 
     // Slim Account Popover hosts 「平台联络与反馈」 with `3 条新回复` pill & opens Comms Modal!
     topbar.openAccountPopover()

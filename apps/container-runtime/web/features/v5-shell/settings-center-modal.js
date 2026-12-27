@@ -42,6 +42,7 @@ export function createSettingsCenterModalController({
   let openState = false
   let activeTab = 'assistant'
   let mountedEmbeddedTab = null
+  let mousedownOnOverlay = false
   let overlayEl = null
   let navTabsHostEl = null
   let navFootHostEl = null
@@ -220,7 +221,14 @@ export function createSettingsCenterModalController({
     overlayEl = h('div', {
       id: 'v5-sc-overlay',
       class: 'v5-sc-overlay',
-      on: { click: () => close() },
+      on: {
+        mousedown: (e) => { mousedownOnOverlay = e?.target === overlayEl },
+        click: (e) => {
+          const shouldClose = mousedownOnOverlay && e?.target === overlayEl
+          mousedownOnOverlay = false
+          if (shouldClose) close()
+        },
+      },
     }, [modalEl], d)
 
     d.body.appendChild(overlayEl)
@@ -322,7 +330,19 @@ export function createSettingsCenterModalController({
   }
 
   function syncBadges() {
-    if (openState) renderNav()
+    if (!openState) return
+    renderNav()
+    const d = getDoc()
+    if (!d || !stageBodyEl) return
+    if (activeTab === 'billing') {
+      renderBillingSettingsPanel(stageBodyEl, {
+        doc: d, commerceKit, onClose: close, onOpenBillingModal,
+      })
+    } else if (activeTab === 'account') {
+      renderAccountSettingsPanel(stageBodyEl, {
+        doc: d, onClose: close, onOpenAccountDrawer, onOpenIdentityDialog, onSignOut,
+      })
+    }
   }
 
   return {
