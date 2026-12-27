@@ -1,0 +1,552 @@
+// Browser-universal 16 kHz mono PCM WAV capture + real-time AnalyserNode/PCM mic level meter.
+// Bypasses fragile Windows MediaFoundation AAC / container bugs across Chrome, Edge, Quark, 360,
+// Safari, and Firefox, while providing honest real-time mic metering & calibrated silence detection.
+
+export const PCM_TARGET_SAMPLE_RATE = 16_000
+// Calibrated in the 15x logarithmic gap between -60 dB muted-mic noise floor (~0.00016)
+// and -40 dB quiet speech (~0.00236) so quiet human speech passes while muted mics are caught.
+export const SILENT_MIC_PEAK_RMS = 0.0012
+const QUIET_NORM_MIN_PEAK_ABS = 0.003
+const QUIET_NORM_MAX_PEAK_ABS = 0.25
+const QUIET_NORM_TARGET_PEAK = 0.5
+const QUIET_NORM_MAX_GAIN = 6
+const METER_BAR_WEIGHTS = [0.58, 1.0, 0.84, 0.46]
+
+const MIME_TO_EXT = {
+  'audio/webm': '.webm',
+  'audio/mp4': '.m4a',
+  'audio/ogg': '.ogg',
+  'audio/mpeg': '.mp3',
+  'audio/wav': '.wav',
+  'audio/aac': '.aac',
+}
+
+export function resolveAudioFilename(mimeType) {
+  const baseMime = String(mimeType || 'audio/webm').split(';')[0].trim().toLowerCase()
+  const ext = MIME_TO_EXT[baseMime] || '.webm'
+  return `dictation-${Date.now()}${ext}`
+}
+
+export function stopMediaStreamTracks(session) {
+  const stream = session?.stream
+  if (!stream) return
+  session.stream = null
+  try {
+    const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : []
+    for (const track of tracks) {
+      try {
+        track?.stop?.()
+      } catch {
+        // ignore track stop error
+      }
+    }
+  } catch {
+    // ignore stream error
+  }
+}
+
+export function createVoiceLevelMeter(doc, createElFn) {
+  const el = createElFn(doc, 'span', 'v5-voice-meter hidden')
+  el.setAttribute('aria-hidden', 'true')
+  el.dataset.micActive = '0'
+  const bars = METER_BAR_WEIGHTS.map(() => {
+    const bar = createElFn(doc, 'span', 'v5-voice-meter-bar')
+    if (bar.style) bar.style.height = '3px'
+    el.appendChild(bar)
+    return bar
+  })
+
+  function update(level = 0) {
+    const clamped = Math.max(0, Math.min(1, Number(level) || 0))
+    const active = clamped > 0.04
+    el.dataset.micActive = active ? '1' : '0'
+    for (let i = 0; i < bars.length; i += 1) {
+      const hPx = active ? Math.round(3 + clamped * METER_BAR_WEIGHTS[i] * 10) : 3
+      if (bars[i].style) bars[i].style.height = `${hPx}px`
+    }
+  }
+
+  return { el, bars, update }
+}
+
+export function createMediaRecorderSafe(RecorderCtor, stream, preferredMime) {
+  if (typeof RecorderCtor !== 'function') return null
+  if (preferredMime) {
+    try {
+      return new RecorderCtor(stream, { mimeType: preferredMime })
+    } catch {
+      return new RecorderCtor(stream)
+    }
+  }
+  return new RecorderCtor(stream)
+}
+
+export const PREFERRED_AUDIO_CONSTRAINTS = Object.freeze({
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+  channelCount: { ideal: 1 },
+})
+
+const TERMINAL_MIC_ERROR_NAMES = new Set([
+  'NotAllowedError',
+  'PermissionDeniedError',
+  'SecurityError',
+  'NotFoundError',
+  'DevicesNotFoundError',
+  'NotReadableError',
+  'TrackStartError',
+])
+
+export async function acquireVoiceMediaStream(mediaDevices) {
+  if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
+    throw Object.assign(new Error('Microphone API unavailable'), { name: 'NotFoundError' })
+  }
+  try {
+    return await mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: { ideal: 1 },
+      },
+    })
+  } catch (err) {
+    const name = String(err?.name || '')
+    if (TERMINAL_MIC_ERROR_NAMES.has(name)) {
+      throw err
+    }
+    return await mediaDevices.getUserMedia({ audio: true })
+  }
+}
+
+export function computeRmsAndPeak(samples) {
+  if (!samples || samples.length === 0) return { rms: 0, peakAbs: 0 }
+  let sumSq = 0
+  let peakAbs = 0
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i]
+    const a = s < 0 ? -s : s
+    if (a > peakAbs) peakAbs = a
+    sumSq += s * s
+  }
+  return { rms: Math.sqrt(sumSq / samples.length), peakAbs }
+}
+
+export function computeByteTimeDomainRms(byteSamples) {
+  if (!byteSamples || byteSamples.length === 0) return 0
+  let sumSq = 0
+  for (let i = 0; i < byteSamples.length; i += 1) {
+    const centered = (byteSamples[i] - 128) / 128
+    sumSq += centered * centered
+  }
+  return Math.sqrt(sumSq / byteSamples.length)
+}
+
+export function normalizeMeterLevel(rms) {
+  const val = Number(rms)
+  if (!Number.isFinite(val) || val < SILENT_MIC_PEAK_RMS) return 0
+  return Math.min(1, Math.max(0.08, Math.pow(Math.min(1, val / 0.14), 0.58)))
+}
+
+export function downsampleMonoFloat32(samples, inputRate, targetRate = PCM_TARGET_SAMPLE_RATE) {
+  if (!samples || samples.length === 0) return new Float32Array(0)
+  const srcRate = Number(inputRate) || targetRate
+  if (srcRate <= 0 || srcRate === targetRate) {
+    return samples instanceof Float32Array ? samples : Float32Array.from(samples)
+  }
+  const ratio = srcRate / targetRate
+  const outLength = Math.max(1, Math.round(samples.length / ratio))
+  const out = new Float32Array(outLength)
+  if (ratio > 1) {
+    for (let i = 0; i < outLength; i += 1) {
+      const start = Math.floor(i * ratio)
+      const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)))
+      let sum = 0
+      for (let j = start; j < end; j += 1) {
+        sum += samples[j]
+      }
+      out[i] = sum / (end - start)
+    }
+    return out
+  }
+  for (let i = 0; i < outLength; i += 1) {
+    const pos = i * ratio
+    const lo = Math.floor(pos)
+    const hi = Math.min(samples.length - 1, lo + 1)
+    const frac = pos - lo
+    out[i] = samples[lo] * (1 - frac) + samples[hi] * frac
+  }
+  return out
+}
+
+function writeAscii(view, offset, text) {
+  for (let i = 0; i < text.length; i += 1) {
+    view.setUint8(offset + i, text.charCodeAt(i))
+  }
+}
+
+export function encodePcmWav16kMono(
+  chunks,
+  inputSampleRate,
+  { targetSampleRate = PCM_TARGET_SAMPLE_RATE, normalizeQuiet = true } = {},
+) {
+  const validChunks = Array.isArray(chunks)
+    ? chunks.filter((c) => c && typeof c.length === 'number' && c.length > 0)
+    : []
+  let totalLength = 0
+  for (const chunk of validChunks) totalLength += chunk.length
+  if (totalLength === 0) {
+    return {
+      blob: null,
+      bytes: new Uint8Array(0),
+      mimeType: 'audio/wav',
+      durationMs: 0,
+      byteLength: 0,
+      sampleCount: 0,
+      peakRms: 0,
+      peakAbs: 0,
+      appliedGain: 1,
+    }
+  }
+
+  const merged = new Float32Array(totalLength)
+  let offset = 0
+  for (const chunk of validChunks) {
+    merged.set(chunk, offset)
+    offset += chunk.length
+  }
+
+  const resampled = downsampleMonoFloat32(merged, inputSampleRate, targetSampleRate)
+  // Measure 100ms-window peak RMS and peak absolute amplitude prior to any quiet-mic gain boost
+  const winSize = Math.max(1, Math.round(targetSampleRate / 10))
+  let peakRms = 0
+  let peakAbs = 0
+  for (let i = 0; i < resampled.length; i += winSize) {
+    const end = Math.min(resampled.length, i + winSize)
+    let wSq = 0
+    for (let j = i; j < end; j += 1) {
+      const s = resampled[j]
+      const a = s < 0 ? -s : s
+      if (a > peakAbs) peakAbs = a
+      wSq += s * s
+    }
+    const wRms = Math.sqrt(wSq / (end - i))
+    if (wRms > peakRms) peakRms = wRms
+  }
+
+  const appliedGain =
+    normalizeQuiet && peakAbs >= QUIET_NORM_MIN_PEAK_ABS && peakAbs < QUIET_NORM_MAX_PEAK_ABS
+      ? Math.min(QUIET_NORM_MAX_GAIN, QUIET_NORM_TARGET_PEAK / peakAbs)
+      : 1
+
+  const dataByteLength = resampled.length * 2
+  const buffer = new ArrayBuffer(44 + dataByteLength)
+  const view = new DataView(buffer)
+  writeAscii(view, 0, 'RIFF')
+  view.setUint32(4, 36 + dataByteLength, true)
+  writeAscii(view, 8, 'WAVE')
+  writeAscii(view, 12, 'fmt ')
+  view.setUint32(16, 16, true) // PCM fmt chunk size
+  view.setUint16(20, 1, true) // PCM format (1)
+  view.setUint16(22, 1, true) // mono
+  view.setUint32(24, targetSampleRate, true)
+  view.setUint32(28, targetSampleRate * 2, true) // byte rate
+  view.setUint16(32, 2, true) // block align
+  view.setUint16(34, 16, true) // bits per sample
+  writeAscii(view, 36, 'data')
+  view.setUint32(40, dataByteLength, true)
+
+  let byteOffset = 44
+  for (let i = 0; i < resampled.length; i += 1) {
+    const scaled = Math.max(-1, Math.min(1, resampled[i] * appliedGain))
+    view.setInt16(byteOffset, scaled < 0 ? scaled * 0x8000 : scaled * 0x7fff, true)
+    byteOffset += 2
+  }
+
+  const bytes = new Uint8Array(buffer)
+  const blob = new Blob([bytes], { type: 'audio/wav' })
+  const durationMs = Math.round((resampled.length / targetSampleRate) * 1000)
+  return {
+    blob,
+    bytes,
+    mimeType: 'audio/wav',
+    durationMs,
+    byteLength: bytes.byteLength,
+    sampleCount: resampled.length,
+    peakRms,
+    peakAbs,
+    appliedGain,
+  }
+}
+
+function resolveAudioContextCtor(win) {
+  return (
+    (win && (win.AudioContext || win.webkitAudioContext)) ||
+    globalThis.AudioContext ||
+    globalThis.webkitAudioContext ||
+    null
+  )
+}
+
+export function prewarmAudioContext(win = null) {
+  const Ctor = resolveAudioContextCtor(win)
+  if (typeof Ctor !== 'function') return null
+  try {
+    const ctx = new Ctor()
+    try {
+      const p = ctx.resume?.()
+      if (p && typeof p.catch === 'function') p.catch(() => {})
+    } catch {
+      // ignore resume error before stream attach
+    }
+    return ctx
+  } catch {
+    return null
+  }
+}
+
+export function closeAudioContextSafely(ctx) {
+  if (!ctx) return
+  try {
+    if (ctx.state !== 'closed' && typeof ctx.close === 'function') {
+      const p = ctx.close()
+      if (p && typeof p.catch === 'function') p.catch(() => {})
+    }
+  } catch {
+    // ignore close error
+  }
+}
+
+export function createVoiceAudioMonitorAndCapture({
+  stream,
+  win = null,
+  audioContext = null,
+  onLevel = null,
+  maxDurationMs = 60_000,
+} = {}) {
+  if (!stream) {
+    closeAudioContextSafely(audioContext)
+    return null
+  }
+  const ctx = audioContext || prewarmAudioContext(win)
+  if (!ctx || typeof ctx.createMediaStreamSource !== 'function') {
+    closeAudioContextSafely(ctx)
+    return null
+  }
+
+  let disposed = false
+  let sourceNode = null
+  let analyser = null
+  let processor = null
+  let silentGain = null
+  let rafId = null
+  let intervalId = null
+  let analyserFrameCount = 0
+  let latestPcmRms = 0
+  let peakRms = 0
+  let peakAbs = 0
+  let pcmSampleCount = 0
+  let pcmChunks = []
+
+  const sampleRate = Number(ctx.sampleRate) > 0 ? Number(ctx.sampleRate) : 48_000
+  const maxStoredSamples = Math.ceil(((maxDurationMs + 2_000) / 1000) * sampleRate)
+  const audioTrack = typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks()[0] || null : null
+
+  try {
+    try {
+      const p = ctx.resume?.()
+      if (p && typeof p.catch === 'function') p.catch(() => {})
+    } catch {
+      // ignore
+    }
+
+    sourceNode = ctx.createMediaStreamSource(stream)
+    if (typeof ctx.createAnalyser === 'function') {
+      analyser = ctx.createAnalyser()
+      analyser.fftSize = 256
+      analyser.smoothingTimeConstant = 0.55
+      sourceNode.connect(analyser)
+    }
+
+    if (typeof ctx.createScriptProcessor === 'function') {
+      processor = ctx.createScriptProcessor(4096, 1, 1)
+      processor.onaudioprocess = (ev) => {
+        if (disposed) return
+        const inputBuf = ev?.inputBuffer
+        if (!inputBuf || typeof inputBuf.getChannelData !== 'function') return
+        const ch = inputBuf.getChannelData(0)
+        if (!ch || ch.length === 0) return
+        const { rms, peakAbs: framePeak } = computeRmsAndPeak(ch)
+        latestPcmRms = rms
+        if (rms > peakRms) peakRms = rms
+        if (framePeak > peakAbs) peakAbs = framePeak
+        if (pcmSampleCount < maxStoredSamples) {
+          const remaining = maxStoredSamples - pcmSampleCount
+          const copyLen = Math.min(ch.length, remaining)
+          const copy = new Float32Array(copyLen)
+          copy.set(copyLen === ch.length ? ch : ch.subarray(0, copyLen))
+          pcmChunks.push(copy)
+          pcmSampleCount += copyLen
+        }
+      }
+      sourceNode.connect(processor)
+      if (typeof ctx.createGain === 'function' && ctx.destination) {
+        silentGain = ctx.createGain()
+        if (silentGain.gain) silentGain.gain.value = 0
+        processor.connect(silentGain)
+        silentGain.connect(ctx.destination)
+      } else if (ctx.destination) {
+        processor.connect(ctx.destination)
+      }
+    }
+  } catch {
+    closeAudioContextSafely(ctx)
+    return null
+  }
+
+  const timeDomainData = analyser ? new Uint8Array(analyser.fftSize || 256) : null
+  const scheduleRaf = (win && win.requestAnimationFrame) || globalThis.requestAnimationFrame
+  const cancelRaf = (win && win.cancelAnimationFrame) || globalThis.cancelAnimationFrame
+
+  function sampleMeterFrame() {
+    if (disposed) return
+    let analyserRms = 0
+    if (analyser && timeDomainData && typeof analyser.getByteTimeDomainData === 'function') {
+      try {
+        analyser.getByteTimeDomainData(timeDomainData)
+        analyserRms = computeByteTimeDomainRms(timeDomainData)
+        analyserFrameCount += 1
+      } catch {
+        // ignore analyser read failure
+      }
+    }
+    const liveRms = Math.max(analyserRms, latestPcmRms)
+    if (liveRms > peakRms) peakRms = liveRms
+    onLevel?.(normalizeMeterLevel(liveRms), liveRms)
+  }
+
+  if (typeof scheduleRaf === 'function') {
+    const tick = () => {
+      if (disposed) return
+      sampleMeterFrame()
+      rafId = scheduleRaf(tick)
+    }
+    rafId = scheduleRaf(tick)
+  } else {
+    intervalId = setInterval(sampleMeterFrame, 60)
+  }
+
+  function stopNodes() {
+    if (rafId !== null && typeof cancelRaf === 'function') {
+      try {
+        cancelRaf(rafId)
+      } catch {
+        // ignore
+      }
+      rafId = null
+    }
+    if (intervalId !== null) {
+      clearInterval(intervalId)
+      intervalId = null
+    }
+    if (processor) {
+      processor.onaudioprocess = null
+      try {
+        processor.disconnect()
+      } catch {
+        // ignore
+      }
+      processor = null
+    }
+    if (silentGain) {
+      try {
+        silentGain.disconnect()
+      } catch {
+        // ignore
+      }
+      silentGain = null
+    }
+    if (analyser) {
+      try {
+        analyser.disconnect()
+      } catch {
+        // ignore
+      }
+      analyser = null
+    }
+    if (sourceNode) {
+      try {
+        sourceNode.disconnect()
+      } catch {
+        // ignore
+      }
+      sourceNode = null
+    }
+    closeAudioContextSafely(ctx)
+  }
+
+  function finishAndBuildWav() {
+    if (disposed) return null
+    const wasRunning = ctx.state === 'running' || pcmSampleCount > 0
+    disposed = true
+    stopNodes()
+    onLevel?.(0, 0)
+
+    const chunks = pcmChunks
+    pcmChunks = []
+    const trustedMeter = Boolean(
+      wasRunning && (pcmSampleCount > 0 || analyserFrameCount >= 5),
+    )
+
+    if (pcmSampleCount > 0) {
+      const encoded = encodePcmWav16kMono(chunks, sampleRate)
+      return {
+        ...encoded,
+        peakRms: Math.max(peakRms, encoded.peakRms),
+        peakAbs: Math.max(peakAbs, encoded.peakAbs),
+        trustedMeter,
+        pcmSampleCount,
+        trackMuted: Boolean(audioTrack?.muted),
+      }
+    }
+
+    return {
+      blob: null,
+      bytes: new Uint8Array(0),
+      mimeType: '',
+      durationMs: 0,
+      byteLength: 0,
+      sampleCount: 0,
+      peakRms,
+      peakAbs,
+      appliedGain: 1,
+      trustedMeter,
+      pcmSampleCount: 0,
+      trackMuted: Boolean(audioTrack?.muted),
+    }
+  }
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    pcmChunks = []
+    stopNodes()
+    onLevel?.(0, 0)
+  }
+
+  return {
+    finishAndBuildWav,
+    dispose,
+    getStats: () => ({
+      hasMeter: true,
+      state: ctx.state,
+      sampleRate,
+      pcmSampleCount,
+      analyserFrameCount,
+      peakRms,
+      peakAbs,
+      trackMuted: Boolean(audioTrack?.muted),
+    }),
+  }
+}

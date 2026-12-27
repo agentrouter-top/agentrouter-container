@@ -4,20 +4,25 @@
 
 import { isVoiceCaptureSupported, negotiateAudioMimeType } from '../../modules/voice-recorder.js'
 import { createEl } from './dom-svg.js'
+import {
+  acquireVoiceMediaStream,
+  closeAudioContextSafely,
+  createMediaRecorderSafe,
+  createVoiceAudioMonitorAndCapture,
+  createVoiceLevelMeter,
+  prewarmAudioContext,
+  resolveAudioFilename,
+  SILENT_MIC_PEAK_RMS,
+  stopMediaStreamTracks,
+} from './voice-pcm-capture.js'
 
 export const MIN_DICTATION_DURATION_MS = 500
 export const MAX_DICTATION_DURATION_MS = 60_000
-const TOAST_AUTO_HIDE_MS = 4_200
+export const SILENT_MIC_TOAST =
+  '未检测到麦克风声音，请检查电脑麦克风是否静音或浏览器麦克风权限'
+export const EMPTY_ASR_TOAST = '未识别到清晰人声，请靠近麦克风重试'
+const TOAST_AUTO_HIDE_MS = 5_200
 const SVG_NS = 'http://www.w3.org/2000/svg'
-
-const MIME_TO_EXT = {
-  'audio/webm': '.webm',
-  'audio/mp4': '.m4a',
-  'audio/ogg': '.ogg',
-  'audio/mpeg': '.mp3',
-  'audio/wav': '.wav',
-  'audio/aac': '.aac',
-}
 
 export function createMicIconSvg(doc) {
   const svg = doc.createElementNS(SVG_NS, 'svg')
@@ -157,30 +162,6 @@ export function mapVoiceDictationError(err) {
   return '语音转写失败，请检查网络或改用文字输入'
 }
 
-function stopMediaStreamTracks(session) {
-  const stream = session?.stream
-  if (!stream) return
-  session.stream = null
-  try {
-    const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : []
-    for (const track of tracks) {
-      try {
-        track?.stop?.()
-      } catch {
-        // ignore track stop error
-      }
-    }
-  } catch {
-    // ignore stream error
-  }
-}
-
-function resolveAudioFilename(mimeType) {
-  const baseMime = String(mimeType || 'audio/webm').split(';')[0].trim().toLowerCase()
-  const ext = MIME_TO_EXT[baseMime] || '.webm'
-  return `dictation-${Date.now()}${ext}`
-}
-
 export function createVoiceDictationController({
   doc,
   win = null,
@@ -209,10 +190,12 @@ export function createVoiceDictationController({
   const micSvg = createMicIconSvg(doc)
   const recDot = createEl(doc, 'span', 'v5-voice-rec-dot hidden')
   recDot.setAttribute('aria-hidden', 'true')
+  const meter = createVoiceLevelMeter(doc, createEl)
+  const meterEl = meter.el
   const spinDot = createEl(doc, 'span', 'v5-voice-spin-dot hidden')
   spinDot.setAttribute('aria-hidden', 'true')
   const labelEl = createEl(doc, 'span', 'v5-voice-label hidden', '')
-  voiceBtn.append(micSvg, recDot, spinDot, labelEl)
+  voiceBtn.append(micSvg, recDot, meterEl, spinDot, labelEl)
 
   const cancelBtn = createEl(doc, 'button', 'v5-voice-cancel-btn hidden', '取消')
   cancelBtn.id = 'v5-c3-voice-cancel-btn'
@@ -320,6 +303,24 @@ export function createVoiceDictationController({
     savedSelection = { start, end }
   }
 
+  function cleanupSessionAudio(session) {
+    if (!session) return
+    if (session.audioCapture) {
+      try {
+        session.audioCapture.dispose()
+      } catch {
+        // ignore audio capture dispose error
+      }
+      session.audioCapture = null
+    }
+    if (session.prewarmedAudioCtx) {
+      closeAudioContextSafely(session.prewarmedAudioCtx)
+      session.prewarmedAudioCtx = null
+    }
+    stopMediaStreamTracks(session)
+    meter.update(0)
+  }
+
   function canDisplayButton() {
     return Boolean(isEnabled() && isVoiceCaptureSupported())
   }
@@ -340,6 +341,8 @@ export function createVoiceDictationController({
 
     micSvg.classList.toggle('hidden', mode !== 'idle')
     recDot.classList.toggle('hidden', mode !== 'recording')
+    meterEl.classList.toggle('hidden', mode !== 'recording')
+    if (mode !== 'recording') meter.update(0)
     spinDot.classList.toggle('hidden', mode !== 'transcribing')
     labelEl.classList.toggle('hidden', mode === 'idle')
     cancelBtn.classList.toggle('hidden', mode !== 'recording')
@@ -417,7 +420,7 @@ export function createVoiceDictationController({
       }
       const text = typeof res?.text === 'string' ? res.text.trim() : ''
       if (!text) {
-        showToast('未识别到清晰人声，请重试', 'info')
+        showToast(EMPTY_ASR_TOAST, 'info')
         return
       }
 
@@ -440,6 +443,52 @@ export function createVoiceDictationController({
     }
   }
 
+  function completeSession(session, recorderBlob, resolvedMime) {
+    if (!session || session.completed) return
+    session.completed = true
+    const durationMs = Math.max(0, nowFn() - session.startedAt)
+    cleanupSessionAudio(session)
+
+    if (
+      destroyed ||
+      session.cancelled ||
+      session.gen !== activeTranscribeSeq ||
+      getProjectId() !== session.projectId ||
+      !isEnabled() ||
+      isDisabled()
+    ) {
+      if (mode === 'recording') setMode('idle')
+      return
+    }
+    if (durationMs < minDurationMs) {
+      setMode('idle')
+      showToast('说话时间太短，请重试', 'info')
+      return
+    }
+
+    const wav = session.wavResult
+    if (wav && wav.trustedMeter && wav.peakRms < SILENT_MIC_PEAK_RMS) {
+      setMode('idle')
+      showToast(SILENT_MIC_TOAST, 'warn')
+      return
+    }
+
+    const useWav = Boolean(wav?.blob && wav.blob.size > 44)
+    const uploadBlob = useWav ? wav.blob : recorderBlob
+    const uploadMime = useWav ? 'audio/wav' : resolvedMime || 'audio/webm'
+    if (!uploadBlob || uploadBlob.size === 0) {
+      setMode('idle')
+      showToast('说话时间太短，请重试', 'info')
+      return
+    }
+    void submitTranscription(
+      uploadBlob,
+      uploadMime,
+      Math.min(maxDurationMs, durationMs),
+      session.projectId,
+    )
+  }
+
   function finalizeSession(session, shouldCancel) {
     if (!session || session.finished) return
     session.finished = true
@@ -451,7 +500,7 @@ export function createVoiceDictationController({
     }
 
     if (session.initializing) {
-      stopMediaStreamTracks(session)
+      cleanupSessionAudio(session)
       setMode('idle')
       return
     }
@@ -465,22 +514,38 @@ export function createVoiceDictationController({
       } catch {
         // ignore stop failure on cancel
       } finally {
-        stopMediaStreamTracks(session)
+        cleanupSessionAudio(session)
       }
       setMode('idle')
       return
     }
 
+    if (session.audioCapture) {
+      try {
+        session.wavResult = session.audioCapture.finishAndBuildWav()
+      } catch {
+        session.wavResult = null
+      }
+      session.audioCapture = null
+    }
+    meter.update(0)
+
     if (recorder && recorder.state !== 'inactive') {
       try {
         recorder.stop()
       } catch {
-        stopMediaStreamTracks(session)
-        setMode('idle')
-        showToast('录音结束异常，请重试', 'warn')
+        if (session.wavResult?.blob && session.wavResult.blob.size > 44) {
+          completeSession(session, null, 'audio/wav')
+        } else {
+          cleanupSessionAudio(session)
+          setMode('idle')
+          showToast('录音结束异常，请重试', 'warn')
+        }
       }
+    } else if (session.wavResult) {
+      completeSession(session, null, 'audio/wav')
     } else {
-      stopMediaStreamTracks(session)
+      cleanupSessionAudio(session)
       setMode('idle')
     }
   }
@@ -496,25 +561,33 @@ export function createVoiceDictationController({
     hideToast()
     captureInputSelection()
 
+    // Pre-warm AudioContext synchronously inside the click gesture so permission prompts
+    // never leave Web Audio suspended on Chromium/Quark/Safari.
+    const prewarmedAudioCtx = prewarmAudioContext(win)
     const sessionGen = activeTranscribeSeq
     const session = {
       projectId,
       gen: sessionGen,
       initializing: true,
       finished: false,
+      completed: false,
       cancelled: false,
       startedAt: nowFn(),
       stream: null,
       recorder: null,
       chunks: [],
       actualMime: '',
+      prewarmedAudioCtx,
+      audioCapture: null,
+      wavResult: null,
     }
     activeSession = session
     labelEl.textContent = '0:00 / 1:00'
+    meter.update(0)
     setMode('recording')
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const stream = await acquireVoiceMediaStream(navigator.mediaDevices)
       session.stream = stream
       session.initializing = false
 
@@ -527,86 +600,76 @@ export function createVoiceDictationController({
         !isEnabled() ||
         isDisabled()
       ) {
-        stopMediaStreamTracks(session)
+        cleanupSessionAudio(session)
         if (mode === 'recording') setMode('idle')
         return
       }
 
+      const preCtx = session.prewarmedAudioCtx
+      session.prewarmedAudioCtx = null
+      session.audioCapture = createVoiceAudioMonitorAndCapture({
+        stream,
+        win,
+        audioContext: preCtx,
+        maxDurationMs,
+        onLevel: (level) => {
+          if (!session.finished && !destroyed) meter.update(level)
+        },
+      })
+
       const RecorderCtor = (win && win.MediaRecorder) || globalThis.MediaRecorder
       const preferredMime = negotiateAudioMimeType()
-      let recorder
-      if (preferredMime) {
-        try {
-          recorder = new RecorderCtor(stream, { mimeType: preferredMime })
-        } catch {
-          recorder = new RecorderCtor(stream)
-        }
-      } else {
-        recorder = new RecorderCtor(stream)
+      let recorder = null
+      try {
+        recorder = createMediaRecorderSafe(RecorderCtor, stream, preferredMime)
+      } catch (recErr) {
+        if (!session.audioCapture) throw recErr
+        recorder = null
       }
 
       session.recorder = recorder
       session.chunks = []
-      session.actualMime = recorder.mimeType || preferredMime || ''
+      session.actualMime = recorder?.mimeType || preferredMime || ''
       session.startedAt = nowFn()
 
-      recorder.ondataavailable = (evt) => {
-        if (evt?.data && evt.data.size > 0) {
-          if (!session.actualMime && evt.data.type) {
-            session.actualMime = evt.data.type
+      if (recorder) {
+        recorder.ondataavailable = (evt) => {
+          if (evt?.data && evt.data.size > 0) {
+            if (!session.actualMime && evt.data.type) {
+              session.actualMime = evt.data.type
+            }
+            session.chunks.push(evt.data)
           }
-          session.chunks.push(evt.data)
         }
-      }
 
-      recorder.onstop = () => {
-        let blob = null
-        let resolvedMime = 'audio/webm'
-        let durationMs = 0
-        try {
-          durationMs = Math.max(0, nowFn() - session.startedAt)
+        recorder.onstop = () => {
           const chunkMime = session.chunks.find((c) => c && c.type)?.type || ''
-          resolvedMime =
+          const resolvedMime =
             session.actualMime || recorder.mimeType || chunkMime || preferredMime || 'audio/webm'
-          blob = new Blob(session.chunks, { type: resolvedMime })
-        } finally {
-          stopMediaStreamTracks(session)
+          const blob = new Blob(session.chunks, { type: resolvedMime })
+          completeSession(session, blob, resolvedMime)
         }
 
-        if (
-          destroyed ||
-          session.cancelled ||
-          session.gen !== activeTranscribeSeq ||
-          getProjectId() !== session.projectId ||
-          !isEnabled() ||
-          isDisabled()
-        ) {
-          if (mode === 'recording') setMode('idle')
-          return
-        }
-        if (durationMs < minDurationMs || !blob || blob.size === 0) {
+        recorder.onerror = () => {
+          if (session.audioCapture && !session.finished) {
+            session.recorder = null
+            return
+          }
+          clearRecordingTimers()
+          cleanupSessionAudio(session)
+          session.finished = true
+          if (activeSession === session) activeSession = null
           setMode('idle')
-          showToast('说话时间太短，请重试', 'info')
-          return
+          showToast('录音过程中出现异常，请重试或改用文字输入', 'warn')
         }
-        void submitTranscription(
-          blob,
-          resolvedMime,
-          Math.min(maxDurationMs, durationMs),
-          session.projectId,
-        )
-      }
 
-      recorder.onerror = () => {
-        clearRecordingTimers()
-        stopMediaStreamTracks(session)
-        session.finished = true
-        if (activeSession === session) activeSession = null
-        setMode('idle')
-        showToast('录音过程中出现异常，请重试或改用文字输入', 'warn')
+        try {
+          recorder.start()
+        } catch (startErr) {
+          if (!session.audioCapture) throw startErr
+          session.recorder = null
+        }
       }
-
-      recorder.start()
       labelEl.textContent = '0:00 / 1:00'
 
       tickTimer = setInterval(() => {
@@ -625,7 +688,7 @@ export function createVoiceDictationController({
       session.finished = true
       if (activeSession === session) activeSession = null
       clearRecordingTimers()
-      stopMediaStreamTracks(session)
+      cleanupSessionAudio(session)
       setMode('idle')
       showToast(mapVoiceDictationError(err), 'warn')
     }
@@ -697,6 +760,7 @@ export function createVoiceDictationController({
   return {
     el: root,
     btnEl: voiceBtn,
+    meterEl,
     cancelBtnEl: cancelBtn,
     toastEl,
     sync: syncUi,

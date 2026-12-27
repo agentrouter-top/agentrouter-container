@@ -508,6 +508,15 @@
   width: 6px; height: 6px; border-radius: 50%; background: #C93B4B; flex-shrink: 0;
   animation: v5VoicePulse 1.3s ease-in-out infinite;
 }
+.v5-voice-meter {
+  display: inline-flex; align-items: center; gap: 2px; height: 14px; flex-shrink: 0;
+}
+.v5-voice-meter.hidden { display: none; }
+.v5-voice-meter-bar {
+  width: 2.5px; height: 3px; border-radius: 999px; background: rgba(141, 50, 62, 0.34);
+  transition: height 0.08s ease-out, background-color 0.12s ease;
+}
+.v5-voice-meter[data-mic-active="1"] .v5-voice-meter-bar { background: #C93B4B; }
 .v5-voice-spin-dot {
   width: 6px; height: 6px; border-radius: 50%; background: #5B4D96; flex-shrink: 0;
   animation: v5VoicePulse 0.95s ease-in-out infinite;
@@ -538,7 +547,7 @@
 .v5-voice-toast-l { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .v5-voice-toast-dot { width: 5.5px; height: 5.5px; border-radius: 50%; background: #B84A58; flex-shrink: 0; }
 .v5-voice-toast.is-info .v5-voice-toast-dot { background: #4A429A; }
-.v5-voice-toast-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 540; }
+.v5-voice-toast-msg { min-width: 0; white-space: normal; word-break: break-word; font-weight: 540; }
 .v5-voice-toast-close {
   appearance: none; border: 0; background: transparent; padding: 0 3px; border-radius: 4px;
   font-size: 13px; line-height: 1; color: #928FA6; cursor: pointer; flex-shrink: 0;

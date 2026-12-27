@@ -6,23 +6,33 @@ const MIN_DURATION_MS = 800
 const MAX_DURATION_MS = 60_000
 const CANCEL_SLIDE_THRESHOLD_PX = 60
 
-const PREFERRED_MIMES = [
+// Chromium/Firefox prefer built-in libopus WebM ahead of OS-dependent MediaFoundation AAC MP4;
+// Safari/iOS WebKit prefers native VideoToolbox MP4/AAC.
+const CHROMIUM_PREFERRED_MIMES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/ogg;codecs=opus',
+  'audio/mp4;codecs=mp4a.40.2',
+  'audio/mp4',
+  'audio/aac',
+]
+
+const APPLE_PREFERRED_MIMES = [
   'audio/mp4;codecs=mp4a.40.2',
   'audio/mp4',
   'audio/webm;codecs=opus',
   'audio/webm',
-  'audio/ogg;codecs=opus',
   'audio/aac',
 ]
 
+function isAppleWebKitBrowser() {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  return /iP(hone|ad|od)|Macintosh.*AppleWebKit/i.test(ua) && !/Chrome|CriOS|Android|Edg|Quark/i.test(ua)
+}
+
 function inferFallbackAudioMime() {
-  if (typeof navigator !== 'undefined') {
-    const ua = navigator.userAgent || ''
-    if (/iP(hone|ad|od)|Macintosh.*AppleWebKit/i.test(ua) && !/Chrome|CriOS|Android/i.test(ua)) {
-      return 'audio/mp4'
-    }
-  }
-  return 'audio/webm'
+  return isAppleWebKitBrowser() ? 'audio/mp4' : 'audio/webm'
 }
 
 export function negotiateAudioMimeType() {
@@ -32,7 +42,8 @@ export function negotiateAudioMimeType() {
   if (typeof window.MediaRecorder.isTypeSupported !== 'function') {
     return ''
   }
-  for (const mime of PREFERRED_MIMES) {
+  const candidates = isAppleWebKitBrowser() ? APPLE_PREFERRED_MIMES : CHROMIUM_PREFERRED_MIMES
+  for (const mime of candidates) {
     try {
       if (window.MediaRecorder.isTypeSupported(mime)) {
         return mime
@@ -218,7 +229,26 @@ export function createVoiceRecorder({
 
   async function beginSession(session) {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      let stream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        })
+      } catch (constraintErr) {
+        const name = String(constraintErr?.name || '')
+        if (
+          name === 'NotAllowedError' ||
+          name === 'PermissionDeniedError' ||
+          name === 'SecurityError' ||
+          name === 'NotFoundError' ||
+          name === 'DevicesNotFoundError' ||
+          name === 'NotReadableError' ||
+          name === 'TrackStartError'
+        ) {
+          throw constraintErr
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      }
       session.stream = stream
       session.initializing = false
 

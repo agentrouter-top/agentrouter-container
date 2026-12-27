@@ -361,6 +361,8 @@ describe('PR #95 · V5 Composer Microphone Button & Voice Dictation Controller',
       [path.join(SERVER_DIR, 'routes/voice-transcribe.ts'), 800],
       [path.join(SERVER_DIR, 'routes/auth.ts'), 800],
       [path.join(WEB_DIR, 'features/v5-stream/voice-dictation.js'), 800],
+      [path.join(WEB_DIR, 'features/v5-stream/voice-pcm-capture.js'), 800],
+      [path.join(WEB_DIR, 'modules/voice-recorder.js'), 800],
       [path.join(WEB_DIR, 'features/v5-stream/c3-composer.js'), 800],
       [path.join(WEB_DIR, 'styles/features/v5-stream/index.css'), 800],
     ]
@@ -584,7 +586,7 @@ describe('PR #95 · V5 Composer Microphone Button & Voice Dictation Controller',
     vi.advanceTimersByTime(1000)
     voiceBtn.click()
     await flushMicrotasks()
-    expect(toastEl.textContent).toContain('未识别到清晰人声，请重试')
+    expect(toastEl.textContent).toContain('未识别到清晰人声，请靠近麦克风重试')
     expect(composer.voiceDictation.getState()).toBe('idle')
 
     // 3. 402 quota error -> inline toast, composer unlocked

@@ -141,6 +141,20 @@
           "testCmd": "npx vitest run apps/container-runtime/test/starter-template.test.ts"
         },
         {
+          "id": "voice-capture-asr",
+          "title": "Voice Capture Reliability, Web Audio 16kHz PCM WAV Meter & MOSS ASR Transcription",
+          "paths": [
+            "apps/container-runtime/server/domains/voice/**",
+            "apps/container-runtime/server/routes/voice-transcribe.ts",
+            "apps/container-runtime/web/features/v5-stream/voice-dictation.js",
+            "apps/container-runtime/web/features/v5-stream/voice-pcm-capture.js",
+            "apps/container-runtime/test/voice-transcribe.test.ts",
+            "apps/container-runtime/test/v5-voice-composer.test.ts",
+            "apps/container-runtime/test/voice-capture-reliability.test.ts"
+          ],
+          "testCmd": "npx vitest run apps/container-runtime/test/voice-transcribe.test.ts apps/container-runtime/test/v5-voice-composer.test.ts apps/container-runtime/test/voice-capture-reliability.test.ts"
+        },
+        {
           "id": "web-workroom-chat",
           "title": "Workroom Chat Timeline, Composer, Voice & Annotations",
           "paths": [
