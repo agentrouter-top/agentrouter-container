@@ -138,6 +138,15 @@ export interface ParsedCron5Field {
   dowWildcard: boolean
 }
 
+const STRICT_UINT_RE = /^\d+$/
+
+function parseStrictCronInt(raw: string, label: string): number {
+  if (!STRICT_UINT_RE.test(raw)) {
+    throw new HttpError(400, 'invalid_cron', `Invalid ${label}: "${raw}"`)
+  }
+  return Number(raw)
+}
+
 function parseCronField(raw: string, min: number, max: number, allowSevenAsZero = false): number[] {
   const field = raw.trim()
   if (!field || /[LW#?@a-z]/i.test(field)) {
@@ -151,7 +160,7 @@ function parseCronField(raw: string, min: number, max: number, allowSevenAsZero 
       throw new HttpError(400, 'invalid_cron', `Invalid step expression: "${segment}"`)
     }
     const base = slashParts[0]!
-    const step = slashParts.length === 2 ? Number(slashParts[1]) : 1
+    const step = slashParts.length === 2 ? parseStrictCronInt(slashParts[1]!, 'cron step') : 1
     if (!Number.isInteger(step) || step < 1 || step > max - min + 1) {
       throw new HttpError(400, 'invalid_cron', `Invalid cron step in "${segment}"`)
     }
@@ -165,17 +174,14 @@ function parseCronField(raw: string, min: number, max: number, allowSevenAsZero 
       if (rangeParts.length !== 2) {
         throw new HttpError(400, 'invalid_cron', `Invalid cron range: "${segment}"`)
       }
-      start = Number(rangeParts[0])
-      end = Number(rangeParts[1])
-      if (!Number.isInteger(start) || !Number.isInteger(end) || start > end) {
+      start = parseStrictCronInt(rangeParts[0]!, 'cron range start')
+      end = parseStrictCronInt(rangeParts[1]!, 'cron range end')
+      if (start > end) {
         throw new HttpError(400, 'invalid_cron', `Invalid cron range bounds: "${segment}"`)
       }
     } else {
-      start = Number(base)
+      start = parseStrictCronInt(base, 'cron integer')
       end = slashParts.length === 2 ? max : start
-      if (!Number.isInteger(start)) {
-        throw new HttpError(400, 'invalid_cron', `Invalid cron integer: "${segment}"`)
-      }
     }
     const maxBound = allowSevenAsZero ? 7 : max
     if (start < min || end > maxBound) {
@@ -456,6 +462,15 @@ export function computeNextQuietExit(
   }
 
   const exitBase = zonedLocalToUtc(targetYear, targetMonth, targetDay, endH, endM, 0, tz)
-  const jitterSec = computeQuietExitJitterSeconds(subjectForJitter)
+  const rawJitterSec = computeQuietExitJitterSeconds(subjectForJitter)
+  const startMin = parseMinutesOfDay(quiet.start)
+  const awakeMinutes =
+    startMin === endMin
+      ? 1440
+      : startMin > endMin
+        ? startMin - endMin
+        : 1440 - (endMin - startMin)
+  const maxSafeJitterSec = Math.max(0, Math.min(AGENT_PULSE_DEFAULTS.QUIET_EXIT_MAX_JITTER_SECONDS, awakeMinutes * 60 - 60))
+  const jitterSec = Math.min(rawJitterSec, maxSafeJitterSec)
   return new Date(exitBase.getTime() + jitterSec * 1000)
 }

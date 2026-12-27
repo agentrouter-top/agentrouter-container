@@ -8,13 +8,10 @@ import type { Pool } from 'pg'
 import {
   AGENT_PULSE_SYSTEM_FROM_URI,
   AGENT_PULSE_TOPIC,
-  OperatorTriggerPulseRequestSchema,
   type AgentPulseDeferReason,
   type AgentPulseFacts,
   type AgentPulseRecord,
-  type AgentPulseSource,
   type AgentPulseStatus,
-  type AgentPulseTriggerKind,
   type AgentPulseWakeupPolicy,
   type OperatorAuditEntry,
   type OperatorPulseGateDecision,
@@ -24,14 +21,7 @@ import {
 import type { OperatorPrincipal } from '../../auth.ts'
 import type { RuntimeConfig } from '../../config.ts'
 import { withTransaction } from '../../db.ts'
-import { HttpError } from '../../errors.ts'
 import type { ContainerStore } from '../../store.ts'
-import {
-  checkAuditIdempotencyTx,
-  computeOperatorRequestHash,
-  insertAuditEntryTx,
-  scrubOperatorReason,
-} from '../operator/operator-audit-repo.ts'
 import { loadAgentPulseConfig, type AgentPulseConfig } from './pulse-config.ts'
 import { computeNextCronFire, formatLocalTimeIso } from './pulse-cron.ts'
 import {
@@ -42,7 +32,7 @@ import {
   resolveActiveCalendarFeed,
   resolveActivePulsePacks,
 } from './pulse-packs.ts'
-import { evaluatePulsePolicy } from './pulse-policy.ts'
+import { evaluatePulsePolicy, executeOperatorTriggerPulse } from './pulse-policy.ts'
 import {
   emitAgentPulseMeshSignal,
   mapAgentPulseRow,
@@ -53,6 +43,8 @@ import { ensureAgentPulseSchema } from './pulse-schema.ts'
 
 const STALE_LOCK_SECONDS = 120
 const SCHEDULED_EVAL_COOLDOWN_MS = 60_000
+const PAUSED_SKIP_BACKOFF_MS = 30 * 60_000
+const MAX_SKIP_DRAIN_ROUNDS = 5
 
 export interface AgentPulseCueEvent {
   topic: string
@@ -225,11 +217,15 @@ export function startAgentPulseWorker(options: {
             [pulse.id],
           )
         } else {
+          const minBackoff = new Date(now.getTime() + PAUSED_SKIP_BACKOFF_MS)
+          const nextCron = pulse.cronExpr ? computeNextCronFire(pulse.cronExpr, now, pulse.timezone) : null
+          const deferredNext = nextCron && nextCron.getTime() > minBackoff.getTime() ? nextCron : minBackoff
           await pool.query(
             `UPDATE agent_pulses
-             SET last_defer_reason = $2, locked_by = NULL, locked_at = NULL, updated_at = NOW()
+             SET next_fire_at = $3::timestamptz, last_defer_reason = $2,
+                 locked_by = NULL, locked_at = NULL, updated_at = NOW()
              WHERE id = $1`,
-            [pulse.id, decision.deferReason ?? 'operator_paused'],
+            [pulse.id, decision.deferReason ?? 'operator_paused', deferredNext.toISOString()],
           )
         }
         return 'skipped'
@@ -369,8 +365,10 @@ export function startAgentPulseWorker(options: {
     await ensureAgentPulseSchema(pool)
 
     for (const { packId, source, rule } of matched) {
+      const explicitProjectId =
+        typeof event.projectId === 'string' && event.projectId.trim() ? event.projectId.trim() : null
       const targetProjectId =
-        event.projectId?.trim() || (await resolveMostRecentActiveProjectId(event.ownerSubject))
+        explicitProjectId ?? (await resolveMostRecentActiveProjectId(event.ownerSubject))
       if (!targetProjectId) continue
 
       const filteredFacts = scrubPulseFacts(filterFactsByAllowlist(rawFacts, rule.factAllowlist))
@@ -401,8 +399,9 @@ export function startAgentPulseWorker(options: {
 
       await withSubjectLock(event.ownerSubject, async () => {
         const project = await loadProjectSnapshotSafe(targetProjectId)
-        const decision = await withTransaction(pool, async (client) =>
-          evaluatePulsePolicy({
+        const emitIdemKey = `cue_emit:${packId}:${rule.ruleId}:${targetProjectId}:${eventKey}`.slice(0, 128)
+        const txOutcome = await withTransaction(pool, async (client) => {
+          const decision = await evaluatePulsePolicy({
             queryable: client,
             acquireAdvisoryLock: true,
             config: pulseConfig,
@@ -418,10 +417,37 @@ export function startAgentPulseWorker(options: {
             onQuotaGate: rule.onQuotaGate,
             originalFireAt: now,
             now,
-          }),
-        )
+          })
+          let reservationId: string | null = null
+          let duplicateReserved = false
+          if (decision.action === 'emit' && decision.effectiveWakeupPolicy === 'when_idle') {
+            const res = await client.query(
+              `INSERT INTO agent_pulses (
+                 id, owner_subject, project_id, target_role, source, trigger_kind, cue_kind,
+                 pack_id, rule_id, schedule_kind, timezone, next_fire_at, wakeup_policy,
+                 override_quiet_hours, note, facts_json, status, idempotency_key, fire_count,
+                 max_fires, last_fired_at, last_effective_wakeup, last_signal_id, created_by
+               ) VALUES (
+                 $1, $2, $3, 'frontdesk', $4, 'event_cue', $5,
+                 $6, $7, 'event_driven', $8, NULL, $9,
+                 $10, $11, $12::jsonb, 'fired', $13, 1,
+                 1, $14::timestamptz, 'when_idle', NULL, 'preset_pack'
+               ) ON CONFLICT DO NOTHING RETURNING id`,
+              [
+                `pls_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+                event.ownerSubject, targetProjectId, source, rule.cueKind, packId, rule.ruleId,
+                pulseConfig.defaultTimezone, rule.wakeupPolicy, !rule.respectQuietHours,
+                renderedNote, JSON.stringify(filteredFacts), emitIdemKey, now.toISOString(),
+              ],
+            )
+            if (res.rows[0]?.id) reservationId = String(res.rows[0].id)
+            else duplicateReserved = true
+          }
+          return { decision, reservationId, duplicateReserved }
+        })
 
-        if (decision.action === 'skip') return
+        const { decision, reservationId, duplicateReserved } = txOutcome
+        if (decision.action === 'skip' || duplicateReserved) return
         if (decision.action === 'defer_quiet' || decision.action === 'defer_quota') {
           await insertEventCuePulseRow({
             ownerSubject: event.ownerSubject,
@@ -444,8 +470,8 @@ export function startAgentPulseWorker(options: {
         }
 
         if (decision.effectiveWakeupPolicy) {
-          await emitPulseMeshSignal({
-            pulseId: null,
+          const sent = await emitPulseMeshSignal({
+            pulseId: reservationId,
             projectId: targetProjectId,
             targetRole: 'frontdesk',
             source,
@@ -457,9 +483,15 @@ export function startAgentPulseWorker(options: {
             effectiveWakeup: decision.effectiveWakeupPolicy,
             note: renderedNote,
             facts: filteredFacts,
-            idempotencyKey: `cue_emit:${packId}:${rule.ruleId}:${targetProjectId}:${eventKey}`.slice(0, 128),
+            idempotencyKey: emitIdemKey,
             now,
           })
+          if (reservationId) {
+            await pool.query(
+              `UPDATE agent_pulses SET last_signal_id = $2, updated_at = NOW() WHERE id = $1`,
+              [reservationId, sent.signalId],
+            )
+          }
         }
       })
     }
@@ -495,43 +527,60 @@ export function startAgentPulseWorker(options: {
           [cutoffIso],
         )
 
-        const scheduledEnqueued = pulseConfig.enabled ? await evaluateScheduledPacksOnce(now) : 0
+        if (!pulseConfig.enabled) {
+          return {
+            reclaimedStale: staleRes.rows.length,
+            claimedPulses: 0,
+            emittedPulses: 0,
+            deferredPulses: 0,
+            skippedPulses: 0,
+            scheduledEnqueued: 0,
+          }
+        }
 
-        const claimedRows = await withTransaction(pool, async (client) => {
-          const due = await client.query(
-            `SELECT id FROM agent_pulses
-             WHERE status IN ('active', 'deferred_quiet', 'deferred_quota')
-               AND next_fire_at IS NOT NULL AND next_fire_at <= $1::timestamptz
-               AND locked_at IS NULL
-             ORDER BY next_fire_at ASC, id ASC
-             LIMIT $2
-             FOR UPDATE SKIP LOCKED`,
-            [now.toISOString(), pulseConfig.batchLimit],
-          )
-          if (due.rows.length === 0) return []
-          const ids = due.rows.map((r) => String(r.id))
-          const upd = await client.query(
-            `UPDATE agent_pulses
-             SET locked_by = $2, locked_at = $3::timestamptz, updated_at = NOW()
-             WHERE id = ANY($1::text[])
-             RETURNING *`,
-            [ids, workerId, now.toISOString()],
-          )
-          return upd.rows.map(mapAgentPulseRow)
-        })
-
+        const scheduledEnqueued = await evaluateScheduledPacksOnce(now)
+        let claimedPulses = 0
         let emittedPulses = 0
         let deferredPulses = 0
         let skippedPulses = 0
-        for (const pulse of claimedRows) {
-          const outcome = await processClaimedPulse(pulse, now)
-          if (outcome === 'emitted') emittedPulses += 1
-          else if (outcome === 'deferred') deferredPulses += 1
-          else skippedPulses += 1
+
+        for (let round = 0; round < MAX_SKIP_DRAIN_ROUNDS && !stopped; round += 1) {
+          const claimedRows = await withTransaction(pool, async (client) => {
+            const due = await client.query(
+              `SELECT id FROM agent_pulses
+               WHERE status IN ('active', 'deferred_quiet', 'deferred_quota')
+                 AND next_fire_at IS NOT NULL AND next_fire_at <= $1::timestamptz
+                 AND locked_at IS NULL
+               ORDER BY next_fire_at ASC, id ASC
+               LIMIT $2
+               FOR UPDATE SKIP LOCKED`,
+              [now.toISOString(), pulseConfig.batchLimit],
+            )
+            if (due.rows.length === 0) return []
+            const ids = due.rows.map((r) => String(r.id))
+            const upd = await client.query(
+              `UPDATE agent_pulses
+               SET locked_by = $2, locked_at = $3::timestamptz, updated_at = NOW()
+               WHERE id = ANY($1::text[])
+               RETURNING *`,
+              [ids, workerId, now.toISOString()],
+            )
+            return upd.rows.map(mapAgentPulseRow)
+          })
+          if (claimedRows.length === 0) break
+          claimedPulses += claimedRows.length
+          let roundSkipped = 0
+          for (const pulse of claimedRows) {
+            const outcome = await processClaimedPulse(pulse, now)
+            if (outcome === 'emitted') emittedPulses += 1
+            else if (outcome === 'deferred') deferredPulses += 1
+            else { skippedPulses += 1; roundSkipped += 1 }
+          }
+          if (claimedRows.length < pulseConfig.batchLimit || roundSkipped === 0) break
         }
         return {
           reclaimedStale: staleRes.rows.length,
-          claimedPulses: claimedRows.length,
+          claimedPulses,
           emittedPulses,
           deferredPulses,
           skippedPulses,
@@ -572,7 +621,9 @@ export function startAgentPulseWorker(options: {
     if (stopped || !signal || signal.topic === AGENT_PULSE_TOPIC || signal.fromUri === AGENT_PULSE_SYSTEM_FROM_URI) {
       return
     }
-    if (!signal.subject) return
+    const trustedSource = signal.source === 'system' || signal.source === 'webhook_intake'
+    const trustedActor = signal.actorRole === 'system' || signal.actorRole === 'operator'
+    if (!trustedSource || !trustedActor || !signal.subject) return
     dispatchIncomingCue({
       topic: signal.topic,
       ownerSubject: signal.subject,
@@ -614,130 +665,19 @@ export function startAgentPulseWorker(options: {
     },
     runOnce,
     handleCueEvent,
-    triggerOperatorPulse: async ({ principal, rawBody, containerId, now: nowArg }) => {
-      await ensureAgentPulseSchema(pool)
-      const body = OperatorTriggerPulseRequestSchema.parse(rawBody)
-      const reason = scrubOperatorReason(body.reason)
-      const now = nowArg ?? nowFn()
-      const project = await loadProjectSnapshotSafe(body.projectId)
-      if (!project) {
-        throw new HttpError(404, 'project_not_found', `Project not found: ${body.projectId}`)
-      }
-      const cleanNote = scrubPulseNote(body.note)
-      const cleanFacts = scrubPulseFacts(body.facts ?? {})
-      const idempotencyKey = body.idempotencyKey?.trim() || null
-      const requestHash = computeOperatorRequestHash({
-        projectId: body.projectId,
-        cueKind: body.cueKind,
-        note: cleanNote,
-        facts: cleanFacts,
-        wakeupPolicy: body.wakeupPolicy,
-        overrideQuietHours: body.overrideQuietHours,
-        bypassCooldown: body.bypassCooldown,
-        dryRun: body.dryRun,
-        reason,
-      })
-
-      const basePolicyArgs = {
-        config: pulseConfig,
-        ownerSubject: project.subject,
-        projectId: project.id,
-        project,
-        source: 'platform' as const,
-        cueKind: body.cueKind,
-        packId: 'operator-manual',
-        timezone: pulseConfig.defaultTimezone,
-        requestedWakeupPolicy: body.wakeupPolicy,
-        overrideQuietHours: body.overrideQuietHours,
-        bypassCooldown: body.bypassCooldown,
-        now,
-      }
-
-      if (body.dryRun) {
-        const gateDecision = await evaluatePulsePolicy({
-          ...basePolicyArgs,
-          queryable: pool,
-          acquireAdvisoryLock: false,
-          ignoreGlobalKillSwitch: false,
-        })
-        return { dryRun: true, deduplicated: false, gateDecision, signalId: null, auditEntry: null }
-      }
-
-      if (idempotencyKey) {
-        const idem = await checkAuditIdempotencyTx(pool, {
-          action: 'pulse.control',
-          targetType: 'pulse',
-          targetId: `trigger:${project.id}`,
-          idempotencyKey,
-          requestHash,
-        })
-        if (idem.hit) {
-          const cached = idem.responseJson as { gateDecision: OperatorPulseGateDecision; signalId: string | null }
-          return {
-            dryRun: false,
-            deduplicated: true,
-            gateDecision: cached.gateDecision,
-            signalId: cached.signalId ?? null,
-            auditEntry: idem.auditEntry,
-          }
-        }
-      }
-
-      const gateDecision = await withTransaction(pool, async (client) =>
-        evaluatePulsePolicy({
-          ...basePolicyArgs,
-          queryable: client,
-          acquireAdvisoryLock: true,
-          ignoreGlobalKillSwitch: true,
-        }),
-      )
-
-      let signalId: string | null = null
-      if (gateDecision.action === 'emit' && gateDecision.effectiveWakeupPolicy) {
-        const sent = await emitPulseMeshSignal({
-          pulseId: null,
-          projectId: project.id,
-          targetRole: body.targetRole,
-          source: 'platform',
-          triggerKind: 'event_cue',
-          cueKind: body.cueKind,
-          packId: 'operator-manual',
-          ruleId: 'operator_trigger',
-          timezone: pulseConfig.defaultTimezone,
-          effectiveWakeup: gateDecision.effectiveWakeupPolicy,
-          note: cleanNote,
-          facts: cleanFacts,
-          idempotencyKey: idempotencyKey
-            ? `op_pulse_trigger:${project.id}:${idempotencyKey}`
-            : `op_pulse_trigger:${randomUUID()}`,
-          now,
-        })
-        signalId = sent.signalId
-      }
-
-      const auditEntry = await withTransaction(pool, async (client) =>
-        insertAuditEntryTx(client, {
-          containerId,
-          actor: principal.actor,
-          actorKind: principal.actorKind,
-          action: 'pulse.control',
-          targetType: 'pulse',
-          targetId: `trigger:${project.id}`,
-          beforeJson: { projectId: project.id, cueKind: body.cueKind },
-          afterJson: {
-            action: 'trigger',
-            gateDecision,
-            signalId,
-            cueKind: body.cueKind,
-          },
-          reason,
-          idempotencyKey,
-          requestHash,
-          responseJson: { gateDecision, signalId },
-        }),
-      )
-      return { dryRun: false, deduplicated: false, gateDecision, signalId, auditEntry }
-    },
+    triggerOperatorPulse: ({ principal, rawBody, containerId, now: nowArg }) =>
+      executeOperatorTriggerPulse({
+        pool,
+        eventsBus: store.eventsBus,
+        pulseConfig,
+        sameTenantPolicy: config.meshSameTenantPolicy,
+        pairRateLimitPerMin: config.meshRateLimitPairPerMin,
+        loadProject: loadProjectSnapshotSafe,
+        principal,
+        rawBody,
+        containerId,
+        now: nowArg ?? nowFn(),
+      }),
     stop: async () => {
       stopped = true
       nudgePending = false

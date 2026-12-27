@@ -375,8 +375,12 @@ export const MESH_RESERVED_SIGNAL_TOPICS: ReadonlySet<string> = new Set(CANONICA
 export const AGENT_FORBIDDEN_SIGNAL_TOPICS: ReadonlySet<string> = new Set([
   'platform.agent_reply',
   'owner.iteration_request',
+  'channel.wechat.bound',
+  'project.milestone.delivered',
   ...CANONICAL_MESH_TOPICS,
 ])
+
+const AGENT_FORBIDDEN_TOPIC_PREFIXES: readonly string[] = ['quota.', 'billing.']
 
 export function assertAllowedSignalTopicForActor(
   topic: string,
@@ -384,21 +388,13 @@ export function assertAllowedSignalTopicForActor(
   source: PlatformSignalSource,
 ): void {
   if (MESH_RESERVED_SIGNAL_TOPICS.has(topic)) {
-    throw new HttpError(
-      403,
-      'forbidden_signal_topic',
-      `Mesh/external-ingest topic "${topic}" must be emitted via /api/bridge/v1/mesh/send or the internal ingest substrate`,
-    )
+    throw new HttpError(403, 'forbidden_signal_topic', `Mesh/external-ingest topic "${topic}" must be emitted via /api/bridge/v1/mesh/send or the internal ingest substrate`)
   }
-  if (
-    (actorRole === 'agent' || source === 'agent_mcp') &&
-    AGENT_FORBIDDEN_SIGNAL_TOPICS.has(topic)
-  ) {
-    throw new HttpError(
-      403,
-      'forbidden_signal_topic',
-      `Project/MCP agents are not allowed to emit signal topic: ${topic}`,
-    )
+  const untrusted =
+    actorRole === 'agent' || actorRole === 'customer' || source === 'agent_mcp' || source === 'customer_ui' ||
+    (source === 'bridge_cli' && actorRole !== 'operator' && actorRole !== 'system')
+  if (untrusted && (AGENT_FORBIDDEN_SIGNAL_TOPICS.has(topic) || AGENT_FORBIDDEN_TOPIC_PREFIXES.some((p) => topic.startsWith(p)))) {
+    throw new HttpError(403, 'forbidden_signal_topic', `Project/MCP agents are not allowed to emit signal topic: ${topic}`)
   }
 }
 

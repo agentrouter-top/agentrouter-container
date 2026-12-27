@@ -5,9 +5,10 @@
 // - Enforces `manual_release` working-area protection and configurable max attachments per reply (<= 5)
 import type { Pool } from 'pg'
 import { classifyArtifactPreviewKind } from '@agentrouter-top/container-protocol'
-import type {
-  ExternalChannelAttachmentResult,
-  ExternalChannelSharedLink,
+import {
+  EXTERNAL_INGEST_DEFAULTS,
+  type ExternalChannelAttachmentResult,
+  type ExternalChannelSharedLink,
 } from '../../../../../packages/container-protocol/src/external-ingest.ts'
 import { HttpError } from '../../errors.ts'
 import type { SandboxStorage } from '../../storage.ts'
@@ -413,22 +414,27 @@ export async function prepareAndUploadReplyAttachments(input: {
   let filenameScrubApplied = false
   const totalBudgetMs = Math.max(
     500,
-    Math.floor(input.outboundTotalUploadBudgetMs ?? Math.max(input.outboundUploadTimeoutMs, 50_000)),
+    Math.floor(
+      input.outboundTotalUploadBudgetMs ??
+        Math.max(input.outboundUploadTimeoutMs, EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_TOTAL_UPLOAD_BUDGET_MS),
+    ),
   )
   const totalDeadlineMs = Date.now() + totalBudgetMs
 
+  // Phase 1: Pre-read & strictly validate magic bytes across ALL targets BEFORE starting any CDN
+  // uploads or minting fallback shares (prevents partial uploads when e.g. item 2 is a spoofed SVG).
+  type PreparedItem =
+    | { index: number; target: ValidatedAttachmentTarget; cleanFilename: string; preFallbackReason: string }
+    | { index: number; target: ValidatedAttachmentTarget; cleanFilename: string; plaintext: Uint8Array; mediaKind: 'image' | 'file' }
+
+  const preparedItems: PreparedItem[] = []
   for (let i = 0; i < input.targets.length; i += 1) {
     const target = input.targets[i]!
     const sanitized = sanitizeOutboundAttachmentFilename(target.filename, input.runtimeSecrets)
     if (sanitized.scrubApplied) filenameScrubApplied = true
 
-    // Bounded memory guard: check DB size BEFORE loading potentially huge blobs into RAM.
     if (target.bytes > input.outboundFileMaxBytes) {
-      const fb = await input.tryMintFallbackShare(target, sanitized.filename, 'file_too_large')
-      attachmentResults[i] = fb.result
-      if (fb.link) {
-        fallbackLinks.push({ filename: sanitized.filename, link: fb.link, reason: 'file_too_large' })
-      }
+      preparedItems.push({ index: i, target, cleanFilename: sanitized.filename, preFallbackReason: 'file_too_large' })
       continue
     }
 
@@ -445,49 +451,43 @@ export async function prepareAndUploadReplyAttachments(input: {
         plaintext = downloaded.bytes
       }
     } catch {
-      const fb = await input.tryMintFallbackShare(target, sanitized.filename, 'storage_read_failed')
-      attachmentResults[i] = fb.result
-      if (fb.link) {
-        fallbackLinks.push({
-          filename: sanitized.filename,
-          link: fb.link,
-          reason: 'storage_read_failed',
-        })
-      }
+      preparedItems.push({ index: i, target, cleanFilename: sanitized.filename, preFallbackReason: 'storage_read_failed' })
       continue
     }
 
     if (plaintext.byteLength > input.outboundFileMaxBytes) {
-      const fb = await input.tryMintFallbackShare(target, sanitized.filename, 'file_too_large')
+      preparedItems.push({ index: i, target, cleanFilename: sanitized.filename, preFallbackReason: 'file_too_large' })
+      continue
+    }
+
+    const mediaKind = classifyOutboundWechatAttachmentKind(sanitized.filename, plaintext)
+    preparedItems.push({ index: i, target, cleanFilename: sanitized.filename, plaintext, mediaKind })
+  }
+
+  // Phase 2: Upload validated blobs (or mint fallback share links) with redacted failure telemetry.
+  for (const item of preparedItems) {
+    const { index: i, target, cleanFilename } = item
+    if ('preFallbackReason' in item) {
+      const fb = await input.tryMintFallbackShare(target, cleanFilename, item.preFallbackReason)
       attachmentResults[i] = fb.result
       if (fb.link) {
-        fallbackLinks.push({ filename: sanitized.filename, link: fb.link, reason: 'file_too_large' })
+        fallbackLinks.push({ filename: cleanFilename, link: fb.link, reason: item.preFallbackReason })
       }
       continue
     }
 
-    // Strict magic-byte classification: verified PNG/JPEG/WEBP/GIF -> native IMAGE;
-    // spoofed HTML/SVG or mismatched image magic throws 415 and NEVER uploads or sends!
-    const mediaKind = classifyOutboundWechatAttachmentKind(sanitized.filename, plaintext)
-
+    const { plaintext, mediaKind } = item
     const remainingTotalMs = totalDeadlineMs - Date.now()
     if (remainingTotalMs < 500) {
-      const fb = await input.tryMintFallbackShare(
-        target,
-        sanitized.filename,
-        'upload_budget_exhausted',
-      )
+      const fb = await input.tryMintFallbackShare(target, cleanFilename, 'upload_budget_exhausted')
       attachmentResults[i] = fb.result
       if (fb.link) {
-        fallbackLinks.push({
-          filename: sanitized.filename,
-          link: fb.link,
-          reason: 'upload_budget_exhausted',
-        })
+        fallbackLinks.push({ filename: cleanFilename, link: fb.link, reason: 'upload_budget_exhausted' })
       }
       continue
     }
 
+    const uploadStartedAt = Date.now()
     try {
       const uploaded = await uploadWechatIlinkFile({
         protocolClient: input.wechatProtocol,
@@ -502,13 +502,7 @@ export async function prepareAndUploadReplyAttachments(input: {
         timeoutMs: Math.min(input.outboundUploadTimeoutMs, remainingTotalMs),
         cdnUploadOptions: input.cdnUploadOptions,
       })
-      readyToSendFiles.push({
-        index: i,
-        target,
-        cleanFilename: sanitized.filename,
-        mediaKind,
-        uploaded,
-      })
+      readyToSendFiles.push({ index: i, target, cleanFilename, mediaKind, uploaded })
     } catch (err) {
       if (err instanceof HttpError && err.code === 'wechat_ilink_stale_token') {
         await input.onStaleToken?.(input.endpoint, 'ilink_stale_token_-14').catch(() => {})
@@ -518,20 +512,37 @@ export async function prepareAndUploadReplyAttachments(input: {
           'WeChat channel session has expired and requires re-authorization',
         )
       }
-      // Hard SSRF / redirect spoofing security blocks MUST propagate, never be masked.
       if (
         err instanceof HttpError &&
         (err.code === 'wechat_cdn_ssrf_blocked' || err.code === 'wechat_ilink_redirect_blocked')
       ) {
         throw err
       }
+      const elapsedMs = Math.max(0, Date.now() - uploadStartedAt)
+      const errCode = err instanceof HttpError ? err.code : 'unknown_error'
+      const upstreamStatus =
+        err instanceof HttpError && typeof err.details?.upstreamStatus === 'number'
+          ? err.details.upstreamStatus
+          : null
+      const socketCode =
+        err instanceof HttpError && typeof err.details?.socketErrorCode === 'string'
+          ? err.details.socketErrorCode
+          : null
+      process.stderr.write(
+        `[external-ingest:wechat-upload] fallback fileId=${target.fileId} bytes=${plaintext.byteLength} mediaKind=${mediaKind} code=${errCode}${upstreamStatus !== null ? ` upstreamStatus=${upstreamStatus}` : ''}${socketCode ? ` socketCode=${socketCode}` : ''} elapsedMs=${elapsedMs}\n`,
+      )
       const reason =
         err instanceof HttpError && err.code === 'wechat_outbound_file_too_large'
           ? 'file_too_large'
-          : 'cdn_upload_failed'
-      const fb = await input.tryMintFallbackShare(target, sanitized.filename, reason)
+          : err instanceof HttpError &&
+              (err.code === 'wechat_cdn_upload_timeout' ||
+                err.code === 'wechat_ilink_timeout' ||
+                err.code === 'url_ingest_timeout')
+            ? 'cdn_upload_timeout'
+            : 'cdn_upload_failed'
+      const fb = await input.tryMintFallbackShare(target, cleanFilename, reason)
       attachmentResults[i] = fb.result
-      if (fb.link) fallbackLinks.push({ filename: sanitized.filename, link: fb.link, reason })
+      if (fb.link) fallbackLinks.push({ filename: cleanFilename, link: fb.link, reason })
     }
   }
 

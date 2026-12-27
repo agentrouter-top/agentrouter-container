@@ -526,7 +526,7 @@ export class WechatIlinkQrService {
   ): void {
     const projectId =
       endpoint.defaultProjectId ??
-      (endpoint.defaultTargetUri ? parseProjectIdFromTargetUri(endpoint.defaultTargetUri) : null)
+      (endpoint.defaultTargetUri ? (parseProjectIdFromTargetUri(endpoint.defaultTargetUri)?.projectId ?? null) : null)
     this.ingestService.store.eventsBus?.emit('agent_pulse_cue', {
       topic: 'channel.wechat.bound',
       ownerSubject,

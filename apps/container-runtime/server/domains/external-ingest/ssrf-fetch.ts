@@ -226,6 +226,8 @@ export interface ValidatedHopTarget {
   port: number
   pinnedAddress: string
   pinnedFamily: 4 | 6
+  /** All validated public DNS IPs ordered IPv4-first (deduplicated) for multi-IP retry rotation. */
+  pinnedAddresses?: ReadonlyArray<{ address: string; family: 4 | 6 }>
 }
 
 export async function validateAndResolveUrlHop(
@@ -304,6 +306,7 @@ export async function validateAndResolveUrlHop(
       port: effectivePort,
       pinnedAddress: hostname,
       pinnedFamily: literalFamily,
+      pinnedAddresses: [{ address: hostname, family: literalFamily }],
     }
   }
 
@@ -338,6 +341,9 @@ export async function validateAndResolveUrlHop(
     throw new HttpError(502, 'url_ingest_dns_failed', `No DNS records found for "${hostname}"`)
   }
 
+  const ipv4List: Array<{ address: string; family: 4 | 6 }> = []
+  const ipv6List: Array<{ address: string; family: 4 | 6 }> = []
+  const seenIps = new Set<string>()
   for (const rec of records) {
     if (!rec || typeof rec.address !== 'string' || !isPublicIpAddress(rec.address)) {
       throw new HttpError(
@@ -346,16 +352,22 @@ export async function validateAndResolveUrlHop(
         `Blocked DNS resolution to non-public IP for "${hostname}"`,
       )
     }
+    if (seenIps.has(rec.address)) continue
+    seenIps.add(rec.address)
+    const fam: 4 | 6 = isIP(rec.address) === 6 ? 6 : 4
+    if (fam === 4) ipv4List.push({ address: rec.address, family: 4 })
+    else ipv6List.push({ address: rec.address, family: 6 })
   }
 
-  const chosen = records[0]!
-  const pinnedFamily: 4 | 6 = isIP(chosen.address) === 6 ? 6 : 4
+  const orderedAddresses = [...ipv4List, ...ipv6List]
+  const chosen = orderedAddresses[0]!
   return {
     url: parsed,
     hostname,
     port: effectivePort,
     pinnedAddress: chosen.address,
-    pinnedFamily,
+    pinnedFamily: chosen.family,
+    pinnedAddresses: orderedAddresses,
   }
 }
 

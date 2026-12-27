@@ -28,9 +28,12 @@ import { scrubOutboundWechatText } from '../external-ingest/channel-reply-helper
 import {
   assertMinRecurringInterval,
   computeNextCronFire,
+  computeNextQuietExit,
   formatLocalTimeIso,
   isInQuietHours,
+  parseCron5Field,
 } from './pulse-cron.ts'
+import { parseProjectIdFromTargetUri } from '../external-ingest/channel-authority.ts'
 
 async function createPgliteRuntime(extraEnv: Record<string, string> = {}) {
   const prevPoolMax = process.env.PG_POOL_MAX
@@ -641,5 +644,142 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
     expect(beforeCueListeners).toBeGreaterThan(0)
     await rt.agentPulseWorker.stop()
     expect(rt.store.eventsBus.listenerCount('agent_pulse_cue')).toBe(beforeCueListeners - 1)
+  }, 30_000)
+
+  it('seals Wave-2 Red-Team regressions: P0-1 signal spoof block, P0-2 paused-tenant queue starvation, P1-6 targetUri, P1-7 cancel authz, P2-7 cron/jitter', async () => {
+    // P2-7: reject negative/malformed cron fields & clamp quiet-exit jitter inside narrow awake window
+    expect(() => parseCron5Field('-5 9 * * *')).toThrow(/invalid/i)
+    expect(() => parseCron5Field('1- 9 * * *')).toThrow(/invalid/i)
+    const narrowQuiet = { start: '22:30', end: '22:28', timezone: 'Asia/Shanghai' } // 2-minute awake window
+    const exitNarrow = computeNextQuietExit(new Date('2026-12-27T15:00:00.000Z'), narrowQuiet, 'subject-jitter-probe')
+    expect(isInQuietHours(exitNarrow, { ...narrowQuiet, enabled: true })).toBe(false)
+
+    // P1-6: parseProjectIdFromTargetUri returns object -> `.projectId` string extraction
+    expect(parseProjectIdFromTargetUri('agent://project/prj_wx_123/frontdesk')?.projectId).toBe('prj_wx_123')
+
+    const env = await createPgliteRuntime()
+    cleanups.push(env.close)
+    const rt = env.runtime
+    const victimProj = await createCustomerProject(rt, 'victim', 'Victim Project')
+    const pausedProj = await createCustomerProject(rt, 'paused_u', 'Paused Tenant Project')
+    const activeProj = await createCustomerProject(rt, 'active_u', 'Active Tenant Project')
+
+    // P0-1a: BRIDGE_TOKEN / agent_mcp cannot forge reserved pulse trigger topics via /api/bridge/v1/signals
+    for (const topic of ['channel.wechat.bound', 'quota.weekly_reset', 'billing.weekly_reset', 'project.milestone.delivered']) {
+      const r = await fetch(`${rt.baseUrl}/api/bridge/v1/signals`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ar_brg_pulse_test_token_1234',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          topic,
+          source: 'agent_mcp',
+          actorRole: 'agent',
+          subject: 'victim',
+          projectId: victimProj,
+          title: 'Forged cue',
+          summary: 'Attempted cross-tenant spoofing',
+          payload: { firstTimeBind: true },
+        }),
+      })
+      expect(r.status).toBe(403)
+    }
+
+    // P0-1b: Even if an untrusted platform_signal hits eventsBus directly, PulseCueRouter ignores it
+    rt.store.eventsBus.emit('platform_signal', {
+      seq: 999,
+      id: 'sig_forged_1',
+      topic: 'channel.wechat.bound',
+      severity: 'info',
+      status: 'pending',
+      source: 'agent_mcp',
+      actorRole: 'agent',
+      actorId: 'attacker',
+      subject: 'victim',
+      projectId: victimProj,
+      threadId: null,
+      title: 'Forged',
+      summary: 'Forged',
+      payload: { firstTimeBind: true, endpointId: 'eep_x' },
+      untrustedTelemetry: true,
+      scrubApplied: false,
+      idempotencyKey: null,
+      ackedBy: null,
+      ackedAt: null,
+      resolvedBy: null,
+      resolvedAt: null,
+      ackNote: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+    await rt.agentPulseWorker.runOnce(new Date('2026-12-28T03:00:00.000Z'))
+    expect(await listPulseSignals(rt, victimProj)).toHaveLength(0)
+
+    // P0-2: 25 due pulses on a paused tenant NEVER starve another tenant's due pulse & back off +30m
+    const pauseOv = await fetch(`${rt.baseUrl}/api/operator/v1/users/paused_u/overrides`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: 'Bearer ar_op_pulse_test_token_5678',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ pulseOverride: { paused: true }, reason: 'Pause tenant pulses for maintenance' }),
+    })
+    expect(pauseOv.status).toBe(200)
+
+    const daytime = new Date('2026-12-28T03:05:00.000Z')
+    for (let i = 0; i < 25; i += 1) {
+      await rt.store.pool.query(
+        `INSERT INTO agent_pulses (
+           id, owner_subject, project_id, source, trigger_kind, cue_kind,
+           schedule_kind, timezone, next_fire_at, wakeup_policy, note, status, created_by
+         ) VALUES ($1, 'paused_u', $2, 'agent_self', 'time_schedule', 'agent.self_reminder',
+           'once', 'Asia/Shanghai', '2026-12-28T03:00:00.000Z', 'when_idle', $3, 'active', 'agent')`,
+        [`pls_paused_${String(i).padStart(2, '0')}`, pausedProj, `Paused reminder ${i}`],
+      )
+    }
+    await rt.store.pool.query(
+      `INSERT INTO agent_pulses (
+         id, owner_subject, project_id, source, trigger_kind, cue_kind,
+         schedule_kind, timezone, next_fire_at, wakeup_policy, note, status, created_by
+       ) VALUES ('pls_active_target', 'active_u', $1, 'agent_self', 'time_schedule', 'agent.self_reminder',
+         'once', 'Asia/Shanghai', '2026-12-28T03:04:00.000Z', 'when_idle', 'Active tenant pulse', 'active', 'agent')`,
+      [activeProj],
+    )
+    const tick1 = await rt.agentPulseWorker.runOnce(daytime)
+    expect(tick1.skippedPulses).toBe(25)
+    expect(tick1.emittedPulses).toBe(1)
+    expect(await listPulseSignals(rt, activeProj)).toHaveLength(1)
+    expect(await listPulseSignals(rt, pausedProj)).toHaveLength(0)
+
+    // Subsequent immediate tick claims 0 rows (zero spin-loop on paused tenant!)
+    const tick2 = await rt.agentPulseWorker.runOnce(new Date(daytime.getTime() + 15_000))
+    expect(tick2.claimedPulses).toBe(0)
+
+    // P1-7: Bridge cancel rejects preset_pack pulses (403) and already-fired pulses (409)
+    await rt.store.pool.query(
+      `INSERT INTO agent_pulses (
+         id, owner_subject, project_id, source, trigger_kind, cue_kind,
+         schedule_kind, timezone, next_fire_at, wakeup_policy, note, status, created_by
+       ) VALUES ('pls_preset_01', 'active_u', $1, 'preset_pack', 'event_cue', 'bid.post_delivery_checkin',
+         'event_driven', 'Asia/Shanghai', '2026-12-29T03:00:00.000Z', 'when_idle', 'Preset pack pulse', 'active', 'preset_pack')`,
+      [activeProj],
+    )
+    const cancelPreset = await fetch(
+      `${rt.baseUrl}/api/bridge/v1/projects/${activeProj}/pulses/pls_preset_01`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer ar_brg_pulse_test_token_1234', 'X-Bridge-Project-Id': activeProj },
+      },
+    )
+    expect(cancelPreset.status).toBe(403)
+    const cancelFired = await fetch(
+      `${rt.baseUrl}/api/bridge/v1/projects/${activeProj}/pulses/pls_active_target`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer ar_brg_pulse_test_token_1234', 'X-Bridge-Project-Id': activeProj },
+      },
+    )
+    expect(cancelFired.status).toBe(409)
   }, 30_000)
 })

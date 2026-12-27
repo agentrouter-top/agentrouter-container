@@ -402,6 +402,20 @@ export async function cancelBridgePulse(
       throw new HttpError(404, 'pulse_not_found', `Pulse not found: ${pulseId}`)
     }
     const prev = mapAgentPulseRow(existing.rows[0])
+    if (prev.source !== 'agent_self') {
+      throw new HttpError(
+        403,
+        'pulse_cancel_forbidden',
+        `Bridge callers may only cancel agent_self pulses (got source="${prev.source}")`,
+      )
+    }
+    if (prev.status === 'fired') {
+      throw new HttpError(
+        409,
+        'pulse_terminal',
+        `Cannot cancel pulse ${pulseId} because it has already fired`,
+      )
+    }
     if (prev.status === 'cancelled') {
       return { ok: true as const, pulse: prev, changed: false }
     }

@@ -4,21 +4,36 @@
 //   Gate 3: Quiet Hours (`22:30–08:30` default, per-account overridable, deterministic morning jitter)
 //   Gate 4: Per-subject 24h proactive cooldown (`platform` + `preset_pack`, default `1 / 24h`, advisory-locked)
 //   Gate 5: `agent_self` token-burn loop cap (default `10 / 24h` proactive fires per project)
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import type { EventEmitter } from 'node:events'
 import type { Pool, PoolClient } from 'pg'
 import {
   AGENT_PULSE_DEFAULTS,
   AgentPulseTenantOverrideSchema,
+  OperatorTriggerPulseRequestSchema,
   isProjectQuotaBlocked,
   type AgentPulseDeferReason,
   type AgentPulseSource,
   type AgentPulseTenantOverride,
   type AgentPulseWakeupPolicy,
+  type MeshSameTenantPolicy,
+  type OperatorAuditEntry,
   type OperatorPulseGateDecision,
   type Project,
 } from '@agentrouter-top/container-protocol'
+import type { OperatorPrincipal } from '../../auth.ts'
+import { withTransaction } from '../../db.ts'
+import { HttpError } from '../../errors.ts'
+import {
+  checkAuditIdempotencyTx,
+  computeOperatorRequestHash,
+  insertAuditEntryTx,
+  scrubOperatorReason,
+} from '../operator/operator-audit-repo.ts'
 import type { AgentPulseConfig, AgentPulseQuietHoursPolicy } from './pulse-config.ts'
 import { computeNextQuietExit, isInQuietHours, isValidIanaTimezone } from './pulse-cron.ts'
+import { emitAgentPulseMeshSignal, scrubPulseFacts, scrubPulseNote } from './pulse-repo.ts'
+import { ensureAgentPulseSchema } from './pulse-schema.ts'
 
 const TERMINAL_PROJECT_STATUSES = new Set(['archived', 'completed', 'cancelled', 'accepted'])
 const HOUR_MS = 3_600_000
@@ -295,4 +310,144 @@ export async function evaluatePulsePolicy(
     deferUntil: null,
     notes,
   }
+}
+
+export async function executeOperatorTriggerPulse(params: {
+  pool: Pool
+  eventsBus: EventEmitter
+  pulseConfig: AgentPulseConfig
+  sameTenantPolicy?: MeshSameTenantPolicy
+  pairRateLimitPerMin?: number
+  loadProject: (projectId: string) => Promise<Project | null>
+  principal: OperatorPrincipal
+  rawBody: unknown
+  containerId: string
+  now: Date
+}): Promise<{
+  dryRun: boolean
+  deduplicated: boolean
+  gateDecision: OperatorPulseGateDecision
+  signalId: string | null
+  auditEntry: OperatorAuditEntry | null
+}> {
+  const { pool, pulseConfig, principal, containerId, now } = params
+  await ensureAgentPulseSchema(pool)
+  const body = OperatorTriggerPulseRequestSchema.parse(params.rawBody)
+  const reason = scrubOperatorReason(body.reason)
+  const project = await params.loadProject(body.projectId)
+  if (!project) {
+    throw new HttpError(404, 'project_not_found', `Project not found: ${body.projectId}`)
+  }
+  const cleanNote = scrubPulseNote(body.note)
+  const cleanFacts = scrubPulseFacts(body.facts ?? {})
+  const idempotencyKey = body.idempotencyKey?.trim() || null
+  const requestHash = computeOperatorRequestHash({
+    projectId: body.projectId,
+    cueKind: body.cueKind,
+    note: cleanNote,
+    facts: cleanFacts,
+    wakeupPolicy: body.wakeupPolicy,
+    overrideQuietHours: body.overrideQuietHours,
+    bypassCooldown: body.bypassCooldown,
+    dryRun: body.dryRun,
+    reason,
+  })
+  const basePolicyArgs = {
+    config: pulseConfig,
+    ownerSubject: project.subject,
+    projectId: project.id,
+    project,
+    source: 'platform' as const,
+    cueKind: body.cueKind,
+    packId: 'operator-manual',
+    timezone: pulseConfig.defaultTimezone,
+    requestedWakeupPolicy: body.wakeupPolicy,
+    overrideQuietHours: body.overrideQuietHours,
+    bypassCooldown: body.bypassCooldown,
+    now,
+  }
+
+  if (body.dryRun) {
+    const gateDecision = await evaluatePulsePolicy({
+      ...basePolicyArgs,
+      queryable: pool,
+      acquireAdvisoryLock: false,
+      ignoreGlobalKillSwitch: false,
+    })
+    return { dryRun: true, deduplicated: false, gateDecision, signalId: null, auditEntry: null }
+  }
+
+  if (idempotencyKey) {
+    const idem = await checkAuditIdempotencyTx(pool, {
+      action: 'pulse.control',
+      targetType: 'pulse',
+      targetId: `trigger:${project.id}`,
+      idempotencyKey,
+      requestHash,
+    })
+    if (idem.hit) {
+      const cached = idem.responseJson as { gateDecision: OperatorPulseGateDecision; signalId: string | null }
+      return {
+        dryRun: false,
+        deduplicated: true,
+        gateDecision: cached.gateDecision,
+        signalId: cached.signalId ?? null,
+        auditEntry: idem.auditEntry,
+      }
+    }
+  }
+
+  const gateDecision = await withTransaction(pool, async (client) =>
+    evaluatePulsePolicy({
+      ...basePolicyArgs,
+      queryable: client,
+      acquireAdvisoryLock: true,
+      ignoreGlobalKillSwitch: true,
+    }),
+  )
+
+  let signalId: string | null = null
+  if (gateDecision.action === 'emit' && gateDecision.effectiveWakeupPolicy) {
+    const sent = await emitAgentPulseMeshSignal({
+      pool,
+      eventsBus: params.eventsBus,
+      sameTenantPolicy: params.sameTenantPolicy,
+      pairRateLimitPerMin: params.pairRateLimitPerMin,
+      pulseId: null,
+      projectId: project.id,
+      targetRole: body.targetRole,
+      source: 'platform',
+      triggerKind: 'event_cue',
+      cueKind: body.cueKind,
+      packId: 'operator-manual',
+      ruleId: 'operator_trigger',
+      timezone: pulseConfig.defaultTimezone,
+      effectiveWakeup: gateDecision.effectiveWakeupPolicy,
+      note: cleanNote,
+      facts: cleanFacts,
+      idempotencyKey: idempotencyKey
+        ? `op_pulse_trigger:${project.id}:${idempotencyKey}`
+        : `op_pulse_trigger:${randomUUID()}`,
+      now,
+    })
+    signalId = sent.signalId
+  }
+
+  const auditEntry = await withTransaction(pool, async (client) =>
+    insertAuditEntryTx(client, {
+      containerId,
+      actor: principal.actor,
+      actorKind: principal.actorKind,
+      action: 'pulse.control',
+      targetType: 'pulse',
+      targetId: `trigger:${project.id}`,
+      beforeJson: { projectId: project.id, cueKind: body.cueKind },
+      afterJson: { action: 'trigger', gateDecision, signalId, cueKind: body.cueKind },
+      reason,
+      idempotencyKey,
+      requestHash,
+      responseJson: { gateDecision, signalId },
+    }),
+  )
+  return { dryRun: false, deduplicated: false, gateDecision, signalId, auditEntry }
 }

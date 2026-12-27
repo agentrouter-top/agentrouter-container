@@ -346,6 +346,11 @@ export async function enqueueScheduledPackPulses(params: {
           const targetProjectId = await resolveMostRecentActiveProjectId(ownerSubject)
           if (!targetProjectId) continue
           const idem = `cal:${packId}:${rule.ruleId}:${yyyyMmDd}:${ownerSubject}`
+          const already = await pool.query(
+            `SELECT 1 FROM agent_pulses WHERE owner_subject = $1 AND idempotency_key = $2 LIMIT 1`,
+            [ownerSubject, idem],
+          )
+          if (already.rows.length > 0) continue
           const ins = await pool.query(
             `INSERT INTO agent_pulses (
                id, owner_subject, project_id, target_role, source, trigger_kind, cue_kind,
@@ -402,6 +407,22 @@ export async function enqueueScheduledPackPulses(params: {
         if (matchedBucket === undefined) continue
         const facts = scrubPulseFacts({ deadlineIso: new Date(dlMs).toISOString(), hoursRemaining })
         const idem = `dl:${packId}:${rule.ruleId}:${pRow.id}:${matchedBucket}h`
+        const dlTz = rule.timezone ?? pulseConfig.defaultTimezone
+        const [dlH, dlM] = (rule.timeOfDay ?? '09:00').split(':').map(Number)
+        const nowLocal = getZonedParts(now, dlTz)
+        const scheduledToday = zonedLocalToUtc(
+          nowLocal.year,
+          nowLocal.month,
+          nowLocal.day,
+          dlH ?? 9,
+          dlM ?? 0,
+          0,
+          dlTz,
+        )
+        const effectiveFireAt =
+          scheduledToday.getTime() >= now.getTime() && scheduledToday.getTime() < dlMs
+            ? scheduledToday
+            : now
         const ins = await pool.query(
           `INSERT INTO agent_pulses (
              id, owner_subject, project_id, target_role, source, trigger_kind, cue_kind,
@@ -420,8 +441,8 @@ export async function enqueueScheduledPackPulses(params: {
             rule.cueKind,
             packId,
             rule.ruleId,
-            rule.timezone ?? pulseConfig.defaultTimezone,
-            now.toISOString(),
+            dlTz,
+            effectiveFireAt.toISOString(),
             rule.wakeupPolicy,
             !rule.respectQuietHours,
             scrubPulseNote(renderFactualTemplate(rule.note, facts)),
