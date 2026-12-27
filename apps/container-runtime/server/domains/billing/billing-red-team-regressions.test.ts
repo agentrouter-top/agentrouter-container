@@ -100,8 +100,12 @@ async function startStubStore() {
       accounts.set(body.account, acc)
       let gross = 0
       for (const m of body.meters) {
-        const bill = Number((m.breakdown as Record<string, unknown> | undefined)?.billableTokens ?? m.quantity)
-        gross += Math.ceil(bill / 10_000) * 100
+        if (m.meterKey === 'worker_arrears_settlement') {
+          gross += Math.max(0, Math.floor(Number(m.quantity)))
+        } else {
+          const bill = Number((m.breakdown as Record<string, unknown> | undefined)?.billableTokens ?? m.quantity)
+          gross += Math.ceil(bill / 10_000) * 100
+        }
       }
       const localCov = Math.min(gross, Math.max(0, Number(body.localCoveredPoints ?? 0)))
       let rem = gross - localCov
@@ -212,17 +216,29 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     expect(wechatDef?.label).not.toContain('通道')
     expect(wechatDef?.description).not.toContain('通道')
 
-    // P0-4: Standalone points pool (500 total, 300 worker cap) MUST debit pool_points_used & worker_pool_used_points, NEVER monthly_tokens_used!
+    // P0-4 + #871 P0 (A): Standalone points pool (500 total, 300 worker cap, ZERO cash wallet!) MUST show available & allow >16KB writes before cap!
     const claimed = await rt.store.claimTrialGrant({ ownerSubject: 'usr_p04', poolPoints: 500, workerPoolCapPoints: 300 })
     expect(claimed.granted).toBe(true)
     const { project } = await rt.store.createProject('usr_p04', { title: 'Points Pool Proj', workflowMode: 'direct' })
+    const summaryBefore = await rt.store.getBillingSummary('usr_p04')
+    expect(summaryBefore.workerQuotaState).toBe('available')
+    const bridgeBefore = (await rt.store.listProjectsForBridge(null)).find((p) => p.id === project.id)!
+    expect(bridgeBefore.usageSummary?.blocked).toBe(false)
+    expect(bridgeBefore.usageSummary?.laneQuota?.workerQuotaState).toBe('available')
+    const okWriteBeforeCap = await rt.store.writeCloudSpaceTextFile(project.id, 'agent-fd', { area: 'deliverables', path: 'ok-before-cap.md', content: 'B'.repeat(20_000) }, undefined, 'frontdesk')
+    expect(okWriteBeforeCap.file.bytes).toBe(20_000)
 
     await rt.store.reportProjectUsage(project.id, 'w1', { idempotencyKey: 't1', lane: 'worker', inputTokens: 20_000, cacheReadTokens: 0, outputTokens: 0, turnCount: 1 })
-    await rt.store.reportProjectUsage(project.id, 'w1', { idempotencyKey: 't2', lane: 'worker', inputTokens: 10_000, cacheReadTokens: 0, outputTokens: 0, turnCount: 1 })
+    const repCap = await rt.store.reportProjectUsage(project.id, 'w1', { idempotencyKey: 't2', lane: 'worker', inputTokens: 10_000, cacheReadTokens: 0, outputTokens: 0, turnCount: 1 })
     const subAfter = (await rt.store.pool.query(`SELECT pool_points_used, worker_pool_used_points, monthly_tokens_used FROM billing_subscriptions WHERE id = $1`, [claimed.subscription!.id])).rows[0]!
     expect(Number(subAfter.pool_points_used)).toBe(300)
     expect(Number(subAfter.worker_pool_used_points)).toBe(300)
     expect(Number(subAfter.monthly_tokens_used)).toBe(0)
+    // #871 P0 (B): Capped standalone points pool MUST transition to reserve_only AND enforce 16KB bulk-write guard!
+    expect(repCap.usageSummary.laneQuota?.workerQuotaState).toBe('reserve_only')
+    await expect(
+      rt.store.writeCloudSpaceTextFile(project.id, 'agent-fd', { area: 'deliverables', path: 'blocked-after-cap.md', content: 'C'.repeat(20_000) }, undefined, 'frontdesk'),
+    ).rejects.toMatchObject({ status: 402, code: 'frontdesk_reserve_bulk_write_guard' })
 
     // Worker cap hit -> next worker lease MUST be denied while Frontdesk draws remaining 200 pts!
     const cappedLease = await rt.store.acquireWorkerDispatchLease(project.id, { dispatchId: 'd_cap', lane: 'worker' })
@@ -230,9 +246,12 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     expect(cappedLease.reason).toBe('worker_pool_cap_reached')
 
     await rt.store.reportProjectUsage(project.id, 'fd1', { idempotencyKey: 't3', lane: 'frontdesk', inputTokens: 10_000, cacheReadTokens: 0, outputTokens: 0, turnCount: 1 })
+    const repExhausted = await rt.store.reportProjectUsage(project.id, 'fd1', { idempotencyKey: 't4', lane: 'frontdesk', inputTokens: 10_000, cacheReadTokens: 0, outputTokens: 0, turnCount: 1 })
     const subFd = (await rt.store.pool.query(`SELECT pool_points_used, worker_pool_used_points FROM billing_subscriptions WHERE id = $1`, [claimed.subscription!.id])).rows[0]!
-    expect(Number(subFd.pool_points_used)).toBe(400)
+    expect(Number(subFd.pool_points_used)).toBe(500)
     expect(Number(subFd.worker_pool_used_points)).toBe(300)
+    expect(repExhausted.usageSummary.quotaStatus).toBe('blocked_insufficient_credits')
+    expect(repExhausted.usageSummary.laneQuota?.workerQuotaState).toBe('exhausted')
 
     // P0-7: worker_dispatch_leases stampede guard on allowed_quota_pool (1 pt remaining -> 1st admitted, 2nd DENIED!)
     const claimStampede = await rt.store.claimTrialGrant({ ownerSubject: 'usr_stampede', poolPoints: 1, workerPoolCapPoints: 1 })
@@ -366,9 +385,10 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     cleanups.push(() => stub.close())
     const webhookSecret = 'whsec_redteam_p08_001'
 
-    // ---- Part A: platform_shared (P0-6, P0-8, P1-1, P1-2, P1-4, P1-8, order.fulfilled.v1) ----
+    // ---- Part A: platform_shared (P0-6, P0-8, #871 P0/P1/P2, P1-1, P1-2, P1-4, P1-8, order.fulfilled.v1) ----
+    // #871 P0 (A): Store Pro subscriber with 5000 pts pool AND ZERO cash wallet (`walletBalancePoints: 0`)!
     stub.accounts.set('acc_usr_pro', {
-      walletBalancePoints: 100_000,
+      walletBalancePoints: 0,
       pools: [{
         poolId: 'sub_store_pro', sourceAuthority: 'platform_store', scope: 'platform_universal', planKind: 'monthly_pool',
         planId: 'pro_monthly', planLabel: '专业协同月卡', priority: 300, unit: 'points', totalAmount: 5000, usedAmount: 0, remainingAmount: 5000,
@@ -404,24 +424,28 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     expect(convSnap.storeAccountId).toBe('acc_gst_conv1')
     expect(convSnap.wallet.platformBalancePoints).toBe(5000)
 
-    // P0-8: Store Pro entitlements & balance hydrated into evaluateAccountEntitlement, Watch listProjectsForBridge & assertReserveBulkWriteAllowedTx!
+    // P0-8 + #871 P0 (A) + #871 P1 #3: Store Pro with 0 cash wallet + 5000 pool MUST be unblocked, available, pass bulk-write & hydrate EntitlementsService!
     const swarmEval = await rtPlat.store.evaluateAccountEntitlement({ subject: 'usr_pro', key: 'collaborationModes', requestedValue: 'swarm' })
     expect(swarmEval.decision.allowed).toBe(true)
+    const directEntEval = await rtPlat.store['entitlementsService'].evaluateForSubject({ subject: 'usr_pro', key: 'maxActiveProjects', currentUsage: 1 })
+    expect(directEntEval.decision.allowed).toBe(true)
 
     const { project: proProj } = await rtPlat.store.createProject('usr_pro', { title: 'Store Pro Project', workflowMode: 'direct' })
+    const proSummary = await rtPlat.store.getBillingSummary('usr_pro')
+    expect(proSummary.workerQuotaState).toBe('available')
     const watchProjects = await rtPlat.store.listProjectsForBridge(null)
     const watchPro = watchProjects.find((p) => p.id === proProj.id)!
     expect(watchPro.runtimeEntitlements?.collaborationModes).toContain('swarm')
     expect(watchPro.runtimeEntitlements?.liveTeamBoard).toBe(true)
+    expect(watchPro.usageSummary?.blocked).toBe(false)
     expect(watchPro.usageSummary?.laneQuota?.workerQuotaState).toBe('available')
-    expect(watchPro.usageSummary?.laneQuota?.totalBalanceCredits).toBe(100_000)
 
-    // Bulk write > 16KB succeeds for paying Store Pro user (local credit_accounts is 0!)
+    // Bulk write > 16KB succeeds for paying Store Pro user even with 0 cash wallet!
     const bigText = 'A'.repeat(20_000)
     const writeRes = await rtPlat.store.writeCloudSpaceTextFile(proProj.id, 'agent-fd', { area: 'deliverables', path: 'draft.md', content: bigText }, undefined, 'frontdesk')
     expect(writeRes.file.bytes).toBe(20_000)
 
-    // P1-4: Inline teamwork subagents inside Frontdesk turn split into TWO Store debits (`allowProtectedFloorDraw: true` & `false`)!
+    // P1-4 + #871 P2 (a): Inline teamwork subagents split into TWO Store debits AND link receipt ID onto project_usage_reports!
     stub.debitCalls.length = 0
     await rtPlat.store.reportProjectUsage(proProj.id, 'w-sub', {
       idempotencyKey: 'turn_inline_sub',
@@ -438,6 +462,8 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     expect(stub.debitCalls.length).toBe(2)
     expect(stub.debitCalls[0]).toMatchObject({ idempotencyKey: `usage:${proProj.id}:turn_inline_sub:protected`, allowProtectedFloorDraw: true })
     expect(stub.debitCalls[1]).toMatchObject({ idempotencyKey: `usage:${proProj.id}:turn_inline_sub:gated`, allowProtectedFloorDraw: false })
+    const linkedReport = (await rtPlat.store.pool.query(`SELECT store_debit_receipt_id FROM project_usage_reports WHERE project_id = $1 AND idempotency_key = 'turn_inline_sub'`, [proProj.id])).rows[0]!
+    expect(linkedReport.store_debit_receipt_id).toBeTruthy()
 
     // P1-2: Store goes 503 immediately after debit -> Frontdesk stays OPEN on refreshed receipt.snapshot (NOT 503!)
     stub.setFailSnapshotStatus(503)
@@ -445,26 +471,49 @@ describe('Batch Red-Team Regressions (#850 & #851)', () => {
     expect(msgAfterBlip.event.id).toBeTruthy()
     stub.setFailSnapshotStatus(null)
 
-    // P0-6 + #855 order.fulfilled.v1: worker_arrears_credits MUST NOT be forgiven for free on webhook reconcile!
+    // P0-6 + #871 P1 #2 + #855 order.fulfilled.v1:
+    // (1) When Store has NO spendable balance/pool above floor (0 pool, 500 wallet <= 1000 floor), arrears MUST NOT be forgiven for free!
+    stub.accounts.set('acc_usr_pro', { walletBalancePoints: 500, pools: [], activePlan: stub.accounts.get('acc_usr_pro')!.activePlan })
     await rtPlat.store.pool.query(
       `UPDATE projects SET quota_status = 'blocked_insufficient_credits', worker_arrears_credits = 4999, worker_quota_paused_at = NOW(), usage_blocked_at = NOW() WHERE id = $1`,
       [proProj.id],
     )
-    const evFulfilled = '0195b000-0000-7000-8000-000000000009'
+    const evNoFund = '0195b000-0000-7000-8000-000000000008'
     const nowSec = Math.floor(Date.now() / 1000)
-    const fulfilledBody = JSON.stringify({
-      event_id: evFulfilled, event_type: 'order.fulfilled.v1', schema_version: 'v1', occurred_at: new Date().toISOString(),
-      source: 'store-sales', severity: 'info', subject: 'acc_usr_pro', dedupe_key: 'order.fulfilled:ord_99', trace_id: 'tr_99',
-      payload: { account: 'acc_usr_pro', order_id: 'ord_99' },
+    const noFundBody = JSON.stringify({
+      event_id: evNoFund, event_type: 'order.fulfilled.v1', schema_version: 'v1', occurred_at: new Date().toISOString(),
+      source: 'store-sales', severity: 'info', subject: 'acc_usr_pro', dedupe_key: 'order.fulfilled:ord_98', trace_id: 'tr_98',
+      payload: { account: 'acc_usr_pro', order_id: 'ord_98' },
+    })
+    const hookNoFund = await fetch(`${rtPlat.baseUrl}/api/container/v1/billing/store-events`, {
+      method: 'POST', body: noFundBody,
+      headers: { 'Content-Type': 'application/json', 'X-AgentRouter-Event-Id': evNoFund, 'X-AgentRouter-Timestamp': String(nowSec), 'X-AgentRouter-Signature': signWebhookPayload({ bodyJson: noFundBody, timestamp: nowSec, eventId: evNoFund, secret: webhookSecret }) },
+    })
+    expect(hookNoFund.status).toBe(200)
+    expect(Number((await rtPlat.store.pool.query(`SELECT worker_arrears_credits FROM projects WHERE id = $1`, [proProj.id])).rows[0]!.worker_arrears_credits)).toBe(4999)
+
+    // (2) Customer tops up ¥1,000 (100,000 pts) on Store -> wallet.credited.v1 fires -> Container sends idempotent `worker_arrears_settlement`
+    // debit to Store, Store actually deducts 4999 pts, and worker_arrears_credits drops cleanly to 0!
+    stub.accounts.set('acc_usr_pro', { walletBalancePoints: 100_000, pools: [], activePlan: stub.accounts.get('acc_usr_pro')!.activePlan })
+    stub.debitCalls.length = 0
+    const evTopup = '0195b000-0000-7000-8000-000000000009'
+    const topupBody = JSON.stringify({
+      event_id: evTopup, event_type: 'wallet.credited.v1', schema_version: 'v1', occurred_at: new Date().toISOString(),
+      source: 'store-sales', severity: 'info', subject: 'acc_usr_pro', dedupe_key: 'wallet.credited:ord_99', trace_id: 'tr_99',
+      payload: { account: 'acc_usr_pro', points: 100_000 },
     })
     const hookRes = await fetch(`${rtPlat.baseUrl}/api/container/v1/billing/store-events`, {
-      method: 'POST', body: fulfilledBody,
-      headers: { 'Content-Type': 'application/json', 'X-AgentRouter-Event-Id': evFulfilled, 'X-AgentRouter-Timestamp': String(nowSec), 'X-AgentRouter-Signature': signWebhookPayload({ bodyJson: fulfilledBody, timestamp: nowSec, eventId: evFulfilled, secret: webhookSecret }) },
+      method: 'POST', body: topupBody,
+      headers: { 'Content-Type': 'application/json', 'X-AgentRouter-Event-Id': evTopup, 'X-AgentRouter-Timestamp': String(nowSec), 'X-AgentRouter-Signature': signWebhookPayload({ bodyJson: topupBody, timestamp: nowSec, eventId: evTopup, secret: webhookSecret }) },
     })
     expect(hookRes.status).toBe(200)
-    const proAfterHook = (await rtPlat.store.pool.query(`SELECT quota_status, worker_arrears_credits FROM projects WHERE id = $1`, [proProj.id])).rows[0]!
+    expect(stub.debitCalls.length).toBe(1)
+    expect(stub.debitCalls[0]).toMatchObject({ allowProtectedFloorDraw: false, meters: [{ meterKey: 'worker_arrears_settlement', quantity: 4999 }] })
+    expect(stub.accounts.get('acc_usr_pro')!.walletBalancePoints).toBe(95_001)
+    const proAfterHook = (await rtPlat.store.pool.query(`SELECT quota_status, worker_arrears_credits, worker_quota_paused_at FROM projects WHERE id = $1`, [proProj.id])).rows[0]!
     expect(['normal', 'metered_overage']).toContain(proAfterHook.quota_status)
-    expect(Number(proAfterHook.worker_arrears_credits)).toBe(4999)
+    expect(Number(proAfterHook.worker_arrears_credits)).toBe(0)
+    expect(proAfterHook.worker_quota_paused_at).toBeNull()
 
     // P1-8: Calling assertProjectQuotaAllowsExecutionTx directly inside a TX with cold cache MUST NOT trigger any Store HTTP call!
     rtPlat.store.billingAuthority.invalidateStoreAccountCache('acc_usr_pro')

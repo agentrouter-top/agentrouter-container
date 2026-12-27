@@ -38,6 +38,9 @@ import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import { mergeAutoReleaseSubjectsFromOverrides } from '../operator/operator-overrides-query.ts'
 import {
   attachLaneQuotaToUsageSummary,
+  buildLocalSubscriptionLanePools,
+  clearBlockedStatusIfPoolsHaveRemaining,
+  isPointsPoolSubscription,
   type WalletActiveLeaseTotals,
 } from '../billing/lane-quota-engine.ts'
 import { extractSubscriptionUnifiedFields } from '../billing/plan-catalog-repo.ts'
@@ -267,7 +270,7 @@ export function toIsoOrNull(val: unknown): string | null {
 export function mapProject(
   row: Record<string, unknown>,
   usageQuotaPolicy: UsageQuotaPolicy | null = null,
-  overlay: ProjectBillingOverlay & { pools?: readonly import('@agentrouter-top/container-protocol').BillingQuotaPool[] } = {},
+  overlay: ProjectBillingOverlay = {},
 ): Project {
   const hasRecordedUsage =
     Number(row.usage_billable_tokens ?? 0) > 0 ||
@@ -279,37 +282,26 @@ export function mapProject(
 
   const rawSummary =
     usageQuotaPolicy || hasRecordedUsage
-      ? evaluateUsageQuotaState({
-          policy: usageQuotaPolicy,
-          billingMode: overlay.billingMode,
-          payerType: overlay.payerType,
-          payerAccountId: overlay.payerAccountId,
-          payerName: overlay.payerName,
-          inputTokens: Number(row.usage_input_tokens ?? 0),
-          cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
-          outputTokens: Number(row.usage_output_tokens ?? 0),
-          billableTokens: Number(row.usage_billable_tokens ?? 0),
-          turnCount: Number(row.usage_turn_count ?? 0),
-          bonusTokens: Number(row.bonus_tokens ?? 0),
-          monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
-          monthlyPassTokensTotal: overlay.monthlyPassTokensTotal,
-          monthlyPassTokensUsed: overlay.monthlyPassTokensUsed,
-          monthlyPassPlanLabel: overlay.monthlyPassPlanLabel,
-          memberMonthlyTokenLimit: overlay.memberMonthlyTokenLimit,
-          memberMonthlyTokensUsed: overlay.memberMonthlyTokensUsed,
-          overageUnitsBilled: Number(row.overage_units_billed ?? 0),
-          overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
-          workerArrearsCredits: Number(row.worker_arrears_credits ?? 0),
-          availableBalanceCredits: overlay.availableBalanceCredits,
-          persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
-          warnedAt: toIsoOrNull(row.usage_warned_at),
-          overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
-          blockedAt: toIsoOrNull(row.usage_blocked_at),
-          updatedAt: toIsoOrNull(row.usage_updated_at),
-          subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
-          trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
-          trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
-        })
+      ? clearBlockedStatusIfPoolsHaveRemaining(
+          evaluateUsageQuotaState({
+            policy: usageQuotaPolicy, billingMode: overlay.billingMode, payerType: overlay.payerType,
+            payerAccountId: overlay.payerAccountId, payerName: overlay.payerName,
+            inputTokens: Number(row.usage_input_tokens ?? 0), cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
+            outputTokens: Number(row.usage_output_tokens ?? 0), billableTokens: Number(row.usage_billable_tokens ?? 0),
+            turnCount: Number(row.usage_turn_count ?? 0), bonusTokens: Number(row.bonus_tokens ?? 0),
+            monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
+            monthlyPassTokensTotal: overlay.monthlyPassTokensTotal, monthlyPassTokensUsed: overlay.monthlyPassTokensUsed,
+            monthlyPassPlanLabel: overlay.monthlyPassPlanLabel, memberMonthlyTokenLimit: overlay.memberMonthlyTokenLimit,
+            memberMonthlyTokensUsed: overlay.memberMonthlyTokensUsed, overageUnitsBilled: Number(row.overage_units_billed ?? 0),
+            overageCreditsCharged: Number(row.overage_credits_charged ?? 0), workerArrearsCredits: Number(row.worker_arrears_credits ?? 0),
+            availableBalanceCredits: overlay.availableBalanceCredits, persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
+            warnedAt: toIsoOrNull(row.usage_warned_at), overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
+            blockedAt: toIsoOrNull(row.usage_blocked_at), updatedAt: toIsoOrNull(row.usage_updated_at),
+            subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
+            trafficBytesIn: Number(row.traffic_bytes_in ?? 0), trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
+          }),
+          overlay.pools,
+        )
       : null
 
   const usageSummary =
@@ -497,10 +489,11 @@ export async function enrichProjectRowsQuery(params: {
     const subject = String(row.subject)
     const acc = row.billing_account_id ? accountsById.get(String(row.billing_account_id)) : personalBySubject.get(subject)
     const sub = acc ? activeSubsByAccount.get(acc.id) ?? null : null
-    const subIsPoints = sub?.poolUnit === 'points' || (sub?.poolPointsTotal ?? 0) > 0
+    const subIsPoints = isPointsPoolSubscription(sub)
     const walletSubject = acc?.walletSubject ?? subject
     const memberKey = acc && acc.type === 'organization' ? `${acc.id}::${subject}` : null
     const remoteSnap = remoteSnapshotsByKey?.get(`${subject}::${row.billing_account_id ? String(row.billing_account_id) : ''}`)
+    const effectivePools = remoteSnap?.pools?.length ? remoteSnap.pools : buildLocalSubscriptionLanePools(sub)
     const overlay: ProjectBillingOverlay = {
       billingMode,
       payerType: acc?.type ?? 'personal',
@@ -509,6 +502,7 @@ export async function enrichProjectRowsQuery(params: {
       monthlyPassTokensTotal: sub && !subIsPoints ? sub.monthlyTokensTotal : null,
       monthlyPassTokensUsed: sub && !subIsPoints ? sub.monthlyTokensUsed : 0,
       monthlyPassPlanLabel: remoteSnap?.activePlan?.planLabel ?? (sub ? sub.planLabel : null),
+      ...(effectivePools ? { pools: effectivePools } : {}),
       ...(memberKey !== null ? { memberMonthlyTokenLimit: memberLimits.has(memberKey) ? (memberLimits.get(memberKey) ?? null) : null, memberMonthlyTokensUsed: memberUsage.get(memberKey) ?? 0 } : {}),
     }
     const overrideBalance = balanceOverrides?.get(String(row.id))
@@ -521,7 +515,6 @@ export async function enrichProjectRowsQuery(params: {
     })
     return mapProject(row, policy, {
       ...overlay, laneQuotaPolicy: resolvedLane.policy, laneQuotaSource: resolvedLane.source, activeLeases: activeLeasesByWallet.get(walletSubject),
-      ...(remoteSnap?.pools ? { pools: remoteSnap.pools } : {}),
       ...(effectiveAutoReleaseSubjects ? { autoReleaseSubjects: effectiveAutoReleaseSubjects } : {}),
       ...(liveBalance !== undefined ? { availableBalanceCredits: liveBalance } : {}),
     })

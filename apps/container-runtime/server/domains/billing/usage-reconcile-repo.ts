@@ -16,7 +16,10 @@ import {
   EMPTY_ACTIVE_LEASE_TOTALS,
   applyLaneUsageDeltas,
   attachLaneQuotaToUsageSummary,
+  buildLocalSubscriptionLanePools,
+  clearBlockedStatusIfPoolsHaveRemaining,
   computeWalletTargetReserveCredits,
+  isPointsPoolSubscription,
   parseUsageByLane,
   settleArrearsAcrossLanes,
 } from './lane-quota-engine.ts'
@@ -108,7 +111,7 @@ export class UsageReconcileDomain {
     const billingMode = this.ctx.getBillingMode()
 
     const candidates = await this.ctx.pool.query(
-      `SELECT id, subject, billing_account_id FROM projects WHERE ${whereClause} ORDER BY updated_at DESC`,
+      `SELECT id, subject, billing_account_id, worker_arrears_credits FROM projects WHERE ${whereClause} ORDER BY updated_at DESC`,
       params,
     )
     const results: Array<{ projectId: string; unblocked: boolean; chargedCredits: number; usageSummary: ProjectUsageSummary }> = []
@@ -116,12 +119,30 @@ export class UsageReconcileDomain {
 
     for (const row of candidates.rows) {
       const projectId = String(row.id)
-      const remoteSnap =
+      const subj = String(row.subject)
+      const bAccId = row.billing_account_id ? String(row.billing_account_id) : null
+      let remoteSnap =
         billingAuth && billingAuth.mode !== 'standalone'
-          ? await billingAuth.getBillingSnapshot(String(row.subject), {
-              billingAccountId: row.billing_account_id ? String(row.billing_account_id) : null,
-            })
+          ? await billingAuth.getBillingSnapshot(subj, { billingAccountId: bAccId })
           : null
+      // P1 #2 (idempotent Store arrears settlement BEFORE TX — zero HTTP under PG locks, zero free forgiveness!)
+      let remoteArrearsSettled = 0
+      const pendingArrears = Math.max(0, Number(row.worker_arrears_credits ?? 0))
+      if (billingAuth && billingAuth.mode !== 'standalone' && remoteSnap && pendingArrears > 0) {
+        const preLane = this.ctx.resolveLaneQuotaPolicy(undefined, {
+          activePlanId: remoteSnap.activePlan?.planId ?? null,
+          activePlanLaneQuotaPolicy: remoteSnap.activePlan?.laneQuotaPolicySnapshot ?? null,
+        }).policy
+        const settled = await billingAuth.settleRemoteWorkerArrears({
+          projectId, subject: subj, billingAccountId: remoteSnap.billingAccountId,
+          storeAccountId: remoteSnap.storeAccountId, arrearsCredits: pendingArrears,
+          lanePolicy: preLane, snapshot: remoteSnap,
+        })
+        if (settled.settledPoints > 0) {
+          remoteArrearsSettled = settled.settledPoints
+          remoteSnap = await billingAuth.getBillingSnapshot(subj, { billingAccountId: bAccId })
+        }
+      }
       const outcome = await withTransaction(this.ctx.pool, async (client) => {
         // Strict lock order: projects -> billing_subscriptions -> credit_accounts -> worker_dispatch_leases
         const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
@@ -209,10 +230,17 @@ export class UsageReconcileDomain {
           nextUsageByLane = settleArrearsAcrossLanes(nextUsageByLane, workerArrearsCharge, lanePolicy.gatedLanes[0] ?? 'worker')
         }
         const effectiveBalance = remoteSnap ? remoteSnap.wallet.effectiveTotalBalancePoints : balance
-        // NEVER forgive remote `worker_arrears_credits` for free on Store pool/webhook reconcile (P0-6):
-        // unpaid arrears remain recorded on `projects.worker_arrears_credits` until actually settled!
-
-        const chargeNow = protChargeNow + workerArrearsCharge
+        // Apply ONLY actually-settled remote Store arrears (zero free forgiveness — P0-6 + P1 #2)!
+        let appliedRemoteArrears = 0
+        if (remoteArrearsSettled > 0 && nextWorkerArrears > 0) {
+          appliedRemoteArrears = Math.min(nextWorkerArrears, remoteArrearsSettled)
+          nextWorkerArrears -= appliedRemoteArrears
+          nextCreditsCharged += appliedRemoteArrears
+          nextWkCredits += appliedRemoteArrears
+          nextUnitsBilled = Math.floor(nextCreditsCharged / policy.overageCreditsPerUnit)
+          nextUsageByLane = settleArrearsAcrossLanes(nextUsageByLane, appliedRemoteArrears, lanePolicy.gatedLanes[0] ?? 'worker')
+        }
+        const chargeNow = protChargeNow + workerArrearsCharge + appliedRemoteArrears
         if (chargeNow > 0 && billingCtx.account.type === 'organization') {
           await client.query(
             `INSERT INTO billing_member_period_usage (
@@ -227,67 +255,42 @@ export class UsageReconcileDomain {
         }
 
         const nowIso = new Date().toISOString()
-        const evaluated = evaluateUsageQuotaState({
-          policy,
-          billingMode,
-          payerType: billingCtx.account.type,
-          payerAccountId: billingCtx.account.id,
-          payerName: billingCtx.account.name,
-          inputTokens: Number(projRow.usage_input_tokens ?? 0),
-          cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
-          outputTokens: Number(projRow.usage_output_tokens ?? 0),
-          billableTokens,
-          turnCount: Number(projRow.usage_turn_count ?? 0),
-          bonusTokens,
-          monthlyTokensCharged,
-          monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
-          monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
-          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
-          ...(billingCtx.account.type === 'organization'
-            ? {
-                memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
-                memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
-              }
-            : {}),
-          overageUnitsBilled: nextUnitsBilled,
-          overageCreditsCharged: nextCreditsCharged,
-          workerArrearsCredits: nextWorkerArrears,
-          availableBalanceCredits: effectiveBalance,
-          persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
-          warnedAt: toIsoOrNull(projRow.usage_warned_at),
-          overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
-          blockedAt: toIsoOrNull(projRow.usage_blocked_at),
-          updatedAt: nowIso,
-          subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
-          trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
-          trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
-        })
-        if (hasRemotePool && evaluated.blocked && evaluated.quotaStatus === 'blocked_insufficient_credits') {
-          evaluated.blocked = false
-          evaluated.quotaStatus = 'normal'
-          evaluated.blockReason = null
-        }
+        const subIsPoints = isPointsPoolSubscription(billingCtx.subscription)
+        const effectivePools = remoteSnap?.pools?.length
+          ? remoteSnap.pools
+          : buildLocalSubscriptionLanePools(billingCtx.subscription)
+        const evaluated = clearBlockedStatusIfPoolsHaveRemaining(
+          evaluateUsageQuotaState({
+            policy, billingMode, payerType: billingCtx.account.type, payerAccountId: billingCtx.account.id, payerName: billingCtx.account.name,
+            inputTokens: Number(projRow.usage_input_tokens ?? 0), cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+            outputTokens: Number(projRow.usage_output_tokens ?? 0), billableTokens, turnCount: Number(projRow.usage_turn_count ?? 0),
+            bonusTokens, monthlyTokensCharged,
+            monthlyPassTokensTotal: !subIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : null,
+            monthlyPassTokensUsed: !subIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0,
+            monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+            ...(billingCtx.account.type === 'organization' ? { memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit, memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed } : {}),
+            overageUnitsBilled: nextUnitsBilled, overageCreditsCharged: nextCreditsCharged, workerArrearsCredits: nextWorkerArrears,
+            availableBalanceCredits: effectiveBalance, persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
+            warnedAt: toIsoOrNull(projRow.usage_warned_at), overageStartedAt: toIsoOrNull(projRow.usage_overage_started_at),
+            blockedAt: toIsoOrNull(projRow.usage_blocked_at), updatedAt: nowIso,
+            subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+            trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0), trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
+          }),
+          effectivePools,
+        )
 
-        const leaseMap = await this.ctx.getActiveLeaseTotalsByWalletTx(client, [
-          billingCtx.walletSubject,
-        ])
+        const leaseMap = await this.ctx.getActiveLeaseTotalsByWalletTx(client, [billingCtx.walletSubject])
         const activeLeases = leaseMap.get(billingCtx.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
         const evaluatedWithLane = attachLaneQuotaToUsageSummary({
           summary: {
-            ...evaluated,
-            frontdeskBillableTokens: Number(projRow.usage_frontdesk_billable_tokens ?? 0),
+            ...evaluated, frontdeskBillableTokens: Number(projRow.usage_frontdesk_billable_tokens ?? 0),
             workerBillableTokens: Number(projRow.usage_worker_billable_tokens ?? 0),
-            frontdeskCreditsCharged: nextFdCredits,
-            workerCreditsCharged: nextWkCredits,
-            workerArrearsCredits: nextWorkerArrears,
-            usageByLane: nextUsageByLane,
+            frontdeskCreditsCharged: nextFdCredits, workerCreditsCharged: nextWkCredits,
+            workerArrearsCredits: nextWorkerArrears, usageByLane: nextUsageByLane,
           },
-          usageQuotaPolicy: policy,
-          lanePolicy,
-          lanePolicySource: laneSource,
-          availableBalanceCredits: effectiveBalance,
-          leases: activeLeases,
-          ...(remoteSnap?.pools?.length ? { pools: remoteSnap.pools } : {}),
+          usageQuotaPolicy: policy, lanePolicy, lanePolicySource: laneSource,
+          availableBalanceCredits: effectiveBalance, leases: activeLeases,
+          ...(effectivePools ? { pools: effectivePools } : {}),
         })
 
         const unblocked = wasBlocked && !evaluated.blocked

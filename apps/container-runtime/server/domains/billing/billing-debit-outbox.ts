@@ -171,7 +171,8 @@ export class BillingDebitOutboxService {
           )
           if (!upd.rows[0]) return null
           const prefix = `usage:${projectId}:`
-          const reportIdemKey = payload.idempotencyKey.startsWith(prefix) ? payload.idempotencyKey.slice(prefix.length) : payload.idempotencyKey
+          const rawReportKey = payload.idempotencyKey.startsWith(prefix) ? payload.idempotencyKey.slice(prefix.length) : payload.idempotencyKey
+          const reportIdemKey = rawReportKey.replace(/:(?:protected|gated)$/, '')
           await client.query(`UPDATE project_usage_reports SET store_debit_receipt_id = $3 WHERE project_id = $1 AND idempotency_key = $2`, [projectId, reportIdemKey, receipt.receiptId])
           const arrearsInt = Math.max(0, Math.ceil(Number(receipt.unsettledWorkerArrearsPoints ?? 0)))
           if (arrearsInt > 0) {

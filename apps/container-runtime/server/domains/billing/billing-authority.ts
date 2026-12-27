@@ -68,40 +68,10 @@ export {
   type PrepareRemoteUsageDebitResult,
 }
 
-export interface BillingAuthorityContext {
-  appId?: string
-  displayName?: string | null
-  isGuest?: boolean
-  isExplicitOperator?: boolean
-  billingAccountId?: string | null
-  queryable?: Pool | PoolClient
-  bypassCache?: boolean
-}
-
-export interface EvaluateUsageDeductionInput {
-  subject: string
-  amountPoints: number
-  lane: string
-  billingAccountId?: string | null
-  snapshot?: BillingSnapshot
-  laneQuotaPolicy?: LaneQuotaPolicy
-  extraPools?: readonly BillingQuotaPool[]
-  platformWalletPointsOverride?: number
-}
-
-export interface BillingResilienceDecision {
-  allowed: boolean
-  degraded: boolean
-  window: StoreResilienceWindow | 'local'
-  reason: string
-  workerQuotaState: WorkerQuotaState
-}
-
-export type RemoteSnapshotWithFreshness = {
-  snapshot: BillingSnapshot
-  freshness: StoreSnapshotFreshness | null
-  storeAccountId: string | null
-}
+export interface BillingAuthorityContext { appId?: string; displayName?: string | null; isGuest?: boolean; isExplicitOperator?: boolean; billingAccountId?: string | null; queryable?: Pool | PoolClient; bypassCache?: boolean }
+export interface EvaluateUsageDeductionInput { subject: string; amountPoints: number; lane: string; billingAccountId?: string | null; snapshot?: BillingSnapshot; laneQuotaPolicy?: LaneQuotaPolicy; extraPools?: readonly BillingQuotaPool[]; platformWalletPointsOverride?: number }
+export interface BillingResilienceDecision { allowed: boolean; degraded: boolean; window: StoreResilienceWindow | 'local'; reason: string; workerQuotaState: WorkerQuotaState }
+export type RemoteSnapshotWithFreshness = { snapshot: BillingSnapshot; freshness: StoreSnapshotFreshness | null; storeAccountId: string | null }
 
 export interface BillingAuthority {
   readonly mode: BillingAuthorityMode
@@ -132,6 +102,7 @@ export interface BillingAuthority {
   prepareRemoteUsageDebitTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult>
   applyStandalonePointsUsageTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult>
   settleRemoteUsageDebitPostTx(outboxIds: string | readonly string[] | null): Promise<BillingOutboxDeliveryResult | null>
+  settleRemoteWorkerArrears(input: { projectId: string; subject: string; billingAccountId: string; storeAccountId?: string | null; arrearsCredits: number; lanePolicy: LaneQuotaPolicy; snapshot: BillingSnapshot }): Promise<{ settledPoints: number; receiptId: string | null }>
   claimTrialGrant(input: Omit<ClaimTrialGrantInput, 'appId'> & { appId?: string }): Promise<ClaimTrialGrantResult>
   evaluateUsageDeduction(input: EvaluateUsageDeductionInput): Promise<{
     snapshot: BillingSnapshot
@@ -367,6 +338,10 @@ export class StandaloneBillingAuthority implements BillingAuthority {
 
   async settleRemoteUsageDebitPostTx(_outboxIds: string | readonly string[] | null): Promise<BillingOutboxDeliveryResult | null> { return null }
 
+  async settleRemoteWorkerArrears(_input: { projectId: string; subject: string; billingAccountId: string; storeAccountId?: string | null; arrearsCredits: number; lanePolicy: LaneQuotaPolicy; snapshot: BillingSnapshot }): Promise<{ settledPoints: number; receiptId: string | null }> {
+    return { settledPoints: 0, receiptId: null }
+  }
+
   claimTrialGrant(input: Omit<ClaimTrialGrantInput, 'appId'> & { appId?: string }): Promise<ClaimTrialGrantResult> {
     return claimTrialGrant(this.pool, { ...input, appId: input.appId?.trim() || this.appId, fingerprintSalt: input.fingerprintSalt ?? this.fingerprintSalt }, { env: this.env, catalogEntries: this.planCatalog })
   }
@@ -592,6 +567,24 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
       storeQueuedCredits += leg.dueCredits
     }
     return { ...emptyRemoteDebitResult('platform_shared', true, allMeters, outboxIds), storeQueuedCredits }
+  }
+
+  override async settleRemoteWorkerArrears(input: { projectId: string; subject: string; billingAccountId: string; storeAccountId?: string | null; arrearsCredits: number; lanePolicy: LaneQuotaPolicy; snapshot: BillingSnapshot }): Promise<{ settledPoints: number; receiptId: string | null }> {
+    const owed = Math.max(0, Math.floor(input.arrearsCredits))
+    if (owed <= 0 || !this.storeClient) return { settledPoints: 0, receiptId: null }
+    const storeAccountId = input.storeAccountId ?? input.snapshot.storeAccountId ?? this.resolveStoreAccountId(input.subject)
+    if (!storeAccountId) return { settledPoints: 0, receiptId: null }
+    const settleTarget = Math.min(owed, computeCachedWorkerBufferPoints(input.snapshot, input.lanePolicy, 0))
+    if (settleTarget <= 0) return { settledPoints: 0, receiptId: null }
+    const protectedFloorPoints = computeWalletTargetReserveCredits(input.snapshot.wallet.platformBalancePoints, input.snapshot.payerType, input.lanePolicy)
+    try {
+      const receipt = await this.storeClient.debitUsage({
+        idempotencyKey: `arrears:${input.projectId}:${owed}:${settleTarget}`, account: storeAccountId, projectId: input.projectId, lane: 'worker',
+        occurredAt: new Date().toISOString(), allowProtectedFloorDraw: false, protectedFloorPoints,
+        meters: [{ meterKey: 'worker_arrears_settlement', quantity: settleTarget, breakdown: { projectId: input.projectId, arrearsCredits: owed } }],
+      })
+      return { settledPoints: Math.min(owed, Math.max(0, Math.floor(Number(receipt.chargedPoints ?? 0)))), receiptId: receipt.receiptId ?? null }
+    } catch { return { settledPoints: 0, receiptId: null } }
   }
 
   override async settleRemoteUsageDebitPostTx(outboxIds: string | readonly string[] | null): Promise<BillingOutboxDeliveryResult | null> {

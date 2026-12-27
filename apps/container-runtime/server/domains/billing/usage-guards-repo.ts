@@ -14,7 +14,10 @@ import { toIsoOrNull } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
 import {
   applyLaneUsageDeltas,
+  buildLocalSubscriptionLanePools,
+  clearBlockedStatusIfPoolsHaveRemaining,
   computeWalletTargetReserveCredits,
+  isPointsPoolSubscription,
   parseUsageByLane,
   settleArrearsAcrossLanes,
 } from './lane-quota-engine.ts'
@@ -40,42 +43,47 @@ export class UsageGuardsDomain {
         lockSubscription: true,
       })
       const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
+      const subIsPoints = isPointsPoolSubscription(billingCtx.subscription)
+      const localPools = buildLocalSubscriptionLanePools(billingCtx.subscription)
       const nowIso = new Date().toISOString()
-      const evaluated = evaluateUsageQuotaState({
-        policy,
-        billingMode: this.ctx.getBillingMode(),
-        payerType: billingCtx.account.type,
-        payerAccountId: billingCtx.account.id,
-        payerName: billingCtx.account.name,
-        inputTokens: Number(row.usage_input_tokens ?? 0),
-        cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
-        outputTokens: Number(row.usage_output_tokens ?? 0),
-        billableTokens: Number(row.usage_billable_tokens ?? 0),
-        turnCount: Number(row.usage_turn_count ?? 0),
-        bonusTokens: Number(row.bonus_tokens ?? 0),
-        monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
-        monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
-        monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
-        monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
-        ...(billingCtx.account.type === 'organization'
-          ? {
-              memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
-              memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
-            }
-          : {}),
-        overageUnitsBilled: Number(row.overage_units_billed ?? 0),
-        overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
-        workerArrearsCredits: Number(row.worker_arrears_credits ?? 0),
-        availableBalanceCredits: acc.balanceCredits,
-        persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
-        warnedAt: toIsoOrNull(row.usage_warned_at),
-        overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
-        blockedAt: toIsoOrNull(row.usage_blocked_at),
-        updatedAt: nowIso,
-        subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
-        trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
-        trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
-      })
+      const evaluated = clearBlockedStatusIfPoolsHaveRemaining(
+        evaluateUsageQuotaState({
+          policy,
+          billingMode: this.ctx.getBillingMode(),
+          payerType: billingCtx.account.type,
+          payerAccountId: billingCtx.account.id,
+          payerName: billingCtx.account.name,
+          inputTokens: Number(row.usage_input_tokens ?? 0),
+          cacheReadTokens: Number(row.usage_cache_read_tokens ?? 0),
+          outputTokens: Number(row.usage_output_tokens ?? 0),
+          billableTokens: Number(row.usage_billable_tokens ?? 0),
+          turnCount: Number(row.usage_turn_count ?? 0),
+          bonusTokens: Number(row.bonus_tokens ?? 0),
+          monthlyTokensCharged: Number(row.usage_monthly_pass_tokens ?? 0),
+          monthlyPassTokensTotal: !subIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : null,
+          monthlyPassTokensUsed: !subIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0,
+          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+          ...(billingCtx.account.type === 'organization'
+            ? {
+                memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
+                memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
+              }
+            : {}),
+          overageUnitsBilled: Number(row.overage_units_billed ?? 0),
+          overageCreditsCharged: Number(row.overage_credits_charged ?? 0),
+          workerArrearsCredits: Number(row.worker_arrears_credits ?? 0),
+          availableBalanceCredits: acc.balanceCredits,
+          persistedQuotaStatus: (row.quota_status || 'normal') as ProjectQuotaStatus,
+          warnedAt: toIsoOrNull(row.usage_warned_at),
+          overageStartedAt: toIsoOrNull(row.usage_overage_started_at),
+          blockedAt: toIsoOrNull(row.usage_blocked_at),
+          updatedAt: nowIso,
+          subagentRunsCount: Number(row.usage_subagent_runs_count ?? 0),
+          trafficBytesIn: Number(row.traffic_bytes_in ?? 0),
+          trafficBytesOut: Number(row.traffic_bytes_out ?? 0),
+        }),
+        localPools,
+      )
       if (evaluated.quotaStatus !== 'blocked_insufficient_credits') return null
 
       const prevBlocked = isProjectQuotaBlocked((row.quota_status || 'normal') as ProjectQuotaStatus)

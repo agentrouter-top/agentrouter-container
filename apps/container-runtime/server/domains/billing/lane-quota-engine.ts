@@ -319,6 +319,63 @@ export function settleArrearsAcrossLanes(
   return applyLaneUsageDeltas(current, deltas)
 }
 
+export function isPointsPoolSubscription(
+  sub: { poolUnit?: string | null; poolPointsTotal?: number | null } | null | undefined,
+): boolean {
+  return Boolean(sub && (sub.poolUnit === 'points' || (sub.poolPointsTotal ?? 0) > 0))
+}
+
+export function buildLocalSubscriptionLanePools(
+  sub:
+    | {
+        id?: string
+        planKind?: string
+        poolUnit?: 'points' | 'billable_tokens'
+        poolPointsTotal?: number
+        poolPointsUsed?: number
+        workerPoolCapPoints?: number | null
+        workerPoolUsedPoints?: number
+        workerFrozenReason?: string | null
+        monthlyTokensTotal: number
+        monthlyTokensUsed: number
+      }
+    | null
+    | undefined,
+): LaneQuotaAccountSnapshot['pools'] | undefined {
+  if (!sub) return undefined
+  const isPoints = isPointsPoolSubscription(sub)
+  if (!isPoints && !sub.workerFrozenReason && sub.workerPoolCapPoints === undefined) return undefined
+  const totalAmount = isPoints ? nonNegInt(sub.poolPointsTotal) : nonNegInt(sub.monthlyTokensTotal)
+  const usedAmount = isPoints ? nonNegInt(sub.poolPointsUsed) : nonNegInt(sub.monthlyTokensUsed)
+  return [
+    {
+      poolId: sub.id ?? 'sub_active',
+      planKind: sub.planKind ?? 'monthly_pool',
+      unit: isPoints ? 'points' : 'billable_tokens',
+      totalAmount,
+      usedAmount,
+      remainingAmount: Math.max(0, totalAmount - usedAmount),
+      workerPoolCapAmount: sub.workerPoolCapPoints ?? null,
+      workerPoolUsedAmount: nonNegInt(sub.workerPoolUsedPoints),
+      workerFrozenReason: sub.workerFrozenReason ?? null,
+    },
+  ]
+}
+
+export function clearBlockedStatusIfPoolsHaveRemaining<
+  T extends { blocked: boolean; quotaStatus: ProjectUsageSummary['quotaStatus']; blockReason?: string | null },
+>(summary: T, pools?: LaneQuotaAccountSnapshot['pools']): T {
+  if (
+    Array.isArray(pools) &&
+    pools.some((p) => p.remainingAmount > 0) &&
+    summary.blocked &&
+    summary.quotaStatus === 'blocked_insufficient_credits'
+  ) {
+    return { ...summary, blocked: false, quotaStatus: 'normal', blockReason: null }
+  }
+  return summary
+}
+
 export function attachLaneQuotaToUsageSummary(params: {
   summary: ProjectUsageSummary
   usageQuotaPolicy: UsageQuotaPolicy | null
@@ -332,7 +389,8 @@ export function attachLaneQuotaToUsageSummary(params: {
   perLaneDailyTokensUsed?: Record<string, number>
   pools?: LaneQuotaAccountSnapshot['pools']
 }): ProjectUsageSummary {
-  const { summary, usageQuotaPolicy, lanePolicy, lanePolicySource, projRow, leases } = params
+  const { usageQuotaPolicy, lanePolicy, lanePolicySource, projRow, leases } = params
+  const summary = clearBlockedStatusIfPoolsHaveRemaining(params.summary, params.pools)
   const minCreditsToContinue =
     usageQuotaPolicy?.minCreditsToContinue ??
     (usageQuotaPolicy?.overageMode === 'metered_overage'
@@ -444,52 +502,24 @@ export function buildAccountBillingLaneQuota(params: {
     (usageQuotaPolicy?.overageMode === 'metered_overage'
       ? usageQuotaPolicy.overageCreditsPerUnit
       : 0)
-  const subPools: LaneQuotaAccountSnapshot['pools'] =
-    activeSubscription &&
-    (activeSubscription.workerFrozenReason ||
-      activeSubscription.workerPoolCapPoints !== undefined ||
-      (activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0))
-      ? [
-          {
-            poolId: activeSubscription.id ?? 'sub_active',
-            planKind: activeSubscription.planKind ?? 'monthly_pool',
-            unit:
-              activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0
-                ? 'points'
-                : 'billable_tokens',
-            totalAmount:
-              activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0
-                ? (activeSubscription.poolPointsTotal ?? 0)
-                : activeSubscription.monthlyTokensTotal,
-            usedAmount:
-              activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0
-                ? (activeSubscription.poolPointsUsed ?? 0)
-                : activeSubscription.monthlyTokensUsed,
-            remainingAmount: Math.max(
-              0,
-              activeSubscription.poolUnit === 'points' && (activeSubscription.poolPointsTotal ?? 0) > 0
-                ? (activeSubscription.poolPointsTotal ?? 0) - (activeSubscription.poolPointsUsed ?? 0)
-                : activeSubscription.monthlyTokensTotal - activeSubscription.monthlyTokensUsed,
-            ),
-            workerPoolCapAmount: activeSubscription.workerPoolCapPoints ?? null,
-            workerPoolUsedAmount: activeSubscription.workerPoolUsedPoints ?? 0,
-            workerFrozenReason: activeSubscription.workerFrozenReason ?? null,
-          },
-        ]
-      : undefined
+  const subIsPoints = isPointsPoolSubscription(activeSubscription)
+  const effectivePools = params.pools ?? buildLocalSubscriptionLanePools(activeSubscription)
+  const effectiveEval = clearBlockedStatusIfPoolsHaveRemaining(evalSummary, effectivePools)
   return buildLaneQuotaSummary(
     {
       payerType: params.payerType,
       totalBalanceCredits: params.balanceCredits,
-      overageMode: evalSummary.overageMode,
+      overageMode: effectiveEval.overageMode,
       minCreditsToContinue: minCredits,
-      projectQuotaBlocked: evalSummary.blocked,
-      projectQuotaStatus: evalSummary.quotaStatus,
-      monthlyPassTokensTotal: activeSubscription?.monthlyTokensTotal ?? null,
-      monthlyPassTokensUsed: activeSubscription?.monthlyTokensUsed ?? 0,
-      effectiveIncludedTokens: evalSummary.effectiveIncludedTokens,
+      projectQuotaBlocked: effectiveEval.blocked,
+      projectQuotaStatus: effectiveEval.quotaStatus,
+      monthlyPassTokensTotal:
+        activeSubscription && !subIsPoints ? activeSubscription.monthlyTokensTotal : null,
+      monthlyPassTokensUsed:
+        activeSubscription && !subIsPoints ? activeSubscription.monthlyTokensUsed : 0,
+      effectiveIncludedTokens: effectiveEval.effectiveIncludedTokens,
       nonPassBillableTokens: 0,
-      hardCapTokens: evalSummary.hardCapTokens,
+      hardCapTokens: effectiveEval.hardCapTokens,
       billableTokens: 0,
       memberMonthlyTokenLimit: params.memberMonthlyTokenLimit,
       memberMonthlyTokensUsed: params.memberMonthlyTokensUsed,
@@ -497,7 +527,7 @@ export function buildAccountBillingLaneQuota(params: {
       activeLeasedPassTokens: activeLeases.activeLeasedPassTokens,
       activeLeasedIncludedTokens: activeLeases.activeLeasedIncludedTokens,
       activeWorkerLeases: activeLeases.activeWorkerLeases,
-      ...(params.pools ? { pools: params.pools } : subPools ? { pools: subPools } : {}),
+      ...(effectivePools ? { pools: effectivePools } : {}),
       ...(params.workerArrearsCredits !== undefined
         ? { workerArrearsCredits: params.workerArrearsCredits }
         : {}),
@@ -562,13 +592,17 @@ export async function assertReserveBulkWriteAllowedTx(
   const overlay = ctx.buildBillingOverlayFromContext(billingCtx, {
     availableBalanceCredits: availBal,
   })
+  const effectivePools =
+    remoteMeta?.snapshot.pools?.length
+      ? remoteMeta.snapshot.pools
+      : buildLocalSubscriptionLanePools(billingCtx.subscription)
   const liveProject = ctx.mapProjectRow(projRow, availBal, {
     ...overlay,
-    ...(remoteMeta?.snapshot.pools ? { pools: remoteMeta.snapshot.pools } : {}),
+    ...(effectivePools ? { pools: effectivePools } : {}),
     laneQuotaPolicy: lanePolicy,
     laneQuotaSource: laneSource,
     activeLeases: leasesMap.get(billingCtx.walletSubject),
-  } as Parameters<StoreDomainContext['mapProjectRow']>[2])
+  })
   const wqState = liveProject.usageSummary?.laneQuota?.workerQuotaState
   if (wqState !== 'reserve_only' && wqState !== 'exhausted') return
 

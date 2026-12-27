@@ -20,8 +20,11 @@ import {
   EMPTY_ACTIVE_LEASE_TOTALS,
   applyLaneUsageDeltas,
   attachLaneQuotaToUsageSummary,
+  buildLocalSubscriptionLanePools,
   classifyLane,
+  clearBlockedStatusIfPoolsHaveRemaining,
   computeDualPoolUsageSettlement,
+  isPointsPoolSubscription,
   parseUsageByLane,
   resolveLaneQuotaMessages,
 } from './lane-quota-engine.ts'
@@ -105,46 +108,35 @@ export class UsageReportDomain {
           laneQuotaSource: laneSource,
           activeLeases,
         })
+        const dupSubIsPoints = isPointsPoolSubscription(billingCtx.subscription)
+        const dupPools =
+          this.ctx.billingAuthority && this.ctx.billingAuthority.mode !== 'standalone'
+            ? (this.ctx.billingAuthority.getCachedSnapshotForTx(subject, billingCtx.account)?.snapshot.pools ?? buildLocalSubscriptionLanePools(billingCtx.subscription))
+            : buildLocalSubscriptionLanePools(billingCtx.subscription)
         const existingSummary =
           existingProject.usageSummary ??
           attachLaneQuotaToUsageSummary({
-            summary: evaluateUsageQuotaState({
-              policy,
-              billingMode,
-              payerType: billingCtx.account.type,
-              payerAccountId: billingCtx.account.id,
-              payerName: billingCtx.account.name,
-              inputTokens: Number(projRow.usage_input_tokens ?? 0),
-              cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
-              outputTokens: Number(projRow.usage_output_tokens ?? 0),
-              billableTokens: Number(projRow.usage_billable_tokens ?? 0),
-              turnCount: Number(projRow.usage_turn_count ?? 0),
-              bonusTokens: Number(projRow.bonus_tokens ?? 0),
-              monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
-              monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
-              monthlyPassTokensUsed: billingCtx.subscription?.monthlyTokensUsed ?? 0,
-              monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
-              ...(billingCtx.account.type === 'organization'
-                ? {
-                    memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
-                    memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed,
-                  }
-                : {}),
-              overageUnitsBilled: Number(projRow.overage_units_billed ?? 0),
-              overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
-              workerArrearsCredits: Number(projRow.worker_arrears_credits ?? 0),
-              availableBalanceCredits: availBalance,
-              persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
-              subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
-              trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0),
-              trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
-            }),
-            usageQuotaPolicy: policy,
-            lanePolicy,
-            lanePolicySource: laneSource,
-            availableBalanceCredits: availBalance,
-            projRow,
-            leases: activeLeases,
+            summary: clearBlockedStatusIfPoolsHaveRemaining(
+              evaluateUsageQuotaState({
+                policy, billingMode, payerType: billingCtx.account.type, payerAccountId: billingCtx.account.id, payerName: billingCtx.account.name,
+                inputTokens: Number(projRow.usage_input_tokens ?? 0), cacheReadTokens: Number(projRow.usage_cache_read_tokens ?? 0),
+                outputTokens: Number(projRow.usage_output_tokens ?? 0), billableTokens: Number(projRow.usage_billable_tokens ?? 0),
+                turnCount: Number(projRow.usage_turn_count ?? 0), bonusTokens: Number(projRow.bonus_tokens ?? 0),
+                monthlyTokensCharged: Number(projRow.usage_monthly_pass_tokens ?? 0),
+                monthlyPassTokensTotal: !dupSubIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : null,
+                monthlyPassTokensUsed: !dupSubIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensUsed : 0,
+                monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+                ...(billingCtx.account.type === 'organization' ? { memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit, memberMonthlyTokensUsed: billingCtx.memberMonthlyTokensUsed } : {}),
+                overageUnitsBilled: Number(projRow.overage_units_billed ?? 0), overageCreditsCharged: Number(projRow.overage_credits_charged ?? 0),
+                workerArrearsCredits: Number(projRow.worker_arrears_credits ?? 0), availableBalanceCredits: availBalance,
+                persistedQuotaStatus: (projRow.quota_status || 'normal') as ProjectQuotaStatus,
+                subagentRunsCount: Number(projRow.usage_subagent_runs_count ?? 0),
+                trafficBytesIn: Number(projRow.traffic_bytes_in ?? 0), trafficBytesOut: Number(projRow.traffic_bytes_out ?? 0),
+              }),
+              dupPools,
+            ),
+            usageQuotaPolicy: policy, lanePolicy, lanePolicySource: laneSource, availableBalanceCredits: availBalance, projRow, leases: activeLeases,
+            ...(dupPools ? { pools: dupPools } : {}),
           })
         return {
           project: existingProject,
@@ -435,41 +427,36 @@ export class UsageReportDomain {
       const prevOverageStartedAt = toIsoOrNull(projRow.usage_overage_started_at)
       const prevBlockedAt = toIsoOrNull(projRow.usage_blocked_at)
 
-      const evaluated = evaluateUsageQuotaState({
-        policy,
-        billingMode,
-        payerType: billingCtx.account.type,
-        payerAccountId: billingCtx.account.id,
-        payerName: billingCtx.account.name,
-        inputTokens: nextInput,
-        cacheReadTokens: nextCacheRead,
-        outputTokens: nextOutput,
-        billableTokens: nextBillable,
-        turnCount: nextTurns,
-        bonusTokens,
-        monthlyTokensCharged: nextMonthlyPassTokens,
-        monthlyPassTokensTotal: billingCtx.subscription?.monthlyTokensTotal ?? null,
-        monthlyPassTokensUsed: nextSubTokensUsed,
-        monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
-        ...(billingCtx.account.type === 'organization'
-          ? {
-              memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit,
-              memberMonthlyTokensUsed: nextMemberTokensUsed,
-            }
-          : {}),
-        overageUnitsBilled: nextUnitsBilled,
-        overageCreditsCharged: nextCreditsCharged,
-        workerArrearsCredits: nextWorkerArrears,
-        availableBalanceCredits,
-        persistedQuotaStatus: prevQuotaStatus,
-        warnedAt: prevWarnedAt,
-        overageStartedAt: prevOverageStartedAt,
-        blockedAt: prevBlockedAt,
-        updatedAt: nowIso,
-        subagentRunsCount: nextSubagentRunsCount,
-        trafficBytesIn: projTrafficBytesIn,
-        trafficBytesOut: projTrafficBytesOut,
-      })
+      const refreshedSub = billingCtx.subscription
+        ? await this.ctx.getActiveSubscriptionTx(client, billingCtx.account.id, false)
+        : null
+      const cachedRemoteMeta =
+        billingAuth && billingAuth.mode !== 'standalone'
+          ? billingAuth.getCachedSnapshotForTx(subject, billingCtx.account)
+          : null
+      const effectivePools = cachedRemoteMeta?.snapshot.pools?.length
+        ? cachedRemoteMeta.snapshot.pools
+        : buildLocalSubscriptionLanePools(refreshedSub ?? billingCtx.subscription)
+      const evalBalanceCredits = cachedRemoteMeta
+        ? Math.max(availableBalanceCredits ?? 0, cachedRemoteMeta.snapshot.wallet.effectiveTotalBalancePoints)
+        : availableBalanceCredits
+
+      const evaluated = clearBlockedStatusIfPoolsHaveRemaining(
+        evaluateUsageQuotaState({
+          policy, billingMode, payerType: billingCtx.account.type, payerAccountId: billingCtx.account.id, payerName: billingCtx.account.name,
+          inputTokens: nextInput, cacheReadTokens: nextCacheRead, outputTokens: nextOutput, billableTokens: nextBillable,
+          turnCount: nextTurns, bonusTokens, monthlyTokensCharged: nextMonthlyPassTokens,
+          monthlyPassTokensTotal: !activeSubIsPoints && billingCtx.subscription ? billingCtx.subscription.monthlyTokensTotal : null,
+          monthlyPassTokensUsed: !activeSubIsPoints ? nextSubTokensUsed : 0,
+          monthlyPassPlanLabel: billingCtx.subscription?.planLabel ?? null,
+          ...(billingCtx.account.type === 'organization' ? { memberMonthlyTokenLimit: billingCtx.memberMonthlyTokenLimit, memberMonthlyTokensUsed: nextMemberTokensUsed } : {}),
+          overageUnitsBilled: nextUnitsBilled, overageCreditsCharged: nextCreditsCharged, workerArrearsCredits: nextWorkerArrears,
+          availableBalanceCredits: evalBalanceCredits, persistedQuotaStatus: prevQuotaStatus,
+          warnedAt: prevWarnedAt, overageStartedAt: prevOverageStartedAt, blockedAt: prevBlockedAt, updatedAt: nowIso,
+          subagentRunsCount: nextSubagentRunsCount, trafficBytesIn: projTrafficBytesIn, trafficBytesOut: projTrafficBytesOut,
+        }),
+        effectivePools,
+      )
 
       const wasBlocked = isProjectQuotaBlocked(prevQuotaStatus)
       const nowBlocked = evaluated.blocked
@@ -586,19 +573,13 @@ export class UsageReportDomain {
       const activeLeases = leaseMap.get(billingCtx.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
       const evaluatedWithLane = attachLaneQuotaToUsageSummary({
         summary: {
-          ...evaluated,
-          frontdeskBillableTokens: nextFrontdeskTokens,
-          workerBillableTokens: nextWorkerTokens,
-          frontdeskCreditsCharged: nextFrontdeskCredits,
-          workerCreditsCharged: nextWorkerCredits,
-          workerArrearsCredits: nextWorkerArrears,
-          usageByLane: nextUsageByLane,
+          ...evaluated, frontdeskBillableTokens: nextFrontdeskTokens, workerBillableTokens: nextWorkerTokens,
+          frontdeskCreditsCharged: nextFrontdeskCredits, workerCreditsCharged: nextWorkerCredits,
+          workerArrearsCredits: nextWorkerArrears, usageByLane: nextUsageByLane,
         },
-        usageQuotaPolicy: policy,
-        lanePolicy,
-        lanePolicySource: laneSource,
-        availableBalanceCredits,
-        leases: activeLeases,
+        usageQuotaPolicy: policy, lanePolicy, lanePolicySource: laneSource,
+        availableBalanceCredits: evalBalanceCredits, leases: activeLeases,
+        ...(effectivePools ? { pools: effectivePools } : {}),
       })
       const nextWorkerState = evaluatedWithLane.laneQuota?.workerQuotaState ?? 'available'
       let nextWorkerPausedAt = prevWorkerPausedAt
@@ -739,16 +720,14 @@ export class UsageReportDomain {
       })
 
       const refreshed = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
-      const overlay = this.ctx.buildBillingOverlayFromContext(billingCtx, {
-        monthlyPassTokensUsed: nextSubTokensUsed,
-        memberMonthlyTokensUsed: nextMemberTokensUsed,
-        availableBalanceCredits,
-      })
-      const updatedProject = this.ctx.mapProjectRow(refreshed.rows[0]!, availableBalanceCredits, {
+      const overlay = this.ctx.buildBillingOverlayFromContext(
+        refreshedSub ? { ...billingCtx, subscription: refreshedSub } : billingCtx,
+        { monthlyPassTokensUsed: nextSubTokensUsed, memberMonthlyTokensUsed: nextMemberTokensUsed, availableBalanceCredits: evalBalanceCredits },
+      )
+      const updatedProject = this.ctx.mapProjectRow(refreshed.rows[0]!, evalBalanceCredits, {
         ...overlay,
-        laneQuotaPolicy: lanePolicy,
-        laneQuotaSource: laneSource,
-        activeLeases,
+        ...(effectivePools ? { pools: effectivePools } : {}),
+        laneQuotaPolicy: lanePolicy, laneQuotaSource: laneSource, activeLeases,
       })
       const finalSummary: ProjectUsageSummary = {
         ...evaluatedWithLane,

@@ -409,6 +409,9 @@ export class EntitlementsService {
     return cloneMap(this.config.defaultEntitlements)
   }
 
+  private activePlanResolver: ((input: { subject: string; isGuest?: boolean; isExplicitOperator?: boolean; billingAccountId?: string | null; queryable?: Pool | PoolClient }) => Promise<{ planId: string; planLabel: string; tierOrder?: number; entitlementsSnapshot?: EntitlementMap | null } | null | undefined>) | null = null
+  setActivePlanResolver(resolver: EntitlementsService['activePlanResolver']): void { this.activePlanResolver = resolver }
+
   private isSubjectOperator(
     subject: string | null,
     isGuest?: boolean,
@@ -536,7 +539,11 @@ export class EntitlementsService {
   }): Promise<ResolvedAccountEntitlementsSnapshot> {
     const queryable = input.queryable ?? this.pool
     const isOperator = this.isSubjectOperator(input.subject, input.isGuest, input.isExplicitOperator)
-    const ov = input.activePlanOverride
+    const ov = input.activePlanOverride !== undefined
+      ? input.activePlanOverride
+      : input.subject && this.activePlanResolver
+        ? await this.activePlanResolver({ subject: input.subject, isGuest: input.isGuest, isExplicitOperator: input.isExplicitOperator, billingAccountId: input.billingAccountId, queryable })
+        : undefined
     const activePlanRec = ov
       ? {
           planId: ov.planId,

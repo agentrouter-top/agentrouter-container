@@ -301,7 +301,7 @@ export class ContainerStore {
         this.sandboxFilesDomain.listProjectFiles(projectId, expectedSubject),
       getFileForDownload: (projectId, fileId, expectedSubject) =>
         this.sandboxFilesDomain.getFileForDownload(projectId, fileId, expectedSubject),
-      uploadFile: (input) => this.sandboxFilesDomain.uploadFile(input),
+      uploadFile: (input) => this.uploadFile(input),
 
       appendEventTx: (client, projectId, actor, payload, idempotencyKey) =>
         this.eventsDomain.appendEventTx(client, projectId, actor, payload, idempotencyKey),
@@ -357,6 +357,10 @@ export class ContainerStore {
       debitOutbox: this.billingDebitOutbox, autoLinkOidcSubjects: options.authMode === 'oidc',
     })
     ;(ctx as { billingAuthority?: BillingAuthority }).billingAuthority = this.billingAuthority
+    ;(ctx as { entitlementsService?: EntitlementsService }).entitlementsService = this.entitlementsService
+    if (this.billingAuthority.mode !== 'standalone') {
+      this.entitlementsService.setActivePlanResolver((inp) => this.hydrateActivePlanOverride(inp))
+    }
     this.orgSubsDomain = new OrgSubscriptionsDomain(ctx)
     this.usageGuardsDomain = new UsageGuardsDomain(ctx)
     this.usageReportDomain = new UsageReportDomain(ctx)

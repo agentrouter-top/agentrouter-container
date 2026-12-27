@@ -22,7 +22,10 @@ import { HttpError } from '../../errors.ts'
 import {
   EMPTY_ACTIVE_LEASE_TOTALS,
   buildAccountBillingLaneQuota,
+  buildLocalSubscriptionLanePools,
+  clearBlockedStatusIfPoolsHaveRemaining,
   computeWalletTargetReserveCredits,
+  isPointsPoolSubscription,
   parseUsageByLane,
 } from './lane-quota-engine.ts'
 import {
@@ -290,16 +293,20 @@ export class BillingAccountsDomain {
       availableBalanceCredits?: number
     },
   ): ProjectBillingOverlay {
+    const subIsPoints = isPointsPoolSubscription(ctx.subscription)
+    const subPools = buildLocalSubscriptionLanePools(ctx.subscription)
     return {
       billingMode: this.ctx.getBillingMode(),
       payerType: ctx.account.type,
       payerAccountId: ctx.account.id,
       payerName: ctx.account.name,
-      monthlyPassTokensTotal: ctx.subscription ? ctx.subscription.monthlyTokensTotal : null,
+      monthlyPassTokensTotal: ctx.subscription && !subIsPoints ? ctx.subscription.monthlyTokensTotal : null,
       monthlyPassTokensUsed:
-        overrides?.monthlyPassTokensUsed ??
-        (ctx.subscription ? ctx.subscription.monthlyTokensUsed : 0),
+        ctx.subscription && !subIsPoints
+          ? (overrides?.monthlyPassTokensUsed ?? ctx.subscription.monthlyTokensUsed)
+          : 0,
       monthlyPassPlanLabel: ctx.subscription ? ctx.subscription.planLabel : null,
+      ...(subPools ? { pools: subPools } : {}),
       ...(ctx.account.type === 'organization'
         ? {
             memberMonthlyTokenLimit: ctx.memberMonthlyTokenLimit,
@@ -563,19 +570,26 @@ export class BillingAccountsDomain {
     const leasesMap = await this.ctx.getActiveLeaseTotalsByWalletTx(this.ctx.pool, [activeAccount.walletSubject])
     const activeLeases = leasesMap.get(activeAccount.walletSubject) ?? EMPTY_ACTIVE_LEASE_TOTALS
 
-    const evalSummary = evaluateUsageQuotaState({
-      policy: usageQuotaPolicy, billingMode: this.ctx.getBillingMode(), payerType: activeAccount.type, billableTokens: 0,
-      monthlyPassTokensTotal: activeAccount.activeSubscription?.monthlyTokensTotal ?? null,
-      monthlyPassTokensUsed: activeAccount.activeSubscription?.monthlyTokensUsed ?? 0,
-      memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
-      memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed,
-      availableBalanceCredits: effectiveBalanceCredits,
-    })
+    const activeSubIsPoints = isPointsPoolSubscription(activeAccount.activeSubscription)
+    const effectivePools = remoteSnap?.pools?.length
+      ? remoteSnap.pools
+      : buildLocalSubscriptionLanePools(activeAccount.activeSubscription)
+    const evalSummary = clearBlockedStatusIfPoolsHaveRemaining(
+      evaluateUsageQuotaState({
+        policy: usageQuotaPolicy, billingMode: this.ctx.getBillingMode(), payerType: activeAccount.type, billableTokens: 0,
+        monthlyPassTokensTotal: activeAccount.activeSubscription && !activeSubIsPoints ? activeAccount.activeSubscription.monthlyTokensTotal : null,
+        monthlyPassTokensUsed: activeAccount.activeSubscription && !activeSubIsPoints ? activeAccount.activeSubscription.monthlyTokensUsed : 0,
+        memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
+        memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed,
+        availableBalanceCredits: effectiveBalanceCredits,
+      }),
+      effectivePools,
+    )
     const baseLaneInput = {
       payerType: activeAccount.type, balanceCredits: effectiveBalanceCredits, usageQuotaPolicy, evalSummary,
       activeSubscription: activeAccount.activeSubscription, memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
       memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed, activeLeases, lanePolicy, laneSource,
-      ...(remoteSnap?.pools?.length ? { pools: remoteSnap.pools } : {}),
+      ...(effectivePools ? { pools: effectivePools } : {}),
     }
     const initialLaneQuota = buildAccountBillingLaneQuota(baseLaneInput)
     const projectUsage = await this.listProjectUsageForSubject(subject, initialLaneQuota.workerQuotaState)
