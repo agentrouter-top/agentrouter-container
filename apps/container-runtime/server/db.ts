@@ -1,6 +1,7 @@
 import { Pool, type PoolClient } from 'pg'
 import { seedDay1ReleasesWithQueryable, seededReleasePools } from './domains/releases/releases-seed.ts'
 import { DUAL_POOL_SCHEMA_STATEMENTS } from './domains/billing/dual-pool-schemas.ts'
+import { UNIFIED_PLAN_SCHEMA_STATEMENTS } from './domains/billing/unified-plan-schemas.ts'
 import { ARTIFACTS_SCHEMA_STATEMENTS } from './domains/artifacts/artifacts-schema.ts'
 import { EXTERNAL_INGEST_SCHEMA_STATEMENTS } from './domains/external-ingest/external-ingest-schema.ts'
 import { MEETINGS_SCHEMA_STATEMENTS } from './domains/meetings/meetings-schema.ts'
@@ -691,6 +692,7 @@ const SCHEMA_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_signal_release_links_thread
      ON signal_release_links (thread_id) WHERE thread_id IS NOT NULL`,
   ...DUAL_POOL_SCHEMA_STATEMENTS,
+  ...UNIFIED_PLAN_SCHEMA_STATEMENTS,
   ...OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS,
   ...ARTIFACTS_SCHEMA_STATEMENTS,
 ]

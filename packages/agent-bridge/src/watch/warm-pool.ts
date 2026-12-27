@@ -6,6 +6,7 @@ import {
   buildInlinePromptArg,
   extractStepActivitiesFromStreamJsonFrame,
   parseUsageObject,
+  resolveLaneEffort,
   resolveLaneModel,
   type StreamJsonStepActivity,
 } from './runner-command.ts'
@@ -21,6 +22,7 @@ interface WarmFrontdeskSession {
   projectId: string
   sandboxDir: string
   model: string | undefined
+  effort: string | undefined
   isolationProfileId: string | undefined
   strictIsolation: boolean
   child: ChildProcess
@@ -84,6 +86,7 @@ export class AgyWarmFrontdeskPool {
     },
   ): Promise<RunnerTurnResult> {
     const effectiveModel = resolveLaneModel(this.config, req)
+    const effectiveEffort = resolveLaneEffort(this.config, req)
     const effectiveProfile = req.isolationProfileId ?? this.config.isolationProfileId
     const effectiveStrict = Boolean(req.strictIsolation ?? this.config.strictIsolation)
     const existing = this.sessions.get(req.project.id)
@@ -93,29 +96,53 @@ export class AgyWarmFrontdeskPool {
       !existing.activeTurn &&
       existing.sandboxDir === req.sandboxDir &&
       existing.model === effectiveModel &&
+      existing.effort === effectiveEffort &&
       existing.isolationProfileId === effectiveProfile &&
       existing.strictIsolation === effectiveStrict &&
       existing.child.exitCode === null &&
       !existing.child.killed &&
       Boolean(existing.child.stdin?.writable)
 
+    let spawnReq = req
     if (canReuse && existing) {
       const res = await this.dispatchToSession(existing, req, true, hooks)
       if (!res.needsRetry) {
         return res.result
       }
       // Existing warm process died right before we dispatched; transparently respawn with persisted conversationId
+      const preservedConvId = req.conversationId ?? existing.conversationId
+      if (preservedConvId && preservedConvId !== req.conversationId) {
+        spawnReq = { ...req, conversationId: preservedConvId }
+      }
       this.closeProject(req.project.id)
     } else if (existing) {
+      // Effort or metadata transition: preserve exact --conversation <id> & --model across single clean recycle!
+      const preservedConvId = req.conversationId ?? existing.conversationId
+      if (preservedConvId && preservedConvId !== req.conversationId) {
+        spawnReq = { ...req, conversationId: preservedConvId }
+      }
+      if (existing.effort !== effectiveEffort && existing.model === effectiveModel) {
+        this.onLog?.('INFO', 'frontdesk_warm_effort_recycle', {
+          projectId: req.project.id,
+          model: effectiveModel ?? 'default',
+          previousEffort: existing.effort ?? 'default',
+          nextEffort: effectiveEffort ?? 'default',
+          conversationId: preservedConvId ?? 'new',
+        })
+      }
       this.closeProject(req.project.id)
     }
 
-    const fresh = this.spawnSession(req, effectiveModel)
-    const res = await this.dispatchToSession(fresh, req, false, hooks)
+    const fresh = this.spawnSession(spawnReq, effectiveModel, effectiveEffort)
+    const res = await this.dispatchToSession(fresh, spawnReq, false, hooks)
     return res.result
   }
 
-  private spawnSession(req: RunnerTurnRequest, effectiveModel: string | undefined): WarmFrontdeskSession {
+  private spawnSession(
+    req: RunnerTurnRequest,
+    effectiveModel: string | undefined,
+    effectiveEffort: string | undefined,
+  ): WarmFrontdeskSession {
     const built = buildAgyWarmFrontdeskCommand(this.config, req)
     const child = spawn(built.command, built.args, {
       cwd: built.cwd,
@@ -129,6 +156,7 @@ export class AgyWarmFrontdeskPool {
       projectId: req.project.id,
       sandboxDir: req.sandboxDir,
       model: effectiveModel,
+      effort: effectiveEffort,
       isolationProfileId: req.isolationProfileId ?? this.config.isolationProfileId,
       strictIsolation: Boolean(req.strictIsolation ?? this.config.strictIsolation),
       child,
@@ -221,6 +249,7 @@ export class AgyWarmFrontdeskPool {
     this.onLog?.('INFO', 'frontdesk_warm_spawn', {
       projectId: req.project.id,
       model: effectiveModel ?? 'default',
+      effort: effectiveEffort ?? 'default',
       resume: Boolean(req.conversationId),
     })
     return session

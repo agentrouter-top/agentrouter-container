@@ -18,6 +18,13 @@ import {
   LaneUsageMetricsSchema,
   WorkerQuotaStateSchema,
 } from './lane-quota.ts'
+import {
+  PlanKindSchema,
+  PlanScopeSchema,
+  PlanSnapshotSchema,
+  PoolResetPolicySchema,
+  RuntimeEntitlementsSummarySchema,
+} from './billing-authority.ts'
 
 export { LIFECYCLE_BUCKETS, LifecycleBucketSchema, type LifecycleBucket }
 
@@ -156,6 +163,16 @@ export const BillingSubscriptionSchema = z.object({
   priceCredits: z.number().int().nonnegative().default(0),
   periodStart: z.string().datetime(),
   periodEnd: z.string().datetime(),
+  scope: PlanScopeSchema.optional(),
+  planKind: PlanKindSchema.optional(),
+  resetPolicy: PoolResetPolicySchema.optional(),
+  poolUnit: z.enum(['points', 'billable_tokens']).optional(),
+  poolPointsTotal: z.number().int().nonnegative().optional(),
+  poolPointsUsed: z.number().int().nonnegative().optional(),
+  workerPoolCapPoints: z.number().int().nonnegative().nullable().optional(),
+  workerPoolUsedPoints: z.number().int().nonnegative().optional(),
+  workerFrozenReason: z.string().max(128).nullable().optional(),
+  planSnapshot: PlanSnapshotSchema.nullable().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 })
@@ -653,6 +670,7 @@ export const ProjectSchema = z.object({
   uploadUnlocked: z.boolean().default(true),
   studioStatus: StudioStatusSummarySchema.nullable().default(null),
   usageSummary: ProjectUsageSummarySchema.nullable().default(null),
+  runtimeEntitlements: RuntimeEntitlementsSummarySchema.nullable().optional(),
   currentStageId: z.string().min(1).nullable().default(null),
   intakeData: z.record(z.string(), z.unknown()).default({}),
   mountedVaultProfileId: z.string().min(1).nullable().default(null),

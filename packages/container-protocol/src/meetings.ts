@@ -41,6 +41,7 @@ export const MEETING_ASR_PAUSE_REASONS = [
   'reserve_only',
   'quota_exhausted',
   'upstream_backoff',
+  'entitlement_duration_cap',
 ] as const
 export const MeetingAsrPauseReasonSchema = z.enum(MEETING_ASR_PAUSE_REASONS)
 export type MeetingAsrPauseReason = z.infer<typeof MeetingAsrPauseReasonSchema>

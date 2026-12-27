@@ -119,6 +119,8 @@ function makeReserveOnlyProject(overrides: Partial<Project> = {}): Project {
           reserveMaxCredits: 1000,
           protectedLanes: DEFAULT_LANE_QUOTA_POLICY.protectedLanes,
           gatedLanes: DEFAULT_LANE_QUOTA_POLICY.gatedLanes,
+          reserveEffortLevel: DEFAULT_LANE_QUOTA_POLICY.reserveEffortLevel,
+          reserveEffortApplyStrategy: DEFAULT_LANE_QUOTA_POLICY.reserveEffortApplyStrategy,
           messages: { ...DEFAULT_LANE_QUOTA_MESSAGES },
         },
       },

@@ -144,7 +144,7 @@ export class BillingAccountsDomain {
        WHERE billing_account_id = $1
          AND status = 'active'
          AND period_end > NOW()
-       ORDER BY period_end DESC
+       ORDER BY CASE WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 1 ELSE 0 END ASC, period_end DESC
        LIMIT 1${forUpdate ? ' FOR UPDATE' : ''}`
     const { rows } = await client.query(sql, [billingAccountId])
     return rows[0] ? mapBillingSubscription(rows[0]) : null
@@ -344,7 +344,10 @@ export class BillingAccountsDomain {
     )
 
     const balanceCredits = walletRes.rows[0] ? Number(walletRes.rows[0].balance_credits ?? 0) : 0
-    const { policy: lanePolicy } = this.ctx.resolveLaneQuotaPolicy(account.laneQuotaOverride)
+    const { policy: lanePolicy } = this.ctx.resolveLaneQuotaPolicy(account.laneQuotaOverride, {
+      activePlanId: sub?.planId ?? null,
+      activePlanLaneQuotaPolicy: sub?.planSnapshot?.laneQuotaPolicy ?? null,
+    })
     const targetReserve = computeWalletTargetReserveCredits(
       balanceCredits,
       account.type,
@@ -546,6 +549,11 @@ export class BillingAccountsDomain {
     const usageQuotaPolicy = this.ctx.getUsageQuotaPolicy()
     const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
       activeCtx.account.laneQuotaOverride,
+      {
+        activePlanId: activeAccount.activeSubscription?.planId ?? null,
+        activePlanLaneQuotaPolicy:
+          activeAccount.activeSubscription?.planSnapshot?.laneQuotaPolicy ?? null,
+      },
     )
     const leasesMap = await this.ctx.getActiveLeaseTotalsByWalletTx(this.ctx.pool, [
       activeAccount.walletSubject,

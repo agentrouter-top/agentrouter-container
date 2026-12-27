@@ -128,6 +128,14 @@ export class ExternalIngestService {
       vault: this.vault,
       leaseManager: this.leaseManager,
       getConnector: (k) => this.connectors.get(k),
+      onWechatEndpointBound: async (info) => {
+        if (typeof this.store.recordWechatFingerprintBind === 'function') {
+          await this.store.recordWechatFingerprintBind({
+            ownerSubject: info.ownerSubject,
+            ilinkBotFingerprint: info.ilinkBotFingerprint,
+          })
+        }
+      },
       now: this.nowFn,
     })
   }

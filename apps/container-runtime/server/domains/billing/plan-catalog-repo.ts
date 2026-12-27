@@ -1,0 +1,443 @@
+// Declarative Plan Catalog Loader, Trial Welcome Preset & Buy-Time Immutable Snapshot Builder.
+// ZERO hardcoded commercial retail prices — all prices, pool sizes, and tariffs are declarative config.
+import { z } from 'zod'
+import {
+  BillingAuthorityModeSchema,
+  EntitlementMapSchema,
+  EntitlementPlanInputSchema,
+  PlanCatalogEntrySchema,
+  PlanKindSchema,
+  PlanLaneQuotaPolicyPatchSchema,
+  PlanScopeSchema,
+  PlanSnapshotSchema,
+  PoolResetPolicySchema,
+  type BillingAuthorityMode,
+  type EntitlementMap,
+  type MonthlyPlanDefinition,
+  type PlanCatalogEntry,
+  type PlanKind,
+  type PlanLaneQuotaPolicyPatch,
+  type PlanScope,
+  type PlanSnapshot,
+  type PoolResetPolicy,
+} from '@agentrouter-top/container-protocol'
+
+/**
+ * Founder-locked declarative default entitlements for `trial_welcome`:
+ * - `collaborationModes: ['teamwork']` (NO `'swarm'`!)
+ * - `maxActiveProjects: 1`, `liveTeamBoard: false`, `meetingCaptureEnabled: true`,
+ *   `meetingCaptureMaxMinutes: 15`, `wechatChannelsLimit: 1`, `peerAgentContactsLimit: 1`
+ * All values are overridable via `TRIAL_WELCOME_CONFIG_JSON` / `PLAN_CATALOG_JSON`.
+ */
+export const DEFAULT_TRIAL_WELCOME_ENTITLEMENTS: EntitlementMap = Object.freeze({
+  collaborationModes: ['teamwork'],
+  maxActiveProjects: 1,
+  liveTeamBoard: false,
+  meetingCaptureEnabled: true,
+  meetingCaptureMaxMinutes: 15,
+  wechatChannelsLimit: 1,
+  peerAgentContactsLimit: 1,
+})
+
+export const DEFAULT_TRIAL_WELCOME_LANE_POLICY: PlanLaneQuotaPolicyPatch = Object.freeze({
+  enabled: true,
+  reserveMode: 'fixed',
+  reserveEffortLevel: 'medium',
+  reserveEffortApplyStrategy: 'cli_flag_respawn',
+})
+
+export type SwarmEntitlementDowngradeMode = 'slash_graceful' | 'graceful_downgrade' | 'hard_403'
+
+export function parseBillingAuthorityMode(
+  env: Record<string, string | undefined> = process.env,
+): BillingAuthorityMode {
+  const raw = env.BILLING_AUTHORITY_MODE?.trim()
+  if (!raw) return 'standalone'
+  const parsed = BillingAuthorityModeSchema.safeParse(raw)
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid BILLING_AUTHORITY_MODE="${raw}" (expected standalone | platform_shared | hybrid)`,
+    )
+  }
+  return parsed.data
+}
+
+export function parseSwarmEntitlementDowngradeMode(
+  env: Record<string, string | undefined> = process.env,
+): SwarmEntitlementDowngradeMode {
+  const raw = env.SWARM_ENTITLEMENT_DOWNGRADE_MODE?.trim()
+  if (!raw) return 'slash_graceful'
+  if (raw === 'graceful_downgrade' || raw === 'hard_403' || raw === 'slash_graceful') {
+    return raw
+  }
+  throw new Error(
+    `Invalid SWARM_ENTITLEMENT_DOWNGRADE_MODE="${raw}" (expected graceful_downgrade | hard_403 | slash_graceful)`,
+  )
+}
+
+export interface PlanOverlayMetadata {
+  entitlements?: EntitlementMap
+  featureHighlights?: string[]
+  tierOrder?: number
+  scope?: PlanScope
+  planKind?: PlanKind
+  resetPolicy?: PoolResetPolicy
+  poolPoints?: number
+  workerPoolCapPoints?: number | null
+  billingCycleDays?: number | null
+  priceFen?: number | null
+  carryOverUnusedOnRenew?: boolean
+  walletOverflow?: boolean
+  allowedApps?: '*' | string[]
+  dailyCapByApp?: Record<string, number>
+  appBurnMultiplier?: Record<string, number>
+  laneQuotaPolicy?: PlanLaneQuotaPolicyPatch
+  visibleOnPricingPage?: boolean
+  revision?: string
+}
+
+/**
+ * Extract optional developer-supplied entitlement & unified plan catalog metadata
+ * from raw monthly plan JSON before `MonthlyPlanDefinitionSchema` strips unknown properties.
+ * Also mirrors `entitlements.maxActiveProjects` onto `maxActiveProjects` when the legacy field is omitted.
+ */
+export function extractRawPlanEntitlementOverlays(rawPlans: unknown): {
+  plansForSchema: unknown[]
+  overlaysByPlanId: Map<string, PlanOverlayMetadata>
+} {
+  if (!Array.isArray(rawPlans)) {
+    return { plansForSchema: [], overlaysByPlanId: new Map() }
+  }
+  const overlaysByPlanId = new Map<string, PlanOverlayMetadata>()
+  const plansForSchema = rawPlans.map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return entry
+    }
+    const obj = entry as Record<string, unknown>
+    const parsedExtra = EntitlementPlanInputSchema.partial({ label: true }).parse({
+      id: obj.id,
+      label: typeof obj.label === 'string' && obj.label.trim() ? obj.label : String(obj.id ?? 'plan'),
+      priceCredits: obj.priceCredits,
+      monthlyTokens: obj.monthlyTokens,
+      waiveOutcomeFee: obj.waiveOutcomeFee,
+      allowImmediateUpload: obj.allowImmediateUpload,
+      maxActiveProjects: obj.maxActiveProjects,
+      tierOrder: obj.tierOrder,
+      summary: obj.summary,
+      entitlements: obj.entitlements,
+      featureHighlights: obj.featureHighlights,
+    })
+
+    const overlay: PlanOverlayMetadata = {}
+    if (parsedExtra.entitlements) overlay.entitlements = parsedExtra.entitlements
+    if (parsedExtra.featureHighlights) overlay.featureHighlights = parsedExtra.featureHighlights
+    if (parsedExtra.tierOrder !== undefined) overlay.tierOrder = parsedExtra.tierOrder
+    if (obj.scope !== undefined) overlay.scope = PlanScopeSchema.parse(obj.scope)
+    if (obj.planKind !== undefined) overlay.planKind = PlanKindSchema.parse(obj.planKind)
+    if (obj.resetPolicy !== undefined) overlay.resetPolicy = PoolResetPolicySchema.parse(obj.resetPolicy)
+    if (typeof obj.poolPoints === 'number' && Number.isInteger(obj.poolPoints) && obj.poolPoints >= 0) {
+      overlay.poolPoints = obj.poolPoints
+    }
+    if (obj.workerPoolCapPoints === null) {
+      overlay.workerPoolCapPoints = null
+    } else if (
+      typeof obj.workerPoolCapPoints === 'number' &&
+      Number.isInteger(obj.workerPoolCapPoints) &&
+      obj.workerPoolCapPoints >= 0
+    ) {
+      overlay.workerPoolCapPoints = obj.workerPoolCapPoints
+    }
+    if (typeof obj.billingCycleDays === 'number' && Number.isInteger(obj.billingCycleDays) && obj.billingCycleDays > 0) {
+      overlay.billingCycleDays = obj.billingCycleDays
+    }
+    if (obj.laneQuotaPolicy && typeof obj.laneQuotaPolicy === 'object' && !Array.isArray(obj.laneQuotaPolicy)) {
+      overlay.laneQuotaPolicy = PlanLaneQuotaPolicyPatchSchema.parse(obj.laneQuotaPolicy)
+    }
+    if (typeof obj.visibleOnPricingPage === 'boolean') {
+      overlay.visibleOnPricingPage = obj.visibleOnPricingPage
+    }
+    if (typeof parsedExtra.id === 'string' && parsedExtra.id) {
+      overlaysByPlanId.set(parsedExtra.id, overlay)
+    }
+
+    const entMax = parsedExtra.entitlements?.maxActiveProjects
+    if (
+      obj.maxActiveProjects === undefined &&
+      typeof entMax === 'number' &&
+      Number.isInteger(entMax) &&
+      entMax >= 0
+    ) {
+      return { ...obj, maxActiveProjects: entMax }
+    }
+    return obj
+  })
+  return { plansForSchema, overlaysByPlanId }
+}
+
+const TrialWelcomeEnvConfigSchema = z.object({
+  planId: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{1,63}$/).default('trial_welcome'),
+  revision: z.string().trim().min(1).max(32).default('r1'),
+  label: z.string().trim().min(1).max(120).default('新人体验计划'),
+  summary: z.string().trim().min(1).max(400).default('含标准协同完整体验与主顾问常驻咨询额度'),
+  durationDays: z.number().int().min(1).max(365).default(14),
+  /** Configurable pool allowance in unified Points (¥1 = 100 pts); zero retail price. */
+  poolPoints: z.number().int().nonnegative().default(0),
+  /** Configurable worker taste ceiling inside trial pool; remainder stays protected Frontdesk reserve. */
+  workerPoolCapPoints: z.number().int().nonnegative().nullable().default(null),
+  /** Optional legacy token allowance when billing is token-metered. */
+  monthlyTokens: z.number().int().nonnegative().default(0),
+  entitlements: EntitlementMapSchema.optional(),
+  laneQuotaPolicy: PlanLaneQuotaPolicyPatchSchema.optional(),
+})
+
+function parseOptionalNonNegInt(
+  env: Record<string, string | undefined>,
+  key: string,
+): number | undefined {
+  const raw = env[key]?.trim()
+  if (!raw) return undefined
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`Invalid ${key}="${raw}" (expected non-negative integer)`)
+  }
+  return n
+}
+
+export function resolveTrialWelcomePlanEntry(
+  env: Record<string, string | undefined> = process.env,
+  catalogEntries: readonly PlanCatalogEntry[] = [],
+): PlanCatalogEntry {
+  const fromCatalog = catalogEntries.find((e) => e.planKind === 'trial_welcome')
+  if (fromCatalog) {
+    return {
+      ...fromCatalog,
+      priceFen: null,
+      priceCredits: 0,
+      entitlements: {
+        ...DEFAULT_TRIAL_WELCOME_ENTITLEMENTS,
+        ...fromCatalog.entitlements,
+      },
+      laneQuotaPolicy: {
+        ...DEFAULT_TRIAL_WELCOME_LANE_POLICY,
+        ...(fromCatalog.laneQuotaPolicy ?? {}),
+      },
+    }
+  }
+
+  let parsedEnv: z.infer<typeof TrialWelcomeEnvConfigSchema> = TrialWelcomeEnvConfigSchema.parse({})
+  const rawJson = env.TRIAL_WELCOME_CONFIG_JSON?.trim()
+  if (rawJson) {
+    let rawObj: unknown
+    try {
+      rawObj = JSON.parse(rawJson)
+    } catch (err) {
+      throw new Error(
+        `Invalid TRIAL_WELCOME_CONFIG_JSON: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    parsedEnv = TrialWelcomeEnvConfigSchema.parse(rawObj)
+  }
+
+  const poolPtsEnv = parseOptionalNonNegInt(env, 'TRIAL_WELCOME_POOL_POINTS')
+  const workerCapEnv = parseOptionalNonNegInt(env, 'TRIAL_WELCOME_WORKER_CAP_POINTS')
+  const daysEnv = parseOptionalNonNegInt(env, 'TRIAL_WELCOME_DURATION_DAYS')
+
+  const mergedEntitlements: EntitlementMap = {
+    ...DEFAULT_TRIAL_WELCOME_ENTITLEMENTS,
+    ...(parsedEnv.entitlements ?? {}),
+  }
+  // Enforce founder lock: if caller did not explicitly override collaborationModes, guarantee NO swarm
+  if (!Array.isArray(mergedEntitlements.collaborationModes)) {
+    mergedEntitlements.collaborationModes = ['teamwork']
+  }
+
+  const effectivePoolPoints = poolPtsEnv ?? parsedEnv.poolPoints
+  const effectiveWorkerCap =
+    workerCapEnv !== undefined
+      ? workerCapEnv
+      : parsedEnv.workerPoolCapPoints !== null
+        ? parsedEnv.workerPoolCapPoints
+        : effectivePoolPoints > 0
+          ? Math.floor((effectivePoolPoints * 70) / 100)
+          : null
+
+  return PlanCatalogEntrySchema.parse({
+    planId: parsedEnv.planId,
+    revision: parsedEnv.revision,
+    label: parsedEnv.label,
+    summary: parsedEnv.summary,
+    tierOrder: 0,
+    scope: 'app_scoped',
+    planKind: 'trial_welcome',
+    priceFen: null,
+    priceCredits: 0,
+    billingCycleDays: daysEnv && daysEnv > 0 ? daysEnv : parsedEnv.durationDays,
+    resetPolicy: 'never',
+    poolPoints: effectivePoolPoints,
+    monthlyTokens: parsedEnv.monthlyTokens,
+    workerPoolCapPoints: effectiveWorkerCap,
+    carryOverUnusedOnRenew: false,
+    walletOverflow: true,
+    waiveOutcomeFee: true,
+    allowImmediateUpload: true,
+    entitlements: mergedEntitlements,
+    laneQuotaPolicy: {
+      ...DEFAULT_TRIAL_WELCOME_LANE_POLICY,
+      ...(parsedEnv.laneQuotaPolicy ?? {}),
+    },
+    visibleOnPricingPage: false,
+  })
+}
+
+export function loadDeclarativePlanCatalog(options: {
+  env?: Record<string, string | undefined>
+  legacyPlans?: readonly MonthlyPlanDefinition[]
+  overlaysByPlanId?: ReadonlyMap<string, PlanOverlayMetadata>
+}): PlanCatalogEntry[] {
+  const env = options.env ?? {}
+  const byId = new Map<string, PlanCatalogEntry>()
+
+  for (const legacy of options.legacyPlans ?? []) {
+    const ov = options.overlaysByPlanId?.get(legacy.id)
+    const entry = PlanCatalogEntrySchema.parse({
+      planId: legacy.id,
+      revision: ov?.revision ?? 'r1',
+      label: legacy.label,
+      summary: legacy.summary,
+      tierOrder: ov?.tierOrder ?? 10,
+      scope: ov?.scope ?? 'app_scoped',
+      planKind: ov?.planKind ?? 'monthly_pool',
+      priceFen: ov?.priceFen ?? legacy.priceCredits,
+      priceCredits: legacy.priceCredits,
+      billingCycleDays: ov?.billingCycleDays ?? 30,
+      resetPolicy: ov?.resetPolicy ?? 'monthly_cycle',
+      poolPoints: ov?.poolPoints ?? 0,
+      monthlyTokens: legacy.monthlyTokens,
+      workerPoolCapPoints: ov?.workerPoolCapPoints ?? null,
+      carryOverUnusedOnRenew: ov?.carryOverUnusedOnRenew ?? false,
+      walletOverflow: ov?.walletOverflow ?? true,
+      waiveOutcomeFee: legacy.waiveOutcomeFee,
+      allowImmediateUpload: legacy.allowImmediateUpload,
+      allowedApps: ov?.allowedApps ?? '*',
+      dailyCapByApp: ov?.dailyCapByApp ?? {},
+      appBurnMultiplier: ov?.appBurnMultiplier ?? {},
+      entitlements: {
+        ...(ov?.entitlements ?? {}),
+        ...(legacy.maxActiveProjects !== undefined && ov?.entitlements?.maxActiveProjects === undefined
+          ? { maxActiveProjects: legacy.maxActiveProjects }
+          : {}),
+      },
+      ...(ov?.laneQuotaPolicy ? { laneQuotaPolicy: ov.laneQuotaPolicy } : {}),
+      featureHighlights: ov?.featureHighlights ?? [],
+      visibleOnPricingPage: ov?.visibleOnPricingPage ?? true,
+    })
+    byId.set(entry.planId, entry)
+  }
+
+  const rawCatalogJson = env.PLAN_CATALOG_JSON?.trim()
+  if (rawCatalogJson) {
+    let parsedJson: unknown
+    try {
+      parsedJson = JSON.parse(rawCatalogJson)
+    } catch (err) {
+      throw new Error(
+        `Invalid PLAN_CATALOG_JSON: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    const entries = z.array(PlanCatalogEntrySchema).parse(parsedJson)
+    for (const entry of entries) {
+      byId.set(entry.planId, entry)
+    }
+  }
+
+  return [...byId.values()].sort((a, b) => a.tierOrder - b.tierOrder || a.planId.localeCompare(b.planId))
+}
+
+/**
+ * Freeze a `PlanCatalogEntry` (or legacy `MonthlyPlanDefinition` + overlay) into a buy-time
+ * immutable `PlanSnapshot` persisted on `billing_subscriptions.plan_snapshot`.
+ */
+export function buildImmutablePlanSnapshot(
+  entry: PlanCatalogEntry,
+  options: { capturedAt?: string; entitlementsOverride?: EntitlementMap } = {},
+): PlanSnapshot {
+  const capturedAt = options.capturedAt ?? new Date().toISOString()
+  const entitlements: EntitlementMap = {}
+  for (const [k, v] of Object.entries(options.entitlementsOverride ?? entry.entitlements)) {
+    entitlements[k] = Array.isArray(v) ? [...v] : v
+  }
+  return PlanSnapshotSchema.parse({
+    schemaVersion: '1.0',
+    planId: entry.planId,
+    revision: entry.revision,
+    label: entry.label,
+    scope: entry.scope,
+    planKind: entry.planKind,
+    resetPolicy: entry.resetPolicy,
+    tierOrder: entry.tierOrder,
+    priceFen: entry.priceFen,
+    priceCredits: entry.priceCredits,
+    poolPoints: entry.poolPoints,
+    monthlyTokens: entry.monthlyTokens ?? 0,
+    workerPoolCapPoints: entry.workerPoolCapPoints,
+    carryOverUnusedOnRenew: entry.carryOverUnusedOnRenew,
+    walletOverflow: entry.walletOverflow,
+    allowedApps: Array.isArray(entry.allowedApps) ? [...entry.allowedApps] : entry.allowedApps,
+    dailyCapByApp: { ...entry.dailyCapByApp },
+    appBurnMultiplier: { ...entry.appBurnMultiplier },
+    entitlements,
+    laneQuotaPolicy: entry.laneQuotaPolicy ? { ...entry.laneQuotaPolicy } : null,
+    capturedAt,
+  })
+}
+
+export function parseStoredPlanSnapshot(raw: unknown): PlanSnapshot | null {
+  if (!raw) return null
+  let candidate: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    try {
+      candidate = JSON.parse(trimmed)
+    } catch {
+      return null
+    }
+  }
+  const parsed = PlanSnapshotSchema.safeParse(candidate)
+  return parsed.success ? parsed.data : null
+}
+
+export function extractSubscriptionUnifiedFields(row: Record<string, unknown>) {
+  const snapshot = parseStoredPlanSnapshot(row.plan_snapshot)
+  const scopeParsed = PlanScopeSchema.safeParse(row.scope ?? snapshot?.scope)
+  const kindParsed = PlanKindSchema.safeParse(row.plan_kind ?? snapshot?.planKind)
+  const resetParsed = PoolResetPolicySchema.safeParse(row.reset_policy ?? snapshot?.resetPolicy)
+  const poolUnit =
+    row.pool_unit === 'points' || Number(row.pool_points_total ?? 0) > 0
+      ? ('points' as const)
+      : ('billable_tokens' as const)
+  const workerCap =
+    row.worker_pool_cap_points !== null && row.worker_pool_cap_points !== undefined
+      ? Math.max(0, Number(row.worker_pool_cap_points))
+      : (snapshot?.workerPoolCapPoints ?? null)
+  const workerFrozenReason =
+    typeof row.worker_frozen_reason === 'string' && row.worker_frozen_reason.trim()
+      ? row.worker_frozen_reason.trim()
+      : typeof row.abuse_flag === 'string' && row.abuse_flag.trim()
+        ? row.abuse_flag.trim()
+        : null
+  return {
+    ...(scopeParsed.success ? { scope: scopeParsed.data } : {}),
+    ...(kindParsed.success ? { planKind: kindParsed.data } : {}),
+    ...(resetParsed.success ? { resetPolicy: resetParsed.data } : {}),
+    poolUnit,
+    ...(row.pool_points_total !== undefined ? { poolPointsTotal: Math.max(0, Number(row.pool_points_total ?? 0)) } : {}),
+    ...(row.pool_points_used !== undefined ? { poolPointsUsed: Math.max(0, Number(row.pool_points_used ?? 0)) } : {}),
+    ...(workerCap !== null ? { workerPoolCapPoints: workerCap } : {}),
+    ...(row.worker_pool_used_points !== undefined
+      ? { workerPoolUsedPoints: Math.max(0, Number(row.worker_pool_used_points ?? 0)) }
+      : {}),
+    ...(workerFrozenReason !== null ? { workerFrozenReason } : {}),
+    ...(snapshot ? { planSnapshot: snapshot } : {}),
+  }
+}

@@ -678,6 +678,24 @@ export class MeetingsDomain {
     return { session: updated, reRenderedTranscript }
   }
 
+  async pauseSessionForEntitlementCap(
+    projectId: string,
+    sessionId: string,
+  ): Promise<MeetingSessionDetail | null> {
+    await ensureMeetingsSchema(this.ctx.pool)
+    await this.ctx.pool.query(
+      `UPDATE meeting_sessions
+       SET asr_paused_reason = 'entitlement_duration_cap',
+           status = CASE WHEN status = 'recording' THEN 'paused' ELSE status END,
+           updated_at = NOW()
+       WHERE id = $1 AND project_id = $2`,
+      [sessionId, projectId],
+    )
+    const updated = await this.loadSessionDetailQuery(this.ctx.pool, projectId, sessionId)
+    if (updated) this.emitSessionUpdated(updated)
+    return updated
+  }
+
   // ---- Delegated Ingest, Bookmarks & Lifecycle Transitions ----------------------------------------------
 
   ingestChunk: (

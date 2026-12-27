@@ -17,6 +17,7 @@ import {
   type RunnerTurnUsage,
   type WatchConfig,
 } from './types.ts'
+import { resolveTurnEffortForWatch } from './entitlements-effort.ts'
 
 export function parseNonNegInt(val: unknown): number {
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0
@@ -692,10 +693,7 @@ export function resolveLaneModel(config: WatchConfig, req: RunnerTurnRequest): s
 }
 
 export function resolveLaneEffort(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
-  if (req.lane === 'frontdesk') {
-    return config.frontdeskEffort
-  }
-  return config.effort
+  return resolveTurnEffortForWatch(config, req, process.env, resolveLaneModel(config, req))
 }
 
 export function buildRunnerEnv(
@@ -860,6 +858,7 @@ export function buildAgyWarmFrontdeskCommand(
   const effectiveModel = resolveLaneModel(config, req)
   const effectiveEffort = resolveLaneEffort(config, req)
   const command = config.agyBin || 'agy'
+  const useShell = shouldUseShellForBinary(command)
   const args: string[] = [
     '--input-format',
     'stream-json',
@@ -874,12 +873,12 @@ export function buildAgyWarmFrontdeskCommand(
   }
   args.push('--disable-slash-commands')
   if (effectiveModel) {
-    args.push('--model', effectiveModel)
+    args.push('--model', useShell ? `"${effectiveModel}"` : effectiveModel)
   }
   if (effectiveEffort) {
     args.push('--effort', effectiveEffort)
   }
-  args.push('--add-dir', req.sandboxDir)
+  args.push('--add-dir', useShell ? `"${req.sandboxDir}"` : req.sandboxDir)
   if (config.agyNoServer) {
     args.push('--no-server')
   }
@@ -887,7 +886,7 @@ export function buildAgyWarmFrontdeskCommand(
   return {
     command,
     args,
-    shell: shouldUseShellForBinary(command),
+    shell: useShell,
     cwd: req.sandboxDir,
     env: buildRunnerEnv(config, req, effectiveModel),
   }

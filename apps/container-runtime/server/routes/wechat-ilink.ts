@@ -124,6 +124,41 @@ export async function tryRouteWechatIlink(
     limiter.checkAndConsume(ownerSubject)
 
     const rawBody = await readJsonBody(req, 32 * 1024)
+    const rawObj =
+      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : null
+    const isExplicitRebind = Boolean(rawObj?.rebind === true || rawObj?.rebindEndpointId)
+    if (!isExplicitRebind && typeof ctx.store?.evaluateAccountEntitlement === 'function') {
+      const existingList = await domain.listEndpoints(ownerSubject)
+      const activeWechatCount = existingList.filter((e) => e.kind === 'wechat_ilink').length
+      const isExplicitOperator =
+        !ownerSubject.startsWith('gst_') && ctx.config.operatorSubjects.includes(ownerSubject)
+      const { resolved, decision } = await ctx.store.evaluateAccountEntitlement({
+        subject: ownerSubject,
+        isGuest: ownerSubject.startsWith('gst_'),
+        isExplicitOperator,
+        key: 'wechatChannelsLimit',
+        currentUsage: activeWechatCount,
+      })
+      if (!decision.allowed) {
+        sendJson(res, 403, {
+          error: 'entitlement_required',
+          code: 'entitlement_required',
+          featureKey: 'wechatChannelsLimit',
+          currentUsage: activeWechatCount,
+          limit: decision.currentValue,
+          currentPlanId: resolved.planId,
+          currentPlanName: resolved.planName,
+          requiredPlanId: decision.requiredPlanId,
+          requiredPlanName: decision.requiredPlanName,
+          upgradeSuggested: decision.upgradeSuggested,
+          message: ctx.store.formatEntitlementBlockedMessage(decision),
+        })
+        return true
+      }
+    }
+
     const { signal, cleanup } = attachClientDisconnectAbort(req, res)
     try {
       const started = await domain.startWechatQrSession(ownerSubject, rawBody, signal)

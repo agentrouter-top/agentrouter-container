@@ -13,6 +13,11 @@ import {
   WorkflowModeSchema,
 } from './domain.ts'
 import {
+  AgyEffortLevelSchema,
+  LaneQuotaPolicySourceSchema,
+  ReserveEffortStrategySchema,
+} from './lane-quota.ts'
+import {
   PlatformSignalSeveritySchema,
   PlatformThreadKindSchema,
   PlatformThreadPrioritySchema,
@@ -118,6 +123,7 @@ export const OperatorLaneQuotaMessagesOverrideSchema = z
     workerPoolExhausted: z.string().trim().min(1).max(600).optional(),
     inlineBalanceBreakdownTemplate: z.string().trim().min(1).max(300).optional(),
     frontdeskAntiBypassNote: z.string().trim().min(1).max(800).optional(),
+    frontdeskUpgradeAdvisorNote: z.string().trim().min(1).max(1000).optional(),
   })
   .strict()
 
@@ -142,6 +148,8 @@ export const OperatorLaneQuotaOverrideInputSchema = z
     workerLeaseTokens: z.number().int().nonnegative().optional(),
     workerLeaseTtlSeconds: z.number().int().min(60).max(3600).optional(),
     protectedLaneMaxWriteBytesWhenGated: z.number().int().nonnegative().optional(),
+    reserveEffortLevel: AgyEffortLevelSchema.nullable().optional(),
+    reserveEffortApplyStrategy: ReserveEffortStrategySchema.optional(),
     messages: OperatorLaneQuotaMessagesOverrideSchema.optional(),
   })
   .strict()
@@ -281,12 +289,7 @@ export const OperatorUserOverridesSnapshotSchema = z.object({
     dailyAccountTokenCap: z.number().int().nonnegative(),
     autoRelease: z.boolean(),
     deliveryReleaseModeDefault: DeliveryReleaseModeSchema,
-    laneQuotaSource: z.enum([
-      'account_override',
-      'env_override',
-      'recipe_default',
-      'platform_default',
-    ]),
+    laneQuotaSource: LaneQuotaPolicySourceSchema,
   }),
   updatedBy: z.string().nullable(),
   updatedReason: z.string().nullable(),
@@ -345,12 +348,7 @@ export const OperatorUserPulseResponseSchema = OperatorEnvelopeMetaSchema.extend
       activeWorkerLeases: z.number().int().nonnegative(),
       activeLeasedCredits: z.number().int().nonnegative(),
       totalWorkerArrearsCredits: z.number().int().nonnegative(),
-      policySource: z.enum([
-        'account_override',
-        'env_override',
-        'recipe_default',
-        'platform_default',
-      ]),
+      policySource: LaneQuotaPolicySourceSchema,
     }),
     usageBreakdown: z.object({
       todayUtcDay: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),

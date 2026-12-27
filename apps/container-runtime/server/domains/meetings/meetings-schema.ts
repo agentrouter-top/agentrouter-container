@@ -14,7 +14,7 @@ export const MEETINGS_SCHEMA_STATEMENTS: string[] = [
     diarization_mode TEXT NOT NULL DEFAULT 'rolling_overlap'
       CHECK (diarization_mode IN ('rolling_overlap', 'global_pass')),
     asr_paused_reason TEXT
-      CHECK (asr_paused_reason IS NULL OR asr_paused_reason IN ('budget_ceiling', 'reserve_only', 'quota_exhausted', 'upstream_backoff')),
+      CHECK (asr_paused_reason IS NULL OR asr_paused_reason IN ('budget_ceiling', 'reserve_only', 'quota_exhausted', 'upstream_backoff', 'entitlement_duration_cap')),
     source_filename TEXT,
     source_mime_type TEXT,
     target_deliverable_file_id TEXT REFERENCES sandbox_files(id) ON DELETE SET NULL,
@@ -121,6 +121,11 @@ export const MEETINGS_SCHEMA_STATEMENTS: string[] = [
 
   `CREATE INDEX IF NOT EXISTS idx_meeting_bookmarks_session_offset
      ON meeting_bookmarks (session_id, offset_ms ASC, created_at ASC)`,
+
+  `ALTER TABLE meeting_sessions DROP CONSTRAINT IF EXISTS meeting_sessions_asr_paused_reason_check`,
+  `ALTER TABLE meeting_sessions
+     ADD CONSTRAINT meeting_sessions_asr_paused_reason_check
+     CHECK (asr_paused_reason IS NULL OR asr_paused_reason IN ('budget_ceiling', 'reserve_only', 'quota_exhausted', 'upstream_backoff', 'entitlement_duration_cap'))`,
 ]
 
 const ensuredPools = new WeakMap<Pool, Promise<void>>()

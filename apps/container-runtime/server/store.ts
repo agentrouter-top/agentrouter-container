@@ -6,16 +6,20 @@ import type { Pool, PoolClient } from 'pg'
 import {
   DEFAULT_FALLBACK_ANNOTATION_PRESETS,
   type AnnotationPreset,
+  type BillingAuthorityMode,
   type BillingMode,
   type ContainerDefinition,
   type DelegationLevel,
   type DeliveryReleaseMode,
   type EventPayload,
   type MonthlyPlanDefinition,
+  type PlanCatalogEntry,
+  type PlanLaneQuotaPolicyPatch,
   type Project,
   type ProjectAnnotation,
   type ProjectEvent,
   type ProjectUsageSummary,
+  type RuntimeEntitlementsSummary,
   type StudioStatusSummary,
   type UsageQuotaPolicy,
   type WorkspaceAccess,
@@ -32,6 +36,7 @@ import { ArtifactSharesDomain } from './domains/artifacts/artifact-shares-repo.t
 import { ArtifactsDomain } from './domains/artifacts/artifacts-repo.ts'
 import { LocalAuthDomain } from './domains/auth/local-auth-repo.ts'
 import { BillingAccountsDomain } from './domains/billing/accounts-repo.ts'
+import { createBillingAuthority, type BillingAuthority } from './domains/billing/billing-authority.ts'
 import { DualPoolLeasesDomain } from './domains/billing/dual-pool-leases-repo.ts'
 import { EntitlementsService, type RuntimeEntitlementsConfig } from './domains/billing/entitlements-service.ts'
 import { resolveEffectiveLaneQuotaPolicy, type LaneQuotaPolicyOverride } from './domains/billing/lane-quota-policy.ts'
@@ -99,6 +104,7 @@ export class ContainerStore {
   private readonly walletHoldsDomain: WalletHoldsDomain
   private readonly accountsDomain: BillingAccountsDomain
   private readonly entitlementsService: EntitlementsService
+  readonly billingAuthority: BillingAuthority
   private readonly orgSubsDomain: OrgSubscriptionsDomain
   private readonly pendingCustomerMessageMeta = new AsyncLocalStorage<Record<string, unknown>>()
   private readonly usageGuardsDomain: UsageGuardsDomain
@@ -141,6 +147,10 @@ export class ContainerStore {
     autoReleaseSubjects?: ReadonlySet<string> | readonly string[]
     maxActiveProjectsPerAccount?: number
     entitlementsConfig?: RuntimeEntitlementsConfig | null
+    billingAuthorityMode?: BillingAuthorityMode
+    containerAppId?: string
+    trialFingerprintSalt?: string
+    env?: Record<string, string | undefined>
     laneQuotaEnvOverride?: LaneQuotaPolicyOverride | null
     operatorSubjects?: readonly string[]
     executorAffinityGraceMs?: number
@@ -220,7 +230,9 @@ export class ContainerStore {
       getAnnotationPresets: () => this.getAnnotationPresets(),
       getUsageQuotaPolicy: () => this.getUsageQuotaPolicy(),
       laneQuotaEnvOverride: this.laneQuotaEnvOverride,
-      resolveLaneQuotaPolicy: (accountOverride) => this.resolveLaneQuotaPolicy(accountOverride),
+      resolveLaneQuotaPolicy: (accountOverride, planMeta) => this.resolveLaneQuotaPolicy(accountOverride, planMeta),
+      findPlanCatalogEntry: (planId) => this.findPlanCatalogEntry(planId),
+      resolveRuntimeEntitlementsForSubject: (inp) => this.resolveRuntimeEntitlementsForSubject(inp),
       getActiveLeaseTotalsByWalletTx: (q, ws) => this.dualPoolLeasesDomain.getActiveLeaseTotalsByWalletTx(q, ws),
       settleWorkerDispatchLeaseTx: (c, pid, did) => this.dualPoolLeasesDomain.settleWorkerDispatchLeaseTx(c, pid, did),
       getBillingMode: () => this.getBillingMode(),
@@ -313,6 +325,17 @@ export class ContainerStore {
       entitlementsConfig: options.entitlementsConfig,
       operatorSubjects: this.operatorSubjects,
       maxActiveProjectsPerAccount: this.maxActiveProjectsPerAccount,
+    })
+    this.billingAuthority = createBillingAuthority({
+      pool: this.pool,
+      appId: options.containerAppId ?? this.container.id,
+      mode: options.billingAuthorityMode ?? 'standalone',
+      entitlementsService: this.entitlementsService,
+      planCatalog: this.entitlementsService.getPlanCatalog(),
+      usageQuotaPolicy: () => this.getUsageQuotaPolicy(),
+      laneQuotaEnvOverride: this.laneQuotaEnvOverride,
+      fingerprintSalt: options.trialFingerprintSalt,
+      env: options.env,
     })
     this.orgSubsDomain = new OrgSubscriptionsDomain(ctx)
     this.usageGuardsDomain = new UsageGuardsDomain(ctx)
@@ -502,24 +525,44 @@ export class ContainerStore {
     const policy = this.container.pricingPolicy?.usageQuota
     return policy?.enabled ? policy : null
   }
-  resolveLaneQuotaPolicy(accountOverride?: unknown) {
+  resolveLaneQuotaPolicy(
+    accountOverride?: unknown,
+    planMeta?: {
+      activePlanId?: string | null
+      activePlanLaneQuotaPolicy?: PlanLaneQuotaPolicyPatch | Record<string, unknown> | null
+    },
+  ) {
     return resolveEffectiveLaneQuotaPolicy({
       usageQuotaPolicy: this.getUsageQuotaPolicy(),
       envOverride: this.laneQuotaEnvOverride,
+      activePlanId: planMeta?.activePlanId,
+      activePlanLaneQuotaPolicy: planMeta?.activePlanLaneQuotaPolicy,
       accountOverride,
     })
   }
-
-  private getBillingMode(): BillingMode {
-    return this.container.pricingPolicy?.billingMode ?? 'outcome_hybrid'
-  }
-
-  private getMonthlyPlans(): MonthlyPlanDefinition[] {
-    return this.container.pricingPolicy?.monthlyPlans ?? []
-  }
-
-  private findMonthlyPlan(planId: string): MonthlyPlanDefinition | null {
-    return this.getMonthlyPlans().find((p) => p.id === planId) ?? null
+  private getBillingMode(): BillingMode { return this.container.pricingPolicy?.billingMode ?? 'outcome_hybrid' }
+  private getMonthlyPlans(): MonthlyPlanDefinition[] { return this.container.pricingPolicy?.monthlyPlans ?? [] }
+  private findMonthlyPlan(planId: string): MonthlyPlanDefinition | null { return this.getMonthlyPlans().find((p) => p.id === planId) ?? null }
+  findPlanCatalogEntry(planId: string): PlanCatalogEntry | null { return this.entitlementsService.getPlanCatalog().find((p) => p.planId === planId) ?? null }
+  async resolveRuntimeEntitlementsForSubject(input: {
+    subject: string
+    isGuest?: boolean
+    isExplicitOperator?: boolean
+    billingAccountId?: string | null
+    laneQuotaPolicy?: import('@agentrouter-top/container-protocol').LaneQuotaPolicy | null
+    queryable?: Pool | PoolClient
+  }): Promise<RuntimeEntitlementsSummary> {
+    const resolved = await this.entitlementsService.resolveForSubject({
+      subject: input.subject,
+      isGuest: input.isGuest ?? input.subject.startsWith('gst_'),
+      isExplicitOperator: input.isExplicitOperator ?? this.operatorSubjects.includes(input.subject),
+      billingAccountId: input.billingAccountId,
+      queryable: input.queryable,
+    })
+    return this.entitlementsService.buildRuntimeEntitlementsSummary(
+      resolved,
+      input.laneQuotaPolicy ?? this.resolveLaneQuotaPolicy().policy,
+    )
   }
 
   private mapProjectRow(
@@ -535,12 +578,12 @@ export class ContainerStore {
     })
   }
 
-  private enrichProjectRows(
+  private async enrichProjectRows(
     rows: Record<string, unknown>[],
     queryable: Pool | PoolClient = this.pool,
     balanceOverrides?: Map<string, number>,
   ): Promise<Project[]> {
-    return enrichProjectRowsQuery({
+    const projects = await enrichProjectRowsQuery({
       rows,
       queryable,
       policy: this.getUsageQuotaPolicy(),
@@ -550,29 +593,22 @@ export class ContainerStore {
       laneQuotaEnvOverride: this.laneQuotaEnvOverride,
       loadActiveLeasesByWallet: (q, ws) => this.dualPoolLeasesDomain.getActiveLeaseTotalsByWalletTx(q, ws),
     })
+    return this.entitlementsService.attachRuntimeEntitlementsToProjects(
+      projects,
+      this.resolveLaneQuotaPolicy().policy,
+      queryable,
+    )
   }
 
-  // ---- Traffic Metering Facade --------------------------------------------------------------------------
-
-  recordProjectTraffic: TrafficDomain['recordProjectTraffic'] = (...args) =>
-    this.traffic.recordProjectTraffic(...args)
-  recordProjectTrafficAsync: TrafficDomain['recordProjectTrafficAsync'] = (...args) =>
-    this.traffic.recordProjectTrafficAsync(...args)
-  registerDeferredTrafficFlush: TrafficDomain['registerDeferredTrafficFlush'] = (...args) =>
-    this.traffic.registerDeferredTrafficFlush(...args)
-  flushTrafficWrites: TrafficDomain['flushTrafficWrites'] = (...args) =>
-    this.traffic.flushTrafficWrites(...args)
-  getProjectTrafficSummary: TrafficDomain['getProjectTrafficSummary'] = (...args) =>
-    this.traffic.getProjectTrafficSummary(...args)
-
-  // ---- Local Account Auth Facade ------------------------------------------------------------------------
-
-  hasCustomerAccount: LocalAuthDomain['hasCustomerAccount'] = (...args) =>
-    this.authDomain.hasCustomerAccount(...args)
-  registerLocalAccount: LocalAuthDomain['registerLocalAccount'] = (...args) =>
-    this.authDomain.registerLocalAccount(...args)
-  loginLocalAccount: LocalAuthDomain['loginLocalAccount'] = (...args) =>
-    this.authDomain.loginLocalAccount(...args)
+  // ---- Traffic Metering & Local Account Auth Facade -----------------------------------------------------
+  recordProjectTraffic: TrafficDomain['recordProjectTraffic'] = (...a) => this.traffic.recordProjectTraffic(...a)
+  recordProjectTrafficAsync: TrafficDomain['recordProjectTrafficAsync'] = (...a) => this.traffic.recordProjectTrafficAsync(...a)
+  registerDeferredTrafficFlush: TrafficDomain['registerDeferredTrafficFlush'] = (...a) => this.traffic.registerDeferredTrafficFlush(...a)
+  flushTrafficWrites: TrafficDomain['flushTrafficWrites'] = (...a) => this.traffic.flushTrafficWrites(...a)
+  getProjectTrafficSummary: TrafficDomain['getProjectTrafficSummary'] = (...a) => this.traffic.getProjectTrafficSummary(...a)
+  hasCustomerAccount: LocalAuthDomain['hasCustomerAccount'] = (...a) => this.authDomain.hasCustomerAccount(...a)
+  registerLocalAccount: LocalAuthDomain['registerLocalAccount'] = (...a) => this.authDomain.registerLocalAccount(...a)
+  loginLocalAccount: LocalAuthDomain['loginLocalAccount'] = (...a) => this.authDomain.loginLocalAccount(...a)
 
   // ---- Billing, Credits, Orgs, Subscriptions & Usage Quota Facade ---------------------------------------
   getCreditStatus: WalletDomain['getCreditStatus'] = (...args) => this.walletDomain.getCreditStatus(...args)
@@ -594,12 +630,16 @@ export class ContainerStore {
   subscribeToMonthlyPlan: OrgSubscriptionsDomain['subscribeToMonthlyPlan'] = (...args) => this.orgSubsDomain.subscribeToMonthlyPlan(...args)
 
   // ---- Generic Plan Entitlements & Feature-Gate Facade --------------------------------------------------
-  getEntitlementPlans: EntitlementsService['getPublicPlans'] = (...args) => this.entitlementsService.getPublicPlans(...args)
-  getEntitlementDefinitions: EntitlementsService['getDefinitions'] = (...args) => this.entitlementsService.getDefinitions(...args)
-  getDefaultEntitlements: EntitlementsService['getDefaultEntitlements'] = (...args) => this.entitlementsService.getDefaultEntitlements(...args)
-  resolveAccountEntitlements: EntitlementsService['resolveForSubject'] = (...args) => this.entitlementsService.resolveForSubject(...args)
-  evaluateAccountEntitlement: EntitlementsService['evaluateForSubject'] = (...args) => this.entitlementsService.evaluateForSubject(...args)
-  formatEntitlementBlockedMessage: EntitlementsService['formatBlockedMessage'] = (...args) => this.entitlementsService.formatBlockedMessage(...args)
+  getEntitlementPlans: EntitlementsService['getPublicPlans'] = (...a) => this.entitlementsService.getPublicPlans(...a)
+  getPlanCatalog: EntitlementsService['getPlanCatalog'] = (...a) => this.entitlementsService.getPlanCatalog(...a)
+  getEntitlementDefinitions: EntitlementsService['getDefinitions'] = (...a) => this.entitlementsService.getDefinitions(...a)
+  getDefaultEntitlements: EntitlementsService['getDefaultEntitlements'] = (...a) => this.entitlementsService.getDefaultEntitlements(...a)
+  resolveAccountEntitlements: EntitlementsService['resolveForSubject'] = (...a) => this.entitlementsService.resolveForSubject(...a)
+  evaluateAccountEntitlement: EntitlementsService['evaluateForSubject'] = (...a) => this.entitlementsService.evaluateForSubject(...a)
+  formatEntitlementBlockedMessage: EntitlementsService['formatBlockedMessage'] = (...a) => this.entitlementsService.formatBlockedMessage(...a)
+  getBillingSnapshot: BillingAuthority['getBillingSnapshot'] = (...a) => this.billingAuthority.getBillingSnapshot(...a)
+  claimTrialGrant: BillingAuthority['claimTrialGrant'] = (...a) => this.billingAuthority.claimTrialGrant(...a)
+  recordWechatFingerprintBind: BillingAuthority['recordWechatFingerprintBind'] = (...a) => this.billingAuthority.recordWechatFingerprintBind(...a)
   reportProjectUsage: UsageReportDomain['reportProjectUsage'] = (...args) => this.usageReportDomain.reportProjectUsage(...args)
   reconcileBlockedProjectsForSubject: UsageReconcileDomain['reconcileBlockedProjectsForSubject'] = (...args) => this.usageReconcileDomain.reconcileBlockedProjectsForSubject(...args)
   reconcileBlockedProjectsForBillingAccount: UsageReconcileDomain['reconcileBlockedProjectsForBillingAccount'] = (...args) => this.usageReconcileDomain.reconcileBlockedProjectsForBillingAccount(...args)
@@ -609,68 +649,36 @@ export class ContainerStore {
   acquireWorkerDispatchLease: DualPoolLeasesDomain['acquireWorkerDispatchLease'] = (...args) => this.dualPoolLeasesDomain.acquireWorkerDispatchLease(...args)
   releaseWorkerDispatchLease: DualPoolLeasesDomain['releaseWorkerDispatchLease'] = (...args) => this.dualPoolLeasesDomain.releaseWorkerDispatchLease(...args)
 
-  // ---- Customer Vault Facade ----------------------------------------------------------------------------
-
-  listVaultProfiles: VaultDomain['listVaultProfiles'] = (...args) =>
-    this.vaultDomain.listVaultProfiles(...args)
-  createVaultProfile: VaultDomain['createVaultProfile'] = (...args) =>
-    this.vaultDomain.createVaultProfile(...args)
-  getVaultProfileWithItems: VaultDomain['getVaultProfileWithItems'] = (...args) =>
-    this.vaultDomain.getVaultProfileWithItems(...args)
-  listVaultItems: VaultDomain['listVaultItems'] = (...args) =>
-    this.vaultDomain.listVaultItems(...args)
-  createVaultItem: VaultDomain['createVaultItem'] = (...args) =>
-    this.vaultDomain.createVaultItem(...args)
-
-  // ---- Breakthrough 7: Two-Layer Conversation Memory & Executor Affinity Facade -------------------------
-
-  recordExecutorHeartbeat: HandoffDomain['recordExecutorHeartbeat'] = (...args) =>
-    this.handoffDomain.recordExecutorHeartbeat(...args)
-  recordPassiveExecutorPresence = (input: ExecutorPresenceInput): Promise<void> =>
-    this.handoffDomain.recordPassiveExecutorPresence(input)
-  getHandoffContext: HandoffDomain['getHandoffContext'] = (...args) =>
-    this.handoffDomain.getHandoffContext(...args)
-  updateHandoffSummary: HandoffDomain['updateHandoffSummary'] = (...args) =>
-    this.handoffDomain.updateHandoffSummary(...args)
+  // ---- Customer Vault & Handoff Memory Facade -----------------------------------------------------------
+  listVaultProfiles: VaultDomain['listVaultProfiles'] = (...a) => this.vaultDomain.listVaultProfiles(...a)
+  createVaultProfile: VaultDomain['createVaultProfile'] = (...a) => this.vaultDomain.createVaultProfile(...a)
+  getVaultProfileWithItems: VaultDomain['getVaultProfileWithItems'] = (...a) => this.vaultDomain.getVaultProfileWithItems(...a)
+  listVaultItems: VaultDomain['listVaultItems'] = (...a) => this.vaultDomain.listVaultItems(...a)
+  createVaultItem: VaultDomain['createVaultItem'] = (...a) => this.vaultDomain.createVaultItem(...a)
+  recordExecutorHeartbeat: HandoffDomain['recordExecutorHeartbeat'] = (...a) => this.handoffDomain.recordExecutorHeartbeat(...a)
+  recordPassiveExecutorPresence = (input: ExecutorPresenceInput): Promise<void> => this.handoffDomain.recordPassiveExecutorPresence(input)
+  getHandoffContext: HandoffDomain['getHandoffContext'] = (...a) => this.handoffDomain.getHandoffContext(...a)
+  updateHandoffSummary: HandoffDomain['updateHandoffSummary'] = (...a) => this.handoffDomain.updateHandoffSummary(...a)
 
   // ---- Projects, Events, Cards, Lifecycle & Annotations Facade ------------------------------------------
-
-  listProjectsBySubject: ProjectsDomain['listProjectsBySubject'] = (...args) =>
-    this.projectsDomain.listProjectsBySubject(...args)
-  listProjectsForAccess: ProjectsDomain['listProjectsForAccess'] = (...args) =>
-    this.projectsDomain.listProjectsForAccess(...args)
-  getProjectQuotaForAccess: ProjectsDomain['getProjectQuotaForAccess'] = (...args) =>
-    this.projectsDomain.getProjectQuotaForAccess(...args)
-  archiveProject: ProjectsDomain['archiveProject'] = (...args) =>
-    this.projectsDomain.archiveProject(...args)
-  unarchiveProject: ProjectsDomain['unarchiveProject'] = (...args) =>
-    this.projectsDomain.unarchiveProject(...args)
-  listProjectsForOperator: OperatorReleaseDomain['listProjectsForOperator'] = (...args) =>
-    this.operatorReleaseDomain.listProjectsForOperator(...args)
-  listProjectsForBridge: ProjectsDomain['listProjectsForBridge'] = (...args) =>
-    this.projectsDomain.listProjectsForBridge(...args)
-  getProjectOrThrow: ProjectsDomain['getProjectOrThrow'] = (...args) =>
-    this.projectsDomain.getProjectOrThrow(...args)
-  createProject: ProjectsDomain['createProject'] = (...args) =>
-    this.projectsDomain.createProject(...args)
-  updateProjectTitle: ProjectsDomain['updateProjectTitle'] = (...args) =>
-    this.projectsDomain.updateProjectTitle(...args)
-  updateProjectReleaseMode: OperatorReleaseDomain['updateProjectReleaseMode'] = (...args) =>
-    this.operatorReleaseDomain.updateProjectReleaseMode(...args)
-  publishOperatorRelease: OperatorReleaseDomain['publishOperatorRelease'] = (...args) =>
-    this.operatorReleaseDomain.publishOperatorRelease(...args)
-  cloneProjectInputsForOperator: OperatorReleaseDomain['cloneProjectInputs'] = (...args) =>
-    this.operatorReleaseDomain.cloneProjectInputs(...args)
-  claimProject: ProjectsDomain['claimProject'] = (...args) =>
-    this.projectsDomain.claimProject(...args)
-  heartbeatProject: ProjectsDomain['heartbeatProject'] = (...args) =>
-    this.projectsDomain.heartbeatProject(...args)
-  releaseProject: ProjectsDomain['releaseProject'] = (...args) =>
-    this.projectsDomain.releaseProject(...args)
-
-  getEvents: EventsDomain['getEvents'] = (...args) => this.eventsDomain.getEvents(...args)
-  getHydrationEvents: EventsDomain['getHydrationEvents'] = (...args) =>
-    this.eventsDomain.getHydrationEvents(...args)
+  listProjectsBySubject: ProjectsDomain['listProjectsBySubject'] = (...a) => this.projectsDomain.listProjectsBySubject(...a)
+  listProjectsForAccess: ProjectsDomain['listProjectsForAccess'] = (...a) => this.projectsDomain.listProjectsForAccess(...a)
+  getProjectQuotaForAccess: ProjectsDomain['getProjectQuotaForAccess'] = (...a) => this.projectsDomain.getProjectQuotaForAccess(...a)
+  archiveProject: ProjectsDomain['archiveProject'] = (...a) => this.projectsDomain.archiveProject(...a)
+  unarchiveProject: ProjectsDomain['unarchiveProject'] = (...a) => this.projectsDomain.unarchiveProject(...a)
+  listProjectsForOperator: OperatorReleaseDomain['listProjectsForOperator'] = (...a) => this.operatorReleaseDomain.listProjectsForOperator(...a)
+  listProjectsForBridge: ProjectsDomain['listProjectsForBridge'] = (...a) => this.projectsDomain.listProjectsForBridge(...a)
+  getProjectOrThrow: ProjectsDomain['getProjectOrThrow'] = (...a) => this.projectsDomain.getProjectOrThrow(...a)
+  createProject: ProjectsDomain['createProject'] = (...a) => this.projectsDomain.createProject(...a)
+  updateProjectTitle: ProjectsDomain['updateProjectTitle'] = (...a) => this.projectsDomain.updateProjectTitle(...a)
+  updateProjectReleaseMode: OperatorReleaseDomain['updateProjectReleaseMode'] = (...a) => this.operatorReleaseDomain.updateProjectReleaseMode(...a)
+  publishOperatorRelease: OperatorReleaseDomain['publishOperatorRelease'] = (...a) => this.operatorReleaseDomain.publishOperatorRelease(...a)
+  cloneProjectInputsForOperator: OperatorReleaseDomain['cloneProjectInputs'] = (...a) => this.operatorReleaseDomain.cloneProjectInputs(...a)
+  claimProject: ProjectsDomain['claimProject'] = (...a) => this.projectsDomain.claimProject(...a)
+  heartbeatProject: ProjectsDomain['heartbeatProject'] = (...a) => this.projectsDomain.heartbeatProject(...a)
+  releaseProject: ProjectsDomain['releaseProject'] = (...a) => this.projectsDomain.releaseProject(...a)
+  getEvents: EventsDomain['getEvents'] = (...a) => this.eventsDomain.getEvents(...a)
+  getHydrationEvents: EventsDomain['getHydrationEvents'] = (...a) => this.eventsDomain.getHydrationEvents(...a)
   postCustomerMessage: EventsDomain['postCustomerMessage'] = (
     projectId,
     expectedAccess,
@@ -693,34 +701,20 @@ export class ContainerStore {
     }
     return this.eventsDomain.postCustomerMessage(projectId, expectedAccess, actorName, input)
   }
-  postAgentEvent: EventsDomain['postAgentEvent'] = (...args) =>
-    this.eventsDomain.postAgentEvent(...args)
-  publishDeliverables: EventsDomain['publishDeliverables'] = (...args) =>
-    this.eventsDomain.publishDeliverables(...args)
-  proposeVault: EventsDomain['proposeVault'] = (...args) => this.eventsDomain.proposeVault(...args)
-
-  respondToCard: CardsDomain['respondToCard'] = (...args) => this.cardsDomain.respondToCard(...args)
-  devSimulatedCheckout: ProjectLifecycleDomain['devSimulatedCheckout'] = (...args) =>
-    this.lifecycleDomain.devSimulatedCheckout(...args)
-  unlockUpload: ProjectLifecycleDomain['unlockUpload'] = (...args) =>
-    this.lifecycleDomain.unlockUpload(...args)
-  updateStudioStatus: ProjectLifecycleDomain['updateStudioStatus'] = (...args) =>
-    this.lifecycleDomain.updateStudioStatus(...args)
-  purgeProject: ProjectLifecycleDomain['purgeProject'] = (...args) =>
-    this.lifecycleDomain.purgeProject(...args)
-
-  listAnnotations: AnnotationsDomain['listAnnotations'] = (...args) =>
-    this.annotationsDomain.listAnnotations(...args)
-  createAnnotation: AnnotationsDomain['createAnnotation'] = (...args) =>
-    this.annotationsDomain.createAnnotation(...args)
-  createAnnotationBatch: AnnotationsDomain['createAnnotationBatch'] = (...args) =>
-    this.annotationsDomain.createAnnotationBatch(...args)
-  updateAnnotationAsCustomer: AnnotationsDomain['updateAnnotationAsCustomer'] = (...args) =>
-    this.annotationsDomain.updateAnnotationAsCustomer(...args)
-  updateAnnotationAsBridge: AnnotationsDomain['updateAnnotationAsBridge'] = (...args) =>
-    this.annotationsDomain.updateAnnotationAsBridge(...args)
-  resolveAnnotationsAsBridge: AnnotationsDomain['resolveAnnotationsAsBridge'] = (...args) =>
-    this.annotationsDomain.resolveAnnotationsAsBridge(...args)
+  postAgentEvent: EventsDomain['postAgentEvent'] = (...a) => this.eventsDomain.postAgentEvent(...a)
+  publishDeliverables: EventsDomain['publishDeliverables'] = (...a) => this.eventsDomain.publishDeliverables(...a)
+  proposeVault: EventsDomain['proposeVault'] = (...a) => this.eventsDomain.proposeVault(...a)
+  respondToCard: CardsDomain['respondToCard'] = (...a) => this.cardsDomain.respondToCard(...a)
+  devSimulatedCheckout: ProjectLifecycleDomain['devSimulatedCheckout'] = (...a) => this.lifecycleDomain.devSimulatedCheckout(...a)
+  unlockUpload: ProjectLifecycleDomain['unlockUpload'] = (...a) => this.lifecycleDomain.unlockUpload(...a)
+  updateStudioStatus: ProjectLifecycleDomain['updateStudioStatus'] = (...a) => this.lifecycleDomain.updateStudioStatus(...a)
+  purgeProject: ProjectLifecycleDomain['purgeProject'] = (...a) => this.lifecycleDomain.purgeProject(...a)
+  listAnnotations: AnnotationsDomain['listAnnotations'] = (...a) => this.annotationsDomain.listAnnotations(...a)
+  createAnnotation: AnnotationsDomain['createAnnotation'] = (...a) => this.annotationsDomain.createAnnotation(...a)
+  createAnnotationBatch: AnnotationsDomain['createAnnotationBatch'] = (...a) => this.annotationsDomain.createAnnotationBatch(...a)
+  updateAnnotationAsCustomer: AnnotationsDomain['updateAnnotationAsCustomer'] = (...a) => this.annotationsDomain.updateAnnotationAsCustomer(...a)
+  updateAnnotationAsBridge: AnnotationsDomain['updateAnnotationAsBridge'] = (...a) => this.annotationsDomain.updateAnnotationAsBridge(...a)
+  resolveAnnotationsAsBridge: AnnotationsDomain['resolveAnnotationsAsBridge'] = (...a) => this.annotationsDomain.resolveAnnotationsAsBridge(...a)
 
   // ---- Sandbox Files, Cloud Text Primitives & Dual-Layer Spaces Facade ----------------------------------
 

@@ -1061,38 +1061,109 @@ export async function tryRouteCustomerProjects(
           : undefined
 
       const existingProj = await store.getProjectOrThrow(projectId, access)
-      if (requestedCollaborationMode) {
+      const existingWorkerQuotaState =
+        existingProj.usageSummary?.laneQuota?.workerQuotaState ??
+        existingProj.usageSummary?.workerQuotaState ??
+        null
+      const swarmRequested =
+        requestedCollaborationMode === 'swarm' || slashValidation.slashCommand === 'swarm'
+      const modeToCheck = swarmRequested ? 'swarm' : requestedCollaborationMode
+      let downgradedSwarmInfo: {
+        from: 'swarm'
+        to: string
+        reason: 'entitlement_required'
+        featureKey: 'collaborationModes'
+        currentPlanId: string | null
+        currentPlanName: string | null
+        requiredPlanId: string | null
+        requiredPlanName: string | null
+        upgradeSuggested: boolean
+        message: string
+      } | null = null
+      let effectiveCollaborationMode = requestedCollaborationMode
+      let effectiveSlashCommand = slashValidation.slashCommand
+
+      if (modeToCheck) {
         const { resolved, decision } = await store.evaluateAccountEntitlement({
           subject,
           isGuest,
           isExplicitOperator,
           key: 'collaborationModes',
-          requestedValue: requestedCollaborationMode,
+          requestedValue: modeToCheck,
         })
         const allowFallbackTeamwork =
-          requestedCollaborationMode === 'teamwork' && decision.reason === 'entitlement_missing'
-        if (!decision.allowed && !allowFallbackTeamwork) {
-          await accessGate.recordExternalGateBlock({
-            code: 'entitlement_required',
-            status: 403,
-            subjectId: subject,
-            projectId,
-            scope: 'entitlement',
-            reason: decision.reason,
-          })
-          sendJson(res, 403, {
-            error: 'entitlement_required',
-            code: 'entitlement_required',
-            featureKey: 'collaborationModes',
-            requestedValue: requestedCollaborationMode,
-            currentPlanId: resolved.planId,
-            currentPlanName: resolved.planName,
-            requiredPlanId: decision.requiredPlanId,
-            requiredPlanName: decision.requiredPlanName,
-            upgradeSuggested: decision.upgradeSuggested,
-            message: store.formatEntitlementBlockedMessage(decision),
-          })
-          return true
+          modeToCheck === 'teamwork' && decision.reason === 'entitlement_missing'
+        const isLiteralSlashSwarm = slashValidation.slashCommand === 'swarm'
+        const hasConfiguredPlanOrRestriction =
+          resolved.planId !== null ||
+          resolved.sources.collaborationModes !== 'default' ||
+          store.getEntitlementPlans().length > 0 ||
+          store.getPlanCatalog().length > 0
+        const allowUnconfiguredLiteralSlashSwarm =
+          isLiteralSlashSwarm &&
+          requestedCollaborationMode === undefined &&
+          !hasConfiguredPlanOrRestriction
+        if (!decision.allowed && !allowFallbackTeamwork && !allowUnconfiguredLiteralSlashSwarm) {
+          const dgMode = config.swarmEntitlementDowngradeMode
+          const shouldGracefullyDowngrade =
+            swarmRequested &&
+            (dgMode === 'graceful_downgrade' ||
+              (dgMode === 'slash_graceful' && isLiteralSlashSwarm))
+          if (shouldGracefullyDowngrade) {
+            const allowedModes = Array.isArray(resolved.values.collaborationModes)
+              ? resolved.values.collaborationModes.map(String)
+              : ['teamwork']
+            const fallbackMode =
+              existingWorkerQuotaState === 'reserve_only'
+                ? 'single'
+                : allowedModes.includes('teamwork')
+                  ? 'teamwork'
+                  : 'single'
+            effectiveCollaborationMode = fallbackMode
+            effectiveSlashCommand = null
+            downgradedSwarmInfo = {
+              from: 'swarm',
+              to: fallbackMode,
+              reason: 'entitlement_required',
+              featureKey: 'collaborationModes',
+              currentPlanId: resolved.planId,
+              currentPlanName: resolved.planName,
+              requiredPlanId: decision.requiredPlanId,
+              requiredPlanName: decision.requiredPlanName,
+              upgradeSuggested: decision.upgradeSuggested,
+              message: store.formatEntitlementBlockedMessage(decision),
+            }
+            await accessGate.recordExternalGateBlock({
+              code: 'entitlement_downgraded_swarm',
+              status: 403,
+              subjectId: subject,
+              projectId,
+              scope: 'entitlement',
+              reason: decision.reason,
+            })
+          } else {
+            await accessGate.recordExternalGateBlock({
+              code: 'entitlement_required',
+              status: 403,
+              subjectId: subject,
+              projectId,
+              scope: 'entitlement',
+              reason: decision.reason,
+            })
+            sendJson(res, 403, {
+              error: 'entitlement_required',
+              code: 'entitlement_required',
+              featureKey: 'collaborationModes',
+              requestedValue: modeToCheck,
+              currentPlanId: resolved.planId,
+              currentPlanName: resolved.planName,
+              requiredPlanId: decision.requiredPlanId,
+              requiredPlanName: decision.requiredPlanName,
+              upgradeSuggested: decision.upgradeSuggested,
+              message: store.formatEntitlementBlockedMessage(decision),
+            })
+            return true
+          }
         }
       }
 
@@ -1138,23 +1209,29 @@ export async function tryRouteCustomerProjects(
       if (modulePath) previewContextMeta.modulePath = modulePath
       if (sectionTitle) previewContextMeta.sectionTitle = sectionTitle
 
-      const existingWorkerQuotaState =
-        existingProj.usageSummary?.laneQuota?.workerQuotaState ??
-        existingProj.usageSummary?.workerQuotaState ??
-        null
-      const swarmRequested =
-        requestedCollaborationMode === 'swarm' || slashValidation.slashCommand === 'swarm'
-      if (swarmRequested && existingWorkerQuotaState === 'reserve_only') {
+      if (downgradedSwarmInfo) {
+        previewContextMeta.collaborationMode = downgradedSwarmInfo.to
+        previewContextMeta.swarmDowngradedByEntitlement = true
+        if (existingWorkerQuotaState === 'reserve_only') {
+          previewContextMeta.swarmDowngradedByReserve = true
+          previewContextMeta.workerQuotaState = 'reserve_only'
+        }
+        previewContextMeta.upgradeTarget = {
+          planId: downgradedSwarmInfo.requiredPlanId,
+          planName: downgradedSwarmInfo.requiredPlanName,
+        }
+        previewContextMeta.entitlementDowngrade = downgradedSwarmInfo
+      } else if (swarmRequested && existingWorkerQuotaState === 'reserve_only') {
         // Gracefully downgrade `/swarm` to Frontdesk chat in `reserve_only` (NEVER 402-block!)
         previewContextMeta.collaborationMode = 'single'
         previewContextMeta.swarmDowngradedByReserve = true
         previewContextMeta.workerQuotaState = 'reserve_only'
       } else {
-        if (requestedCollaborationMode) {
-          previewContextMeta.collaborationMode = requestedCollaborationMode
+        if (effectiveCollaborationMode) {
+          previewContextMeta.collaborationMode = effectiveCollaborationMode
         }
-        if (slashValidation.slashCommand) {
-          previewContextMeta.slashCommand = slashValidation.slashCommand
+        if (effectiveSlashCommand) {
+          previewContextMeta.slashCommand = effectiveSlashCommand
         }
       }
 
@@ -1171,7 +1248,11 @@ export async function tryRouteCustomerProjects(
       if (!result.deduplicated && !isManualRelease) {
         accessGate.markTurnInFlight(projectId)
       }
-      sendJson(res, result.deduplicated ? 200 : 201, result)
+      sendJson(
+        res,
+        result.deduplicated ? 200 : 201,
+        downgradedSwarmInfo ? { ...result, downgraded: downgradedSwarmInfo } : result,
+      )
       return true
     }
 
@@ -1222,6 +1303,8 @@ export async function tryRouteCustomerProjects(
     if (method === 'GET' && rest === '/events/stream') {
       const existingProj = await store.getProjectOrThrow(projectId, access)
       const afterSeq = parseCursor(url, req)
+      const liveTeamBoardEntitled =
+        isExplicitOperator || existingProj.runtimeEntitlements?.liveTeamBoard === true
       openSseStream(
         ctx,
         projectId,
@@ -1231,6 +1314,7 @@ export async function tryRouteCustomerProjects(
         access,
         existingProj.deliveryReleaseMode ?? 'auto',
         existingProj.subject,
+        liveTeamBoardEntitled,
       )
       return true
     }

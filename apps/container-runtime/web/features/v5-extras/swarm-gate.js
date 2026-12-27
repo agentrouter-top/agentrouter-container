@@ -67,7 +67,13 @@ export function createSwarmGateController({
 
   function resolveProTier(cfg) {
     const tiers = Array.isArray(cfg?.tiers) ? cfg.tiers : DEFAULT_ENTITLEMENT_CONFIG.tiers
-    return tiers.find((t) => t.swarmEnabled) || tiers[1] || tiers[0]
+    const swarmTarget =
+      cfg?.billingSnapshot?.entitlements?.upgradeTargets?.collaborationModes?.byValue?.swarm ||
+      cfg?.billingSnapshot?.entitlements?.upgradeTargets?.collaborationModes ||
+      null
+    const matched = swarmTarget?.planId ? tiers.find((t) => t.id === swarmTarget.planId) : null
+    const base = matched || tiers.find((t) => t.swarmEnabled) || tiers[1] || tiers[0]
+    return swarmTarget?.planName ? { ...base, name: swarmTarget.planName } : base
   }
 
   function render(hostEl) {
@@ -139,13 +145,14 @@ export function createSwarmGateController({
             id: 'v5x-gate-btn-upgrade',
             type: 'button',
             class: 'v5x-gate-btn-upgrade',
-            text: '升级至专业协同版 →',
+            text: `升级至${proTier.name.split(' · ')[0]} →`,
             on: {
               click: () => {
+                const detail = { highlightTierId: proTier.id, featureKey: 'collaborationModes' }
                 if (typeof onUpgradeToPro === 'function') {
-                  onUpgradeToPro(proTier.id)
+                  onUpgradeToPro(proTier.id, detail)
                 } else {
-                  dispatchWindowEvent('xuzhang:open-plans', { highlightTierId: proTier.id }, getWin())
+                  dispatchWindowEvent('xuzhang:open-plans', detail, getWin())
                 }
               },
             },

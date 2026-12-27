@@ -33,6 +33,12 @@ import {
   hydrateEntitlementConfigFromApi,
 } from './plans-view.js'
 import {
+  buildBillingSnapshotPoolsNode,
+  buildEntitlementsMatrixNode,
+  deriveEntitlementMatrixRows,
+  normalizeBillingSnapshotFromApi,
+} from './entitlements-matrix.js'
+import {
   PREFERENCES_STARTER_TEMPLATES,
   createPreferencesEditorController,
   renderPinnedPreferencesEntry,
@@ -54,6 +60,8 @@ export {
   COMMS_BLOCK_PRIMITIVES,
   DEFAULT_ENTITLEMENT_CONFIG,
   PREFERENCES_STARTER_TEMPLATES,
+  buildBillingSnapshotPoolsNode,
+  buildEntitlementsMatrixNode,
   createCommsModalController,
   createPlansViewController,
   createPreferencesEditorController,
@@ -63,6 +71,7 @@ export {
   createSwarmGateController,
   decorateSwarmTabLock,
   deriveBlockRenderState,
+  deriveEntitlementMatrixRows,
   deriveQuotaGuardStatus,
   extrasApi,
   extractShareTokenFromLocation,
@@ -70,6 +79,7 @@ export {
   isSafeRichImageUrl,
   isShareRoute,
   isSwarmEntitled,
+  normalizeBillingSnapshotFromApi,
   renderCommsLightbox,
   renderCommsRichBlock,
   renderPinnedPreferencesEntry,
@@ -203,8 +213,8 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
       setActiveLeftTab('doc')
       dispatchWindowEvent('xuzhang:v5-state-sync', { source: 'v5-extras', tab: 'doc' }, getWin())
     },
-    onUpgradeToPro: () => {
-      openPlans()
+    onUpgradeToPro: (tierId, detail) => {
+      openPlans({ highlightTierId: tierId, featureKey: 'collaborationModes', ...(detail || {}) })
     },
   })
 
@@ -358,7 +368,12 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
   }
 
   // ---- Public View Openers ----
-  function openPlans() {
+  function openPlans(openOpts = null) {
+    if (openOpts && typeof openOpts === 'object') {
+      plansView.setUnlockContext(openOpts)
+    } else {
+      plansView.setUnlockContext(null)
+    }
     if (activeLeftOverlay !== 'plans') {
       railCollapsedBeforePlans = Boolean(state.railCollapsed)
       state.railCollapsed = true
@@ -546,7 +561,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
   }
 
   // ---- Window Event Bus Handlers ----
-  const onOpenPlansEvt = () => openPlans()
+  const onOpenPlansEvt = (e) => openPlans(e?.detail || null)
   const onOpenPreferencesEvt = () => void openPreferences()
   const onOpenSharePopoverEvt = () => void sharePopover.open()
   const onOpenCommsModalEvt = (e) => void openCommsModal(e?.detail || {})

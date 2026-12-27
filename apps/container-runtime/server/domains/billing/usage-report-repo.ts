@@ -70,6 +70,7 @@ export class UsageReportDomain {
       })
       const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
         billingCtx.account.laneQuotaOverride,
+        { activePlanId: billingCtx.subscription?.planId ?? null, activePlanLaneQuotaPolicy: billingCtx.subscription?.planSnapshot?.laneQuotaPolicy ?? null },
       )
 
       // Idempotency check on (project_id, idempotency_key)

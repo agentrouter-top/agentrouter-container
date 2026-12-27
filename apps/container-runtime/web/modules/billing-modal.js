@@ -23,6 +23,13 @@ import {
   selectBillingTabs,
   selectTeamSeatsSummary,
 } from '../kit/commerce-kit.js'
+import {
+  AUTHORITY_MODE_LABELS_ZH,
+  POOL_KIND_LABELS_ZH,
+  deriveEntitlementMatrixRows,
+  normalizeBillingSnapshotFromApi,
+} from '../features/v5-extras/entitlements-matrix.js'
+import { formatDualPoolInlineBreakdown } from '../features/v5-extras/dual-pool-meter.js'
 
 function makeEl(tag, className, text) {
   const el = document.createElement(tag)
@@ -359,6 +366,87 @@ function renderWalletAndPassTab(
       ]
   renderMetricTiles(metricsGrid, tiles)
   container.appendChild(metricsGrid)
+
+  // 3b. PR #94 Calm Dual-Pool Reserve Inline Breakdown + Normalized BillingSnapshot v2.0 Pools & Capabilities
+  if (billing?.laneQuota?.enabled) {
+    const dpBox = makeEl('section', 'drawer-studio-card billing-dual-pool-summary')
+    dpBox.dataset.workerQuotaState = String(billing.laneQuota.workerQuotaState || 'available')
+    dpBox.append(
+      makeEl(
+        'div',
+        'small',
+        formatDualPoolInlineBreakdown(billing.laneQuota, cpy),
+      ),
+    )
+    container.appendChild(dpBox)
+  }
+
+  const normalizedSnap = normalizeBillingSnapshotFromApi({ billing })
+  if (normalizedSnap && (normalizedSnap.pools.length > 0 || normalizedSnap.authorityMode !== 'standalone')) {
+    const poolBox = makeEl('section', 'drawer-studio-card billing-snapshot-pools')
+    poolBox.dataset.authorityMode = normalizedSnap.authorityMode
+    const poolHead = makeEl('div', 'billing-section-head')
+    poolHead.append(
+      makeEl('h4', '', '额度池与优先抵扣'),
+      makeEl(
+        'span',
+        'muted small',
+        AUTHORITY_MODE_LABELS_ZH[normalizedSnap.authorityMode] || '独立账本',
+      ),
+    )
+    poolBox.appendChild(poolHead)
+    const poolList = makeEl('div', 'stack-sm mt-2')
+    for (const pool of normalizedSnap.pools) {
+      const row = makeEl('div', 'billing-pricing-row')
+      row.dataset.poolId = pool.poolId
+      const kindLabel = POOL_KIND_LABELS_ZH[pool.planKind] || pool.planLabel
+      const remLabel =
+        pool.unit === 'points'
+          ? `剩 ${formatYuan(pool.remainingAmount, cpy)} / ${formatYuan(pool.totalAmount, cpy)}`
+          : `剩 ${formatCompactTokens(pool.remainingAmount)} / ${formatCompactTokens(pool.totalAmount)} 算力`
+      row.append(
+        makeEl('strong', '', `${pool.planLabel || kindLabel} · ${kindLabel}`),
+        makeEl('span', 'muted small', remLabel),
+      )
+      poolList.appendChild(row)
+    }
+    poolBox.appendChild(poolList)
+    container.appendChild(poolBox)
+  }
+
+  const entRows = normalizedSnap ? deriveEntitlementMatrixRows(normalizedSnap) : []
+  if (entRows.length > 0) {
+    const entBox = makeEl('section', 'drawer-studio-card billing-entitlements-summary')
+    const entHead = makeEl('div', 'billing-section-head')
+    entHead.append(
+      makeEl('h4', '', '当前方案功能权益'),
+      makeEl('span', 'muted small', normalizedSnap.entitlements.planName || '当前方案'),
+    )
+    entBox.appendChild(entHead)
+    const wrap = makeEl('div', 'billing-plan-entitlements')
+    wrap.style.display = 'flex'
+    wrap.style.flexWrap = 'wrap'
+    wrap.style.gap = '6px'
+    for (const r of entRows) {
+      const pill = makeEl(
+        'span',
+        `billing-entitlement-badge is-${r.status === 'active' ? 'included' : r.status === 'limited' ? 'limited' : 'muted'}`,
+        `${r.label}：${r.statusText}`,
+      )
+      pill.dataset.entitlementKey = r.key
+      pill.dataset.entitlementStatus = r.status
+      pill.style.display = 'inline-flex'
+      pill.style.alignItems = 'center'
+      pill.style.padding = '2px 8px'
+      pill.style.borderRadius = '999px'
+      pill.style.fontSize = '11.5px'
+      pill.style.background = r.status === 'active' ? '#F2FAF6' : r.status === 'limited' ? '#F5F3FA' : '#F1EFF7'
+      pill.style.border = '1px solid rgba(43, 37, 66, 0.12)'
+      wrap.appendChild(pill)
+    }
+    entBox.appendChild(wrap)
+    container.appendChild(entBox)
+  }
 
   // 4. Available Monthly Plans (formatted via Commerce Kit)
   const planCards = formatPlanCards({
