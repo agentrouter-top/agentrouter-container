@@ -300,12 +300,51 @@ function mergeStylesForEditedSheets(
   return { mergedBytes: serializeXmlDocument(origRoot), xfMap }
 }
 
+const MAX_EXCEL_ROW_HEIGHT_PT = 409
+const WRAPPED_CELL_WARN_NEWLINES = 25
+const WRAPPED_CELL_WARN_CHARS = 1200
+
+const WORKSHEET_POST_DATA_VALIDATIONS_TAGS = new Set([
+  'hyperlinks',
+  'printOptions',
+  'pageMargins',
+  'pageSetup',
+  'headerFooter',
+  'rowBreaks',
+  'colBreaks',
+  'customProperties',
+  'cellWatches',
+  'ignoredErrors',
+  'smartTags',
+  'drawing',
+  'drawingHF',
+  'picture',
+  'oleObjects',
+  'controls',
+  'webPublishItems',
+  'tableParts',
+  'extLst',
+])
+
+function insertDataValidationsInOrder(sheetRoot: XmlElement, dataValidationsEl: XmlElement): void {
+  const cloned = cloneXmlElement(dataValidationsEl)
+  const insertIdx = sheetRoot.children.findIndex(
+    (ch) => ch.kind === 'element' && WORKSHEET_POST_DATA_VALIDATIONS_TAGS.has(xmlLocalName(ch.name)),
+  )
+  if (insertIdx === -1) {
+    sheetRoot.children.push(cloned)
+  } else {
+    sheetRoot.children.splice(insertIdx, 0, cloned)
+  }
+}
+
 function remapEditedSheetXml(
   editedSheetBytes: Buffer,
   editedSharedStrings: readonly XmlElement[],
   ssMerger: SharedStringsMerger,
   xfMap: ReadonlyMap<number, number>,
-): Buffer {
+  origSheetBytes?: Buffer,
+): { bytes: Buffer; restoredDataValidations: boolean } {
   const root = parseXmlDocument(editedSheetBytes.toString('utf8'))
   walkElements(root, (node) => {
     const local = xmlLocalName(node.name)
@@ -328,7 +367,19 @@ function remapEditedSheetXml(
       }
     }
   })
-  return serializeXmlDocument(root)
+
+  // Guard against openpyxl wiping <dataValidations> dropdowns on modified sheets
+  let restoredDataValidations = false
+  if (origSheetBytes && !firstChildElement(root, 'dataValidations')) {
+    const origRoot = parseXmlDocument(origSheetBytes.toString('utf8'))
+    const origDvs = firstChildElement(origRoot, 'dataValidations')
+    if (origDvs && childElements(origDvs, 'dataValidation').length > 0) {
+      insertDataValidationsInOrder(root, origDvs)
+      restoredDataValidations = true
+    }
+  }
+
+  return { bytes: serializeXmlDocument(root), restoredDataValidations }
 }
 
 function stripCalcChainRefs(ctBytes: Buffer, wbRelsBytes: Buffer) {
@@ -489,14 +540,17 @@ export interface XlsxSheetVerifyReport {
   checkedCells: number
   mergeRanges: number
   nonMasterMergedCells: number
+  dataValidations: number
   hasSheetProtection: boolean
   errors: string[]
+  warnings: string[]
 }
 
 export interface XlsxVerifyResult {
   ok: boolean
   mode: 'verify'
   sheets: XlsxSheetVerifyReport[]
+  editedSheetWarnings?: Array<{ sheet: string; warnings: string[] }>
 }
 
 export interface XlsxRestoreResult {
@@ -505,6 +559,7 @@ export interface XlsxRestoreResult {
   preservedSheets: string[]
   modifiedSheets: string[]
   addedSheets: string[]
+  restoredDataValidationsOnModifiedSheets?: string[]
   outputPath?: string
   verification?: XlsxVerifyResult
 }
@@ -514,7 +569,13 @@ export function restoreXlsxBuffers(params: {
   editedBytes: Buffer
   preserveSheets?: readonly string[]
   modifiedSheets?: readonly string[]
-}): { outputBytes: Buffer; preservedSheets: string[]; modifiedSheets: string[]; addedSheets: string[] } {
+}): {
+  outputBytes: Buffer
+  preservedSheets: string[]
+  modifiedSheets: string[]
+  addedSheets: string[]
+  restoredDataValidationsOnModifiedSheets: string[]
+} {
   const origEntries = readZipEntries(params.originalBytes)
   const edEntries = readZipEntries(params.editedBytes)
   const origMap = new Map<string, Buffer>(origEntries.map((e) => [e.name, e.data]))
@@ -557,12 +618,21 @@ export function restoreXlsxBuffers(params: {
   }
 
   const splicedModified: string[] = []
+  const restoredDataValidationsOnModifiedSheets: string[] = []
   for (const name of modified) {
     const edInfo = edByName.get(name)
     const origInfo = origByName.get(name)
     const edSheetBuf = edInfo ? edMap.get(edInfo.targetPath) : undefined
     if (!origInfo || !edSheetBuf) continue
-    outMap.set(origInfo.targetPath, remapEditedSheetXml(edSheetBuf, edSharedStrings, ssMerger, xfMap))
+    const remapped = remapEditedSheetXml(
+      edSheetBuf,
+      edSharedStrings,
+      ssMerger,
+      xfMap,
+      origMap.get(origInfo.targetPath),
+    )
+    outMap.set(origInfo.targetPath, remapped.bytes)
+    if (remapped.restoredDataValidations) restoredDataValidationsOnModifiedSheets.push(name)
     splicedModified.push(name)
   }
 
@@ -581,7 +651,7 @@ export function restoreXlsxBuffers(params: {
     outMap.set('xl/workbook.xml', reg.wbBytes)
     outMap.set('xl/_rels/workbook.xml.rels', reg.wbRelsBytes)
     outMap.set('[Content_Types].xml', reg.ctBytes)
-    outMap.set(reg.targetPath, remapEditedSheetXml(edSheetBuf, edSharedStrings, ssMerger, xfMap))
+    outMap.set(reg.targetPath, remapEditedSheetXml(edSheetBuf, edSharedStrings, ssMerger, xfMap).bytes)
     entryOrder.push(reg.targetPath)
     addedSheets.push(edInfo.name)
   }
@@ -610,6 +680,7 @@ export function restoreXlsxBuffers(params: {
     preservedSheets: preserved,
     modifiedSheets: splicedModified,
     addedSheets,
+    restoredDataValidationsOnModifiedSheets,
   }
 }
 
@@ -620,6 +691,7 @@ interface ResolvedXfSignature {
   border: string
   alignment: string
   protection: string
+  wrapText: boolean
 }
 
 function loadSharedStringTexts(entryMap: ReadonlyMap<string, Buffer>): string[] {
@@ -652,13 +724,16 @@ function loadResolvedXfSignatures(entryMap: ReadonlyMap<string, Buffer>): Resolv
     const fontId = parseInt(getAttr(xf, 'fontId') ?? '0', 10) || 0
     const fillId = parseInt(getAttr(xf, 'fillId') ?? '0', 10) || 0
     const borderId = parseInt(getAttr(xf, 'borderId') ?? '0', 10) || 0
+    const alignEl = firstChildElement(xf, 'alignment')
+    const wrapAttr = alignEl ? getAttr(alignEl, 'wrapText') : undefined
     return {
       numFmt: numFmts.get(nfId) ?? `builtin:${nfId}`,
       font: fonts[fontId] ?? `<missing-font:${fontId}>`,
       fill: fills[fillId] ?? `<missing-fill:${fillId}>`,
       border: borders[borderId] ?? `<missing-border:${borderId}>`,
-      alignment: canonicalXmlSignature(firstChildElement(xf, 'alignment')),
+      alignment: canonicalXmlSignature(alignEl),
       protection: canonicalXmlSignature(firstChildElement(xf, 'protection')),
+      wrapText: wrapAttr === '1' || wrapAttr === 'true',
     }
   })
 }
@@ -672,9 +747,24 @@ function parseSheetSnapshot(
   const cellsVal = new Map<string, { val: string | null; formula: string | null }>()
   const cellsStyleIdx = new Map<string, number | null>()
   const cellsStyleSig = new Map<string, ResolvedXfSignature | null>()
+  const layoutWarnings: string[] = []
 
   walkElements(root, (node) => {
-    if (xmlLocalName(node.name) !== 'c') return
+    const local = xmlLocalName(node.name)
+    if (local === 'row') {
+      const htRaw = getAttr(node, 'ht')
+      const rNum = getAttr(node, 'r') ?? '?'
+      if (htRaw !== undefined) {
+        const ht = Number(htRaw)
+        if (Number.isFinite(ht) && ht > MAX_EXCEL_ROW_HEIGHT_PT) {
+          layoutWarnings.push(
+            `Row ${rNum} has explicit ht=${ht}pt > ${MAX_EXCEL_ROW_HEIGHT_PT}pt (exceeds Excel hard 409pt row-height truncation limit)`,
+          )
+        }
+      }
+      return
+    }
+    if (local !== 'c') return
     const ref = (getAttr(node, 'r') ?? '').toUpperCase()
     if (!ref) return
     const fEl = firstChildElement(node, 'f')
@@ -698,13 +788,24 @@ function parseSheetSnapshot(
     if (val !== null || formula !== null) cellsVal.set(ref, { val, formula })
 
     const sRaw = getAttr(node, 's')
+    let resolvedSig: ResolvedXfSignature | null = null
     if (sRaw && /^\d+$/.test(sRaw)) {
       const sIdx = parseInt(sRaw, 10)
       cellsStyleIdx.set(ref, sIdx)
-      cellsStyleSig.set(ref, sIdx >= 0 && sIdx < xfSigs.length ? xfSigs[sIdx]! : null)
+      resolvedSig = sIdx >= 0 && sIdx < xfSigs.length ? xfSigs[sIdx]! : null
+      cellsStyleSig.set(ref, resolvedSig)
     } else {
       cellsStyleIdx.set(ref, null)
       cellsStyleSig.set(ref, null)
+    }
+
+    if (resolvedSig?.wrapText && typeof val === 'string' && val.length > 0) {
+      const lineBreaks = (val.match(/\r?\n/g) ?? []).length + 1
+      if (lineBreaks >= WRAPPED_CELL_WARN_NEWLINES || val.length >= WRAPPED_CELL_WARN_CHARS) {
+        layoutWarnings.push(
+          `Wrapped cell ${ref} has ${lineBreaks} lines / ${val.length} chars (risks Excel 409pt row-height truncation)`,
+        )
+      }
     }
   })
 
@@ -715,12 +816,18 @@ function parseSheetSnapshot(
         .filter(Boolean)
         .sort()
     : []
+  const dvEl = firstChildElement(root, 'dataValidations')
+  const dataValidations = dvEl
+    ? childElements(dvEl, 'dataValidation')
+        .map((dv) => canonicalXmlSignature(dv))
+        .sort()
+    : []
   const protEl = firstChildElement(root, 'sheetProtection')
   const protection = protEl
     ? Object.fromEntries([...protEl.attrs].sort((a, b) => a[0].localeCompare(b[0])))
     : null
 
-  return { cellsVal, cellsStyleIdx, cellsStyleSig, merges, protection }
+  return { cellsVal, cellsStyleIdx, cellsStyleSig, merges, dataValidations, protection, layoutWarnings }
 }
 
 export function verifyXlsxBuffers(params: {
@@ -760,8 +867,10 @@ export function verifyXlsxBuffers(params: {
         checkedCells: 0,
         mergeRanges: 0,
         nonMasterMergedCells: 0,
+        dataValidations: 0,
         hasSheetProtection: false,
         errors: [`Preserved sheet '${name}' is missing in candidate workbook.`],
+        warnings: [],
       })
       allOk = false
       continue
@@ -781,6 +890,12 @@ export function verifyXlsxBuffers(params: {
 
     if (JSON.stringify(oSnap.merges) !== JSON.stringify(cSnap.merges)) {
       errors.push(`mergeCells mismatch: original=${JSON.stringify(oSnap.merges)} vs candidate=${JSON.stringify(cSnap.merges)}`)
+    }
+
+    if (JSON.stringify(oSnap.dataValidations) !== JSON.stringify(cSnap.dataValidations)) {
+      errors.push(
+        `dataValidations mismatch: original has ${oSnap.dataValidations.length} validation(s) vs candidate ${cSnap.dataValidations.length}`,
+      )
     }
 
     const nonMasterMerged = new Set<string>()
@@ -821,12 +936,30 @@ export function verifyXlsxBuffers(params: {
       checkedCells: allValRefs.length,
       mergeRanges: oSnap.merges.length,
       nonMasterMergedCells: nonMasterMerged.size,
+      dataValidations: oSnap.dataValidations.length,
       hasSheetProtection: oSnap.protection !== null,
       errors,
+      warnings: cSnap.layoutWarnings,
     })
   }
 
-  return { ok: allOk, mode: 'verify', sheets: reports }
+  // Also run lightweight 409pt row-height / wrapped-text truncation warning check on non-preserved (edited) sheets
+  const preservedSet = new Set(targetNames)
+  const editedSheetWarnings: Array<{ sheet: string; warnings: string[] }> = []
+  for (const cInfo of candSheets) {
+    if (preservedSet.has(cInfo.name) || !candMap.has(cInfo.targetPath)) continue
+    const snap = parseSheetSnapshot(candMap.get(cInfo.targetPath)!, candSs, candXfs)
+    if (snap.layoutWarnings.length > 0) {
+      editedSheetWarnings.push({ sheet: cInfo.name, warnings: snap.layoutWarnings })
+    }
+  }
+
+  return {
+    ok: allOk,
+    mode: 'verify',
+    sheets: reports,
+    ...(editedSheetWarnings.length > 0 ? { editedSheetWarnings } : {}),
+  }
 }
 
 function assertCleanSandboxRelPath(raw: string): string {
@@ -914,6 +1047,9 @@ export async function runSandboxXlsxPreserveSheets(params: {
     preservedSheets: restored.preservedSheets,
     modifiedSheets: restored.modifiedSheets,
     addedSheets: restored.addedSheets,
+    ...(restored.restoredDataValidationsOnModifiedSheets.length > 0
+      ? { restoredDataValidationsOnModifiedSheets: restored.restoredDataValidationsOnModifiedSheets }
+      : {}),
     outputPath: cleanOutRel.replace(/\\/g, '/'),
     ...(verification ? { verification } : {}),
   }

@@ -164,7 +164,7 @@ const EDITED_REINDEXED_STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standa
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
   <cellXfs count="2">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
-    <xf numFmtId="164" fontId="1" fillId="2" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="1" fillId="2" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"><alignment wrapText="1"/></xf>
   </cellXfs>
 </styleSheet>`
 
@@ -192,6 +192,9 @@ const ORIGINAL_GUIDE_SHEET_XML = `<?xml version="1.0" encoding="UTF-8" standalon
     <mergeCell ref="A1:D1"/>
     <mergeCell ref="A2:B3"/>
   </mergeCells>
+  <dataValidations count="1">
+    <dataValidation type="list" sqref="C2"><formula1>"是,否"</formula1></dataValidation>
+  </dataValidations>
 </worksheet>`
 
 // Simulates openpyxl save corruption on untouched `填表说明`:
@@ -229,13 +232,16 @@ const ORIGINAL_DATA_SHEET_XML = `<?xml version="1.0" encoding="UTF-8" standalone
     <row r="1"><c r="A1" s="1" t="s"><v>3</v></c><c r="B1" s="1" t="s"><v>4</v></c></row>
     <row r="2"><c r="A2" s="0" t="s"><v>5</v></c><c r="B2" s="0"><v>10</v></c></row>
   </sheetData>
+  <dataValidations count="1">
+    <dataValidation type="list" sqref="A2:A50"><formula1>"服务器台数,存储容量,网络带宽"</formula1></dataValidation>
+  </dataValidations>
 </worksheet>`
 
 const EDITED_DATA_SHEET_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
     <row r="1"><c r="A1" s="1" t="s"><v>3</v></c><c r="B1" s="1" t="s"><v>4</v></c></row>
-    <row r="2"><c r="A2" s="1" t="s"><v>5</v></c><c r="B2" s="1"><v>42</v></c></row>
+    <row r="2" ht="450" customHeight="1"><c r="A2" s="1" t="s"><v>5</v></c><c r="B2" s="1"><v>42</v></c></row>
     <row r="3"><c r="A3" s="1" t="s"><v>6</v></c><c r="B3" s="1"><f>SUM(B2:B2)</f><v>42</v></c></row>
   </sheetData>
 </worksheet>`
@@ -278,6 +284,8 @@ describe('Workspace-Pack v2 (IGA & 3 First-Principles) + Native MCP Doc Quality 
     expect(rendered).toContain('Interactive Genetic Algorithm (IGA)')
     expect(rendered).toContain('Abolish Prose Red-Blue Review')
     expect(rendered).toContain('2–3 Coarse Sketches (300–500 chars each)')
+    expect(rendered).toContain('No Stage Skipping')
+    expect(rendered).toContain('formally issued documents from internal working drafts')
     expect(rendered).toContain('Vault vs Workspace Separation')
     expect(rendered).toContain('Single Source of Truth + Exclusive Ownership')
     expect(rendered).toContain('Minimal-Blast-Radius Edits + Platform Hard-Check Tools')
@@ -608,6 +616,7 @@ describe('Workspace-Pack v2 (IGA & 3 First-Principles) + Native MCP Doc Quality 
     expect(brokenVerify.sheets[0]!.sheet).toBe('填表说明')
     expect(brokenVerify.sheets[0]!.errors.some((e) => e.includes('non-master merged cell B1'))).toBe(true)
     expect(brokenVerify.sheets[0]!.errors.some((e) => e.includes('sheetProtection mismatch'))).toBe(true)
+    expect(brokenVerify.sheets[0]!.errors.some((e) => e.includes('dataValidations mismatch'))).toBe(true)
     expect(brokenVerify.sheets[0]!.errors.some((e) => e.includes('Style mismatch on cell A1'))).toBe(true)
 
     // 2. Restore with modifiedSheets: ["收资表"] + auto verifyAfterRestore=true
@@ -624,23 +633,46 @@ describe('Workspace-Pack v2 (IGA & 3 First-Principles) + Native MCP Doc Quality 
       preservedSheets: string[]
       modifiedSheets: string[]
       addedSheets: string[]
-      verification: { ok: boolean; sheets: Array<{ sheet: string; ok: boolean; nonMasterMergedCells: number; hasSheetProtection: boolean }> }
+      restoredDataValidationsOnModifiedSheets?: string[]
+      verification: {
+        ok: boolean
+        sheets: Array<{
+          sheet: string
+          ok: boolean
+          nonMasterMergedCells: number
+          dataValidations: number
+          hasSheetProtection: boolean
+        }>
+        editedSheetWarnings?: Array<{ sheet: string; warnings: string[] }>
+      }
     }
 
     expect(restored.ok).toBe(true)
     expect(restored.preservedSheets).toEqual(['填表说明'])
     expect(restored.modifiedSheets).toEqual(['收资表'])
     expect(restored.addedSheets).toEqual(['新增附表'])
+    expect(restored.restoredDataValidationsOnModifiedSheets).toEqual(['收资表'])
     expect(restored.verification.ok).toBe(true)
     expect(restored.verification.sheets[0]).toMatchObject({
       sheet: '填表说明',
       ok: true,
       nonMasterMergedCells: 6,
+      dataValidations: 1,
       hasSheetProtection: true,
     })
+    // Emits Excel 409pt row-height truncation warning on edited `收资表` (row 2 ht=450pt)
+    expect(restored.verification.editedSheetWarnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sheet: '收资表',
+          warnings: expect.arrayContaining([expect.stringContaining('ht=450pt > 409pt')]),
+        }),
+      ]),
+    )
 
     // 3. Inspect raw output ZIP bytes:
-    // - untouched sheet1.xml is 100% BYTE-FOR-BYTE IDENTICAL to original
+    // - untouched sheet1.xml is 100% BYTE-FOR-BYTE IDENTICAL to original (including <dataValidations>)
+    // - modified sheet2.xml had wiped <dataValidations> auto-restored from original
     // - stale xl/calcChain.xml is cleanly stripped
     // - modified `收资表` & added `新增附表` have valid remapped sharedStrings & styles
     const finalBuf = await readFile(path.join(sandboxDir, 'out', 'final.xlsx'))
@@ -656,6 +688,7 @@ describe('Workspace-Pack v2 (IGA & 3 First-Principles) + Native MCP Doc Quality 
     const finalSheet2Xml = finalMap.get('xl/worksheets/sheet2.xml')!.toString('utf8')
     expect(finalSheet2Xml).toContain('<v>42</v>')
     expect(finalSheet2Xml).toContain('<f>SUM(B2:B2)</f>')
+    expect(finalSheet2Xml).toContain('<dataValidations count="1">')
     expect(finalMap.has('xl/worksheets/sheet3.xml')).toBe(true)
 
     // 4. `.doc-ci.json` preserveXlsxSheets fallback works when preserveSheets/modifiedSheets are omitted

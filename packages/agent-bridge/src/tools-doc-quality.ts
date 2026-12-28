@@ -117,7 +117,7 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
 
     defineTool(
       'container_xlsx_preserve_sheets',
-      'Losslessly restore or verify untouched Excel (.xlsx) template sheets at the OOXML level inside the project sandbox (zero Python dependency; auto-loads optional `preserveXlsxSheets` from `<sandboxDir>/.doc-ci.json` when sheet args are omitted). Prevents openpyxl save corruption by keeping untouched sheet XMLs, non-master merged-cell style/fill/border indices, `<sheetProtection>`, and original styles/sharedStrings 100% byte-for-byte intact while cleanly splicing modified sheets with remapped styles and sharedStrings. Use mode="restore" (with preserveSheets or modifiedSheets) or mode="verify" for 100% parity proof.',
+      'Losslessly restore or verify untouched Excel (.xlsx) template sheets at the OOXML level inside the project sandbox (zero Python dependency; auto-loads optional `preserveXlsxSheets` from `<sandboxDir>/.doc-ci.json` when sheet args are omitted). Prevents openpyxl save corruption by keeping untouched sheet XMLs, non-master merged-cell style/fill/border indices, `<dataValidations>` dropdowns, `<sheetProtection>`, and original styles/sharedStrings 100% byte-for-byte intact while cleanly splicing modified sheets (also auto-restoring wiped `<dataValidations>` and warning on rows with `ht > 409` or oversized wrapped text risking Excel 409pt truncation). Use mode="restore" (with preserveSheets or modifiedSheets) or mode="verify" for 100% parity proof.',
       ContainerXlsxPreserveSheetsInputSchema,
       async (args) => {
         const sandboxDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
