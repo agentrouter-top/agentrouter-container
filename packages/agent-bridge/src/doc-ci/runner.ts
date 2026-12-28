@@ -18,6 +18,7 @@ import {
 } from '@agentrouter-top/container-protocol'
 import {
   loadDocProjectConfig,
+  loadFactsFromFile,
   loadVaultLinks,
   resolveSafeSandboxFile,
 } from '../doc-assembler.ts'
@@ -180,6 +181,19 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiRe
     }
   }
 
+  const mergedProjectFacts: Record<string, string | number | boolean> = {
+    ...(loadedProject?.config.facts ?? {}),
+  }
+  if (loadedProject?.config.factsFiles?.length) {
+    const fileFacts = new Map<string, string>()
+    for (const fPath of loadedProject.config.factsFiles) {
+      await loadFactsFromFile(sandboxRoot, fPath, fileFacts).catch(() => {})
+    }
+    for (const [k, v] of fileFacts) {
+      mergedProjectFacts[k] = v
+    }
+  }
+
   return evaluateDocCi({
     configLoaded: loadedCfg !== null,
     configPath: loadedCfg?.configPath ?? null,
@@ -188,7 +202,7 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiRe
     failOnWarn: options.failOnWarn,
     locale: 'en',
     includeSuggestions: false,
-    projectFacts: loadedProject?.config.facts ?? {},
+    projectFacts: mergedProjectFacts,
     audiencePersona: defaultPersona.card,
     audiencePersonaSource: defaultPersona.source,
     personaByPath,

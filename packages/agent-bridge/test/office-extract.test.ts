@@ -227,8 +227,8 @@ describe('Zero-Python Multi-Format Office & PDF Extractor (container_office_extr
       heartbeats: {} as HeartbeatManager,
       workDir,
     })
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(61)
-    expect(tools).toHaveLength(61)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(63)
+    expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
 
     const input = new PassThrough()
     const output = new PassThrough()
@@ -246,7 +246,7 @@ describe('Zero-Python Multi-Format Office & PDF Extractor (container_office_extr
     }
 
     const listed = (await rpcCall('tools/list', {}, 1)).result.tools as Array<{ name: string }>
-    expect(listed).toHaveLength(61)
+    expect(listed).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
     expect(listed.some((t) => t.name === 'container_office_extract')).toBe(true)
     expect(listed.some((t) => t.name === 'container_docx_patch')).toBe(true)
 

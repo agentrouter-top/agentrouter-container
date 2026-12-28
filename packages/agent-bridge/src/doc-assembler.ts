@@ -34,7 +34,7 @@ import {
 import { assertPathSafelyInsideRoot, isPathSafelyInsideRoot } from './path-safety.ts'
 
 const FENCE_RE = /^\s*(```|~~~)/
-const FACT_TOKEN_RE = /\{\{\s*fact\.([A-Za-z0-9_.-]+)\s*\}\}/g
+const FACT_TOKEN_RE = /\{\{\s*fact\.([\u4e00-\u9fffA-Za-z0-9_.-]+)\s*\}\}/g
 export const DIAGRAM_EMBED_TOKEN_RE = /\{\{\s*diagram\s*:\s*([^}\s][^}]*?)\s*\}\}/g
 export const VAULT_REF_URI_RE = /ref:\/\/vault\/([A-Za-z0-9._-]+)(?:#([A-Za-z0-9._\-\u4e00-\u9fff/]+))?/g
 
@@ -144,7 +144,7 @@ function flattenFactObject(
   }
 }
 
-async function loadFactsFromFile(
+export async function loadFactsFromFile(
   sandboxDir: string,
   relPath: string,
   target: Map<string, string>,
