@@ -431,4 +431,61 @@ describe('sandboxd HTTP + NDJSON Server E2E', () => {
       else process.env.R2_SECRET_ACCESS_KEY = savedR2
     }
   })
+
+  it('enforces fail-closed SANDBOXD_REQUIRE_ALLOWLIST=1 over POST /v1/exec', async () => {
+    const saved = process.env.SANDBOXD_REQUIRE_ALLOWLIST
+    process.env.SANDBOXD_REQUIRE_ALLOWLIST = '1'
+    let strictHandle: SandboxServerHandle | null = null
+
+    try {
+      strictHandle = createSandboxServer({
+        tokenSecret: TOKEN_SECRET,
+        sandboxRoot,
+        executor: new LocalProcessExecutor({ killGraceMs: 150 }),
+      })
+      const bound = await strictHandle.listen(0, '127.0.0.1')
+
+      // /healthz advertises fail-closed allowlist posture
+      const healthRes = await fetch(`${bound.baseUrl}/healthz`)
+      expect(healthRes.status).toBe(200)
+      const health = (await healthRes.json()) as Record<string, unknown>
+      expect(health.requireAllowlist).toBe(true)
+
+      // Token omitting allowedCommands MUST fail closed with 403 TOKEN_ALLOWLIST_REQUIRED
+      const wildcardToken = signExecToken(
+        { projectId: 'prj_alpha', workspaceRoot: 'prj_alpha', ttlSec: 120 },
+        TOKEN_SECRET,
+      )
+      const deniedRes = await fetch(`${bound.baseUrl}/v1/exec`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${wildcardToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId: 'prj_alpha', command: 'node -v' }),
+      })
+      expect(deniedRes.status).toBe(403)
+      expect(((await deniedRes.json()) as { code: string }).code).toBe('TOKEN_ALLOWLIST_REQUIRED')
+
+      // Token with explicit allowedCommands succeeds for matching command
+      const scopedToken = signExecToken(
+        {
+          projectId: 'prj_alpha',
+          workspaceRoot: 'prj_alpha',
+          allowedCommands: ['node'],
+          ttlSec: 120,
+        },
+        TOKEN_SECRET,
+      )
+      const allowedRes = await fetch(`${bound.baseUrl}/v1/exec`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${scopedToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId: 'prj_alpha', command: 'node -v' }),
+      })
+      expect(allowedRes.status).toBe(200)
+      const execOut = (await allowedRes.json()) as ExecResult
+      expect(execOut.exitCode).toBe(0)
+    } finally {
+      if (strictHandle) await strictHandle.close()
+      if (saved === undefined) delete process.env.SANDBOXD_REQUIRE_ALLOWLIST
+      else process.env.SANDBOXD_REQUIRE_ALLOWLIST = saved
+    }
+  })
 })

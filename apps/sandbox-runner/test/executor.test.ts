@@ -148,6 +148,8 @@ describe('DockerSandboxExecutor Arg Builder Hardening', () => {
     expect(args).toContain('--init')
     expect(args).toContain('--read-only')
     expect(args).toContain('--cap-drop=ALL')
+    expect(args).toContain('--security-opt=no-new-privileges:true')
+    expect(args.some((a) => a.startsWith('--runtime'))).toBe(false)
 
     // Check paired flags in exact sequence
     const expectFlagPair = (flag: string, value: string) => {
@@ -156,7 +158,6 @@ describe('DockerSandboxExecutor Arg Builder Hardening', () => {
       expect(args[idx + 1]).toBe(value)
     }
 
-    expectFlagPair('--security-opt', 'no-new-privileges')
     expectFlagPair('--user', '10001:10001')
     expectFlagPair('--pids-limit', '128')
     expectFlagPair('--memory', '2g')
@@ -184,6 +185,56 @@ describe('DockerSandboxExecutor Arg Builder Hardening', () => {
       '-lc',
       'python3 build.py',
     ])
+  })
+
+  it('supports optional configurable Docker runtime (e.g. runsc for gVisor) and rejects unsafe runtime names', () => {
+    const withRunsc = buildDockerRunArgs(
+      {
+        execId: 'exec_gvisor',
+        workspaceRoot: '/var/lib/ar-sandbox/workspaces/prj_demo',
+        containerRelCwd: '',
+        command: 'node -v',
+        networkMode: 'none',
+      },
+      { runtime: 'runsc' },
+    )
+    expect(withRunsc.args).toContain('--runtime=runsc')
+    expect(withRunsc.args).toContain('--cap-drop=ALL')
+    expect(withRunsc.args).toContain('--security-opt=no-new-privileges:true')
+
+    // Blank / whitespace-only runtime defaults cleanly to omitting --runtime
+    const withBlank = buildDockerRunArgs(
+      {
+        execId: 'exec_default_rt',
+        workspaceRoot: '/var/lib/ar-sandbox/workspaces/prj_demo',
+        containerRelCwd: '',
+        command: 'node -v',
+        networkMode: 'none',
+      },
+      { runtime: '   ' },
+    )
+    expect(withBlank.args.some((a) => a.startsWith('--runtime'))).toBe(false)
+
+    // Flag-injection or invalid runtime name fails closed
+    for (const badRuntime of ['runsc --privileged', '../bad', 'runsc;id', '-bad']) {
+      try {
+        buildDockerRunArgs(
+          {
+            execId: 'exec_bad_rt',
+            workspaceRoot: '/var/lib/ar-sandbox/workspaces/prj_demo',
+            containerRelCwd: '',
+            command: 'node -v',
+            networkMode: 'none',
+          },
+          { runtime: badRuntime },
+        )
+        expect.fail(`Expected INVALID_DOCKER_RUNTIME for ${badRuntime}`)
+      } catch (err) {
+        expect(err).toBeInstanceOf(SandboxError)
+        expect((err as SandboxError).code).toBe('INVALID_DOCKER_RUNTIME')
+        expect((err as SandboxError).statusCode).toBe(500)
+      }
+    }
   })
 
   it('fails closed when egress_allowlist is requested without configured egressNetworkName', () => {
@@ -253,7 +304,7 @@ describe('DockerSandboxExecutor Arg Builder Hardening', () => {
       expect(calls[0]?.bin).toBe('docker')
       expect(calls[0]?.args).toContain('--cap-drop=ALL')
       expect(calls[0]?.args).toContain('--read-only')
-      expect(calls[0]?.args).toContain('no-new-privileges')
+      expect(calls[0]?.args).toContain('--security-opt=no-new-privileges:true')
       expect(
         calls.some(
           (c) =>
