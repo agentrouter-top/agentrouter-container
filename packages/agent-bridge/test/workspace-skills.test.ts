@@ -403,7 +403,7 @@ describe('Native CLI Customization Pack (Plain-File AGENTS.md & .agents/skills.j
       '`cloud_mcp`',
       '`MCP`',
       '`未下载本地`',
-      '`<workspace_hint>`',
+      '`workspace_hint`',
       '`working/`',
       '`inputs/`',
       '`prj_...`',
