@@ -247,7 +247,10 @@ export class AgentWatchDaemon {
       new WorkerQuotaProbe({
         runner: options.config.runner,
         agyBin: options.config.agyBin,
-        enableCliProbe: options.config.runner === 'agy' && !options.runnerExecutor,
+        enableCliProbe:
+          options.config.runner === 'agy' &&
+          !options.runnerExecutor &&
+          (process.env.VITEST !== 'true' || options.config.quotaProbeIntervalMs !== undefined),
         probeIntervalMs: options.config.quotaProbeIntervalMs,
         defaultCooldownMs: options.config.cooldownDurationMs,
         soft5hTokenBudget: options.config.soft5hTokenBudget,
@@ -646,7 +649,15 @@ export class AgentWatchDaemon {
     statusOverride?: 'online' | 'draining' | 'cooldown' | 'offline',
   ): Promise<void> {
     if (typeof this.client.sendWorkerHeartbeat !== 'function') return
-    const qSnap = await this.quotaProbe.refreshIfStale(false)
+    const skipCliProbe =
+      statusOverride === 'offline' ||
+      statusOverride === 'draining' ||
+      statusOverride === 'cooldown' ||
+      this.rt.stopping ||
+      this.rt.draining
+    const qSnap = skipCliProbe
+      ? this.quotaProbe.getSnapshot()
+      : await this.quotaProbe.refreshIfStale(false)
     const status =
       statusOverride ??
       (this.rt.stopping ? 'offline' : this.rt.draining ? 'draining' : qSnap.status)

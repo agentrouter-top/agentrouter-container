@@ -4,7 +4,7 @@
 //   2. Cached `agy usage --json` CLI probe (refreshed every 60s, short 5s timeout, fail-open)
 //   3. Local rolling 5-hour token burn estimator (`soft_5h`) fallback
 //   4. Safe default (`quotaHeadroomPct = 100`, `quotaSource = 'unknown'`)
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import type {
   WatchWorkerQuotaSource,
   WatchWorkerStatus,
@@ -158,22 +158,39 @@ function defaultExecAgyUsage(
   timeoutMs: number,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(
-      agyBin,
-      args,
-      {
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 64 * 1024,
-      },
-      (err, stdout) => {
-        if (err) {
-          reject(err)
-          return
-        }
-        resolve(typeof stdout === 'string' ? stdout : String(stdout ?? ''))
-      },
-    )
+    const child = spawn(agyBin, args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+    let stdout = ''
+    let settled = false
+    const finish = (err: Error | null, output?: string) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(output ?? '')
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      finish(new Error(`agy usage probe timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    timer.unref?.()
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < 64 * 1024) {
+        stdout += chunk.toString('utf8')
+      }
+    })
+    child.once('error', (err) => finish(err))
+    child.once('close', (code) => {
+      if (code === 0) finish(null, stdout)
+      else finish(new Error(`agy usage exited with code ${code ?? 'null'}`))
+    })
   })
 }
 
