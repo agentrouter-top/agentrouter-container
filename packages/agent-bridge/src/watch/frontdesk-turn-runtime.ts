@@ -1,0 +1,510 @@
+// Lane 1 (Frontdesk / Single) turn orchestrator: claim -> entitlement -> prep -> live relay -> runner -> settle.
+import { rm } from 'node:fs/promises'
+import { isProjectQuotaBlocked, type Project } from '@agentrouter-top/container-protocol'
+import { TurnEdgeBudget } from '../edge-filter.ts'
+import {
+  DEFAULT_FRONTDESK_SOLO_COOLDOWN_SEC,
+  DEFAULT_FRONTDESK_SOLO_LIMIT_SEC,
+  writeCoordRoleMarker,
+} from '../sidecar/coord-discipline.ts'
+import type { FrontdeskTurnParams, WatchDaemonContext } from './daemon-context.ts'
+import { evaluateWatchRuntimeEntitlement } from './entitlements-effort.ts'
+import {
+  handleFrontdeskSlashAndRatingControls,
+  prepareFrontdeskPromptAndContext,
+  type PendingHandoffSummaryPayload,
+} from './frontdesk-turn-prep.ts'
+import {
+  handleFrontdeskTurnException,
+  settleFrontdeskTurnFailure,
+  settleFrontdeskTurnSuccess,
+} from './frontdesk-turn-settle.ts'
+import { readPendingMeshItems, type PendingMeshInboxItem } from './mesh-inbox.ts'
+import { checkPostClaimMeshWakeup } from './mesh-runtime.ts'
+import { readPendingPlatformReplies, type PendingPlatformReplyItem } from './platform-reply-inbox.ts'
+import { releaseIdleLeaseIfUnused } from './profile-lease-runtime.ts'
+import { resolveLaneModel } from './runner-command.ts'
+import { invokeRunnerWithTimeout } from './runner-exec-runtime.ts'
+import {
+  analyzeCustomerBatchSlashIsolation,
+  extractLowRatingFollowupSignal,
+} from './slash-isolation.ts'
+import { LiveTurnActivityRelay, type SwarmBoardRelay } from './swarm-board-relay.ts'
+import {
+  createSwarmBoardSink,
+  detachSwarmBoardRelaysForTurn,
+  emitCoordinatorStage,
+  ensureSwarmBoardRelayAttached,
+} from './team-status-runtime.ts'
+import {
+  DEFAULT_FRONTDESK_IDLE_STALL_MS,
+  DEFAULT_FRONTDESK_TIMEOUT_MS,
+  extractCollaborationModeFromEvents,
+  resolveCoordinatorLabel,
+  resolveTeamSpecialists,
+  type CollaborationMode,
+  type RunnerTurnResult,
+  type WatchLane,
+} from './types.ts'
+import {
+  ensureTrackedTranscriptCursor,
+  snapshotBaselineTranscriptCursorIfNeeded,
+} from './usage-queue-runtime.ts'
+import { reportTurnUsage } from './usage-reporting-runtime.ts'
+import { buildKnownFileNameMap, prepareTurnWorkspace } from './workspace-prep-runtime.ts'
+
+export async function executeFrontdeskOrSingleTurn(
+  ctx: WatchDaemonContext,
+  params: FrontdeskTurnParams,
+  launchPendingWorker: (project: Project, nowMs: number) => Promise<unknown>,
+): Promise<void> {
+  const { project, state, reason, newCustomerEvents, targetSeq } = params
+  const startedAt = Date.now()
+  const lane: WatchLane = ctx.mode === 'dual' ? 'frontdesk' : 'single'
+  let currentConversationId =
+    lane === 'frontdesk' ? state.frontdeskConversationId : state.conversationId
+  const slashBatch = analyzeCustomerBatchSlashIsolation(newCustomerEvents)
+  const lowRatingSignal = extractLowRatingFollowupSignal(newCustomerEvents)
+  const effectiveModel = resolveLaneModel(
+    {
+      ...ctx.config,
+      frontdeskModel: ctx.rt.effectiveFrontdeskModel,
+      workerModel: ctx.rt.effectiveWorkerModel,
+    },
+    {
+      project,
+      sandboxDir: '',
+      promptFile: '',
+      promptText: '',
+      conversationId: currentConversationId,
+      reason,
+      lane,
+      newCustomerEvents,
+      lastEventSeq: targetSeq,
+      signal: new AbortController().signal,
+    },
+  )
+
+  const streamProfile = ctx.getEffectiveCliStreamProfile()
+  const turnBudget = new TurnEdgeBudget(streamProfile.maxPayloadBytesPerTurn)
+  const rawCollaborationMode =
+    slashBatch.directiveCommand?.command === 'swarm'
+      ? 'swarm'
+      : extractCollaborationModeFromEvents(newCustomerEvents)
+  let collaborationMode: CollaborationMode = rawCollaborationMode
+  const turnSwarmRelays: SwarmBoardRelay[] = []
+  ctx.activeTurnBudgets.set(project.id, turnBudget)
+  ctx.activeTurnBudgets.set(`${project.id}:${lane}`, turnBudget)
+
+  let turnTempDir: string | null = null
+  let claimedLease = false
+  let turnSandboxDir = ctx.resolveProjectSandboxDir(project.id)
+  let injectedPlatformReplies: PendingPlatformReplyItem[] = []
+  let injectedReplyKeys: string[] = []
+  let injectedMeshItems: PendingMeshInboxItem[] = []
+  let injectedMeshKeys: string[] = []
+  let suppressInternalReplyStage = false
+  let pendingHandoffSummary: PendingHandoffSummaryPayload | null = null
+
+  try {
+    // 1. Claim project (or renew lease if already owned by this agent)
+    const claimed = await ctx.client.claimProject(project.id, ctx.config.leaseTtlSeconds)
+    claimedLease = true
+    ctx.heldLeaseProjectIds.add(project.id)
+    ctx.clearAffinityWakeup(project.id)
+    ctx.knownProjects.set(project.id, claimed.project)
+
+    // Quota guard #3: post-claim check against authoritative server project state
+    if (isProjectQuotaBlocked(claimed.project)) {
+      ctx.heartbeats.stop(project.id)
+      ctx.warmFrontdeskPool.closeProject(project.id)
+      ctx.log('INFO', 'quota_blocked_skip', {
+        projectId: project.id,
+        lane,
+        quotaStatus: claimed.project.usageSummary?.quotaStatus ?? 'blocked',
+      })
+      return
+    }
+
+    // Authoritative Watch runtime entitlement gate (blocks/downgrades /swarm when unentitled or reserve_only)
+    const entitlementGate = evaluateWatchRuntimeEntitlement(claimed.project, {
+      events: newCustomerEvents,
+      collaborationMode: rawCollaborationMode,
+      slashCommand: slashBatch.directiveCommand?.command ?? null,
+    })
+    collaborationMode = entitlementGate.effectiveCollaborationMode
+    const effectiveSlashDirective =
+      slashBatch.directiveCommand &&
+      !(entitlementGate.stripSwarmSlashDirective && slashBatch.directiveCommand.command === 'swarm')
+        ? {
+            command: slashBatch.directiveCommand.command,
+            focusText: slashBatch.directiveCommand.rest || undefined,
+          }
+        : null
+    if (entitlementGate.downgraded) {
+      ctx.log('INFO', 'watch_swarm_entitlement_downgraded', {
+        projectId: project.id,
+        lane,
+        reason: entitlementGate.reason,
+        effectiveMode: entitlementGate.effectiveModeLabel,
+        upgradePlanName: entitlementGate.upgradePlanName ?? 'none',
+      })
+    }
+    if (reason === 'mesh_event') {
+      const postClaimMesh = await checkPostClaimMeshWakeup({
+        claimedProject: claimed.project,
+        sandboxDir: turnSandboxDir,
+        lane,
+        client: ctx.client,
+        log: (level, event, fields) => ctx.log(level, event, fields),
+      })
+      if (!postClaimMesh.shouldProceed) {
+        ctx.heartbeats.stop(project.id)
+        return
+      }
+    }
+    ctx.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
+
+    const controlOutcome = await handleFrontdeskSlashAndRatingControls(ctx, {
+      params,
+      claimedProject: claimed.project,
+      lane,
+      currentConversationId,
+      slashBatch,
+      lowRatingSignal,
+    })
+    currentConversationId = controlOutcome.currentConversationId
+    pendingHandoffSummary = controlOutcome.pendingHandoffSummary
+    if (controlOutcome.earlyReturn) {
+      return
+    }
+    const { preloadedHandoffContext, compactSeedPromptText } = controlOutcome
+
+    const preTurnReplies =
+      params.platformReplies ?? (await readPendingPlatformReplies(turnSandboxDir))
+    suppressInternalReplyStage =
+      reason === 'mesh_event' ||
+      (reason === 'platform_reply' &&
+        preTurnReplies.length > 0 &&
+        preTurnReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only'))
+
+    // 1b. Instant <1s Coordinator Receipt strictly AFTER claim + quota pass
+    if (!suppressInternalReplyStage) {
+      await emitCoordinatorStage(ctx, {
+        project: claimed.project,
+        stage: 'received',
+        replyToSeq: targetSeq,
+        summary: '已接收请求，正在整理上下文',
+        lane,
+        budget: turnBudget,
+      })
+    }
+
+    // 2. Prepare Cloud-First workspace manifest (zero full-dir disk sync in cloud_mcp mode!)
+    const prepared = await prepareTurnWorkspace(ctx, project.id, newCustomerEvents)
+    const syncResult = prepared.syncResult
+    turnSandboxDir = syncResult.sandboxDir
+    turnTempDir = prepared.turnTempDir
+
+    // 2a. Snapshot durable pending Platform Support/Ops replies right at turn start (all turn reasons
+    // except bare `/compact` housekeeping, whose compactSeedPromptText bypasses buildFrontdeskPrompt
+    // and must NEVER mark unseen pending replies as consumed).
+    if (!compactSeedPromptText) {
+      injectedPlatformReplies = await readPendingPlatformReplies(syncResult.sandboxDir)
+      injectedReplyKeys = injectedPlatformReplies.map((r) => r.dedupeKey)
+      injectedMeshItems = await readPendingMeshItems(syncResult.sandboxDir)
+      injectedMeshKeys = injectedMeshItems.map((m) => m.dedupeKey)
+      suppressInternalReplyStage =
+        reason === 'mesh_event' ||
+        (reason === 'platform_reply' &&
+          injectedPlatformReplies.length > 0 &&
+          injectedPlatformReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only'))
+    }
+
+    const promptPrep = await prepareFrontdeskPromptAndContext(ctx, {
+      params,
+      claimedProject: claimed.project,
+      lane,
+      syncResult,
+      turnTempDir,
+      currentConversationId,
+      preloadedHandoffContext,
+      compactSeedPromptText,
+      slashBatch,
+      collaborationMode,
+      effectiveSlashDirective,
+      entitlementNotice: entitlementGate.noticeBlock,
+      injectedPlatformReplies,
+      injectedMeshItems,
+      effectiveModel,
+    })
+
+    const seqsSummary =
+      newCustomerEvents.length > 0 ? newCustomerEvents.map((e) => e.seq).join(',') : 'initial'
+
+    ctx.log('INFO', 'run_start', {
+      projectId: project.id,
+      lane,
+      reason,
+      runner: ctx.config.runner,
+      model: effectiveModel ?? 'default',
+      effort: promptPrep.effectiveEffort ?? 'default',
+      resume: Boolean(currentConversationId),
+      conversationId: currentConversationId ?? 'new',
+      eventSeqs: seqsSummary,
+      targetSeq,
+      downloadedFiles: syncResult.downloaded.length,
+      workerActive: promptPrep.workerActiveNow,
+    })
+
+    // 3b. Snapshot baseline transcript cursor for pre-existing conversations before invoking runner
+    const baselineCursor = await snapshotBaselineTranscriptCursorIfNeeded(
+      ctx,
+      project.id,
+      currentConversationId,
+    )
+
+    // 3c. Emit triaging receipt stage right before invoking Frontdesk runner
+    if (!suppressInternalReplyStage) {
+      await emitCoordinatorStage(ctx, {
+        project: claimed.project,
+        stage: 'triaging',
+        replyToSeq: targetSeq,
+        summary:
+          collaborationMode === 'swarm' ? '正在唤醒专家团协同中枢…' : '正在唤醒工作引擎…',
+        lane,
+        budget: turnBudget,
+      })
+    }
+
+    // 4. Invoke AI CLI runner (using warm stream-json pool for `agy` Frontdesk when enabled).
+    // Zero arbitrary wall-clock kill on active Frontdesk turns (`DEFAULT_FRONTDESK_TIMEOUT_MS = 0`);
+    // protect against truly frozen/deadlocked processes with activity-resettable `idleStallMs` (300s default).
+    const timeoutMs =
+      lane === 'frontdesk'
+        ? (ctx.config.frontdeskTimeoutMs ?? DEFAULT_FRONTDESK_TIMEOUT_MS)
+        : ctx.config.runTimeoutMs
+    const idleStallMs =
+      lane === 'frontdesk'
+        ? (ctx.config.frontdeskIdleStallMs ?? DEFAULT_FRONTDESK_IDLE_STALL_MS)
+        : 0
+
+    if (lane === 'frontdesk') {
+      const rawLimit = Number(process.env.AR_FRONTDESK_SOLO_LIMIT_SEC)
+      const rawCooldown = Number(process.env.AR_FRONTDESK_SOLO_COOLDOWN_SEC)
+      await writeCoordRoleMarker(syncResult.sandboxDir, {
+        role: 'frontdesk',
+        projectId: project.id,
+        limitSec:
+          Number.isFinite(rawLimit) && rawLimit > 0
+            ? Math.floor(rawLimit)
+            : DEFAULT_FRONTDESK_SOLO_LIMIT_SEC,
+        cooldownSec:
+          Number.isFinite(rawCooldown) && rawCooldown > 0
+            ? Math.floor(rawCooldown)
+            : DEFAULT_FRONTDESK_SOLO_COOLDOWN_SEC,
+      }).catch(() => {})
+    }
+
+    const knownFiles = buildKnownFileNameMap(syncResult)
+    const activityTurnKey = `${state.turnCount + 1}:${targetSeq}:${startedAt}`
+    let activeConvIdForSwarm: string | null = currentConversationId
+    const attachTurnSwarmRelay = (convId: string | null | undefined, forceAttach = false) => {
+      if (!entitlementGate.allowSwarmBoardRelay) return
+      if ((collaborationMode !== 'swarm' && !forceAttach) || !convId) return
+      const relay = ensureSwarmBoardRelayAttached(ctx, {
+        projectId: project.id,
+        conversationId: convId,
+        collaborationMode,
+        streamProfile,
+        turnBudget,
+        forceAttach,
+        knownFileNames: knownFiles,
+        turnKey: activityTurnKey,
+        coordinatorModel: effectiveModel,
+      })
+      if (relay && !turnSwarmRelays.includes(relay)) {
+        turnSwarmRelays.push(relay)
+      }
+    }
+    attachTurnSwarmRelay(currentConversationId)
+
+    const coordinatorLabel = resolveCoordinatorLabel(
+      ctx.rt.containerCache,
+      ctx.rt.agentProfileCache,
+    )
+    const activityTurnId = `${lane}_${targetSeq}_${startedAt}`
+    const activityRelay = new LiveTurnActivityRelay({
+      projectId: project.id,
+      turnId: activityTurnId,
+      turnKey: activityTurnKey,
+      client: createSwarmBoardSink(ctx, project.id, turnBudget),
+      agentRole: 'coordinator',
+      agentLabel: coordinatorLabel,
+      model: effectiveModel,
+      lane: lane === 'single' ? 'frontdesk' : lane,
+      collaborationMode,
+      cliStreamProfile: streamProfile,
+      turnBudget,
+      secrets: ctx.secretsToRedact,
+      specialists: resolveTeamSpecialists(ctx.rt.containerCache, ctx.rt.agentProfileCache),
+      knownFileNames: knownFiles,
+      conversationId: currentConversationId,
+      resumeTranscriptFromEnd: Boolean(currentConversationId),
+      traceEmitMode: 'folded',
+      skipWakeupEmit: true,
+      onLog: (level, event, fields) => ctx.log(level, event, fields),
+    })
+    activityRelay.start()
+
+    let result: RunnerTurnResult
+    const trackedTurnConvIds = new Set<string>()
+    try {
+      result = await invokeRunnerWithTimeout(
+        ctx,
+        {
+          project: claimed.project,
+          sandboxDir: syncResult.sandboxDir,
+          turnTempDir: turnTempDir ?? undefined,
+          workspaceMode: ctx.workspaceMode,
+          promptFile: promptPrep.promptFile,
+          promptText: promptPrep.promptText,
+          conversationId: currentConversationId,
+          reason,
+          lane,
+          model: effectiveModel,
+          effort: promptPrep.effectiveEffort,
+          isolationProfileId: ctx.rt.effectiveIsolationProfileId,
+          strictIsolation: ctx.config.strictIsolation,
+          assetLockSha256: prepared.assetLockSha256,
+          cliStreamProfile: streamProfile,
+          collaborationMode,
+          newCustomerEvents,
+          lastEventSeq: targetSeq,
+        },
+        timeoutMs,
+        {
+          onConversationId: (convId) => {
+            activeConvIdForSwarm = convId
+            activityRelay.setConversationId(convId)
+            attachTurnSwarmRelay(convId)
+            if (!trackedTurnConvIds.has(convId)) {
+              trackedTurnConvIds.add(convId)
+              void ensureTrackedTranscriptCursor(ctx, project.id, convId).catch(() => {})
+            }
+          },
+          onStepActivity: (activity) => {
+            if (activity.toolName?.toLowerCase() === 'swarm' && activeConvIdForSwarm) {
+              attachTurnSwarmRelay(activeConvIdForSwarm, true)
+            }
+            activityRelay.recordStreamActivity(activity)
+          },
+        },
+        idleStallMs,
+      )
+      if (result.conversationId) {
+        activityRelay.setConversationId(result.conversationId)
+      }
+    } finally {
+      await activityRelay.finish().catch(() => {})
+    }
+
+    const nextConversationId = result.conversationId ?? currentConversationId
+    attachTurnSwarmRelay(nextConversationId)
+    const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
+
+    // Durably register new conversationId in transcriptCursors (-1 if absent) BEFORE reporting
+    // so transient HTTP failures or Watch restarts can NEVER cause Turn 1 to be skipped as baseline!
+    await ensureTrackedTranscriptCursor(ctx, project.id, nextConversationId)
+
+    // 4b. ALWAYS report usage idempotently (both success AND error/timeout!)
+    const turnKey = `${state.turnCount + 1}:${targetSeq}:${startedAt}`
+    const projectAfterUsage =
+      (await reportTurnUsage(ctx, {
+        projectId: project.id,
+        lane,
+        conversationId: nextConversationId,
+        baselineCursor,
+        result,
+        turnKey,
+        model: effectiveModel,
+        streamProfile,
+        turnBudget,
+        role: lane === 'frontdesk' ? 'coordinator' : 'agent',
+        collaborationMode,
+      })) ??
+      ctx.knownProjects.get(project.id) ??
+      claimed.project
+
+    if (ok) {
+      const settled = await settleFrontdeskTurnSuccess(ctx, {
+        params,
+        lane,
+        syncResult,
+        result,
+        nextConversationId,
+        projectAfterUsage,
+        streamProfile,
+        turnBudget,
+        compactSeedPromptText,
+        slashBatch,
+        handoffContext: promptPrep.handoffContext,
+        uploadSoftHint: promptPrep.uploadSoftHint,
+        directoryIndexForPrompt: promptPrep.directoryIndexForPrompt,
+        imContextEval: promptPrep.imContextEval,
+        injectedReplyKeys,
+        injectedMeshItems,
+        injectedMeshKeys,
+        suppressInternalReplyStage,
+        launchPendingWorker,
+      })
+      pendingHandoffSummary = settled.pendingHandoffSummary
+    } else {
+      await settleFrontdeskTurnFailure(ctx, {
+        params,
+        lane,
+        sandboxDir: syncResult.sandboxDir,
+        result,
+        nextConversationId,
+        compactSeedPromptText,
+        injectedReplyKeys,
+        injectedMeshKeys,
+      })
+    }
+  } catch (err) {
+    await handleFrontdeskTurnException(ctx, {
+      err,
+      projectId: project.id,
+      lane,
+      startedAt,
+      turnSandboxDir,
+      injectedReplyKeys,
+      injectedMeshKeys,
+    })
+  } finally {
+    if (turnSwarmRelays.length > 0) {
+      await detachSwarmBoardRelaysForTurn(ctx, turnSwarmRelays, turnBudget)
+    }
+    if (claimedLease) {
+      await releaseIdleLeaseIfUnused(ctx, project.id, turnSandboxDir, {
+        ignoreCurrentFrontdesk: true,
+        clearAffinity: ctx.rt.stopping || ctx.rt.draining,
+      })
+    }
+    if (pendingHandoffSummary && typeof ctx.client.updateHandoffSummary === 'function') {
+      const summaryToPost = pendingHandoffSummary
+      ctx.enqueueHandoffSummaryUpdate(async () => {
+        await ctx.client.updateHandoffSummary(project.id, summaryToPost)
+      })
+    }
+    if (ctx.activeTurnBudgets.get(project.id) === turnBudget) {
+      ctx.activeTurnBudgets.delete(project.id)
+    }
+    if (ctx.activeTurnBudgets.get(`${project.id}:${lane}`) === turnBudget) {
+      ctx.activeTurnBudgets.delete(`${project.id}:${lane}`)
+    }
+    if (turnTempDir) {
+      await rm(turnTempDir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+}

@@ -1,0 +1,261 @@
+// Single poll sweep orchestration across projects (usage flush/catchup, dual-lane triggers & SSE sync).
+import { isProjectQuotaBlocked, type Project } from '@agentrouter-top/container-protocol'
+import type { WatchDaemonContext } from './daemon-context.ts'
+import { listActiveDrainingProjects } from './drain.ts'
+import type { FrontdeskEvalOutcome } from './frontdesk-eval-runtime.ts'
+import { ensureAgentProfileSynced, ensureCatalogLoaded } from './profile-lease-runtime.ts'
+import {
+  ensureSseSubscription,
+  pollPlatformRepliesOnce,
+  stopSseSubscription,
+} from './sse-signal-runtime.ts'
+import {
+  hasPendingDispatchFile,
+  isLeaseExpired,
+  readStudioStatus,
+  writeStudioStatusAtomic,
+} from './state.ts'
+import { TERMINAL_PROJECT_STATUSES, type WatchPollSummary } from './types.ts'
+import {
+  flushDirtyUsageReports,
+  hydratePersistedPendingUsage,
+} from './usage-queue-runtime.ts'
+import { sweepIdleUsageCatchup } from './usage-reporting-runtime.ts'
+import { maybeLaunchPendingWorker } from './worker-launch-runtime.ts'
+
+export async function runWatchPollOnce(
+  ctx: WatchDaemonContext,
+  options: { waitForRuns?: boolean | 'frontdesk' },
+  evaluateFrontdesk: (
+    project: Project,
+    nowMs: number,
+    opts: { fromSse: boolean },
+  ) => Promise<FrontdeskEvalOutcome>,
+): Promise<WatchPollSummary> {
+  const summary: WatchPollSummary = {
+    projectsScanned: 0,
+    triggered: [],
+    workerTriggered: [],
+    seededIdle: [],
+    skippedTerminal: [],
+    skippedOtherAgent: [],
+    skippedQuotaBlocked: [],
+    skippedManualRelease: [],
+    skippedInFlight: [],
+    idle: [],
+  }
+
+  if (ctx.rt.stopping || ctx.rt.draining) {
+    return summary
+  }
+
+  await ensureAgentProfileSynced(ctx)
+  await ensureCatalogLoaded(ctx)
+  const preFlushDrainingProjects = await listActiveDrainingProjects(
+    ctx.config.workDir,
+    ctx.processPid,
+    ctx.isProcessAliveFn,
+    Date.now(),
+  )
+  await flushDirtyUsageReports(ctx, preFlushDrainingProjects)
+  if (ctx.rt.stopping || ctx.rt.draining) {
+    return summary
+  }
+  const listStartedAt = Date.now()
+  const { projects } = await ctx.client.listProjects({ limit: 100 })
+  ctx.rt.lastBridgeLatencyMs = Math.max(0, Date.now() - listStartedAt)
+  if (ctx.rt.lastPollError !== null) {
+    ctx.rt.lastPollError = null
+    ctx.storeHeartbeat?.notifyTransition('poll_recovered')
+  }
+  summary.projectsScanned = projects.length
+  if (ctx.rt.stopping || ctx.rt.draining) {
+    return summary
+  }
+
+  const nowMs = Date.now()
+  const drainingOtherProjects = await listActiveDrainingProjects(
+    ctx.config.workDir,
+    ctx.processPid,
+    ctx.isProcessAliveFn,
+    nowMs,
+  )
+  ctx.rt.peerDrainingCache = { fetchedAt: nowMs, projectIds: drainingOtherProjects }
+
+  const activeWatchableIds = new Set<string>()
+  const launchedFrontdesk: Promise<void>[] = []
+  const launchedWorkers: Promise<void>[] = []
+
+  for (const project of projects) {
+    ctx.knownProjects.set(project.id, project)
+  }
+
+  // Hydrate any durably persisted deferred usage reports, flush pending retries, and run
+  // bounded startup/periodic idle transcript catch-up BEFORE evaluating new turns, strictly
+  // skipping any project currently draining on a Blue peer.
+  await hydratePersistedPendingUsage(ctx, projects, drainingOtherProjects)
+  await flushDirtyUsageReports(ctx, drainingOtherProjects)
+  await sweepIdleUsageCatchup(ctx, projects, drainingOtherProjects, nowMs)
+  if (ctx.rt.stopping || ctx.rt.draining) {
+    return summary
+  }
+
+  // Poll fallback for `platform.agent_reply` when SSE is disabled or running in `--once` mode
+  if (!ctx.rt.sseEnabled || ctx.config.once) {
+    await pollPlatformRepliesOnce(ctx)
+  }
+
+  for (const rawProject of projects) {
+    if (ctx.rt.stopping || ctx.rt.draining) break
+    const project = ctx.knownProjects.get(rawProject.id) ?? rawProject
+    ctx.knownProjects.set(project.id, project)
+
+    if (drainingOtherProjects.has(project.id)) {
+      stopSseSubscription(ctx, project.id)
+      summary.skippedInFlight.push(project.id)
+      continue
+    }
+
+    if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
+      ctx.heartbeats.stop(project.id)
+      ctx.frontdeskRetryState.delete(project.id)
+      ctx.workerRetryState.delete(project.id)
+      stopSseSubscription(ctx, project.id)
+      ctx.warmFrontdeskPool.closeProject(project.id)
+      summary.skippedTerminal.push(project.id)
+      continue
+    }
+
+    const ownedByOther =
+      project.claimedBy !== null &&
+      (project.claimedBy !== ctx.client.agentId ||
+        (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== ctx.executorId)) &&
+      !isLeaseExpired(project.leaseExpiresAt, nowMs)
+    if (ownedByOther) {
+      stopSseSubscription(ctx, project.id)
+      summary.skippedOtherAgent.push(project.id)
+      continue
+    }
+
+    // Concierge ignition guard: manual_release projects NEVER trigger unsolicited Frontdesk/Worker auto-replies
+    if (project.deliveryReleaseMode === 'manual_release') {
+      ctx.heartbeats.stop(project.id)
+      stopSseSubscription(ctx, project.id)
+      ctx.warmFrontdeskPool.closeProject(project.id)
+      ctx.log('INFO', 'skip_manual_release', {
+        projectId: project.id,
+        status: project.status,
+        lastEventSeq: project.lastEventSeq,
+      })
+      summary.skippedManualRelease.push(project.id)
+      continue
+    }
+
+    // Quota guard #1: skip quota-blocked projects cleanly, close warm frontdesk pool,
+    // and leave `.ar-studio-dispatch.json` / `.ar-studio-dispatches/*.json` untouched so auto-unblock resumes pending work.
+    if (isProjectQuotaBlocked(project)) {
+      ctx.heartbeats.stop(project.id)
+      stopSseSubscription(ctx, project.id)
+      ctx.warmFrontdeskPool.closeProject(project.id)
+      summary.skippedQuotaBlocked.push(project.id)
+      continue
+    }
+
+    if (project.status !== 'draft') {
+      activeWatchableIds.add(project.id)
+    }
+
+    // In dual mode, also pick up any pending/queued `.ar-studio-dispatch.json` or `.ar-studio-dispatches/*.json` independently of Lane 1!
+    if (ctx.mode === 'dual' && project.status !== 'draft') {
+      const workerLaunched = await maybeLaunchPendingWorker(ctx, project, nowMs)
+      if (workerLaunched) {
+        launchedWorkers.push(...workerLaunched.promises)
+        summary.workerTriggered.push(project.id)
+      }
+    }
+
+    // Reconcile stale remote `studioStatus: 'running'` if no local worker job is active and no pending dispatch exists
+    if (
+      !ctx.rt.stopping &&
+      !ctx.rt.draining &&
+      project.studioStatus?.state === 'running' &&
+      ctx.getProjectActiveWorkerCount(project.id) === 0
+    ) {
+      const sandboxDir = ctx.resolveProjectSandboxDir(project.id)
+      if (!(await hasPendingDispatchFile(sandboxDir))) {
+        if (ctx.rt.stopping || ctx.rt.draining) break
+        await ctx.client
+          .updateStudioStatus(project.id, {
+            state: 'idle',
+            taskType: null,
+            summary: null,
+            startedAt: null,
+          })
+          .catch(() => {})
+        if (ctx.rt.stopping || ctx.rt.draining) break
+        const localStatus = await readStudioStatus(sandboxDir)
+        if (localStatus.state === 'running' && !ctx.rt.stopping && !ctx.rt.draining) {
+          await writeStudioStatusAtomic(sandboxDir, {
+            ...localStatus,
+            state: 'idle',
+            currentTaskType: null,
+            currentTaskSummary: null,
+            startedAt: null,
+            updatedAt: new Date().toISOString(),
+          }).catch(() => {})
+        }
+        ctx.log('INFO', 'studio_status_reconciled_idle', { projectId: project.id })
+      }
+    }
+
+    const outcome = await evaluateFrontdesk(project, nowMs, { fromSse: false })
+    if (outcome.status === 'triggered') {
+      launchedFrontdesk.push(outcome.promise)
+      summary.triggered.push(project.id)
+    } else if (outcome.status === 'seeded_idle') {
+      summary.seededIdle.push(project.id)
+    } else if (outcome.status === 'in_flight') {
+      summary.skippedInFlight.push(project.id)
+    } else {
+      summary.idle.push(project.id)
+    }
+
+    if (ctx.rt.sseEnabled && activeWatchableIds.has(project.id)) {
+      const cursor = outcome.sseCursor ?? project.lastEventSeq
+      ensureSseSubscription(ctx, project, cursor)
+    }
+  }
+
+  // Tear down SSE subscriptions for projects no longer active
+  if (ctx.rt.sseEnabled) {
+    for (const subscribedId of [...ctx.sseSubscriptions.keys()]) {
+      if (!activeWatchableIds.has(subscribedId)) {
+        stopSseSubscription(ctx, subscribedId)
+      }
+    }
+  }
+
+  if (options.waitForRuns === 'frontdesk') {
+    if (launchedFrontdesk.length > 0) {
+      await Promise.allSettled(launchedFrontdesk)
+    }
+  } else if (options.waitForRuns === true) {
+    if (launchedFrontdesk.length > 0) {
+      await Promise.allSettled(launchedFrontdesk)
+    }
+    // Also wait for any workers launched directly or triggered by completed frontdesk turns
+    const allWorkers = new Set<Promise<void>>([
+      ...launchedWorkers,
+      ...ctx.workerRunPromises.values(),
+    ])
+    if (allWorkers.size > 0) {
+      await Promise.allSettled([...allWorkers])
+    }
+    // Drain any chained queued worker turns (e.g. if a second dispatch waited behind the first)
+    while (ctx.workerRunPromises.size > 0) {
+      await Promise.allSettled([...ctx.workerRunPromises.values()])
+    }
+  }
+
+  return summary
+}
