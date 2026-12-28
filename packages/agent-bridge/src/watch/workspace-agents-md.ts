@@ -77,12 +77,12 @@ function readPlainGuideFromDisk(packDir: string, recipeId: string | null): strin
 }
 
 /**
- * Render the managed `AGENTS.md` block by combining a minimal dynamic project header with the
- * plain-file guide loaded directly from `AR_WORKSPACE_PACK_DIR` / `workspace-pack/AGENTS.md`.
- * Deterministic (zero volatile timestamps) so repeated turns stay a strict zero-write no-op.
+ * Render a managed `AGENTS.md` block from an explicit Markdown rule body (used by both the plain
+ * local `workspace-pack` loader and the cloud `asset-lock-sync` projector) with deterministic headers.
  */
-export function renderCloudWorkspaceAgentsMd(
+export function renderManagedAgentsMdBlock(
   options: Omit<EnsureCloudWorkspaceAgentsMdOptions, 'sandboxDir'>,
+  rawGuideBody: string,
 ): string {
   const workspaceName =
     sanitizeInlineMeta(options.container?.branding?.title) ??
@@ -95,9 +95,10 @@ export function renderCloudWorkspaceAgentsMd(
     sanitizeInlineMeta(options.agentProfile?.coordinatorLabel) ?? '资深项目主顾问'
   const safeProjectId = sanitizeInlineMeta(options.projectId, 128) ?? options.projectId
   const safeTitle = sanitizeInlineMeta(options.projectTitle, 200)
-  const packDir = resolveWorkspacePackDir(options.packDir)
 
-  const guideBody = readPlainGuideFromDisk(packDir, recipeId)
+  const guideBody = rawGuideBody
+    .replace(/\r\n/g, '\n')
+    .trim()
     .replace(/\{\{workspaceName\}\}/g, workspaceName)
     .replace(/\{\{projectId\}\}/g, safeProjectId)
     .replace(/\{\{partnerRole\}\}/g, partnerRole)
@@ -113,6 +114,21 @@ export function renderCloudWorkspaceAgentsMd(
   headerLines.push(`- **Chief Partner Role**: ${partnerRole}`, '')
 
   return [...headerLines, guideBody, CLOUD_WORKSPACE_AGENTS_END_MARKER].join('\n')
+}
+
+/**
+ * Render the managed `AGENTS.md` block by combining a minimal dynamic project header with the
+ * plain-file guide loaded directly from `AR_WORKSPACE_PACK_DIR` / `workspace-pack/AGENTS.md`.
+ * Deterministic (zero volatile timestamps) so repeated turns stay a strict zero-write no-op.
+ */
+export function renderCloudWorkspaceAgentsMd(
+  options: Omit<EnsureCloudWorkspaceAgentsMdOptions, 'sandboxDir'>,
+): string {
+  const recipeId =
+    sanitizeInlineMeta(options.agentProfile?.recipe) ??
+    sanitizeInlineMeta(options.container?.id)
+  const packDir = resolveWorkspacePackDir(options.packDir)
+  return renderManagedAgentsMdBlock(options, readPlainGuideFromDisk(packDir, recipeId))
 }
 
 /**

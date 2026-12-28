@@ -210,7 +210,7 @@ export function renderCloudWorkspaceSkillMd(skill: BuiltInCloudSkill): string {
   return `${renderCloudWorkspaceSkillFrontmatter(skill)}\n${skill.body.trim()}\n`
 }
 
-async function upsertSkillsJson(
+export async function upsertSkillsJson(
   skillsJsonPath: string,
   entryPath: string,
 ): Promise<{ written: boolean; preservedCustomEntries: number }> {
@@ -261,7 +261,7 @@ async function upsertSkillsJson(
  * files never shadow native `.agents/skills.json` pack skills while pure custom project overrides
  * remain 100% untouched.
  */
-async function cleanupLegacyStampedDuplicateIfPure(
+export async function cleanupLegacyStampedDuplicateIfPure(
   localSkillsDir: string,
   skillName: string,
 ): Promise<boolean> {

@@ -364,6 +364,7 @@ export interface RunnerTurnRequest {
   effort?: string
   isolationProfileId?: string
   strictIsolation?: boolean
+  assetLockSha256?: string | null
   cliStreamProfile?: CliStreamProfile
   collaborationMode?: CollaborationMode
   dispatch?: StudioDispatchRequest | null

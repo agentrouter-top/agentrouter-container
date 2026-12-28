@@ -225,6 +225,7 @@ import {
   WATCH_CLEAR_CONFIRMATION_REPLY,
   WATCH_COMPACT_CONFIRMATION_REPLY,
 } from './watch/slash-isolation.ts'
+import { syncProjectAssetLock } from './watch/asset-lock-sync.ts'
 import { ensureCloudWorkspaceAgentsMd } from './watch/workspace-agents-md.ts'
 import { ensureCloudWorkspaceSkills } from './watch/workspace-skills.ts'
 import {
@@ -3673,6 +3674,7 @@ export class AgentWatchDaemon {
   ): Promise<{
     syncResult: PromptSyncResult
     turnTempDir: string | null
+    assetLockSha256: string | null
   }> {
     const sandboxOpts = this.getSandboxOptions()
     if (this.workspaceMode === 'legacy_sync') {
@@ -3682,7 +3684,7 @@ export class AgentWatchDaemon {
         this.config.workDir,
         sandboxOpts,
       )
-      return { syncResult, turnTempDir: null }
+      return { syncResult, turnTempDir: null, assetLockSha256: null }
     }
 
     // Cloud-First Standard Workspace mode (`cloud_mcp`):
@@ -3691,19 +3693,31 @@ export class AgentWatchDaemon {
     // and create a disposable per-turn temp folder for on-demand binary/voice fetches.
     const sandboxDir = getProjectSandboxDir(this.config.workDir, projectId, sandboxOpts)
     await mkdir(sandboxDir, { recursive: true })
-    await Promise.all([
-      ensureCloudWorkspaceAgentsMd({
-        sandboxDir,
-        projectId,
-        projectTitle: this.knownProjects.get(projectId)?.title ?? null,
-        container: this.containerCache,
-        agentProfile: this.agentProfileCache,
-      }),
-      ensureCloudWorkspaceSkills({
-        sandboxDir,
-        recipeId: this.agentProfileCache?.recipe ?? this.containerCache?.id ?? null,
-      }),
-    ])
+    const lockSync = await syncProjectAssetLock({
+      sandboxDir,
+      projectId,
+      projectTitle: this.knownProjects.get(projectId)?.title ?? null,
+      container: this.containerCache,
+      agentProfile: this.agentProfileCache,
+      client: this.client,
+      onWarn: (event, fields) => this.log('WARN', event, fields),
+    })
+    if (lockSync.source !== 'cloud_lock' && !lockSync.activeLock) {
+      await Promise.all([
+        ensureCloudWorkspaceAgentsMd({
+          sandboxDir,
+          projectId,
+          projectTitle: this.knownProjects.get(projectId)?.title ?? null,
+          container: this.containerCache,
+          agentProfile: this.agentProfileCache,
+        }),
+        ensureCloudWorkspaceSkills({
+          sandboxDir,
+          recipeId: this.agentProfileCache?.recipe ?? this.containerCache?.id ?? null,
+        }),
+      ])
+    }
+    const assetLockSha256 = lockSync.activeLock?.lockSha256 ?? null
     const turnTempDir = path.join(
       sandboxDir,
       '.turn-tmp',
@@ -3868,7 +3882,7 @@ export class AgentWatchDaemon {
       cloudMode: true,
       directoryIndex,
     }
-    return { syncResult, turnTempDir }
+    return { syncResult, turnTempDir, assetLockSha256 }
   }
 
   private async executeFrontdeskOrSingleTurn(params: {
@@ -4580,6 +4594,7 @@ export class AgentWatchDaemon {
             effort: effectiveEffort,
             isolationProfileId: this.effectiveIsolationProfileId,
             strictIsolation: this.config.strictIsolation,
+            assetLockSha256: prepared.assetLockSha256,
             cliStreamProfile: streamProfile,
             collaborationMode,
             newCustomerEvents,
@@ -6294,6 +6309,7 @@ export class AgentWatchDaemon {
             model: effectiveModel,
             isolationProfileId: this.effectiveIsolationProfileId,
             strictIsolation: this.config.strictIsolation,
+            assetLockSha256: preparedWorker.assetLockSha256,
             cliStreamProfile: streamProfile,
             collaborationMode,
             dispatch,

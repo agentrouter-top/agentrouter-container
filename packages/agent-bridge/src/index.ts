@@ -1,6 +1,7 @@
 export * from './client.ts'
 export * from './client-im.ts'
 export * from './client-personas.ts'
+export * from './client-assets.ts'
 export * from './client-pulse.ts'
 export * from './path-safety.ts'
 export * from './sandbox.ts'

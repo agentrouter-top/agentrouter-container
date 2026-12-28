@@ -4,6 +4,8 @@
 import { z } from 'zod'
 import { ProjectEventSchema } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from './client.ts'
+import { getProjectSandboxDir } from './sandbox.ts'
+import { readLocalAssetLockMetaSync } from './watch/asset-lock-sync.ts'
 
 export const CanvasFocusViewSchema = z.enum(['brief', 'doc', 'swarm', 'personal'])
 export type CanvasFocusView = z.infer<typeof CanvasFocusViewSchema>
@@ -85,6 +87,9 @@ export type BridgeReportFeedbackResponse = z.infer<typeof BridgeReportFeedbackRe
 
 export interface CanvasFeedbackToolContext {
   client: AgentBridgeClient
+  workDir?: string
+  isolationProfileId?: string | null
+  strictIsolation?: boolean
 }
 
 export interface CanvasFeedbackToolDefinition {
@@ -140,7 +145,24 @@ export function createCanvasFeedbackTools(
       'Report structured user-explicit or agent-observed platform feedback (ux_friction, feature_request, bug, tool_gap, praise) to the sanitized Feedback Inbox. Never include secrets, PII, or raw customer document excerpts; the server enforces strict scrubbing, tags untrustedTelemetry=true, and records 1 concise S2-D trace row unless silent=true.',
       ContainerReportFeedbackInputSchema,
       async (args) => {
-        return ctx.client.reportFeedback(args)
+        const lockMeta =
+          args.projectId && ctx.workDir
+            ? readLocalAssetLockMetaSync(
+                getProjectSandboxDir(ctx.workDir, args.projectId, {
+                  isolationProfileId: ctx.isolationProfileId ?? null,
+                  strictIsolation: ctx.strictIsolation,
+                }),
+                args.projectId,
+              )
+            : null
+        if (!lockMeta) return ctx.client.reportFeedback(args)
+        const enrichedContext =
+          args.context === undefined
+            ? { ...lockMeta }
+            : typeof args.context === 'string'
+              ? { detail: args.context, ...lockMeta }
+              : { ...lockMeta, ...args.context }
+        return ctx.client.reportFeedback({ ...args, context: enrichedContext })
       },
     ),
   ]

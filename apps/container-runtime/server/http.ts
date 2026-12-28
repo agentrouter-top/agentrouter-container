@@ -44,6 +44,7 @@ import { tryRouteOperator } from './routes/operator.ts'
 import { tryRouteBridgeOfficeVerify } from './routes/office-verify.ts'
 import { tryRouteOperatorControlPlane } from './routes/operator-control-plane.ts'
 import { tryRouteBridgePersonas } from './routes/personas.ts'
+import { tryRouteBridgeAssets } from './routes/assets.ts'
 import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
 import { tryRouteBridgeReleases, tryRouteChangelogApi } from './routes/releases.ts'
@@ -312,6 +313,10 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (await tryRouteBridgePersonas(ctx, method, pathname, url, req, res)) {
+        return
+      }
+
+      if (await tryRouteBridgeAssets(ctx, method, pathname, url, req, res)) {
         return
       }
 
