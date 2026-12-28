@@ -89,6 +89,33 @@ export const UNIFIED_PLAN_SCHEMA_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_billing_debit_outbox_pending
      ON billing_debit_outbox (next_attempt_at ASC, created_at ASC)
      WHERE status = 'pending'`,
+
+  // 6. Durable idempotency ledger for Store Metered App Entitlement deliveries (webhook + pull reconcile)
+  `CREATE TABLE IF NOT EXISTS store_entitlement_deliveries (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    order_id TEXT NOT NULL,
+    app_id TEXT NOT NULL,
+    store_delivery_id TEXT,
+    account TEXT NOT NULL,
+    billing_account_id TEXT NOT NULL REFERENCES billing_accounts(id) ON DELETE CASCADE,
+    grant_kind TEXT NOT NULL CHECK (grant_kind IN ('subscription_grant', 'subscription_extend', 'topup_pack')),
+    offer_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    subscription_seq BIGINT NOT NULL,
+    subscription_id TEXT REFERENCES billing_subscriptions(id) ON DELETE SET NULL,
+    source TEXT NOT NULL DEFAULT 'webhook' CHECK (source IN ('webhook', 'reconcile')),
+    payload_json JSONB NOT NULL,
+    result_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_store_entitlement_deliveries_order
+     ON store_entitlement_deliveries (app_id, order_id)`,
+
+  `CREATE INDEX IF NOT EXISTS idx_store_entitlement_deliveries_account
+     ON store_entitlement_deliveries (billing_account_id, processed_at DESC)`,
 ]
 
 const ensuredPools = new WeakMap<Pool, Promise<void>>()

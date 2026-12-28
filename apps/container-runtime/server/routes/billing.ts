@@ -1,6 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { handleStoreBillingWebhook } from '../domains/billing/billing-debit-outbox.ts'
+import {
+  STORE_HEADER_APP_ID,
+  STORE_HEADER_DELIVERY_ID,
+  STORE_HEADER_IDEMPOTENCY_KEY,
+  STORE_HEADER_SIGNATURE_256,
+  STORE_HEADER_TIMESTAMP,
+  handleStoreEntitlementWebhook,
+  reconcileStoreEntitlementOrder,
+} from '../domains/billing/store-entitlement-receiver.ts'
 import { HttpError } from '../errors.ts'
 import {
   CreateTopUpOrderBodySchema,
@@ -84,6 +93,60 @@ export async function tryRoutePreAuthBilling(
         invalidateStoreAccountCache: (account) => store.billingAuthority?.invalidateStoreAccountCache?.(account),
         reconcileBillingAccount: (billingAccountId) => store.reconcileBlockedProjectsForBillingAccount(billingAccountId),
         reconcileSubjectFallback: (subject) => store.reconcileBlockedProjectsForSubject(subject),
+      })
+      sendJson(res, 200, outcome)
+      return true
+    }
+
+    if (
+      method === 'POST' &&
+      (pathname === '/api/container/v1/billing/store-entitlements' ||
+        pathname === '/api/container/v1/billing/store-entitlements/grant')
+    ) {
+      const rawBytes = await readRawBody(req, 1024 * 1024)
+      const rawBody = Buffer.from(rawBytes).toString('utf8')
+      const entCfg = store.billingAuthority.getStoreEntitlementWebhookConfig()
+      const outcome = await handleStoreEntitlementWebhook({
+        rawBody,
+        signatureHeader: headerStr(req, STORE_HEADER_SIGNATURE_256),
+        timestampHeader: headerStr(req, STORE_HEADER_TIMESTAMP),
+        idempotencyKeyHeader: headerStr(req, STORE_HEADER_IDEMPOTENCY_KEY),
+        appIdHeader: headerStr(req, STORE_HEADER_APP_ID),
+        deliveryIdHeader: headerStr(req, STORE_HEADER_DELIVERY_ID),
+        webhookSecret: entCfg.webhookSecret,
+        expectedAppId: entCfg.appId,
+        enforceAppId: entCfg.enforceAppId,
+        maxSkewSeconds: entCfg.maxSkewSeconds,
+        pool: store.pool,
+        catalogEntries: store.getPlanCatalog(),
+        invalidateStoreAccountCache: (account) =>
+          store.billingAuthority?.invalidateStoreAccountCache?.(account),
+        reconcileBillingAccount: (billingAccountId) =>
+          store.reconcileBlockedProjectsForBillingAccount(billingAccountId),
+      })
+      sendJson(res, 200, outcome)
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/billing/store-entitlements/reconcile') {
+      auth.requireAdminOrBridgeAuth(req)
+      const body = (await readJsonBody(req)) as Record<string, unknown>
+      const orderId = typeof body?.orderId === 'string' ? body.orderId.trim() : ''
+      if (!orderId) {
+        throw new HttpError(400, 'invalid_order_id', 'orderId is required')
+      }
+      const outcome = await reconcileStoreEntitlementOrder(orderId, {
+        pool: store.pool,
+        storeClient: store.platformStoreClient,
+        storeBaseUrl: config.storeBilling?.baseUrl,
+        appId: config.storeBilling?.appId || config.containerAppId,
+        appSecret: config.storeBilling?.appSecret,
+        timeoutMs: config.storeBilling?.snapshotTimeoutMs,
+        catalogEntries: store.getPlanCatalog(),
+        invalidateStoreAccountCache: (account) =>
+          store.billingAuthority?.invalidateStoreAccountCache?.(account),
+        reconcileBillingAccount: (billingAccountId) =>
+          store.reconcileBlockedProjectsForBillingAccount(billingAccountId),
       })
       sendJson(res, 200, outcome)
       return true
