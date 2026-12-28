@@ -67,6 +67,13 @@ export function createV5ArtifactsController(ctx = {}, opts = {}) {
     } else {
       list.unshift(artifact)
     }
+    list.sort((a, b) => {
+      const orderDiff = (Number(a?.displayOrder ?? 0) || 0) - (Number(b?.displayOrder ?? 0) || 0)
+      if (orderDiff !== 0) return orderDiff
+      const updDiff = String(b?.updatedAt || b?.createdAt || '').localeCompare(String(a?.updatedAt || a?.createdAt || ''))
+      if (updDiff !== 0) return updDiff
+      return String(a?.createdAt || '').localeCompare(String(b?.createdAt || ''))
+    })
     state.previewArtifacts = list
     state.previewArtifactCounts = counts || computeArtifactCategoryCounts(list, resolveEffectiveConfig())
   }

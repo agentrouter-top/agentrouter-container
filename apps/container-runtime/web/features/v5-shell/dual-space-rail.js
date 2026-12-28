@@ -6,7 +6,7 @@ import { getPreviewFiles, getPreviewProject, getPreviewProjectId, state } from '
 import {
   clearEl, createArchiveMiniSvg, createSearchSvg, createSidebarToggleSvg,
   createTreeActionSvg, createTreeChevronSvg, createTreeFileSvg, createTreeFolderSvg,
-  h, resolveDoc, resolveWin,
+  formatRelativeTimeZh, h, resolveDoc, resolveWin,
 } from './dom-utils.js'
 import { renderExternalRefsSection } from './external-refs-ui.js'
 import { renderPersonalRailListBody } from './personal-space-view.js'
@@ -200,6 +200,9 @@ export function createDualSpaceRailController({
     const fileKey = makeFileNodeKey(f.id)
     const displayName = f.filename || String(f.path || '').split('/').pop() || f.id
     const fileTooltip = formatTooltipPath(f.path || `${folderNode.rawPath}/${displayName}`, displayName)
+    const updatedIso = f.updatedAt || f.createdAt || ''
+    const updatedLabel = updatedIso ? formatRelativeTimeZh(updatedIso) : ''
+    const fileTitle = updatedLabel ? `${fileTooltip} · 更新于 ${updatedLabel}` : fileTooltip
     const isFileActive = (state.activeLeftTab === 'doc' || state.activeLeftTab === 'file') && activeFileId && activeFileId === f.id
     const isFileSelected = selectedSet.has(fileKey)
     const isFileRenaming = state.treeEditingNodeKey === fileKey
@@ -223,8 +226,8 @@ export function createDualSpaceRailController({
     return h('div', {
       role: 'treeitem', tabindex: '0', draggable: isFileRenaming ? undefined : 'true',
       class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}${isFileSelected ? ' is-multi-selected' : ''}`,
-      dataset: { fileId: f.id, nodeKey: fileKey, dropKey: folderNode.nodeKey, bucket: folderNode.bucket, depth: String(depth + 1), fullTooltip: fileTooltip },
-      title: fileTooltip,
+      dataset: { fileId: f.id, nodeKey: fileKey, dropKey: folderNode.nodeKey, bucket: folderNode.bucket, depth: String(depth + 1), fullTooltip: fileTooltip, ...(updatedIso ? { updatedAt: updatedIso, updatedLabel } : {}) },
+      title: fileTitle,
       on: {
         mousedown: (e) => { if (!isFileRenaming && e.shiftKey) e.preventDefault?.() },
         dragstart: (e) => { if (isFileRenaming) { e.preventDefault?.(); return } dndSelection.startInternalDrag(fileKey, displayName, e) },

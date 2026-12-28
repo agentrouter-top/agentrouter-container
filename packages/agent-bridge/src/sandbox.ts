@@ -33,6 +33,7 @@ export interface SyncStateFileEntry {
   bytes: number
   uploadedBy?: 'customer' | 'agent'
   createdAt?: string
+  updatedAt?: string
   originalRelativePath?: string | null
   lifecycleBucket?: LifecycleBucket | null
   versionNum?: number
@@ -280,6 +281,7 @@ function buildProjectFileEntry(
     bytes,
     uploadedBy: file.uploadedBy,
     createdAt: file.createdAt,
+    updatedAt: file.updatedAt ?? file.createdAt,
     originalRelativePath: file.originalRelativePath ?? null,
     ...(file.lifecycleBucket !== undefined ? { lifecycleBucket: file.lifecycleBucket } : {}),
     ...(file.versionNum !== undefined ? { versionNum: file.versionNum } : {}),

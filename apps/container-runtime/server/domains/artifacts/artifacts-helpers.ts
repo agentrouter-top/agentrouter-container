@@ -430,7 +430,8 @@ export async function touchArtifactsForFileVersionQuery(
   fileId: string,
 ): Promise<boolean> {
   const res = await client.query(
-    `UPDATE project_artifacts SET updated_at = NOW()
+    `UPDATE project_artifacts
+     SET updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
      WHERE project_id = $1 AND file_id = $2 AND status = 'active'
      RETURNING id`,
     [projectId, fileId],

@@ -642,7 +642,8 @@ export class ArtifactsDomain {
         await client.query(
           `UPDATE project_artifacts
            SET kind = $3, title = $4, summary = $5, include_in_pack = $6,
-               metadata_json = $7::jsonb, updated_at = NOW()
+               metadata_json = $7::jsonb,
+               updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
            WHERE id = $1 AND project_id = $2`,
           [
             existingId,

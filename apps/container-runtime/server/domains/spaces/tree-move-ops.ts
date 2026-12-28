@@ -328,7 +328,7 @@ export async function moveProjectNodes(
            SET lifecycle_bucket = $3,
                path = $4,
                original_relative_path = COALESCE(original_relative_path, $5),
-               updated_at = NOW()
+               updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
            WHERE id = $1 AND project_id = $2`,
           [String(fRow.id), project.id, body.targetBucket, nextPath, String(fRow.path)],
         )
@@ -367,7 +367,7 @@ export async function moveProjectNodes(
              path = $4,
              filename = $5,
              original_relative_path = COALESCE(original_relative_path, $6),
-             updated_at = NOW()
+             updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
          WHERE id = $1 AND project_id = $2`,
         [String(rf.row.id), project.id, body.targetBucket, nextPath, finalName, String(rf.row.path)],
       )
@@ -573,7 +573,8 @@ export async function undoMoveProjectNodes(
     for (const fe of validatedFiles) {
       const upd = await client.query(
         `UPDATE sandbox_files
-         SET lifecycle_bucket = $3, path = $4, filename = $5, updated_at = NOW()
+         SET lifecycle_bucket = $3, path = $4, filename = $5,
+             updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
          WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL AND purged_at IS NULL
          RETURNING *`,
         [fe.id, project.id, fe.prevBucket, fe.cleanPrev, fe.name],

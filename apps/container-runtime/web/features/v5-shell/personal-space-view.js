@@ -21,6 +21,7 @@ import {
 } from './dom-utils.js'
 import { renderEmptyWorkspaceSheet } from './empty-workspace-view.js'
 import { buildPersonalFolderTreeNodes, filterPersonalSpaceData, normalizeSearchQuery } from './space-filter.js'
+import { compareFilesLatestFirst } from './tree-taxonomy.js'
 
 const PERSONAL_MEMO_FILE_PAGE_LIMIT = 150
 
@@ -396,7 +397,7 @@ export function createPersonalSpaceViewController({
       const rowEls = []
 
       for (const grp of visibleGroups) {
-        const files = Array.isArray(grp.files) ? grp.files : []
+        const files = Array.isArray(grp.files) ? [...grp.files].sort(compareFilesLatestFirst) : []
         const showAllGrp = expandedMemoGroups.has(grp.folder)
         const visibleFiles = showAllGrp ? files : files.slice(0, PERSONAL_MEMO_FILE_PAGE_LIMIT)
         const fileItemEls = visibleFiles.map((file) => h('div', { class: 'v5-dg-file-item', dataset: { fileId: file.id } }, [
@@ -434,13 +435,14 @@ export function createPersonalSpaceViewController({
         ], d))
       }
 
-      const shownLoose = expandedLooseFiles ? visibleLoose : visibleLoose.slice(0, PERSONAL_MEMO_FILE_PAGE_LIMIT)
+      const sortedLoose = [...visibleLoose].sort(compareFilesLatestFirst)
+      const shownLoose = expandedLooseFiles ? sortedLoose : sortedLoose.slice(0, PERSONAL_MEMO_FILE_PAGE_LIMIT)
       for (const file of shownLoose) {
         rowEls.push(h('div', { class: 'v5-drop-group-row', dataset: { fileId: file.id } }, [
           h('div', { class: 'v5-dg-top' }, [
             h('button', { type: 'button', class: 'v5-dg-name-btn', text: file.filename || file.path || file.id, on: { click: () => onSelectFile?.(file, 'personal') } }, [], d),
             h('div', { class: 'v5-dg-right' }, [
-              h('span', { class: 'v5-dg-meta', text: [file.bytes ? formatBytes(file.bytes) : '', formatRelativeTimeZh(file.createdAt)].filter(Boolean).join(' · ') }, [], d),
+              h('span', { class: 'v5-dg-meta', text: [file.bytes ? formatBytes(file.bytes) : '', formatRelativeTimeZh(file.updatedAt || file.createdAt)].filter(Boolean).join(' · ') }, [], d),
               makeDeleteButton(d, file),
             ], d),
           ], d),
@@ -661,10 +663,13 @@ export function renderPersonalRailListBody(
   const renderPersonalLeaf = (file, depth = 0, parentPath = '') => {
     const displayName = file.filename || String(file.path || '').split('/').pop() || file.id
     const fileTooltip = formatTooltipPath(file.path || (parentPath ? `${parentPath}/${displayName}` : displayName), displayName)
+    const updatedIso = file.updatedAt || file.createdAt || ''
+    const updatedLabel = updatedIso ? formatRelativeTimeZh(updatedIso) : ''
+    const fileTitle = updatedLabel ? `${fileTooltip} · 更新于 ${updatedLabel}` : fileTooltip
     const isFileActive = Boolean(activePersonalFileId && activePersonalFileId === file.id)
     return h('button', {
       type: 'button', role: 'treeitem', class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}`,
-      dataset: { personalFileId: file.id, fileId: file.id, ...(depth ? { depth: String(depth) } : {}), fullTooltip: fileTooltip }, title: fileTooltip,
+      dataset: { personalFileId: file.id, fileId: file.id, ...(depth ? { depth: String(depth) } : {}), fullTooltip: fileTooltip, ...(updatedIso ? { updatedAt: updatedIso, updatedLabel } : {}) }, title: fileTitle,
       on: { click: (e) => { e.stopPropagation?.(); onSelectFile?.(file, 'personal') } },
     }, [h('span', { class: 'v5-tree-item-l' }, [createTreeFileSvg(displayName, d), h('span', { class: 'v5-tree-fname', text: displayName }, [], d)], d)], d)
   }
@@ -716,7 +721,8 @@ export function renderPersonalRailListBody(
     listItems.push(h('div', { class: 'v5-personal-tree', role: 'tree', 'aria-label': '个人空间目录树' }, personalTreeRoots.map((rootNode) => renderPersonalFolderBranch(rootNode, 0)), d))
   }
   if (filtered.looseFiles.length > 0) {
-    listItems.push(h('div', { class: 'v5-personal-loose-section' }, filtered.looseFiles.map((file) => renderPersonalLeaf(file)), d))
+    const sortedLoose = [...filtered.looseFiles].sort(compareFilesLatestFirst)
+    listItems.push(h('div', { class: 'v5-personal-loose-section' }, sortedLoose.map((file) => renderPersonalLeaf(file)), d))
   }
   children.push(h('div', { class: 'v5-personal-mini-list' }, listItems, d))
   return children

@@ -74,6 +74,39 @@ const NATURAL_COLLATOR =
     ? new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
     : { compare: (a, b) => String(a || '').localeCompare(String(b || '')) }
 
+export function parseTimestampMs(raw) {
+  if (!raw) return 0
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0
+  const ms = Date.parse(String(raw))
+  return Number.isFinite(ms) ? ms : 0
+}
+
+export function getEffectiveUpdatedMs(item) {
+  if (!item || typeof item !== 'object') return 0
+  return parseTimestampMs(item.updatedAt) || parseTimestampMs(item.createdAt) || 0
+}
+
+export function getEffectiveUpdatedIso(item) {
+  if (!item || typeof item !== 'object') return ''
+  if (parseTimestampMs(item.updatedAt) > 0) return String(item.updatedAt)
+  if (parseTimestampMs(item.createdAt) > 0) return String(item.createdAt)
+  return ''
+}
+
+export function compareFilesLatestFirst(a, b) {
+  const diff = getEffectiveUpdatedMs(b) - getEffectiveUpdatedMs(a)
+  if (diff !== 0) return diff
+  const createdDiff = parseTimestampMs(b?.createdAt) - parseTimestampMs(a?.createdAt)
+  if (createdDiff !== 0) return createdDiff
+  return NATURAL_COLLATOR.compare(a?.filename || a?.path || '', b?.filename || b?.path || '')
+}
+
+export function compareFoldersLatestFirst(a, b) {
+  const diff = (Number(b?.latestUpdatedAtMs) || 0) - (Number(a?.latestUpdatedAtMs) || 0)
+  if (diff !== 0) return diff
+  return NATURAL_COLLATOR.compare(a?.name || '', b?.name || '')
+}
+
 export function normalizePosixPath(rawPath) {
   return String(rawPath || '')
     .replace(/\\/g, '/')
@@ -214,16 +247,31 @@ export function resolveFileDirSegmentsInBucket(file) {
 }
 
 function finalizeNode(node) {
-  node.folders.sort((a, b) => NATURAL_COLLATOR.compare(a.name, b.name))
-  node.files.sort((a, b) =>
-    NATURAL_COLLATOR.compare(a.filename || a.path || '', b.filename || b.path || ''),
-  )
   let total = node.files.length
+  let latestMs = Number(node.latestUpdatedAtMs || 0)
+  let latestIso = String(node.latestUpdatedAt || '')
+
   for (const child of node.folders) {
     finalizeNode(child)
     total += child.totalFileCount
+    if (child.latestUpdatedAtMs > latestMs) {
+      latestMs = child.latestUpdatedAtMs
+      latestIso = child.latestUpdatedAt || ''
+    }
   }
+  for (const f of node.files) {
+    const fMs = getEffectiveUpdatedMs(f)
+    if (fMs > latestMs) {
+      latestMs = fMs
+      latestIso = getEffectiveUpdatedIso(f)
+    }
+  }
+
+  node.folders.sort(compareFoldersLatestFirst)
+  node.files.sort(compareFilesLatestFirst)
   node.totalFileCount = total
+  node.latestUpdatedAtMs = latestMs
+  node.latestUpdatedAt = latestIso
   return node
 }
 
@@ -249,6 +297,8 @@ export function buildFourBucketRepoTree(files = [], explicitFolders = []) {
       folders: [],
       files: [],
       totalFileCount: 0,
+      latestUpdatedAtMs: 0,
+      latestUpdatedAt: '',
     }
   })
 
@@ -280,12 +330,19 @@ export function buildFourBucketRepoTree(files = [], explicitFolders = []) {
           folders: [],
           files: [],
           totalFileCount: 0,
+          latestUpdatedAtMs: 0,
+          latestUpdatedAt: '',
         }
         folderMap.set(mapKey, node)
         parent.folders.push(node)
       }
-      if (explicitFolderObj && i === dirSegments.length - 1 && explicitFolderObj.id) {
-        node.folderId = explicitFolderObj.id
+      if (explicitFolderObj && i === dirSegments.length - 1) {
+        if (explicitFolderObj.id) node.folderId = explicitFolderObj.id
+        const fldMs = getEffectiveUpdatedMs(explicitFolderObj)
+        if (fldMs > node.latestUpdatedAtMs) {
+          node.latestUpdatedAtMs = fldMs
+          node.latestUpdatedAt = getEffectiveUpdatedIso(explicitFolderObj)
+        }
       }
       parent = node
     }

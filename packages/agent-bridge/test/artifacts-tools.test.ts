@@ -234,4 +234,106 @@ describe('Agent Bridge Artifact Substrate MCP Tools (31 tools)', () => {
     }
     expect(agentsMd).toContain('只读分享链接')
   })
+
+  it('container_space_list reports fresh updatedAt (not createdAt) on both /spaces and 404-fallback /sandbox paths (sig_b632fac8ad11)', async () => {
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-space-list-upd-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+    const projectId = 'prj_upd_list'
+    const createdAt = '2026-12-20T08:00:00.000Z'
+    const updatedAt = '2026-12-28T10:38:00.000Z'
+    const sampleFile = {
+      id: 'fil_deliverable_1',
+      projectId,
+      subject: 'cust_1',
+      area: 'deliverables',
+      path: '方案终稿.md',
+      filename: '方案终稿.md',
+      mimeType: 'text/markdown',
+      bytes: 128,
+      sha256: 'a'.repeat(64),
+      version: 'v2.0',
+      versionNum: 2,
+      uploadedBy: 'agent',
+      createdAt,
+      updatedAt,
+    }
+
+    let forceSpaces404 = false
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const { pathname } = new URL(url)
+      if (pathname === `/api/bridge/v1/projects/${projectId}/spaces`) {
+        if (forceSpaces404) {
+          return new Response(JSON.stringify({ error: 'not_found', message: 'not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return new Response(
+          JSON.stringify({
+            projectId,
+            ownerSubject: 'cust_1',
+            sharedStudio: [],
+            sharedCustomer: [],
+            projectFiles: [sampleFile],
+            externalRefs: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (pathname === `/api/bridge/v1/projects/${projectId}/sandbox`) {
+        return new Response(
+          JSON.stringify({
+            project: {
+              id: projectId,
+              containerId: 'bid-delivery-v1',
+              subject: 'cust_1',
+              title: '测试工程',
+              status: 'in_progress',
+              workflowMode: 'direct',
+              paymentStatus: 'unpaid',
+              uploadUnlocked: true,
+              currentStageId: null,
+              intakeData: {},
+              mountedVaultProfileId: null,
+              claimedBy: null,
+              leaseExpiresAt: null,
+              activeHoldId: null,
+              lastEventSeq: 0,
+              createdAt,
+              updatedAt,
+            },
+            files: [{ ...sampleFile, downloadPath: `/api/bridge/v1/projects/${projectId}/sandbox/files/${sampleFile.id}/content` }],
+            vault: null,
+            externalRefs: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ error: 'not_found', message: pathname }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    const client = new AgentBridgeClient({
+      baseUrl: 'http://bridge.local',
+      token: 'brg_test',
+      agentId: 'agent-test',
+      fetchImpl: fakeFetch,
+    })
+    const tools = createBridgeTools({ client, heartbeats: new HeartbeatManager(client), workDir })
+    const spaceList = tools.find((t) => t.name === 'container_space_list')!
+
+    const resSpaces = (await spaceList.execute({ projectId, scope: 'project' })) as {
+      projectFiles: Array<{ fileId: string; updatedAt: string }>
+    }
+    expect(resSpaces.projectFiles[0]).toMatchObject({ fileId: sampleFile.id, updatedAt })
+
+    forceSpaces404 = true
+    const resSandbox = (await spaceList.execute({ projectId, scope: 'project' })) as {
+      projectFiles: Array<{ fileId: string; updatedAt: string }>
+    }
+    expect(resSandbox.projectFiles[0]).toMatchObject({ fileId: sampleFile.id, updatedAt })
+  })
 })

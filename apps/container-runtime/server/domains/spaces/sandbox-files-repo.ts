@@ -532,8 +532,8 @@ export class SandboxFilesDomain {
       const { rows } = await this.ctx.pool.query(
         `INSERT INTO sandbox_files (
            id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
-           bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+           bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
          RETURNING *`,
         [
           fileId,
@@ -667,8 +667,8 @@ export class SandboxFilesDomain {
       const { rows } = await this.ctx.pool.query(
         `INSERT INTO sandbox_files (
            id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
-           bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+           bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
          RETURNING *`,
         [
           fileId,
@@ -975,10 +975,10 @@ export class SandboxFilesDomain {
       hideWorking
         ? `SELECT * FROM sandbox_files
            WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working'
-           ORDER BY created_at ASC`
+           ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC`
         : `SELECT * FROM sandbox_files
            WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
-           ORDER BY created_at ASC`,
+           ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC`,
       [projectId],
     )
     return rows.map(mapSandboxFile)
@@ -1224,7 +1224,7 @@ export class SandboxFilesDomain {
                    sha256 = $4,
                    storage_rel_path = $5,
                    version = $6,
-                   updated_at = NOW()
+                   updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
                WHERE id = $1 AND project_id = $2
                RETURNING *`,
               [
@@ -1334,7 +1334,7 @@ export class SandboxFilesDomain {
            SET bytes = $3,
                sha256 = $4,
                storage_rel_path = $5,
-               updated_at = NOW()
+               updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
            WHERE id = $1 AND project_id = $2
            RETURNING *`,
           [workingId, project.id, stored.bytes, stored.sha256, stored.storageRelPath],
@@ -1812,13 +1812,16 @@ export class SandboxFilesDomain {
           const updRes = await client.query(
             `UPDATE sandbox_files
              SET mime_type = $3, bytes = $4, sha256 = $5, storage_rel_path = $6,
-                 version = $7, version_num = $8, updated_at = NOW()
+                 version = $7, version_num = $8,
+                 updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
              WHERE id = $1 AND project_id = $2
              RETURNING *`,
             [token.replaceFileId, project.id, token.mimeType, head.bytes, finalSha256, token.key, `v${nextVerNum}`, nextVerNum],
           )
           await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
-          return { file: mapSandboxFile(updRes.rows[0]!), deduplicated: false }
+          const artifactTouched =
+            (await this.ctx.touchArtifactsForFileVersionTx?.(client, project.id, token.replaceFileId)) ?? false
+          return { file: mapSandboxFile(updRes.rows[0]!), deduplicated: false, artifactTouched }
         }
 
         if (enforceStorageQuota) {
@@ -1855,7 +1858,10 @@ export class SandboxFilesDomain {
       if (cleanupRedundantObject) {
         await this.ctx.storage.deleteStoredFile(token.key).catch(() => {})
       }
-      return txRes
+      if ('artifactTouched' in txRes && txRes.artifactTouched && token.replaceFileId) {
+        await this.ctx.notifyArtifactsForFiles?.(project.id, [token.replaceFileId], 'version_bumped')
+      }
+      return { file: txRes.file, deduplicated: txRes.deduplicated, ...(txRes.unchanged ? { unchanged: true } : {}) }
     } catch (err) {
       if (shouldCleanupObjectOnFailure) {
         await this.ctx.storage.deleteStoredFile(token.key).catch(() => {})
@@ -2020,7 +2026,7 @@ export class SandboxFilesDomain {
            SET path = $3,
                filename = $4,
                original_relative_path = $5,
-               updated_at = NOW()
+               updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
            WHERE id = $1 AND project_id = $2
            RETURNING *`,
           [
@@ -2161,7 +2167,7 @@ export class SandboxFilesDomain {
       const { rows } = await this.ctx.pool.query(
         `SELECT * FROM sandbox_files
          WHERE project_id = ANY($1::text[]) AND purged_at IS NULL AND deleted_at IS NULL
-         ORDER BY path ASC, created_at ASC`,
+         ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, path ASC`,
         [projectIds],
       )
       for (const row of rows) {

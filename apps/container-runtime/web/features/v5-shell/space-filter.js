@@ -1,12 +1,15 @@
 // Pure domain helpers for Dual-Space filtering & multi-level repository directory trees (`v5-shell`).
 
 import { state } from '../../modules/state.js'
-import { buildFourBucketRepoTree, filterFourBucketRepoTree } from './tree-taxonomy.js'
-
-const NATURAL_COLLATOR =
-  typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
-    ? new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
-    : { compare: (a, b) => String(a || '').localeCompare(String(b || '')) }
+import {
+  buildFourBucketRepoTree,
+  compareFilesLatestFirst,
+  compareFoldersLatestFirst,
+  filterFourBucketRepoTree,
+  getEffectiveUpdatedIso,
+  getEffectiveUpdatedMs,
+  parseTimestampMs,
+} from './tree-taxonomy.js'
 
 export function normalizeSearchQuery(q) {
   return String(q || '').trim().toLowerCase()
@@ -19,20 +22,34 @@ export function getActiveEngineeringRepos(projects = state.projects) {
 }
 
 function finalizeTreeFolder(node, isTopLevel = false) {
-  node.folders.sort((a, b) => {
-    if (isTopLevel && a.isDeliverable !== b.isDeliverable) return a.isDeliverable ? -1 : 1
-    return NATURAL_COLLATOR.compare(a.name, b.name)
-  })
-  node.files.sort((a, b) =>
-    NATURAL_COLLATOR.compare(a.filename || a.path || '', b.filename || b.path || ''),
-  )
-
   let total = node.files.length
+  let latestMs = Number(node.latestUpdatedAtMs || 0)
+  let latestIso = String(node.latestUpdatedAt || '')
+
   for (const child of node.folders) {
     finalizeTreeFolder(child, false)
     total += child.totalFileCount
+    if (child.latestUpdatedAtMs > latestMs) {
+      latestMs = child.latestUpdatedAtMs
+      latestIso = child.latestUpdatedAt || ''
+    }
   }
+  for (const f of node.files) {
+    const fMs = getEffectiveUpdatedMs(f)
+    if (fMs > latestMs) {
+      latestMs = fMs
+      latestIso = getEffectiveUpdatedIso(f)
+    }
+  }
+
+  node.folders.sort((a, b) => {
+    if (isTopLevel && a.isDeliverable !== b.isDeliverable) return a.isDeliverable ? -1 : 1
+    return compareFoldersLatestFirst(a, b)
+  })
+  node.files.sort(compareFilesLatestFirst)
   node.totalFileCount = total
+  node.latestUpdatedAtMs = latestMs
+  node.latestUpdatedAt = latestIso
   return node
 }
 
@@ -65,6 +82,7 @@ export function computeFilesFastSignature(files = [], folders = null, externalRe
     fileHash = fnvMixStr(fileHash, f.versionNum ?? f.version)
     fileHash = fnvMixStr(fileHash, f.sha256)
     fileHash = fnvMixStr(fileHash, f.updatedAt)
+    fileHash = fnvMixStr(fileHash, f.createdAt)
   }
   const fileSig = `${fileList.length}:${fileHash >>> 0}`
   if (folders === null && externalRefs === null && trashCount === null) {
@@ -78,6 +96,7 @@ export function computeFilesFastSignature(files = [], folders = null, externalRe
     fldHash = fnvMixStr(fldHash, fl.id)
     fldHash = fnvMixStr(fldHash, fl.lifecycleBucket)
     fldHash = fnvMixStr(fldHash, fl.path)
+    fldHash = fnvMixStr(fldHash, fl.updatedAt)
   }
   const refList = Array.isArray(externalRefs) ? externalRefs : []
   let refHash = 2166136261
@@ -133,6 +152,8 @@ export function buildPersonalFolderTreeNodes(groups = []) {
       folders: [],
       files: [],
       totalFileCount: 0,
+      latestUpdatedAtMs: parseTimestampMs(grp.latestAt),
+      latestUpdatedAt: grp.latestAt ? String(grp.latestAt) : '',
     }
     const subMap = new Map()
     const files = Array.isArray(grp.files) ? grp.files : []
@@ -173,6 +194,7 @@ export function buildPersonalFolderTreeNodes(groups = []) {
     }
     roots.push(rootNode)
   }
+  roots.sort(compareFoldersLatestFirst)
   return roots
 }
 

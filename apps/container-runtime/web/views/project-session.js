@@ -1058,6 +1058,13 @@ export function createProjectSession(ctx) {
             const idx = list.findIndex((a) => a && a.id === data.artifact.id)
             if (idx >= 0) list[idx] = { ...list[idx], ...data.artifact }
             else list.unshift(data.artifact)
+            list.sort((a, b) => {
+              const orderDiff = (Number(a?.displayOrder ?? 0) || 0) - (Number(b?.displayOrder ?? 0) || 0)
+              if (orderDiff !== 0) return orderDiff
+              const updDiff = String(b?.updatedAt || b?.createdAt || '').localeCompare(String(a?.updatedAt || a?.createdAt || ''))
+              if (updDiff !== 0) return updDiff
+              return String(a?.createdAt || '').localeCompare(String(b?.createdAt || ''))
+            })
             state.previewArtifacts = list
           }
           if (data.counts) state.previewArtifactCounts = data.counts
@@ -1400,6 +1407,15 @@ export function createProjectSession(ctx) {
       state.previewProject = detail.project
       state.previewFiles = state.activeFiles
       state.previewAnnotations = state.annotations
+      if (Array.isArray(detail.folders)) state.previewFolders = detail.folders
+      if (Array.isArray(detail.externalRefs)) state.previewExternalRefs = detail.externalRefs
+      if (detail.trashCount !== undefined) {
+        state.previewTrashCount = Math.max(0, Number(detail.trashCount) || 0)
+      }
+      if (Array.isArray(detail.artifacts)) {
+        state.previewArtifacts = detail.artifacts
+        if (detail.artifactCounts) state.previewArtifactCounts = detail.artifactCounts
+      }
     }
     if (detail.project?.studioStatus) {
       state.studioStatus = detail.project.studioStatus

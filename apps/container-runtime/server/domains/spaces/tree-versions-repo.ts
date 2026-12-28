@@ -360,7 +360,7 @@ export async function replaceProjectFileStream(
              storage_rel_path = $6,
              version = $7,
              version_num = $8,
-             updated_at = NOW()
+             updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
          WHERE id = $1 AND project_id = $2
          RETURNING *`,
         [
@@ -664,7 +664,7 @@ export async function rollbackProjectFileVersion(
              storage_rel_path = $6,
              version = $7,
              version_num = $8,
-             updated_at = NOW()
+             updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
          WHERE id = $1 AND project_id = $2
          RETURNING *`,
         [
