@@ -16,6 +16,7 @@ import {
   state,
 } from '../modules/state.js'
 import { bootstrapV5Artifacts } from './v5-artifacts/index.js'
+import { bootstrapV5DocGovernance } from './v5-doc-governance/index.js'
 import { bootstrapV5Meetings } from './v5-meetings/index.js'
 
 const PORTAL_MOUNT_IDS = [
@@ -108,6 +109,10 @@ export function createV5Integration(ctx = {}, opts = {}) {
 
   function getMeetings() {
     return ctx.v5Meetings || win?.__v5Meetings || null
+  }
+
+  function getDocGovernance() {
+    return ctx.v5DocGovernance || win?.__v5DocGovernance || null
   }
 
   function isV5ShellActive() {
@@ -277,6 +282,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
         extras?.sync?.()
         getArtifacts()?.sync?.()
         getMeetings()?.sync?.()
+        getDocGovernance()?.sync?.()
       }
 
       const activeExtrasOverlay = extras?.getActiveOverlay?.() || null
@@ -660,6 +666,9 @@ export function createV5Integration(ctx = {}, opts = {}) {
     if (!ctx.v5Meetings && !win?.__v5Meetings) {
       ctx.v5Meetings = bootstrapV5Meetings(ctx, { doc, win })
     }
+    if (!ctx.v5DocGovernance && !win?.__v5DocGovernance) {
+      ctx.v5DocGovernance = bootstrapV5DocGovernance(ctx, { doc, win })
+    }
     wrapExtrasOverlayMethods()
     bindObservers()
 
@@ -723,6 +732,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
     accountPopoverObserver = null
     getArtifacts()?.destroy?.()
     getMeetings()?.destroy?.()
+    getDocGovernance()?.destroy?.()
     shellAnchorsObserver?.disconnect?.()
     shellAnchorsObserver = null
     extrasOverlayObserver?.disconnect?.()
@@ -772,6 +782,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       extras: getExtras(),
       artifacts: getArtifacts(),
       meetings: getMeetings(),
+      docGovernance: getDocGovernance(),
     }),
   }
 
