@@ -1,19 +1,25 @@
-// Config loading, legacy `.doc-ci.json` rule synthesis, directory file collection,
-// and Audience Persona card parsing/resolution for the Layer 4 Document CI Engine.
+// Local FS Config Loading, Directory Walking & Audience Persona Resolution Adapter
+// for the Layer 4 Document CI Engine (`packages/agent-bridge/src/doc-ci/`).
+// Pure schemas, legacy rule synthesis, and Markdown persona parsing live in `@agentrouter-top/container-protocol`.
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   AudiencePersonaCardSchema,
+  CHECKABLE_DOC_EXTENSIONS,
   DOC_CI_LEGACY_FILENAME,
   DOC_CI_PRIMARY_FILENAME,
   DocCiFileConfigSchema,
+  MAX_DOC_CI_FILES,
+  parseMarkdownAudiencePersonaCard,
+  synthesizeLegacyDocCiRules,
   type AudiencePersonaCard,
   type DocCiFileConfig,
   type DocCiRuleConfig,
-} from '../doc-engineering-types.ts'
+} from '@agentrouter-top/container-protocol'
 import { resolveSafeSandboxFile } from '../doc-assembler.ts'
 import { isPathSafelyInsideRoot } from '../path-safety.ts'
-import { CHECKABLE_EXTENSIONS, HEADING_RE, MAX_CI_FILES } from './shared.ts'
+
+export { parseMarkdownAudiencePersonaCard as parseMarkdownPersonaCard }
 
 export interface LoadedDocCiConfig {
   configPath: string
@@ -21,46 +27,6 @@ export interface LoadedDocCiConfig {
   config: DocCiFileConfig
   effectiveRules: DocCiRuleConfig[]
   prePublishGateEnabled: boolean
-}
-
-function synthesizeLegacyRules(cfg: DocCiFileConfig): DocCiRuleConfig[] {
-  const rules: DocCiRuleConfig[] = []
-  const hasLegacyTerminology =
-    Boolean(cfg.forbiddenTerms?.length) || Boolean(cfg.glossary?.length)
-  if (hasLegacyTerminology) {
-    const terms = (cfg.glossary ?? []).map((item) =>
-      typeof item === 'string'
-        ? { canonical: item }
-        : {
-            canonical: item.canonical,
-            aliases: item.aliases,
-            forbiddenVariants: item.forbiddenVariants ?? item.forbidden_variants,
-          },
-    )
-    rules.push({
-      id: 'legacy-terminology',
-      type: 'terminology_consistency',
-      severity: 'error',
-      enabled: true,
-      options: {
-        terms,
-        forbiddenTerms: cfg.forbiddenTerms ?? [],
-        allowedTerms: cfg.allowedTerms ?? [],
-      },
-    })
-  }
-  if (cfg.maxAdjacentOverlap !== undefined) {
-    rules.push({
-      id: 'legacy-duplicate-blocks',
-      type: 'no_duplicate_blocks',
-      severity: 'warn',
-      enabled: true,
-      options: {
-        similarityThreshold: cfg.maxAdjacentOverlap,
-      },
-    })
-  }
-  return rules
 }
 
 /**
@@ -101,7 +67,7 @@ export async function loadDocCiConfig(
     const parsed = DocCiFileConfigSchema.parse(raw)
     const explicitRules = parsed.rules ?? []
     const effectiveRules =
-      explicitRules.length > 0 ? explicitRules : synthesizeLegacyRules(parsed)
+      explicitRules.length > 0 ? explicitRules : synthesizeLegacyDocCiRules(parsed)
 
     const prePublishGateEnabled =
       parsed.prePublishGate !== undefined
@@ -125,86 +91,26 @@ export async function collectFilesInDir(
   out: string[],
   seen: Set<string>,
 ): Promise<void> {
-  if (out.length >= MAX_CI_FILES) return
+  if (out.length >= MAX_DOC_CI_FILES) return
   const entries = (await readdir(dirPath, { withFileTypes: true })).sort((a, b) =>
     a.name.localeCompare(b.name),
   )
   for (const entry of entries) {
-    if (out.length >= MAX_CI_FILES) break
+    if (out.length >= MAX_DOC_CI_FILES) break
     if (entry.name.startsWith('.')) continue
     const full = path.join(dirPath, entry.name)
     if (!(await isPathSafelyInsideRoot(sandboxRoot, full))) continue
     if (entry.isDirectory()) {
       await collectFilesInDir(sandboxRoot, full, out, seen)
-    } else if (entry.isFile() && CHECKABLE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+    } else if (
+      entry.isFile() &&
+      CHECKABLE_DOC_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+    ) {
       if (!seen.has(full)) {
         seen.add(full)
         out.push(full)
       }
     }
-  }
-}
-
-export function parseMarkdownPersonaCard(md: string): Partial<AudiencePersonaCard> {
-  const lines = md.replace(/\r\n/g, '\n').split('\n')
-  const readSectionBullets = (headingPattern: RegExp): string[] => {
-    const items: string[] = []
-    let active = false
-    for (const line of lines) {
-      const hm = HEADING_RE.exec(line)
-      if (hm) {
-        active = headingPattern.test(hm[2] ?? '')
-        continue
-      }
-      if (!active) continue
-      const bm = /^\s*(?:[-*+]|\d+[.)])\s+(.+)$/.exec(line)
-      if (bm?.[1]?.trim()) items.push(bm[1].trim())
-    }
-    return items
-  }
-  const readKeyValue = (keyPattern: RegExp): string | undefined => {
-    for (const line of lines) {
-      const m = line.match(/^\s*(?:[-*+]\s+)?(?:\*\*)?([^:*：]+)(?:\*\*)?\s*[:：]\s*(.+)$/)
-      if (m && keyPattern.test(m[1]!.trim()) && m[2]!.trim()) {
-        return m[2]!.trim()
-      }
-    }
-    return undefined
-  }
-  const splitTerms = (raw: string | undefined): string[] =>
-    raw
-      ? raw
-          .split(/[,，、;；]/)
-          .map((s) => s.replace(/[`"'“”]/g, '').trim())
-          .filter(Boolean)
-      : []
-
-  const targetAudience =
-    readKeyValue(/^(?:目标群体|目标读者|受众|Target Audience|Audience)$/i) ??
-    readSectionBullets(/目标群体|目标读者|受众|Target Audience/i).join('；')
-  const evaluators = [
-    ...splitTerms(readKeyValue(/^(?:评审人|审批人|决策者|Evaluators|Approvers)$/i)),
-    ...readSectionBullets(/评审|审批|决策者|Evaluators|Approvers/i),
-  ]
-  const decisionCriteria = readSectionBullets(/评审标准|决策标准|关注点|Decision Criteria/i)
-  const redLines = readSectionBullets(/红线|禁忌|底线|Red Lines/i)
-  const forbiddenTerms = [
-    ...splitTerms(readKeyValue(/^(?:禁用词|避免词汇|Forbidden Terms)$/i)),
-    ...readSectionBullets(/禁用词|避免词汇|Forbidden Terms/i),
-  ]
-  const requiredFocusKeywords = splitTerms(
-    readKeyValue(/^(?:核心关键词|必答关键词|Required Keywords|Focus Keywords)$/i),
-  )
-  const tone = readKeyValue(/^(?:语气|风格|表达偏好|Tone)$/i)
-
-  return {
-    ...(targetAudience ? { targetAudience } : {}),
-    ...(evaluators.length > 0 ? { evaluators: [...new Set(evaluators)] } : {}),
-    ...(decisionCriteria.length > 0 ? { decisionCriteria } : {}),
-    ...(redLines.length > 0 ? { redLines } : {}),
-    ...(forbiddenTerms.length > 0 ? { forbiddenTerms: [...new Set(forbiddenTerms)] } : {}),
-    ...(requiredFocusKeywords.length > 0 ? { requiredFocusKeywords } : {}),
-    ...(tone ? { tone } : {}),
   }
 }
 
@@ -230,7 +136,7 @@ export async function resolveAudiencePersona(params: {
           const parsed = AudiencePersonaCardSchema.partial().safeParse(JSON.parse(raw))
           if (parsed.success) return { card: parsed.data, source: cleanRel }
         } else {
-          return { card: parseMarkdownPersonaCard(raw), source: cleanRel }
+          return { card: parseMarkdownAudiencePersonaCard(raw), source: cleanRel }
         }
       }
     } catch (err) {

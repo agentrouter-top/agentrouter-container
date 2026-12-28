@@ -1,179 +1,73 @@
-// Shared Schemas, Safe Path Guards & Starter Presets for XuZhang Studio Document Governance & CI.
-// Strictly mirrors PR #135 (`packages/agent-bridge/src/doc-engineering-types.ts`) schemas for:
-//   - `.docci.json` (backward-compatible with `.doc-ci.json`)
-//   - `doc-project.json` (including `audiencePersona`, flexible optional `sources[]`)
-//   - `vault-links.json` (Layer 1 read-only Personal Vault links)
-//   - Reusable Personal Vault Audience & Evaluator Persona cards (`vault_items`)
+// Runtime API Contracts for XuZhang Studio Document Governance & CI.
+// Shared Layer 1–4 Document Engineering schemas & constants live in `@agentrouter-top/container-protocol`.
 import { z } from 'zod'
+import {
+  AUDIENCE_PERSONA_JSON_REL_PATH,
+  AUDIENCE_PERSONA_MD_REL_PATH,
+  AudiencePersonaCardSchema,
+  DOC_CI_LEGACY_FILENAME,
+  DOC_CI_PRIMARY_FILENAME,
+  DOC_PROJECT_FILENAME,
+  DocCiFileConfigSchema,
+  DocCiRuleConfigSchema,
+  DocCiRuleSeveritySchema,
+  DocCiRuleTypeSchema,
+  DocProjectFileSchema,
+  DocSourceEntrySchema,
+  SafeDocRelPathSchema,
+  VAULT_AUDIENCE_PERSONA_CATEGORY,
+  VAULT_AUDIENCE_PERSONA_TAG,
+  VAULT_LINKS_FILENAME,
+  VaultAuthoritySchema,
+  VaultLinkEntrySchema,
+  VaultLinksFileSchema,
+  buildDefaultDocCiConfig,
+  type AudiencePersonaCard,
+  type DocCiFileConfig,
+  type DocCiRuleConfig,
+  type DocCiRuleSeverity,
+  type DocCiRuleType,
+  type DocProjectFile,
+  type DocSourceEntry,
+  type VaultAuthority,
+  type VaultLinkEntry,
+  type VaultLinksFile,
+} from '@agentrouter-top/container-protocol'
 
-export const VAULT_LINKS_FILENAME = 'vault-links.json'
-export const DOC_PROJECT_FILENAME = 'doc-project.json'
-export const DOC_CI_PRIMARY_FILENAME = '.docci.json'
-export const DOC_CI_LEGACY_FILENAME = '.doc-ci.json'
-export const AUDIENCE_PERSONA_JSON_REL_PATH = '00-facts/audience-persona.json'
-export const AUDIENCE_PERSONA_MD_REL_PATH = '00-facts/audience-persona.md'
+export {
+  AUDIENCE_PERSONA_JSON_REL_PATH,
+  AUDIENCE_PERSONA_MD_REL_PATH,
+  AudiencePersonaCardSchema,
+  DOC_CI_LEGACY_FILENAME,
+  DOC_CI_PRIMARY_FILENAME,
+  DOC_PROJECT_FILENAME,
+  DocCiFileConfigSchema,
+  DocCiRuleConfigSchema,
+  DocCiRuleSeveritySchema,
+  DocCiRuleTypeSchema,
+  DocProjectFileSchema,
+  DocSourceEntrySchema,
+  SafeDocRelPathSchema as SafeGovernanceRelPathSchema,
+  VAULT_AUDIENCE_PERSONA_CATEGORY,
+  VAULT_AUDIENCE_PERSONA_TAG,
+  VAULT_LINKS_FILENAME,
+  VaultAuthoritySchema,
+  VaultLinkEntrySchema,
+  VaultLinksFileSchema,
+  buildDefaultDocCiConfig,
+  type AudiencePersonaCard,
+  type DocCiFileConfig,
+  type DocCiRuleConfig,
+  type DocCiRuleSeverity,
+  type DocCiRuleType,
+  type DocProjectFile,
+  type DocSourceEntry,
+  type VaultAuthority,
+  type VaultLinkEntry,
+  type VaultLinksFile,
+}
 
-export const VAULT_AUDIENCE_PERSONA_CATEGORY = 'audience_persona'
-export const VAULT_AUDIENCE_PERSONA_TAG = 'audience_persona'
-
-export const SafeGovernanceRelPathSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(512)
-  .refine(
-    (raw) => {
-      if (!raw || raw.includes('\0') || raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw)) {
-        return false
-      }
-      if (/[\u0000-\u001f\u007f]/.test(raw)) return false
-      const normalized = raw.replace(/\\/g, '/')
-      const segs = normalized.split('/')
-      if (segs.length === 0) return false
-      return !segs.some((seg) => seg === '' || seg === '.' || seg === '..')
-    },
-    { message: 'Path must be a safe relative path inside the project workspace without traversal segments' },
-  )
-  .transform((raw) => raw.replace(/\\/g, '/'))
-
-// ---- Layer 1: Personal Vault Read-Only Reference Layer (`vault-links.json`) ------------------------------
-
-export const VaultAuthoritySchema = z.enum(['official_issued', 'reference_only', 'internal_draft'])
-export type VaultAuthority = z.infer<typeof VaultAuthoritySchema>
-
-export const VaultLinkEntrySchema = z.object({
-  id: z
-    .string()
-    .trim()
-    .min(1)
-    .max(128)
-    .regex(/^[A-Za-z0-9._-]+$/, 'Vault link id must contain only alphanumeric, dot, underscore, or hyphen characters'),
-  title: z.string().trim().min(1).max(240),
-  vaultScope: z.enum(['shared_customer', 'shared_studio', 'vault_item', 'external_ref']).default('shared_customer'),
-  vaultFileId: z.string().trim().min(1).max(128).optional(),
-  vaultPath: SafeGovernanceRelPathSchema.optional(),
-  version: z.string().trim().min(1).max(64).optional(),
-  authority: VaultAuthoritySchema.default('official_issued'),
-  readOnly: z.boolean().default(true),
-  sha256: z
-    .string()
-    .trim()
-    .regex(/^[a-f0-9]{64}$/i, 'sha256 must be a 64-character hex string')
-    .transform((s) => s.toLowerCase())
-    .optional(),
-  localSnapshotPath: SafeGovernanceRelPathSchema.optional(),
-  excerpt: z.string().trim().max(2000).optional(),
-  notes: z.string().trim().max(1000).optional(),
-})
-export type VaultLinkEntry = z.infer<typeof VaultLinkEntrySchema>
-
-export const VaultLinksFileSchema = z.object({
-  version: z.number().int().positive().default(1),
-  links: z.array(VaultLinkEntrySchema).max(500).default([]),
-})
-export type VaultLinksFile = z.infer<typeof VaultLinksFileSchema>
-
-// ---- Layer 2: Audience & Evaluator Persona Card + Optional `doc-project.json` ----------------------------
-
-export const AudiencePersonaCardSchema = z.object({
-  name: z.string().trim().min(1).max(160).optional(),
-  targetAudience: z.string().trim().min(1).max(500),
-  evaluators: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
-  tone: z.string().trim().min(1).max(300).optional(),
-  structurePreferences: z.array(z.string().trim().min(1).max(240)).max(32).default([]),
-  decisionCriteria: z.array(z.string().trim().min(1).max(240)).max(32).default([]),
-  redLines: z.array(z.string().trim().min(1).max(240)).max(32).default([]),
-  forbiddenTerms: z.array(z.string().trim().min(1).max(120)).max(200).default([]),
-  allowedTerms: z.array(z.string().trim().min(1).max(120)).max(200).default([]),
-  requiredFocusKeywords: z.array(z.string().trim().min(1).max(120)).max(100).default([]),
-})
-export type AudiencePersonaCard = z.infer<typeof AudiencePersonaCardSchema>
-
-export const DocSourceEntrySchema = z.object({
-  id: z.string().trim().min(1).max(128).optional(),
-  title: z.string().trim().min(1).max(240).optional(),
-  path: SafeGovernanceRelPathSchema,
-  kind: z.enum(['chapter', 'fragment', 'table', 'diagram', 'appendix']).default('chapter'),
-  headingLevel: z.number().int().min(1).max(6).optional(),
-  owns: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
-  refsOnly: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
-  optional: z.boolean().default(false),
-})
-export type DocSourceEntry = z.infer<typeof DocSourceEntrySchema>
-
-export const DocProjectFileSchema = z.object({
-  version: z.number().int().positive().default(1),
-  title: z.string().trim().min(1).max(240).optional(),
-  subtitle: z.string().trim().min(1).max(240).optional(),
-  outputPath: SafeGovernanceRelPathSchema.optional(),
-  manifestPath: SafeGovernanceRelPathSchema.optional(),
-  vaultLinksPath: SafeGovernanceRelPathSchema.optional(),
-  personaPath: SafeGovernanceRelPathSchema.optional(),
-  facts: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
-  factsFiles: z.array(SafeGovernanceRelPathSchema).max(50).default([]),
-  audiencePersona: AudiencePersonaCardSchema.optional(),
-  sources: z.array(DocSourceEntrySchema).max(200).optional(),
-})
-export type DocProjectFile = z.infer<typeof DocProjectFileSchema>
-
-// ---- Layer 4: Declarative Project-Level Document CI Config (`.docci.json`) -------------------------------
-
-export const DocCiRuleSeveritySchema = z.enum(['error', 'warn', 'off'])
-export type DocCiRuleSeverity = z.infer<typeof DocCiRuleSeveritySchema>
-
-export const DocCiRuleTypeSchema = z.enum([
-  'no_duplicate_blocks',
-  'required_sections',
-  'terminology_consistency',
-  'numeric_consistency',
-  'no_placeholder_tokens',
-  'vault_ref_integrity',
-  'audience_persona_check',
-  'custom_regex',
-])
-export type DocCiRuleType = z.infer<typeof DocCiRuleTypeSchema>
-
-export const DocCiRuleConfigSchema = z.object({
-  id: z.string().trim().min(1).max(128).optional(),
-  type: DocCiRuleTypeSchema,
-  severity: DocCiRuleSeveritySchema.default('error'),
-  enabled: z.boolean().default(true),
-  options: z.record(z.string(), z.unknown()).default({}),
-})
-export type DocCiRuleConfig = z.infer<typeof DocCiRuleConfigSchema>
-
-export const DocCiFileConfigSchema = z.object({
-  version: z.number().int().positive().default(1),
-  prePublishGate: z.boolean().optional(),
-  projectConfigPath: SafeGovernanceRelPathSchema.optional(),
-  vaultLinksPath: SafeGovernanceRelPathSchema.optional(),
-  personaPath: SafeGovernanceRelPathSchema.optional(),
-  targets: z.array(SafeGovernanceRelPathSchema).max(100).optional(),
-  rules: z.array(DocCiRuleConfigSchema).max(100).optional(),
-  // Legacy `.doc-ci.json` compatibility fields
-  forbiddenTerms: z.array(z.string().trim().min(1).max(120)).max(200).optional(),
-  allowedTerms: z.array(z.string().trim().min(1).max(120)).max(200).optional(),
-  glossary: z
-    .array(
-      z.union([
-        z.string().trim().min(1).max(120),
-        z.object({
-          canonical: z.string().trim().min(1).max(120),
-          aliases: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
-          forbiddenVariants: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
-          forbidden_variants: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
-        }),
-      ]),
-    )
-    .max(200)
-    .optional(),
-  maxAdjacentOverlap: z.number().min(0.1).max(0.99).optional(),
-  minRepeatedEntities: z.number().int().min(2).max(20).optional(),
-  preserveXlsxSheets: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
-})
-export type DocCiFileConfig = z.infer<typeof DocCiFileConfigSchema>
-
-// ---- API Request & Response Contracts --------------------------------------------------------------------
+// ---- Runtime HTTP API Request & Response Contracts ------------------------------------------------------
 
 export const PutDocGovernanceBodySchema = z
   .object({
@@ -193,7 +87,7 @@ export const PutDocGovernanceBodySchema = z
 export type PutDocGovernanceBody = z.infer<typeof PutDocGovernanceBodySchema>
 
 export const RunDocCiBodySchema = z.object({
-  paths: z.array(SafeGovernanceRelPathSchema).max(100).optional(),
+  paths: z.array(SafeDocRelPathSchema).max(100).optional(),
   rulesOverride: z.array(DocCiRuleConfigSchema).max(100).optional(),
   failOnWarn: z.boolean().optional(),
 })
@@ -302,39 +196,4 @@ export interface VaultAudiencePersonaTemplate {
   persona: AudiencePersonaCard
   createdAt: string
   updatedAt: string
-}
-
-export function buildDefaultDocCiConfig(): DocCiFileConfig {
-  return {
-    version: 1,
-    prePublishGate: false,
-    targets: [],
-    rules: [
-      {
-        id: 'no-placeholder-tokens',
-        type: 'no_placeholder_tokens',
-        severity: 'error',
-        enabled: true,
-        options: {},
-      },
-      {
-        id: 'no-duplicate-blocks',
-        type: 'no_duplicate_blocks',
-        severity: 'warn',
-        enabled: true,
-        options: { minChars: 40, similarityThreshold: 0.85, crossFile: true },
-      },
-      {
-        id: 'audience-persona-check',
-        type: 'audience_persona_check',
-        severity: 'warn',
-        enabled: false,
-        options: {
-          requirePersonaCard: true,
-          enforceForbiddenTerms: true,
-          enforceRequiredKeywords: true,
-        },
-      },
-    ],
-  }
 }

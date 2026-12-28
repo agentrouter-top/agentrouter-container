@@ -1,10 +1,11 @@
-// Content-level deterministic rules for the Layer 4 Document CI Engine:
+// Pure Content-Level Deterministic Rules for the Shared Document CI Core:
 //   - `no_duplicate_blocks`
 //   - `required_sections`
 //   - `terminology_consistency`
 //   - `no_placeholder_tokens`
-import { createHash } from 'node:crypto'
-import type { DocCiFinding } from '../doc-engineering-types.ts'
+// ZERO Node-FS / Node-crypto dependencies.
+import type { DocCiFinding } from './types.ts'
+import { docCiMessages as msg } from './messages.ts'
 import {
   DEFAULT_PLACEHOLDER_RE,
   FENCE_RE,
@@ -13,20 +14,22 @@ import {
   jaccard,
   makeSnippet,
   normalizeBlockText,
-  type LoadedTargetFile,
+  pushDocCiFinding,
+  type DocCiRuleContext,
+  type NormalizedDocCiDocument,
 } from './shared.ts'
 
 interface ExtractedBlock {
   file: string
+  fileId: string | null | undefined
   line: number
   text: string
   norm: string
-  hash: string
   ngrams: Set<string>
 }
 
 function extractParagraphBlocks(
-  file: LoadedTargetFile,
+  file: NormalizedDocCiDocument,
   minChars: number,
   ngramSize: number,
 ): ExtractedBlock[] {
@@ -39,10 +42,10 @@ function extractParagraphBlocks(
     if (norm.length >= minChars) {
       blocks.push({
         file: file.label,
+        fileId: file.fileId,
         line,
         text,
         norm,
-        hash: createHash('sha256').update(norm).digest('hex'),
         ngrams: charNgrams(norm, ngramSize),
       })
     }
@@ -90,8 +93,9 @@ export function runNoDuplicateBlocks(
   ruleId: string,
   severity: 'error' | 'warn',
   options: Record<string, unknown>,
-  files: readonly LoadedTargetFile[],
+  files: readonly NormalizedDocCiDocument[],
   findings: DocCiFinding[],
+  ctx: DocCiRuleContext = { locale: 'en', includeSuggestions: false },
 ): void {
   const minChars =
     typeof options.minChars === 'number' && options.minChars >= 10
@@ -114,27 +118,29 @@ export function runNoDuplicateBlocks(
     allBlocks.push(...extractParagraphBlocks(f, minChars, ngramSize))
   }
 
+  // Exact match via normalized block string directly (O(1) Map lookup, zero crypto dependency)
   const seenExact = new Map<string, ExtractedBlock>()
   const acceptedBlocks: ExtractedBlock[] = []
 
   for (const block of allBlocks) {
-    const exactMatch = seenExact.get(block.hash)
+    const exactMatch = seenExact.get(block.norm)
     if (exactMatch && (crossFile || exactMatch.file === block.file)) {
-      findings.push({
+      pushDocCiFinding(findings, ctx, {
         ruleId,
         rule: 'no_duplicate_blocks',
         severity,
         file: block.file,
+        fileId: block.fileId,
         line: block.line,
         relatedFile: exactMatch.file,
         relatedLine: exactMatch.line,
         similarity: 1,
-        message: `Duplicate block detected (matches ${exactMatch.file}:${exactMatch.line})`,
+        ...msg.exactDuplicate(ctx.locale, exactMatch.file, exactMatch.line),
         snippet: makeSnippet(block.text),
       })
       continue
     }
-    seenExact.set(block.hash, block)
+    seenExact.set(block.norm, block)
 
     if (threshold < 1) {
       let bestMatch: ExtractedBlock | null = null
@@ -152,16 +158,23 @@ export function runNoDuplicateBlocks(
         }
       }
       if (bestMatch) {
-        findings.push({
+        pushDocCiFinding(findings, ctx, {
           ruleId,
           rule: 'no_duplicate_blocks',
           severity,
           file: block.file,
+          fileId: block.fileId,
           line: block.line,
           relatedFile: bestMatch.file,
           relatedLine: bestMatch.line,
           similarity: Number(bestSim.toFixed(3)),
-          message: `Near-duplicate block detected (${(bestSim * 100).toFixed(0)}% >= ${(threshold * 100).toFixed(0)}% similar to ${bestMatch.file}:${bestMatch.line})`,
+          ...msg.nearDuplicate(
+            ctx.locale,
+            bestMatch.file,
+            bestMatch.line,
+            (bestSim * 100).toFixed(0),
+            (threshold * 100).toFixed(0),
+          ),
           snippet: makeSnippet(block.text),
         })
         continue
@@ -175,8 +188,9 @@ export function runRequiredSections(
   ruleId: string,
   severity: 'error' | 'warn',
   options: Record<string, unknown>,
-  files: readonly LoadedTargetFile[],
+  files: readonly NormalizedDocCiDocument[],
   findings: DocCiFinding[],
+  ctx: DocCiRuleContext = { locale: 'en', includeSuggestions: false },
 ): void {
   const sections = Array.isArray(options.sections)
     ? options.sections.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
@@ -187,7 +201,7 @@ export function runRequiredSections(
     options.matchMode === 'exact' || options.matchMode === 'regex' ? options.matchMode : 'contains'
   const scope = options.scope === 'each' ? 'each' : 'any'
 
-  const extractHeadings = (f: LoadedTargetFile): string[] => {
+  const extractHeadings = (f: NormalizedDocCiDocument): string[] => {
     const out: string[] = []
     let inFence = false
     for (const line of f.lines) {
@@ -219,31 +233,34 @@ export function runRequiredSections(
       const headings = extractHeadings(f)
       for (const req of sections) {
         if (!headings.some((h) => matchesHeading(h, req))) {
-          findings.push({
+          pushDocCiFinding(findings, ctx, {
             ruleId,
             rule: 'required_sections',
             severity,
             file: f.label,
+            fileId: f.fileId,
             line: 1,
             matched: req,
-            message: `Missing required section heading matching '${req}'`,
+            ...msg.missingSectionEach(ctx.locale, req, f.label),
           })
         }
       }
     }
   } else {
     const allHeadings = files.flatMap(extractHeadings)
-    const anchorFile = files[0]?.label ?? '(project)'
+    const anchor = files[0]
+    const anchorLabel = anchor?.label ?? (ctx.locale === 'zh' ? '(项目)' : '(project)')
     for (const req of sections) {
       if (!allHeadings.some((h) => matchesHeading(h, req))) {
-        findings.push({
+        pushDocCiFinding(findings, ctx, {
           ruleId,
           rule: 'required_sections',
           severity,
-          file: anchorFile,
+          file: anchorLabel,
+          fileId: anchor?.fileId,
           line: 1,
           matched: req,
-          message: `Missing required section heading matching '${req}' across checked deliverables`,
+          ...msg.missingSectionAny(ctx.locale, req),
         })
       }
     }
@@ -254,8 +271,9 @@ export function runTerminologyConsistency(
   ruleId: string,
   severity: 'error' | 'warn',
   options: Record<string, unknown>,
-  files: readonly LoadedTargetFile[],
+  files: readonly NormalizedDocCiDocument[],
   findings: DocCiFinding[],
+  ctx: DocCiRuleContext = { locale: 'en', includeSuggestions: false },
 ): void {
   const allowedSet = new Set(
     (Array.isArray(options.allowedTerms) ? options.allowedTerms : [])
@@ -287,7 +305,12 @@ export function runTerminologyConsistency(
       }
       if (enforceCanonical && Array.isArray(rec.aliases)) {
         for (const a of rec.aliases) {
-          if (typeof a === 'string' && a.trim() && a.trim() !== canonical && !allowedSet.has(a.trim())) {
+          if (
+            typeof a === 'string' &&
+            a.trim() &&
+            a.trim() !== canonical &&
+            !allowedSet.has(a.trim())
+          ) {
             aliasChecks.push({ alias: a.trim(), canonical })
           }
         }
@@ -308,42 +331,45 @@ export function runTerminologyConsistency(
 
       for (const term of forbiddenTerms) {
         if (line.includes(term)) {
-          findings.push({
+          pushDocCiFinding(findings, ctx, {
             ruleId,
             rule: 'terminology_consistency',
             severity,
             file: f.label,
+            fileId: f.fileId,
             line: lineNo,
             matched: term,
-            message: `Project-disallowed term '${term}' detected`,
+            ...msg.forbiddenTerm(ctx.locale, term),
             snippet: makeSnippet(line),
           })
         }
       }
       for (const { variant, canonical } of forbiddenVariants) {
         if (line.includes(variant)) {
-          findings.push({
+          pushDocCiFinding(findings, ctx, {
             ruleId,
             rule: 'terminology_consistency',
             severity,
             file: f.label,
+            fileId: f.fileId,
             line: lineNo,
             matched: variant,
-            message: `Non-standard term variant '${variant}' detected; use canonical '${canonical}'`,
+            ...msg.forbiddenVariant(ctx.locale, variant, canonical),
             snippet: makeSnippet(line),
           })
         }
       }
       for (const { alias, canonical } of aliasChecks) {
         if (line.includes(alias)) {
-          findings.push({
+          pushDocCiFinding(findings, ctx, {
             ruleId,
             rule: 'terminology_consistency',
             severity,
             file: f.label,
+            fileId: f.fileId,
             line: lineNo,
             matched: alias,
-            message: `Alias '${alias}' used instead of canonical term '${canonical}'`,
+            ...msg.aliasTerm(ctx.locale, alias, canonical),
             snippet: makeSnippet(line),
           })
         }
@@ -356,8 +382,9 @@ export function runNoPlaceholderTokens(
   ruleId: string,
   severity: 'error' | 'warn',
   options: Record<string, unknown>,
-  files: readonly LoadedTargetFile[],
+  files: readonly NormalizedDocCiDocument[],
   findings: DocCiFinding[],
+  ctx: DocCiRuleContext = { locale: 'en', includeSuggestions: false },
 ): void {
   const customTokens = Array.isArray(options.tokens)
     ? options.tokens.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
@@ -389,28 +416,30 @@ export function runNoPlaceholderTokens(
       for (const m of line.matchAll(DEFAULT_PLACEHOLDER_RE)) {
         const token = m[0]
         if (ignorePatterns.some((re) => re.test(token))) continue
-        findings.push({
+        pushDocCiFinding(findings, ctx, {
           ruleId,
           rule: 'no_placeholder_tokens',
           severity,
           file: f.label,
+          fileId: f.fileId,
           line: lineNo,
           matched: token,
-          message: `Unresolved placeholder token detected: '${token}'`,
+          ...msg.placeholderToken(ctx.locale, token, false),
           snippet: makeSnippet(line),
         })
       }
 
       for (const tok of customTokens) {
         if (line.includes(tok) && !ignorePatterns.some((re) => re.test(tok))) {
-          findings.push({
+          pushDocCiFinding(findings, ctx, {
             ruleId,
             rule: 'no_placeholder_tokens',
             severity,
             file: f.label,
+            fileId: f.fileId,
             line: lineNo,
             matched: tok,
-            message: `Unresolved custom placeholder token detected: '${tok}'`,
+            ...msg.placeholderToken(ctx.locale, tok, true),
             snippet: makeSnippet(line),
           })
         }
