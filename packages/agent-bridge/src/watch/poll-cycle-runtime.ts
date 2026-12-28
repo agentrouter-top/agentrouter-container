@@ -1,5 +1,9 @@
 // Single poll sweep orchestration across projects (usage flush/catchup, dual-lane triggers & SSE sync).
 import { isProjectQuotaBlocked, type Project } from '@agentrouter-top/container-protocol'
+import {
+  CHAT_FIRST_ALIGNMENT_HOLD_REASON,
+  isChatFirstAlignmentActive,
+} from './chat-first-mode.ts'
 import type { WatchDaemonContext } from './daemon-context.ts'
 import { listActiveDrainingProjects } from './drain.ts'
 import type { FrontdeskEvalOutcome } from './frontdesk-eval-runtime.ts'
@@ -36,6 +40,7 @@ export async function runWatchPollOnce(
     projectsScanned: 0,
     triggered: [],
     workerTriggered: [],
+    workerHeldChatFirst: [],
     seededIdle: [],
     skippedTerminal: [],
     skippedOtherAgent: [],
@@ -170,11 +175,24 @@ export async function runWatchPollOnce(
     }
 
     // In dual mode, also pick up any pending/queued `.ar-studio-dispatch.json` or `.ar-studio-dispatches/*.json` independently of Lane 1!
+    // Hard execution guard: when `collaborationMode === 'chat_first'`, NEVER dispatch background Studio Workers.
     if (ctx.mode === 'dual' && project.status !== 'draft') {
-      const workerLaunched = await maybeLaunchPendingWorker(ctx, project, nowMs)
-      if (workerLaunched) {
-        launchedWorkers.push(...workerLaunched.promises)
-        summary.workerTriggered.push(project.id)
+      if (isChatFirstAlignmentActive(project)) {
+        const sandboxDir = ctx.resolveProjectSandboxDir(project.id)
+        if (await hasPendingDispatchFile(sandboxDir)) {
+          ctx.log('INFO', 'worker_dispatch_skipped', {
+            projectId: project.id,
+            reason: CHAT_FIRST_ALIGNMENT_HOLD_REASON,
+            source: 'poll_cycle',
+          })
+          summary.workerHeldChatFirst?.push(project.id)
+        }
+      } else {
+        const workerLaunched = await maybeLaunchPendingWorker(ctx, project, nowMs)
+        if (workerLaunched) {
+          launchedWorkers.push(...workerLaunched.promises)
+          summary.workerTriggered.push(project.id)
+        }
       }
     }
 

@@ -9,6 +9,10 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { BridgeHttpError } from '../client.ts'
 import { TurnEdgeBudget, redactSecrets } from '../edge-filter.ts'
+import {
+  CHAT_FIRST_ALIGNMENT_HOLD_REASON,
+  isChatFirstAlignmentActive,
+} from './chat-first-mode.ts'
 import type { FrontdeskTurnParams, WatchDaemonContext } from './daemon-context.ts'
 import type { PendingHandoffSummaryPayload } from './frontdesk-turn-prep.ts'
 import {
@@ -238,12 +242,28 @@ export async function settleFrontdeskTurnSuccess(
     subagentRunsCount: ctx.rt.lastSubagentRunsCount,
   })
 
-  // 5. In dual mode, check worker quota guard #4 BEFORE safety-net dispatch & worker launch!
+  // 5. In dual mode, check Chat-First alignment hold & worker quota guard #4 BEFORE safety-net dispatch & worker launch!
   if (lane === 'frontdesk' && !ctx.rt.stopping) {
+    const chatFirstHeld = isChatFirstAlignmentActive(projectAfterUsage)
     const fullyQuotaBlocked = isProjectQuotaBlocked(projectAfterUsage)
     const workerQuotaPaused = isWorkerQuotaBlocked(projectAfterUsage)
 
-    if (workerQuotaPaused) {
+    if (chatFirstHeld) {
+      if (!suppressInternalReplyStage) {
+        await emitCoordinatorStage(ctx, {
+          project: projectAfterUsage,
+          stage: 'replying',
+          replyToSeq: targetSeq,
+          summary: '已生成回复',
+          lane,
+        })
+      }
+      ctx.log('INFO', 'worker_dispatch_skipped', {
+        projectId: project.id,
+        reason: CHAT_FIRST_ALIGNMENT_HOLD_REASON,
+        source: 'frontdesk_settle',
+      })
+    } else if (workerQuotaPaused) {
       if (!suppressInternalReplyStage) {
         await emitCoordinatorStage(ctx, {
           project: projectAfterUsage,

@@ -411,6 +411,7 @@ export async function tryRouteCustomerProjects(
       const artifactListing = await store.artifacts.listArtifacts(projectId, {}, access)
       sendJson(res, 200, {
         project,
+        collaborationMode: project.collaborationMode ?? 'autonomous',
         files,
         folders,
         externalRefs,
@@ -528,6 +529,16 @@ export async function tryRouteCustomerProjects(
 
     if (method === 'PATCH' && rest === '') {
       const result = await store.updateProjectTitle(projectId, access, await readJsonBody(req))
+      sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'PATCH' && rest === '/collaboration-mode') {
+      const result = await store.updateProjectCollaborationMode(
+        projectId,
+        access,
+        await readJsonBody(req),
+      )
       sendJson(res, 200, result)
       return true
     }

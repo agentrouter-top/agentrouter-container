@@ -69,6 +69,22 @@ export const WORKFLOW_MODES = ['consult', 'direct'] as const
 export const WorkflowModeSchema = z.enum(WORKFLOW_MODES)
 export type WorkflowMode = z.infer<typeof WorkflowModeSchema>
 
+export const PROJECT_COLLABORATION_MODES = ['autonomous', 'chat_first'] as const
+export const ProjectCollaborationModeSchema = z.enum(PROJECT_COLLABORATION_MODES)
+export type ProjectCollaborationMode = z.infer<typeof ProjectCollaborationModeSchema>
+
+export function resolveProjectCollaborationMode(
+  project?: Pick<Project, 'collaborationMode'> | null,
+): ProjectCollaborationMode {
+  return project?.collaborationMode === 'chat_first' ? 'chat_first' : 'autonomous'
+}
+
+export function isChatFirstProject(
+  project?: Pick<Project, 'collaborationMode'> | null,
+): boolean {
+  return resolveProjectCollaborationMode(project) === 'chat_first'
+}
+
 export const PAYMENT_STATUSES = ['unpaid', 'held', 'paid', 'waived'] as const
 export const PaymentStatusSchema = z.enum(PAYMENT_STATUSES)
 export type PaymentStatus = z.infer<typeof PaymentStatusSchema>
@@ -696,6 +712,7 @@ export const ProjectSchema = z.object({
   title: z.string().min(1),
   status: ProjectStatusSchema,
   workflowMode: WorkflowModeSchema.default('direct'),
+  collaborationMode: ProjectCollaborationModeSchema.optional(),
   deliveryReleaseMode: DeliveryReleaseModeSchema.optional(),
   paymentStatus: PaymentStatusSchema.default('unpaid'),
   uploadUnlocked: z.boolean().default(true),
@@ -765,6 +782,7 @@ export type StarterTemplateSeed = z.infer<typeof StarterTemplateSeedSchema>
 export const CreateProjectInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
   workflowMode: WorkflowModeSchema.default('direct'),
+  collaborationMode: ProjectCollaborationModeSchema.optional(),
   deliveryReleaseMode: DeliveryReleaseModeSchema.optional(),
   intakeData: z.record(z.string(), z.unknown()).default({}),
   mountedVaultProfileId: z.string().min(1).nullable().optional(),
@@ -776,6 +794,11 @@ export const UpdateProjectInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
 })
 export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>
+
+export const UpdateCollaborationModeInputSchema = z.object({
+  mode: ProjectCollaborationModeSchema,
+})
+export type UpdateCollaborationModeInput = z.infer<typeof UpdateCollaborationModeInputSchema>
 
 export const UpdateReleaseModeInputSchema = z.object({
   deliveryReleaseMode: DeliveryReleaseModeSchema,

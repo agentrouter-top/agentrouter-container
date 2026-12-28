@@ -410,6 +410,7 @@ export interface WatchPollSummary {
   projectsScanned: number
   triggered: string[]
   workerTriggered: string[]
+  workerHeldChatFirst?: string[]
   seededIdle: string[]
   skippedTerminal: string[]
   skippedOtherAgent: string[]

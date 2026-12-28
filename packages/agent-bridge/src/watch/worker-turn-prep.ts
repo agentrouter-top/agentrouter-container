@@ -8,6 +8,10 @@ import {
 } from '@agentrouter-top/container-protocol'
 import type { TurnEdgeBudget } from '../edge-filter.ts'
 import { sanitizeSegment } from '../path-safety.ts'
+import {
+  CHAT_FIRST_ALIGNMENT_HOLD_REASON,
+  isChatFirstAlignmentActive,
+} from './chat-first-mode.ts'
 import type { WatchDaemonContext, WorkerTurnParams } from './daemon-context.ts'
 import { sanitizeWatchCustomerSummary } from './prompt-safety.ts'
 import {
@@ -40,6 +44,25 @@ export async function acquireWorkerTurnAdmission(
 ): Promise<{ admitted: boolean; acquiredWorkerLease: boolean }> {
   const { params, claimedProject, roleKey, safeWave, turnBudget } = args
   const { project, sandboxDir, dispatch, dispatchId, inflightPath, requeuePath } = params
+
+  // Chat-First (95% Alignment Mode) defense-in-depth admission guard:
+  // If project entered `chat_first` before/during claim, requeue dispatch cleanly and abort execution!
+  if (isChatFirstAlignmentActive(claimedProject)) {
+    const hasNewer = await hasLegacyPendingDispatchFile(sandboxDir)
+    if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewer) {
+      await rm(inflightPath, { force: true }).catch(() => {})
+    } else {
+      await rename(inflightPath, requeuePath).catch(() => {})
+    }
+    ctx.log('INFO', 'worker_dispatch_skipped', {
+      projectId: project.id,
+      dispatchId,
+      taskType: dispatch.taskType,
+      reason: CHAT_FIRST_ALIGNMENT_HOLD_REASON,
+      source: 'worker_turn_admission',
+    })
+    return { admitted: false, acquiredWorkerLease: false }
+  }
 
   // Quota guard #5a: full project block check in worker — preserve dispatch for auto-unblock!
   if (isProjectQuotaBlocked(claimedProject)) {

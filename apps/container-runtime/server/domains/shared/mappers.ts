@@ -21,6 +21,7 @@ import {
   type PaymentStatus,
   type Project,
   type ProjectAnnotation,
+  type ProjectCollaborationMode,
   type ProjectEvent,
   type ProjectQuotaStatus,
   type ProjectStatus,
@@ -327,6 +328,9 @@ export function mapProject(
     title: String(row.title),
     status: row.status as ProjectStatus,
     workflowMode: (row.workflow_mode === 'consult' ? 'consult' : 'direct') as WorkflowMode,
+    collaborationMode: (row.collaboration_mode === 'chat_first'
+      ? 'chat_first'
+      : 'autonomous') as ProjectCollaborationMode,
     deliveryReleaseMode: resolveProjectEffectiveReleaseMode(
       row.delivery_release_mode as string | null | undefined,
       String(row.subject),

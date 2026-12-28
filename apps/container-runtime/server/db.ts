@@ -58,6 +58,7 @@ const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ`,
   `CREATE INDEX IF NOT EXISTS idx_projects_subject_active_unarchived ON projects (subject, updated_at DESC) WHERE purged_at IS NULL AND archived_at IS NULL`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS workflow_mode TEXT NOT NULL DEFAULT 'direct'`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS collaboration_mode TEXT NOT NULL DEFAULT 'autonomous'`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS delivery_release_mode TEXT NOT NULL DEFAULT 'auto'`,
   `CREATE INDEX IF NOT EXISTS idx_projects_subject_updated_active ON projects (subject, updated_at DESC) WHERE purged_at IS NULL`,
   `CREATE INDEX IF NOT EXISTS idx_projects_updated_active ON projects (updated_at DESC) WHERE purged_at IS NULL`,
