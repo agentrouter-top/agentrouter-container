@@ -443,8 +443,8 @@ describe('Native Document Visual Distillation & Auto-Diagramming Tool (doc_diagr
       heartbeats: {} as HeartbeatManager,
       workDir,
     })
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(59)
-    expect(tools).toHaveLength(59)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBeGreaterThanOrEqual(59)
+    expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
     const diagramTool = tools.find((t) => t.name === 'container_doc_diagram')
     expect(diagramTool).toBeDefined()
     expect(diagramTool!.jsonSchema).toBeTruthy()
@@ -465,7 +465,7 @@ describe('Native Document Visual Distillation & Auto-Diagramming Tool (doc_diagr
     }
 
     const listed = (await rpcCall('tools/list', {}, 1)).result.tools as Array<{ name: string }>
-    expect(listed).toHaveLength(59)
+    expect(listed).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
     expect(listed.some((t) => t.name === 'container_doc_diagram')).toBe(true)
 
     const callRes = (

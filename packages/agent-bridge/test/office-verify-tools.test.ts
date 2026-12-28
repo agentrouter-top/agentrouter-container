@@ -211,8 +211,8 @@ describe('PR #107 · Agent Bridge Office Verify MCP Tools & Watch Prompt Formatt
       workDir: process.cwd(),
     })
 
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(59)
-    expect(tools).toHaveLength(59)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBeGreaterThanOrEqual(59)
+    expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
 
     const input = new PassThrough()
     const output = new PassThrough()

@@ -246,6 +246,8 @@ describe('agent-bridge full E2E Business Container loop', () => {
       'container_doc_assemble',
       'container_doc_ci_run',
       'container_doc_diagram',
+      'container_office_extract',
+      'container_docx_patch',
       'container_vault_search',
       'container_vault_link',
       'container_tool_catalog',
