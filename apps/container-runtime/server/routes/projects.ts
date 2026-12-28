@@ -28,6 +28,7 @@ import { isPinnedReadmeFile } from '../domains/spaces/tree-taxonomy.ts'
 import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.ts'
 import { streamZipPackToHttpResponse } from '../domains/artifacts/zip-pack.ts'
 import { resolveLatestDeliverablesBundleForCustomer } from '../domains/projects/latest-deliverables-bundle.ts'
+import { tryRouteDocGovernance } from '../domains/projects/doc-governance-routes.ts'
 import { tryRouteProjectArtifacts } from './artifacts.ts'
 import { tryRouteProjectMeetings } from './meetings.ts'
 import { tryRouteProjectShares } from './shares.ts'
@@ -233,6 +234,9 @@ export async function tryRouteCustomerProjects(
 ): Promise<boolean> {
   const { config, store, accessGate } = ctx
   const { identity, subject, isGuest, isOperator, isExplicitOperator, access } = customer
+    if (await tryRouteDocGovernance(ctx, customer, method, pathname, req, res)) {
+      return true
+    }
     if (method === 'GET' && pathname === '/api/container/v1/projects') {
       const rawProjects = await store.listProjectsForAccess(access)
       const projectQuota = await store.getProjectQuotaForAccess(access)
