@@ -26,6 +26,12 @@ import {
 import { sanitizeCustomerText } from '../../modules/team-ops.js'
 import { createA3Console } from './a3-console.js'
 import { createC3Composer } from './c3-composer.js'
+import {
+  CHAT_FIRST_CONFIRM_CUE,
+  COLLABORATION_MODE_AUTONOMOUS,
+  createChatModeControl,
+  normalizeCollaborationMode,
+} from './chat-mode-control.js'
 import { createEl, getDocument } from './dom-svg.js'
 import { createHeartbeatTips } from './heartbeat-tips.js'
 import { createQ3Queue } from './q3-queue.js'
@@ -430,6 +436,7 @@ export function createV5StreamDock({
   storageOverride = undefined,
   submitRating = (payload) => api.submitExperienceRating(payload),
   transcribeVoice = (projectId, blob, opts) => api.transcribeProjectVoice(projectId, blob, opts),
+  updateCollaborationMode = (projectId, mode) => api.updateProjectCollaborationMode(projectId, mode),
   onVoiceNotice = null,
   onSendMessage = null,
   onRespondCard = null,
@@ -1018,6 +1025,83 @@ export function createV5StreamDock({
   }
 
   let c3Composer = null
+  let chatModeControl = null
+  let savingCollaborationMode = false
+
+  function getActiveCollaborationMode() {
+    return normalizeCollaborationMode(state.activeProject?.collaborationMode)
+  }
+
+  function applyProjectCollaborationModeToState(projectId, mode, updatedProject = null) {
+    const normalized = normalizeCollaborationMode(updatedProject?.collaborationMode ?? mode)
+    if (state.activeProject && String(state.activeProject.id) === String(projectId)) {
+      state.activeProject = updatedProject
+        ? { ...state.activeProject, ...updatedProject, collaborationMode: normalized }
+        : { ...state.activeProject, collaborationMode: normalized }
+    }
+    if (Array.isArray(state.projects)) {
+      state.projects = state.projects.map((p) =>
+        p && String(p.id) === String(projectId)
+          ? { ...p, ...(updatedProject || {}), collaborationMode: normalized }
+          : p,
+      )
+    }
+    return normalized
+  }
+
+  async function handleCollaborationModeChange(nextMode, { sendConfirmCue = false } = {}) {
+    const pid = getChatProjectId(state)
+    const targetMode = normalizeCollaborationMode(nextMode)
+    if (!pid || savingCollaborationMode) return false
+    const prevMode = getActiveCollaborationMode()
+    if (prevMode === targetMode && !sendConfirmCue) return true
+
+    savingCollaborationMode = true
+    applyProjectCollaborationModeToState(pid, targetMode)
+    syncFromState()
+    try {
+      const res = await updateCollaborationMode(pid, targetMode)
+      const persistedMode = applyProjectCollaborationModeToState(
+        pid,
+        res?.collaborationMode ?? targetMode,
+        res?.project ?? null,
+      )
+      savingCollaborationMode = false
+      dispatchXuZhangEvent(win, 'xuzhang:collaboration-mode-changed', {
+        projectId: pid,
+        mode: persistedMode,
+      })
+      syncFromState()
+
+      if (sendConfirmCue && persistedMode === COLLABORATION_MODE_AUTONOMOUS && !isComposerDisabled()) {
+        userStoppedTurn = false
+        if (isEngineRunning()) {
+          enqueueQueuedMessage(
+            {
+              projectId: pid,
+              body: CHAT_FIRST_CONFIRM_CUE,
+              quote: null,
+            },
+            storageOverride,
+            state,
+          )
+        } else {
+          await onSendMessage?.(CHAT_FIRST_CONFIRM_CUE, { quote: null })
+        }
+        syncFromState()
+      }
+      return true
+    } catch (err) {
+      savingCollaborationMode = false
+      applyProjectCollaborationModeToState(pid, prevMode)
+      syncFromState()
+      const msg =
+        (err && typeof err.message === 'string' && err.message.trim()) ||
+        '切换协作模式失败，请稍后重试'
+      onShowToast?.(msg, 'error', 3600)
+      return false
+    }
+  }
 
   const regionCapture = composerMount
     ? createRegionCaptureController({
@@ -1070,6 +1154,9 @@ export function createV5StreamDock({
         onInputChange: (val) => {
           slashPalette?.syncFromText(val, { enabled: c3Composer?.getTone() === 'project' })
         },
+        onToneChange: () => {
+          syncFromState()
+        },
         onEscape: () => Boolean(r1Rating?.handleEscape()),
         onCaptureClick: resolvedCaptureClick,
         onFilesPicked: (picked) => {
@@ -1085,6 +1172,21 @@ export function createV5StreamDock({
           dispatchXuZhangEvent(win, 'ar:quote-cleared', {})
           syncFromState()
         },
+      })
+    : null
+
+  chatModeControl = c3Composer
+    ? createChatModeControl({
+        bannerMountEl: c3Composer.chatModeBannerSlotEl,
+        toggleMountEl: c3Composer.chatModeBarSlotEl,
+        doc: d,
+        mode: getActiveCollaborationMode(),
+        disabled: isComposerDisabled() || !getChatProjectId(state),
+        saving: savingCollaborationMode,
+        visible: Boolean(getChatProjectId(state)) && c3Composer.getTone() === 'project',
+        onSelectMode: (nextMode) => handleCollaborationModeChange(nextMode),
+        onConfirmAlign: () =>
+          handleCollaborationModeChange(COLLABORATION_MODE_AUTONOMOUS, { sendConfirmCue: true }),
       })
     : null
 
@@ -1266,15 +1368,25 @@ export function createV5StreamDock({
       layer2Mount.classList.toggle('is-quiet', !hasAnyLayer2)
     }
 
-    // Sync C3 Pill Composer
+    // Sync C3 Pill Composer & Chat-First Alignment Mode Control
+    const activeCollaborationMode = getActiveCollaborationMode()
+    const composerDisabled = isComposerDisabled()
     c3Composer?.update({
       running,
-      disabled: isComposerDisabled(),
+      disabled: composerDisabled,
       voiceEnabled: Boolean(state.me?.voiceTranscribeEnabled && pid),
       placeholder: activeRatingHint.active ? activeRatingHint.placeholder : null,
       followup: Boolean(activeRatingHint.followup),
       files: state.composerPendingFiles || [],
       quote: state.activeQuote || null,
+      collaborationMode: activeCollaborationMode,
+    })
+
+    chatModeControl?.update({
+      mode: activeCollaborationMode,
+      disabled: composerDisabled || !pid,
+      saving: savingCollaborationMode,
+      visible: Boolean(pid) && (!c3Composer || c3Composer.getTone() === 'project'),
     })
 
     // Sync A3-L1 Console (hold steady during SSE catch-up to avoid flashing stale running clocks)
@@ -1386,6 +1498,7 @@ export function createV5StreamDock({
     r1Rating?.destroy()
     regionCapture?.destroy()
     slashPalette?.destroy()
+    chatModeControl?.destroy()
     c3Composer?.destroy()
     a3Console?.destroy()
   }
@@ -1399,9 +1512,11 @@ export function createV5StreamDock({
     r1Rating,
     regionCapture,
     slashPalette,
+    chatModeControl,
     c3Composer,
     a3Console,
     syncFromState,
+    setCollaborationMode: (nextMode, opts) => handleCollaborationModeChange(nextMode, opts),
     drainNextQueuedMessage,
     handleComposerSubmit,
     handleStopRequest,

@@ -716,6 +716,7 @@ export class ContainerStore {
     return this.billingAuthority.runWithPrefetchedSubjectSnapshot(subj, null, () => this.projectsDomain.createProject(...a))
   }
   updateProjectTitle: ProjectsDomain['updateProjectTitle'] = (...a) => this.projectsDomain.updateProjectTitle(...a)
+  updateProjectCollaborationMode: ProjectsDomain['updateProjectCollaborationMode'] = (...a) => this.projectsDomain.updateProjectCollaborationMode(...a)
   updateProjectReleaseMode: OperatorReleaseDomain['updateProjectReleaseMode'] = (...a) => this.operatorReleaseDomain.updateProjectReleaseMode(...a)
   publishOperatorRelease: OperatorReleaseDomain['publishOperatorRelease'] = (...a) => this.operatorReleaseDomain.publishOperatorRelease(...a)
   cloneProjectInputsForOperator: OperatorReleaseDomain['cloneProjectInputs'] = (...a) => this.operatorReleaseDomain.cloneProjectInputs(...a)

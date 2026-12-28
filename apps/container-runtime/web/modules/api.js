@@ -537,6 +537,17 @@ export async function updateProjectReleaseMode(projectId, deliveryReleaseMode) {
   )
 }
 
+export async function updateProjectCollaborationMode(projectId, mode) {
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/collaboration-mode`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    },
+  )
+}
+
 export async function publishOperatorRelease(projectId, payload) {
   return apiFetch(
     `/api/container/v1/operator/projects/${encodeURIComponent(projectId)}/publish-release`,

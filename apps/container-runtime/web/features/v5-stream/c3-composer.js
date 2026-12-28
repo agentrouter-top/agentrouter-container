@@ -10,6 +10,11 @@ import {
   getDocument,
 } from './dom-svg.js'
 import { parseLeadingSlashCommand } from './slash-palette.js'
+import {
+  CHAT_FIRST_COMPOSER_PLACEHOLDER,
+  COLLABORATION_MODE_CHAT_FIRST,
+  normalizeCollaborationMode,
+} from './chat-mode-control.js'
 import { createVoiceDictationController } from './voice-dictation.js'
 
 export const DEFAULT_C3_PLACEHOLDER = '继续补充要求、纠偏，或直接拖入文件…'
@@ -79,6 +84,7 @@ export function createC3Composer({
   onInputChange = null,
   onCaptureClick = null,
   onPreviewFile = null,
+  onToneChange = null,
 } = {}) {
   const d = getDocument(doc)
   if (!d || !mountEl) return null
@@ -86,7 +92,9 @@ export function createC3Composer({
   mountEl.classList.add('v5-c3-composer-host')
 
   const whisperHost = createEl(d, 'div', 'v5-c3-whisper-host')
+  const chatModeBannerSlot = createEl(d, 'div', 'v5-c3-chat-mode-banner-slot')
   const anchor = createEl(d, 'div', 'v5-c3-anchor')
+  const chatModeBarSlot = createEl(d, 'div', 'v5-c3-chat-mode-bar-slot')
 
   const pill = createEl(d, 'div', 'v5-c3-pill')
   const toneBar = createEl(d, 'div', 'v5-c3-tone-bar hidden')
@@ -149,6 +157,7 @@ export function createC3Composer({
   let ratingFollowup = false
   let activeTone = normalizeTone(tone)
   let activeToneOpts = toneOptions && typeof toneOptions === 'object' ? { ...toneOptions } : {}
+  let activeCollaborationMode = 'autonomous'
 
   const voiceDictation = createVoiceDictationController({
     doc: d,
@@ -172,7 +181,7 @@ export function createC3Composer({
   inner.append(quoteSlot, attStrip, row)
   pill.append(toneBar, inner)
   anchor.appendChild(pill)
-  mountEl.replaceChildren(whisperHost, anchor)
+  mountEl.replaceChildren(whisperHost, chatModeBannerSlot, anchor, chatModeBarSlot)
 
   let lastQuoteSig = '__none__'
   let hasRenderedFiles = false
@@ -387,13 +396,16 @@ export function createC3Composer({
     const showStop =
       isRunning && !hasContent && !ratingFollowup && !isNonProjectTone && !isDisabled
     const tonePlaceholder = activeToneOpts.placeholder || null
+    const isChatFirst = activeCollaborationMode === COLLABORATION_MODE_CHAT_FIRST
     const nextPlaceholder = tonePlaceholder
       ? tonePlaceholder
       : customPlaceholder
         ? customPlaceholder
         : isRunning
           ? RUNNING_C3_PLACEHOLDER
-          : DEFAULT_C3_PLACEHOLDER
+          : isChatFirst && !isNonProjectTone
+            ? CHAT_FIRST_COMPOSER_PLACEHOLDER
+            : DEFAULT_C3_PLACEHOLDER
     const hasCapture = typeof captureHandler === 'function'
     const nextSig = [
       showStop ? '1' : '0',
@@ -401,6 +413,7 @@ export function createC3Composer({
       isDisabled ? '1' : '0',
       ratingFollowup ? '1' : '0',
       activeTone,
+      activeCollaborationMode,
       hasCapture ? '1' : '0',
       activeToneOpts.bannerText || activeToneOpts.toneBanner || '',
       activeToneOpts.exitLabel || '',
@@ -410,9 +423,11 @@ export function createC3Composer({
     lastChromeSig = nextSig
 
     pill.dataset.tone = activeTone
+    pill.dataset.collaborationMode = activeCollaborationMode
     pill.classList.toggle('is-tone-project', activeTone === 'project')
     pill.classList.toggle('is-tone-feedback', activeTone === 'feedback')
     pill.classList.toggle('is-tone-iteration', activeTone === 'iteration')
+    pill.classList.toggle('is-chat-first', activeTone === 'project' && isChatFirst)
     pill.classList.toggle('is-rating-followup', ratingFollowup)
     pill.classList.toggle('is-disabled', isDisabled)
 
@@ -461,6 +476,7 @@ export function createC3Composer({
             ...(opts && typeof opts === 'object' ? opts : {}),
           }
     syncOrbAndChrome()
+    onToneChange?.(activeTone)
     return activeTone
   }
 
@@ -701,6 +717,7 @@ export function createC3Composer({
     quote = undefined,
     tone: nextTone = undefined,
     toneOptions: nextToneOpts = undefined,
+    collaborationMode: nextCollaborationMode = undefined,
   } = {}) {
     isRunning = Boolean(running)
     isDisabled = Boolean(disabled)
@@ -710,6 +727,9 @@ export function createC3Composer({
     ratingFollowup = Boolean(followup)
     if (placeholder !== undefined) {
       customPlaceholder = placeholder || null
+    }
+    if (nextCollaborationMode !== undefined) {
+      activeCollaborationMode = normalizeCollaborationMode(nextCollaborationMode)
     }
     if (nextTone !== undefined) {
       activeTone = normalizeTone(nextTone)
@@ -744,6 +764,8 @@ export function createC3Composer({
     el: pill,
     anchorEl: anchor,
     whisperHostEl: whisperHost,
+    chatModeBannerSlotEl: chatModeBannerSlot,
+    chatModeBarSlotEl: chatModeBarSlot,
     inputEl: input,
     backdropEl: highlightBackdrop,
     captureBtnEl: captureBtn,

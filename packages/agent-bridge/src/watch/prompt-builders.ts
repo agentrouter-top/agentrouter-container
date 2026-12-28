@@ -15,6 +15,10 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { sanitizeSegment } from '../path-safety.ts'
 import {
+  appendChatFirstAlignmentSection,
+  isChatFirstAlignmentActive,
+} from './chat-first-mode.ts'
+import {
   appendEntitlementNoticeSection,
   resolveFrontdeskUpgradeAdvisorNote,
 } from './entitlements-effort.ts'
@@ -367,7 +371,7 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
   lines.push(`- Project ID: \`${input.project.id}\``)
   lines.push(`- Channel: \`${activeChannel}\` | Trigger: \`${input.reason}\` (${isResuming ? 'warm resume' : 'new session'})`)
   lines.push(
-    `- Status: \`${input.project.status}\` | Workflow: \`${input.project.workflowMode}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus})`,
+    `- Status: \`${input.project.status}\` | Workflow: \`${input.project.workflowMode}\` | Collaboration Mode: \`${input.project.collaborationMode ?? 'autonomous'}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus})`,
   )
   if (input.project.currentStageId) lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
   if (input.project.activeHoldId) lines.push(`- Active Credit Hold ID: \`${input.project.activeHoldId}\``)
@@ -405,6 +409,7 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
   }
 
   appendTurnHintsAndEnvelopes(lines, input, { isFrontdesk: false, collaborationMode, directive })
+  appendChatFirstAlignmentSection(lines, input.project)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('', '## Operator Instructions', input.customInstructions.trim())
@@ -442,13 +447,14 @@ export function buildFrontdeskPrompt(
   const isConsultUnlocked = isConsultMode && input.project.uploadUnlocked
   const hasNonVoiceDocs = hasNonVoiceInputFiles(input.syncResult)
   const hasEditableArtifacts = hasEditableProjectArtifacts(input.syncResult)
+  const isChatFirst = isChatFirstAlignmentActive(input.project)
   const { isMeteredBilling, defaultApproveLabel } = resolveBillingFlags(input.container, input.project)
 
   lines.push(isResuming ? '# Frontdesk Turn Envelope (Lane 1)' : '# Frontdesk Coordinator Turn (Lane 1)', '')
   lines.push(`- Project ID: \`${input.project.id}\``)
   lines.push(`- Channel: \`${activeChannel}\` | Trigger: \`${input.reason}\` (${isResuming ? 'warm resume' : 'new frontdesk session'})`)
   lines.push(
-    `- Status: \`${input.project.status}\` | Workflow: \`${input.project.workflowMode}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus}, nonVoiceInputDocs=${String(hasNonVoiceDocs)}, editableArtifacts=${String(hasEditableArtifacts)})`,
+    `- Status: \`${input.project.status}\` | Workflow: \`${input.project.workflowMode}\` | Collaboration Mode: \`${input.project.collaborationMode ?? 'autonomous'}\` (uploadUnlocked=${String(input.project.uploadUnlocked)}, paymentStatus=${input.project.paymentStatus}, nonVoiceInputDocs=${String(hasNonVoiceDocs)}, editableArtifacts=${String(hasEditableArtifacts)})`,
   )
   if (input.project.currentStageId) lines.push(`- Current Stage: \`${input.project.currentStageId}\``)
   if (input.project.activeHoldId) lines.push(`- Active Credit Hold ID: \`${input.project.activeHoldId}\``)
@@ -510,6 +516,7 @@ export function buildFrontdeskPrompt(
   }
 
   appendTurnHintsAndEnvelopes(lines, input, { isFrontdesk: true, collaborationMode, directive })
+  appendChatFirstAlignmentSection(lines, input.project)
 
   const runtimeConstraints: string[] = []
   if (isConsultPrePayment) {
@@ -520,11 +527,11 @@ export function buildFrontdeskPrompt(
   if (isMeteredBilling) {
     runtimeConstraints.push('- **Billing Guard**: Metered compute billing is active — never claim "内测期免费" or "免费 ¥0".')
   }
-  if (!isResuming && !isConsultPrePayment) {
+  if (!isResuming && !isConsultPrePayment && !isChatFirst) {
     runtimeConstraints.push(
       `- **Studio Handoff**: Dispatch heavy background tasks via \`container_dispatch_specialist\` (fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).`,
     )
-  } else if (effectiveStudioRunning) {
+  } else if (effectiveStudioRunning && !isChatFirst) {
     runtimeConstraints.push(`- **Mid-Flight Studio Relay**: Append urgent mid-flight tweaks to \`${notesPath}\`.`)
   }
   if (runtimeConstraints.length > 0) lines.push('', ...runtimeConstraints)

@@ -41,6 +41,7 @@ import {
   TopUpCreditsRequestSchema,
   UnlockUploadRequestSchema,
   UpdateAnnotationRequestSchema,
+  UpdateCollaborationModeInputSchema,
   UpdateStudioStatusRequestSchema,
   UpsertProjectArtifactInputSchema,
   UpsertVaultItemInputSchema,
@@ -2562,6 +2563,7 @@ export class InMemoryContainerServer {
         title: body.title,
         status: 'open',
         workflowMode,
+        collaborationMode: body.collaborationMode ?? 'autonomous',
         deliveryReleaseMode: body.deliveryReleaseMode ?? this.defaultDeliveryReleaseMode,
         paymentStatus,
         uploadUnlocked,
@@ -2607,6 +2609,19 @@ export class InMemoryContainerServer {
         201,
         starterFile ? { project, starterFile, openingEvent } : { project },
       )
+      return
+    }
+
+    const projectCollabModeMatch = pathname.match(
+      /^\/api\/container\/v1\/projects\/([^/]+)\/collaboration-mode$/,
+    )
+    if (method === 'PATCH' && projectCollabModeMatch) {
+      const projectId = decodeURIComponent(projectCollabModeMatch[1]!)
+      const project = this.getProjectOrThrow(projectId, subject)
+      const body = UpdateCollaborationModeInputSchema.parse(await readJsonBody(req))
+      project.collaborationMode = body.mode
+      project.updatedAt = nowIso()
+      sendJson(res, 200, { project, collaborationMode: body.mode })
       return
     }
 

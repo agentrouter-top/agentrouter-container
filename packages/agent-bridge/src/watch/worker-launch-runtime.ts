@@ -1,6 +1,10 @@
 // Lane 2 (Worker) serialized dispatch claiming, concurrency admission, wave chaining & idle release.
 import { isWorkerQuotaBlocked, type Project } from '@agentrouter-top/container-protocol'
 import { sanitizeSegment } from '../path-safety.ts'
+import {
+  CHAT_FIRST_ALIGNMENT_HOLD_REASON,
+  isChatFirstAlignmentActive,
+} from './chat-first-mode.ts'
 import type { WatchDaemonContext, WorkerTurnParams } from './daemon-context.ts'
 import { releaseIdleLeaseIfUnused } from './profile-lease-runtime.ts'
 import { isProjectDrainingOnPeer } from './sse-signal-runtime.ts'
@@ -47,6 +51,14 @@ export async function maybeLaunchPendingWorker(
     if (ctx.rt.stopping || ctx.rt.draining || ctx.mode !== 'dual') return null
     if (project.deliveryReleaseMode === 'manual_release') {
       ctx.log('INFO', 'skip_manual_release', { projectId: project.id, source: 'worker' })
+      return null
+    }
+    if (isChatFirstAlignmentActive(project)) {
+      ctx.log('INFO', 'worker_dispatch_skipped', {
+        projectId: project.id,
+        reason: CHAT_FIRST_ALIGNMENT_HOLD_REASON,
+        source: 'worker_launch',
+      })
       return null
     }
     if (isWorkerQuotaBlocked(project)) return null
