@@ -18,24 +18,57 @@ export const ModelTierWeightBpsSchema = z
   .min(MIN_MODEL_TIER_WEIGHT_BPS)
   .max(MAX_MODEL_TIER_WEIGHT_BPS)
 
+const FORBIDDEN_OBJECT_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'toString',
+  'valueOf',
+  'hasOwnProperty',
+])
+
+function hasOnlySafePlainObjectKeys(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false
+  for (const key of Object.keys(val)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key) || FORBIDDEN_OBJECT_KEYS.has(key.trim())) {
+      return false
+    }
+  }
+  return true
+}
+
 export const ModelTierWeightsBpsSchema = z
-  .object({
-    flash: ModelTierWeightBpsSchema.optional(),
-    standard: ModelTierWeightBpsSchema.optional(),
-    pro: ModelTierWeightBpsSchema.optional(),
-    ultra: ModelTierWeightBpsSchema.optional(),
+  .custom<Record<string, unknown>>(hasOnlySafePlainObjectKeys, {
+    message: 'Invalid model tier weights: expected plain object with safe keys',
   })
-  .strict()
+  .pipe(
+    z
+      .object({
+        flash: ModelTierWeightBpsSchema.optional(),
+        standard: ModelTierWeightBpsSchema.optional(),
+        pro: ModelTierWeightBpsSchema.optional(),
+        ultra: ModelTierWeightBpsSchema.optional(),
+      })
+      .strict(),
+  )
 export type ModelTierWeightsBps = z.infer<typeof ModelTierWeightsBpsSchema>
 
-export const ModelTierOverridesSchema = z.record(
-  z
-    .string()
-    .min(1)
-    .max(128)
-    .refine((val) => val.trim().length > 0, { message: 'Model override key must not be blank' }),
-  ModelBillingTierSchema,
-)
+export const ModelTierOverridesSchema = z
+  .custom<Record<string, unknown>>(hasOnlySafePlainObjectKeys, {
+    message: 'Invalid model tier overrides: forbidden or non-object key',
+  })
+  .pipe(
+    z.record(
+      z
+        .string()
+        .min(1)
+        .max(128)
+        .refine((val) => val.trim().length > 0, {
+          message: 'Model override key must not be blank',
+        }),
+      ModelBillingTierSchema,
+    ),
+  )
 export type ModelTierOverrides = z.infer<typeof ModelTierOverridesSchema>
 
 export const MODEL_TIER_METER_KEYS = Object.freeze({
@@ -122,6 +155,7 @@ export function classifyModelBillingTier(
     let bestSubstringTier: ModelBillingTier | null = null
     let bestSubstringKey = ''
     for (const [rawKey, rawTier] of Object.entries(customRules)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(rawKey) || FORBIDDEN_OBJECT_KEYS.has(rawKey.trim())) continue
       if (!MODEL_BILLING_TIER_SET.has(rawTier)) continue
       const key = rawKey.trim().toLowerCase()
       if (!key) continue

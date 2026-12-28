@@ -272,35 +272,41 @@ describe('4-Tier Model-Weighted Metering (Config, Conservation, Standalone & Sto
     })
     const rootByTier: ModelTierBreakdownMap = {}
     const subByTier: ModelTierBreakdownMap = {}
-    let expectedRoot = 0
-    let expectedSub = 0
 
     for (const [model, inTok, cacheTok, outTok] of [
       ['Gemini Neon (High)', 1337, 7, 251],
       ['Gemini Helium (High)', 999, 13, 41],
     ] as const) {
-      expectedRoot += accumulateTierUsage(
+      accumulateTierUsage(
         rootByTier,
         { model, inputTokens: inTok, cacheReadTokens: cacheTok, outputTokens: outTok },
         policy,
-      ).billableTokens
+      )
     }
     for (const [model, inTok, cacheTok, outTok] of [
       ['Gemini Hydrogen (High)', 2777, 19, 313],
       ['Gemini Helium (High)', 4111, 23, 127],
       ['Claude Opus 5.5 (High)', 733, 5, 89],
     ] as const) {
-      expectedSub += accumulateTierUsage(
+      accumulateTierUsage(
         subByTier,
         { model, inputTokens: inTok, cacheReadTokens: cacheTok, outputTokens: outTok },
         policy,
-      ).billableTokens
+      )
     }
 
-    expect(sumTierBillableTokens(rootByTier)).toBe(expectedRoot)
-    expect(sumTierBillableTokens(subByTier)).toBe(expectedSub)
+    const rootTotal = sumTierBillableTokens(rootByTier)
+    const subTotal = sumTierBillableTokens(subByTier)
+    expect(rootTotal).toBe(
+      (rootByTier.pro?.billableTokens ?? 0) + (rootByTier.flash?.billableTokens ?? 0),
+    )
+    expect(subTotal).toBe(
+      (subByTier.standard?.billableTokens ?? 0) +
+        (subByTier.flash?.billableTokens ?? 0) +
+        (subByTier.ultra?.billableTokens ?? 0),
+    )
     const merged = mergeTierBreakdowns(rootByTier, subByTier)
-    expect(sumTierBillableTokens(merged)).toBe(expectedRoot + expectedSub)
+    expect(sumTierBillableTokens(merged)).toBe(rootTotal + subTotal)
   })
 
   it(
@@ -316,6 +322,7 @@ describe('4-Tier Model-Weighted Metering (Config, Conservation, Standalone & Sto
         makeBaseEnv(db1.databaseUrl, dir1, {
           USAGE_QUOTA_MODEL_TIER_WEIGHTS_JSON: WEIGHTS_4_TIER,
           USAGE_QUOTA_MODEL_TIER_OVERRIDES_JSON: JSON.stringify({ 'internal-fast-v1': 'flash' }),
+          STORE_BILLING_TIER_METERS_ENABLED: 'true',
         }),
       )
       cleanups.push(() => rt.close())
@@ -535,6 +542,7 @@ describe('4-Tier Model-Weighted Metering (Config, Conservation, Standalone & Sto
           STORE_BILLING_APP_ID: stub.appId,
           STORE_BILLING_APP_SECRET: stub.appSecret,
           USAGE_QUOTA_MODEL_TIER_WEIGHTS_JSON: WEIGHTS_4_TIER,
+          STORE_BILLING_TIER_METERS_ENABLED: 'true',
         }),
       )
       cleanups.push(() => rtPlat.close())
@@ -668,6 +676,7 @@ describe('4-Tier Model-Weighted Metering (Config, Conservation, Standalone & Sto
           STORE_BILLING_APP_ID: stub.appId,
           STORE_BILLING_APP_SECRET: stub.appSecret,
           USAGE_QUOTA_MODEL_TIER_WEIGHTS_JSON: WEIGHTS_4_TIER,
+          STORE_BILLING_TIER_METERS_ENABLED: 'true',
         }),
       )
       cleanups.push(() => rtHyb.close())

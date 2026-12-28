@@ -297,7 +297,8 @@ export class UsageReportDomain {
       let remoteOutboxIds: string[] = []
       let objectiveMetersJson = JSON.stringify(buildObjectiveMetersFromUsage({
         lane: effectiveLane, deltaInput, deltaCacheRead, deltaOutput, deltaBillableTokens, effectiveModel,
-        byTier: computedByTier, modelTierOverrides: policy?.modelTierOverrides, metadata: body.metadata,
+        byTier: computedByTier, modelTierOverrides: policy?.modelTierOverrides,
+        emitTierMeters: Boolean(billingAuth?.storeTierMetersEnabled), metadata: body.metadata,
       }))
       let reportAuthorityMode = 'standalone'
       const hasLocalPricing = Boolean(policy?.overageMode === 'metered_overage' && policy.overageUnitTokens > 0 && policy.overageCreditsPerUnit > 0)

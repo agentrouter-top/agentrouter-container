@@ -162,9 +162,11 @@ export function emptyRemoteDebitResult(
 export function buildSplitUsageLegs(input: PrepareRemoteUsageDebitInput): UsageDebitLeg[] {
   const protBill = Math.max(0, Math.floor(input.deltaProtectedBillable ?? 0))
   const gatedBill = Math.max(0, Math.floor(input.deltaGatedBillable ?? 0))
-  if (protBill > 0 && gatedBill > 0 && input.lanePolicy.enabled) {
+  const hasProt = protBill > 0 || hasNonZeroTierUsage(input.protectedByTier)
+  const hasGated = gatedBill > 0 || hasNonZeroTierUsage(input.gatedByTier)
+  if (hasProt && hasGated && input.lanePolicy.enabled) {
     const hasExactTiers =
-      hasNonZeroTierUsage(input.protectedByTier) && hasNonZeroTierUsage(input.gatedByTier)
+      hasNonZeroTierUsage(input.protectedByTier) || hasNonZeroTierUsage(input.gatedByTier)
     let inP: number, inG: number, crP: number, crG: number, outP: number, outG: number
     if (hasExactTiers) {
       const pRaw = sumTierRawTokens(input.protectedByTier)
@@ -206,24 +208,26 @@ export function buildSplitUsageLegs(input: PrepareRemoteUsageDebitInput): UsageD
       },
     ]
   }
-  if (protBill === 0 && gatedBill > 0 && !input.isGatedLane && input.lanePolicy.enabled) {
+  if (!hasProt && hasGated && !input.isGatedLane && input.lanePolicy.enabled) {
+    const gRaw = hasNonZeroTierUsage(input.gatedByTier)
+      ? sumTierRawTokens(input.gatedByTier)
+      : { inputTokens: input.deltaInput, cacheReadTokens: input.deltaCacheRead, outputTokens: input.deltaOutput }
     return [
       {
         suffix: ':gated',
         lane: input.gatedLane || input.lanePolicy.gatedLanes[0] || 'worker',
         isGatedLane: true,
         dueCredits: Math.max(0, Math.floor(input.gatedDueCredits)),
-        deltaInput: input.deltaInput,
-        deltaCacheRead: input.deltaCacheRead,
-        deltaOutput: input.deltaOutput,
+        deltaInput: gRaw.inputTokens,
+        deltaCacheRead: gRaw.cacheReadTokens,
+        deltaOutput: gRaw.outputTokens,
         deltaBillableTokens: gatedBill,
         ...(input.gatedByTier ? { byTier: input.gatedByTier } : {}),
       },
     ]
   }
-  const singleByTier = input.isGatedLane
-    ? (input.gatedByTier ?? input.byTier)
-    : (input.protectedByTier ?? input.byTier)
+  const preferredByTier = input.isGatedLane ? input.gatedByTier : input.protectedByTier
+  const singleByTier = hasNonZeroTierUsage(preferredByTier) ? preferredByTier : input.byTier
   return [
     {
       suffix: '',
@@ -248,6 +252,7 @@ export function buildObjectiveMetersFromUsage(input: {
   effectiveModel: string | null
   byTier?: ModelTierBreakdownMap
   modelTierOverrides?: Record<string, ModelBillingTier>
+  emitTierMeters?: boolean
   metadata?: Record<string, unknown>
 }): ObjectiveMeterObservation[] {
   const meters: ObjectiveMeterObservation[] = []

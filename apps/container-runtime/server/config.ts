@@ -191,6 +191,7 @@ export interface StoreBillingConfig {
   snapshotTimeoutMs: number
   outboxPollIntervalMs: number
   checkoutOrigin: string | null
+  tierMetersEnabled?: boolean
 }
 
 export interface RuntimeConfig {
@@ -1188,6 +1189,7 @@ export function loadRuntimeConfig(
     snapshotTimeoutMs: Math.max(100, parseOptionalEnvInt(env, 'STORE_BILLING_SNAPSHOT_TIMEOUT_MS') ?? 3_000),
     outboxPollIntervalMs: Math.max(0, parseOptionalEnvInt(env, 'BILLING_DEBIT_OUTBOX_POLL_MS') ?? 2_000),
     checkoutOrigin: rawStoreCheckoutOrigin,
+    tierMetersEnabled: parseOptionalEnvBoolean(env, 'STORE_BILLING_TIER_METERS_ENABLED') ?? false,
   }
   const swarmEntitlementDowngradeMode = parseSwarmEntitlementDowngradeMode(env)
   const trialFingerprintSalt = resolveTrialFingerprintSalt(env, sessionSecret)

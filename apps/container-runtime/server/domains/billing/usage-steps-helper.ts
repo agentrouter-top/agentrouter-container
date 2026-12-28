@@ -6,6 +6,7 @@ import type {
 } from '@agentrouter-top/container-protocol'
 import {
   accumulateTierUsage,
+  computeStepBillableTokens,
   mergeTierBreakdowns,
   sumTierBillableTokens,
   type ModelTierBreakdownMap,
@@ -77,7 +78,7 @@ export async function computeAndAdvanceUsageStepDeltasTx(
     isSubagent: boolean,
   ) => {
     const targetTierMap = isSubagent ? subagentByTier : rootByTier
-    const { billableTokens: stepBillable } = accumulateTierUsage(
+    accumulateTierUsage(
       targetTierMap,
       {
         inputTokens: s.inputTokens,
@@ -99,7 +100,15 @@ export async function computeAndAdvanceUsageStepDeltasTx(
     existing.inputTokens += s.inputTokens
     existing.cacheReadTokens += s.cacheReadTokens
     existing.outputTokens += s.outputTokens
-    existing.billableTokens = (existing.billableTokens ?? 0) + stepBillable
+    existing.billableTokens = computeStepBillableTokens(
+      {
+        inputTokens: existing.inputTokens,
+        cacheReadTokens: existing.cacheReadTokens,
+        outputTokens: existing.outputTokens,
+        model: modelName,
+      },
+      policy,
+    ).billableTokens
     existing.stepCount = (existing.stepCount ?? 0) + 1
     computedByModel[modelName] = existing
   }

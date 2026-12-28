@@ -1,8 +1,8 @@
 // Pure 4-tier model-weighted metering helpers (`flash` / `standard` / `pro` / `ultra`):
 // - Strict fail-closed JSON env parsers (`USAGE_QUOTA_MODEL_TIER_WEIGHTS_JSON`, `OVERRIDES_JSON`)
-// - Per-step weighted `billableTokens` computation & zero-drift per-tier accumulation
+// - Bucket-level weighted `billableTokens` computation & zero-drift per-tier accumulation
 // - Protected vs gated lane+tier attribution (exact raw/billable conservation, zero cross-leg bleed)
-// - Canonical per-tier Store `ObjectiveMeterObservation[]` builder (`ag_tokens_<tier>`)
+// - Safe rollout-gated Store `ObjectiveMeterObservation[]` builder (`STORE_BILLING_TIER_METERS_ENABLED`)
 import {
   MODEL_BILLING_TIERS,
   ModelTierOverridesSchema,
@@ -25,6 +25,7 @@ export type ModelTierBreakdownMap = Partial<Record<ModelBillingTier, ModelTierUs
 
 const MAX_TRACKED_MODELS_PER_TIER = 32
 const MAX_MODEL_NAME_LENGTH = 128
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty'])
 
 const nonNegInt = (v: number | undefined | null): number =>
   typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0
@@ -34,6 +35,13 @@ const normalizeModelName = (model: string | null | undefined): string | null => 
   const trimmed = model.trim()
   if (!trimmed) return null
   return trimmed.length > MAX_MODEL_NAME_LENGTH ? trimmed.slice(0, MAX_MODEL_NAME_LENGTH) : trimmed
+}
+
+export function parseStoreTierMetersEnabledEnv(env?: Record<string, string | undefined>): boolean {
+  const raw = env?.STORE_BILLING_TIER_METERS_ENABLED?.trim()
+  if (!raw || raw === 'false' || raw === '0') return false
+  if (raw === 'true' || raw === '1') return true
+  throw new Error(`Invalid boolean env STORE_BILLING_TIER_METERS_ENABLED="${raw}" (expected true/false/1/0)`)
 }
 
 function parseJsonObjectEnv<T>(raw: string | undefined, envName: string, parse: (v: unknown) => T): T | undefined {
@@ -47,6 +55,11 @@ function parseJsonObjectEnv<T>(raw: string | undefined, envName: string, parse: 
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`Invalid ${envName}: expected a JSON object`)
+  }
+  for (const key of Object.keys(parsed)) {
+    if (FORBIDDEN_JSON_KEYS.has(key) || FORBIDDEN_JSON_KEYS.has(key.trim())) {
+      throw new Error(`Invalid ${envName}: forbidden key "${key}"`)
+    }
   }
   try {
     return parse(parsed)
@@ -62,10 +75,10 @@ export const parseModelTierOverridesEnv = (raw: string | undefined): ModelTierOv
   parseJsonObjectEnv(raw, 'USAGE_QUOTA_MODEL_TIER_OVERRIDES_JSON', (v) => ModelTierOverridesSchema.parse(v))
 
 export function computeStepBillableTokens(
-  step: { inputTokens: number; cacheReadTokens?: number; outputTokens: number; model?: string | null },
+  step: { inputTokens: number; cacheReadTokens?: number; outputTokens: number; model?: string | null; modelTier?: ModelBillingTier },
   policy: UsageQuotaPolicy | null | undefined,
 ): { tier: ModelBillingTier; weightBps: number; billableTokens: number } {
-  const tier = classifyModelBillingTier(step.model, policy?.modelTierOverrides)
+  const tier = step.modelTier ?? classifyModelBillingTier(step.model, policy?.modelTierOverrides)
   const weightBps = resolveModelTierWeightBps(tier, policy?.modelTierWeightsBps)
   const billableTokens = computeBillableTokens(
     { inputTokens: step.inputTokens, cacheReadTokens: step.cacheReadTokens ?? 0, outputTokens: step.outputTokens, modelTier: tier },
@@ -74,28 +87,37 @@ export function computeStepBillableTokens(
   return { tier, weightBps, billableTokens }
 }
 
+/**
+ * Accumulates raw tokens into `byTier[tier]` and recomputes `bucket.billableTokens` once from
+ * the tier's summed raw tokens (all steps in a tier share identical weights), eliminating
+ * O(stepCount) half-up rounding drift while maintaining exact conservation across legs.
+ */
 export function accumulateTierUsage(
   byTier: ModelTierBreakdownMap,
   input: { inputTokens: number; cacheReadTokens?: number; outputTokens: number; model?: string | null; stepIncrement?: number },
   policy: UsageQuotaPolicy | null | undefined,
 ): { tier: ModelBillingTier; weightBps: number; billableTokens: number } {
-  const computed = computeStepBillableTokens(input, policy)
+  const tier = classifyModelBillingTier(input.model, policy?.modelTierOverrides)
+  const weightBps = resolveModelTierWeightBps(tier, policy?.modelTierWeightsBps)
   const modelName = normalizeModelName(input.model)
-  const bucket = byTier[computed.tier] ?? {
-    tier: computed.tier, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0,
-    billableTokens: 0, weightBps: computed.weightBps, stepCount: 0, models: [],
+  const bucket = byTier[tier] ?? {
+    tier, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0,
+    billableTokens: 0, weightBps, stepCount: 0, models: [],
   }
   bucket.inputTokens += nonNegInt(input.inputTokens)
   bucket.cacheReadTokens += nonNegInt(input.cacheReadTokens)
   bucket.outputTokens += nonNegInt(input.outputTokens)
-  bucket.billableTokens += computed.billableTokens
-  bucket.weightBps = computed.weightBps
+  bucket.weightBps = weightBps
+  bucket.billableTokens = computeStepBillableTokens(
+    { inputTokens: bucket.inputTokens, cacheReadTokens: bucket.cacheReadTokens, outputTokens: bucket.outputTokens, modelTier: tier },
+    policy,
+  ).billableTokens
   bucket.stepCount += nonNegInt(input.stepIncrement ?? 1)
   if (modelName && !bucket.models.includes(modelName) && bucket.models.length < MAX_TRACKED_MODELS_PER_TIER) {
     bucket.models.push(modelName)
   }
-  byTier[computed.tier] = bucket
-  return computed
+  byTier[tier] = bucket
+  return { tier, weightBps, billableTokens: bucket.billableTokens }
 }
 
 export function sumTierBillableTokens(byTier: ModelTierBreakdownMap | null | undefined): number {
@@ -185,7 +207,8 @@ export function attributeUsageLanesAndTiers(input: {
       protectedLaneKey: null, gatedLaneKey: effectiveLane, protectedByTier: {}, gatedByTier: input.computedByTier,
     }
   }
-  if (input.subagentBillableTokens > 0 && input.lanePolicy.enabled && input.lanePolicy.gatedLanes.length > 0) {
+  const hasSubagentUsage = input.subagentBillableTokens > 0 || hasNonZeroTierUsage(input.subagentByTier)
+  if (hasSubagentUsage && input.lanePolicy.enabled && input.lanePolicy.gatedLanes.length > 0) {
     return {
       effectiveLane, effectiveLaneClass, deltaProtectedBillable: input.rootBillableTokens, deltaGatedBillable: input.subagentBillableTokens,
       protectedLaneKey: effectiveLane, gatedLaneKey: primaryGatedLane, protectedByTier: input.rootByTier, gatedByTier: input.subagentByTier,
@@ -206,58 +229,63 @@ export function buildTierObjectiveMeters(input: {
   effectiveModel: string | null
   byTier?: ModelTierBreakdownMap
   modelTierOverrides?: Record<string, ModelBillingTier>
+  emitTierMeters?: boolean
   metadata?: Record<string, unknown>
 }): ObjectiveMeterObservation[] {
   const collab = typeof input.metadata?.collaborationMode === 'string' && input.metadata.collaborationMode.trim()
     ? input.metadata.collaborationMode.trim()
     : undefined
 
-  if (hasNonZeroTierUsage(input.byTier)) {
-    const meters: ObjectiveMeterObservation[] = []
-    for (const tier of MODEL_BILLING_TIERS) {
-      const b = input.byTier?.[tier]
-      if (!b) continue
-      const inTok = nonNegInt(b.inputTokens), cacheTok = nonNegInt(b.cacheReadTokens), outTok = nonNegInt(b.outputTokens)
-      const billable = nonNegInt(b.billableTokens), rawTotal = inTok + cacheTok + outTok
-      if (rawTotal === 0 && billable === 0) continue
-      meters.push({
-        meterKey: meterKeyForModelTier(tier),
-        quantity: rawTotal > 0 ? rawTotal : billable,
-        breakdown: {
-          inputTokens: inTok, cacheReadTokens: cacheTok, outputTokens: outTok, billableTokens: billable,
-          modelTier: tier, lane: input.lane, ...(collab ? { collaborationMode: collab } : {}),
-          ...(b.models.length === 1 ? { model: b.models[0] } : {}),
-          ...(b.models.length > 0 ? { models: [...b.models] } : {}),
-        },
-      })
+  if (input.emitTierMeters) {
+    if (hasNonZeroTierUsage(input.byTier)) {
+      const meters: ObjectiveMeterObservation[] = []
+      for (const tier of MODEL_BILLING_TIERS) {
+        const b = input.byTier?.[tier]
+        if (!b) continue
+        const inTok = nonNegInt(b.inputTokens), cacheTok = nonNegInt(b.cacheReadTokens), outTok = nonNegInt(b.outputTokens)
+        const billable = nonNegInt(b.billableTokens), rawTotal = inTok + cacheTok + outTok
+        if (rawTotal === 0 && billable === 0) continue
+        meters.push({
+          meterKey: meterKeyForModelTier(tier),
+          quantity: rawTotal > 0 ? rawTotal : billable,
+          breakdown: {
+            inputTokens: inTok, cacheReadTokens: cacheTok, outputTokens: outTok, billableTokens: billable,
+            modelTier: tier, lane: input.lane, ...(collab ? { collaborationMode: collab } : {}),
+            ...(b.models.length === 1 ? { model: b.models[0] } : {}),
+            ...(b.models.length > 0 ? { models: [...b.models] } : {}),
+          },
+        })
+      }
+      return meters
     }
-    return meters
-  }
-
-  const inTok = nonNegInt(input.deltaInput), cacheTok = nonNegInt(input.deltaCacheRead), outTok = nonNegInt(input.deltaOutput)
-  const billable = nonNegInt(input.deltaBillableTokens), totalRaw = inTok + cacheTok + outTok
-  if (totalRaw === 0 && billable === 0) return []
-
-  const model = normalizeModelName(input.effectiveModel)
-  if (model) {
+    const inTok = nonNegInt(input.deltaInput), cacheTok = nonNegInt(input.deltaCacheRead), outTok = nonNegInt(input.deltaOutput)
+    const billable = nonNegInt(input.deltaBillableTokens), totalRaw = inTok + cacheTok + outTok
+    if (totalRaw === 0 && billable === 0) return []
+    const model = normalizeModelName(input.effectiveModel)
     const tier = classifyModelBillingTier(model, input.modelTierOverrides)
     return [{
       meterKey: meterKeyForModelTier(tier),
       quantity: totalRaw > 0 ? totalRaw : billable,
       breakdown: {
         inputTokens: inTok, cacheReadTokens: cacheTok, outputTokens: outTok, billableTokens: billable,
-        modelTier: tier, lane: input.lane, ...(collab ? { collaborationMode: collab } : {}), model, models: [model],
+        modelTier: tier, lane: input.lane, ...(collab ? { collaborationMode: collab } : {}),
+        ...(model ? { model, models: [model] } : {}),
       },
     }]
   }
 
+  // Default rollout-safe parity: emit legacy lane meter keys until STORE_BILLING_TIER_METERS_ENABLED=true
+  const inTok = nonNegInt(input.deltaInput), cacheTok = nonNegInt(input.deltaCacheRead), outTok = nonNegInt(input.deltaOutput)
+  const billable = nonNegInt(input.deltaBillableTokens), totalRaw = inTok + cacheTok + outTok
+  if (totalRaw === 0 && billable === 0) return []
+  const model = normalizeModelName(input.effectiveModel)
   const legacyMeterKey = collab === 'swarm' ? 'ag_swarm_tokens' : input.lane === 'frontdesk' ? 'ag_frontdesk_tokens' : 'ag_worker_tokens'
   return [{
     meterKey: legacyMeterKey,
     quantity: totalRaw > 0 ? totalRaw : billable,
     breakdown: {
       inputTokens: inTok, cacheReadTokens: cacheTok, outputTokens: outTok, billableTokens: billable,
-      lane: input.lane, ...(collab ? { collaborationMode: collab } : {}),
+      ...(model ? { model } : {}),
     },
   }]
 }

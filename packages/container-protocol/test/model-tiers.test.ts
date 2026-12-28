@@ -115,12 +115,27 @@ describe('4-Tier Model-Weighted Metering Protocol Contracts', () => {
     expect(ModelTierWeightsBpsSchema.safeParse({ standard: 6000.5 }).success).toBe(false)
     expect(ModelTierWeightsBpsSchema.safeParse({ flsh: 3000 }).success).toBe(false)
 
-    // Overrides validation
+    // Overrides validation + P2-1 prototype-pollution / Object.prototype key hardening
     expect(ModelTierOverridesSchema.parse({ 'my-fast-model': 'flash' })).toEqual({
       'my-fast-model': 'flash',
     })
     expect(ModelTierOverridesSchema.safeParse({ '   ': 'flash' }).success).toBe(false)
     expect(ModelTierOverridesSchema.safeParse({ 'my-model': 'mega' }).success).toBe(false)
+    for (const rawJson of [
+      '{"__proto__":"NOT_A_TIER"}',
+      '{"__proto__":{"polluted":1}}',
+      '{" __proto__ ":"flash"}',
+      '{"constructor":"flash"}',
+      '{"prototype":"ultra"}',
+      '{"toString":"pro"}',
+      '{"valueOf":"standard"}',
+      '{"hasOwnProperty":"flash"}',
+    ]) {
+      expect(ModelTierOverridesSchema.safeParse(JSON.parse(rawJson)).success).toBe(false)
+    }
+    expect(ModelTierWeightsBpsSchema.safeParse(JSON.parse('{"__proto__":3000}')).success).toBe(false)
+    expect(ModelTierWeightsBpsSchema.safeParse(JSON.parse('{"constructor":3000}')).success).toBe(false)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
 
     // Usage breakdown schema
     expect(
@@ -242,12 +257,30 @@ describe('4-Tier Model-Weighted Metering Protocol Contracts', () => {
       ),
     ).toBe(4)
 
-    // Large token count (BigInt safe, zero float overflow)
+    // Large token count (BigInt safe, zero float overflow) + P2-2 non-finite / huge number safety
     expect(
       computeBillableTokens(
         { inputTokens: 100_000_000, cacheReadTokens: 0, outputTokens: 0, modelTier: 'ultra' },
         { modelTierWeightsBps: { ultra: 25_000 } },
       ),
     ).toBe(250_000_000)
+    expect(() =>
+      computeBillableTokens(
+        { inputTokens: 1e308, outputTokens: 1e308, modelTier: 'ultra' },
+        { modelTierWeightBps: 25_000 },
+      ),
+    ).not.toThrow()
+    expect(
+      computeBillableTokens(
+        { inputTokens: 100, cacheReadTokens: 100, outputTokens: 100 },
+        { cacheReadWeightBps: Number.NaN, outputWeightBps: Number.POSITIVE_INFINITY },
+      ),
+    ).toBe(210)
+    expect(
+      computeBillableTokens(
+        { inputTokens: 100, cacheReadTokens: 0, outputTokens: 0 },
+        { modelTierWeightBps: Number.NaN },
+      ),
+    ).toBe(100)
   })
 })
