@@ -25,6 +25,7 @@ interface WarmFrontdeskSession {
   effort: string | undefined
   isolationProfileId: string | undefined
   strictIsolation: boolean
+  assetLockSha256: string | null
   child: ChildProcess
   conversationId: string | null
   buffer: string
@@ -89,6 +90,7 @@ export class AgyWarmFrontdeskPool {
     const effectiveEffort = resolveLaneEffort(this.config, req)
     const effectiveProfile = req.isolationProfileId ?? this.config.isolationProfileId
     const effectiveStrict = Boolean(req.strictIsolation ?? this.config.strictIsolation)
+    const effectiveAssetLockSha256 = req.assetLockSha256 ?? null
     const existing = this.sessions.get(req.project.id)
     const canReuse =
       existing &&
@@ -99,6 +101,7 @@ export class AgyWarmFrontdeskPool {
       existing.effort === effectiveEffort &&
       existing.isolationProfileId === effectiveProfile &&
       existing.strictIsolation === effectiveStrict &&
+      existing.assetLockSha256 === effectiveAssetLockSha256 &&
       existing.child.exitCode === null &&
       !existing.child.killed &&
       Boolean(existing.child.stdin?.writable)
@@ -120,6 +123,14 @@ export class AgyWarmFrontdeskPool {
       const preservedConvId = req.conversationId ?? existing.conversationId
       if (preservedConvId && preservedConvId !== req.conversationId) {
         spawnReq = { ...req, conversationId: preservedConvId }
+      }
+      if (existing.assetLockSha256 !== effectiveAssetLockSha256) {
+        this.onLog?.('INFO', 'frontdesk_warm_asset_lock_recycle', {
+          projectId: req.project.id,
+          previousLockSha256: existing.assetLockSha256?.slice(0, 12) ?? 'none',
+          nextLockSha256: effectiveAssetLockSha256?.slice(0, 12) ?? 'none',
+          conversationId: preservedConvId ?? 'new',
+        })
       }
       if (existing.effort !== effectiveEffort && existing.model === effectiveModel) {
         this.onLog?.('INFO', 'frontdesk_warm_effort_recycle', {
@@ -159,6 +170,7 @@ export class AgyWarmFrontdeskPool {
       effort: effectiveEffort,
       isolationProfileId: req.isolationProfileId ?? this.config.isolationProfileId,
       strictIsolation: Boolean(req.strictIsolation ?? this.config.strictIsolation),
+      assetLockSha256: req.assetLockSha256 ?? null,
       child,
       conversationId: req.conversationId,
       buffer: '',

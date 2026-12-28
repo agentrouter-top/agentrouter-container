@@ -11,6 +11,8 @@ import {
 } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from './client.ts'
 import { redactSecrets } from './edge-filter.ts'
+import { getProjectSandboxDir } from './sandbox.ts'
+import { readLocalAssetLockMetaSync } from './watch/asset-lock-sync.ts'
 
 export const CANONICAL_PLATFORM_SIGNAL_TOPICS = [
   'user.feedback',
@@ -24,6 +26,7 @@ export const CANONICAL_PLATFORM_SIGNAL_TOPICS = [
   'frontdesk.solo_drift',
   'persona.insight_proposed',
   'persona.version_promoted',
+  'asset_lock.updated',
 ] as const
 export const CanonicalPlatformSignalTopicSchema = z.enum(CANONICAL_PLATFORM_SIGNAL_TOPICS)
 export type CanonicalPlatformSignalTopic = z.infer<typeof CanonicalPlatformSignalTopicSchema>
@@ -511,6 +514,9 @@ export function collectRuntimeSecrets(
 
 export interface SignalToolContext {
   client: AgentBridgeClient
+  workDir?: string
+  isolationProfileId?: string | null
+  strictIsolation?: boolean
 }
 
 export interface SignalToolDefinition {
@@ -551,7 +557,24 @@ export function createSignalTools(ctx: SignalToolContext): SignalToolDefinition[
         const secrets = collectRuntimeSecrets([ctx.client.token])
         const title = scrubSignalText(args.title, secrets).trim().slice(0, 200)
         const summary = scrubSignalText(args.summary, secrets).trim().slice(0, 2000)
-        const { payload } = scrubSignalPayload(args.payload, secrets)
+        const lockMeta =
+          args.projectId && ctx.workDir
+            ? readLocalAssetLockMetaSync(
+                getProjectSandboxDir(ctx.workDir, args.projectId, {
+                  isolationProfileId: ctx.isolationProfileId ?? null,
+                  strictIsolation: ctx.strictIsolation,
+                }),
+                args.projectId,
+              )
+            : null
+        const enrichedPayload = lockMeta
+          ? {
+              assetLockVersion: lockMeta.assetLockVersion,
+              assetLockSha256: lockMeta.assetLockSha256,
+              ...(args.payload ?? {}),
+            }
+          : args.payload
+        const { payload } = scrubSignalPayload(enrichedPayload, secrets)
 
         return ctx.client.emitSignal({
           topic: args.topic,
