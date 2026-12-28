@@ -1883,6 +1883,12 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         dispatchId: z.string().trim().min(1).max(128).optional(),
         wavePhase: z.enum(['writers', 'qa', 'rewrite', 'assemble']).optional(),
         challengeRound: z.number().int().positive().optional(),
+        modelTier: z
+          .enum(['fast', 'heavy'])
+          .optional()
+          .describe(
+            'Optional Agent-chosen model tier: "fast" for mechanical sub-tasks (file parsing, Excel/table diffing, format/placeholder checks, coarse sketches); "heavy" (or omitted) for core architecture, complex reasoning, and final drafting.',
+          ),
       }),
       async (args) => {
         const projectDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
@@ -1949,6 +1955,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           ...(args.triggerEventSeqs ? { triggerEventSeqs: args.triggerEventSeqs } : {}),
           ...(args.wavePhase ? { wavePhase: args.wavePhase } : {}),
           ...(args.challengeRound ? { challengeRound: args.challengeRound } : {}),
+          ...(args.modelTier ? { modelTier: args.modelTier } : {}),
           summary: args.summary,
           requestedAt,
           source: 'coordinator' as const,
@@ -2005,6 +2012,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           dispatchFile: dispatchPath,
           targetScope: canonicalScope,
           specialistRole: args.specialistRole,
+          ...(args.modelTier ? { modelTier: args.modelTier } : {}),
         }
       },
     ),

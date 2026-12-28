@@ -116,10 +116,19 @@ export function resolveEffectiveTurnEffort(input: ResolveEffectiveTurnEffortInpu
   return target
 }
 
-function resolveFallbackModel(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
+function resolveFallbackModel(
+  config: WatchConfig,
+  req: RunnerTurnRequest,
+  env: Record<string, string | undefined>,
+): string | undefined {
   if (req.model) return req.model
   if (req.lane === 'frontdesk') {
-    return config.frontdeskModel ?? (config.runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : config.model)
+    const envFrontdesk = env.AR_WATCH_FRONTDESK_MODEL?.trim() || undefined
+    return (
+      config.frontdeskModel ??
+      envFrontdesk ??
+      (config.runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : config.model)
+    )
   }
   if (req.lane === 'worker') {
     return config.workerModel ?? config.model ?? (config.runner === 'agy' ? DEFAULT_WORKER_AGY_MODEL : undefined)
@@ -168,7 +177,7 @@ export function resolveTurnEffortForWatch(
     workerQuotaState,
     reserveEffortLevel,
     strategy,
-    model: resolvedModel ?? resolveFallbackModel(config, req),
+    model: resolvedModel ?? resolveFallbackModel(config, req, env),
     lane,
     env,
   })

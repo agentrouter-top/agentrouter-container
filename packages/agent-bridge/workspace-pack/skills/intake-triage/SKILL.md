@@ -19,6 +19,7 @@ description: >-
 ## 2. Scale Naturally to Project Size
 - **Small & clean (1–15 files)**: Skip heavy cataloging ceremony—read text directly or selectively fetch the few binaries needed and move straight to work.
 - **Large & messy (50–2,000+ files)**: Deduplicate first, quarantine junk, and build a concise shortlist of 15–40 canonical files for deep mining.
+- **Fast-tier mechanical scans**: Override `invoke_subagent`'s `"inherit"` default with `Model: "flash"` / `"flash_lite"` (or `modelTier: "fast"` on `container_dispatch_specialist`) for file parsing, catalog scanning, duplicate detection, and spreadsheet/table diffs; save `"inherit"` / `"pro"` for deep synthesis.
 
 ## 3. High-Signal Noise & Trap Heuristics
 - **Skip non-document bloat by default**: Never download `.tar`, `.zip`, `.rar`, `.7z`, `.iso`, installers, compiled binaries, heavy video/audio, or OS lock noise (`~$*`, `.DS_Store`) unless explicitly required.

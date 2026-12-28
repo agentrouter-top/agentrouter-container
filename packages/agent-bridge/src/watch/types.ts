@@ -192,6 +192,7 @@ export type StudioDispatchTaskType =
   | 'custom'
 
 export type StudioWavePhase = 'writers' | 'qa' | 'rewriting' | 'assembling' | 'completed'
+export type StudioDispatchModelTier = 'fast' | 'heavy'
 
 export interface StudioDispatchRequest {
   dispatchId?: string
@@ -204,6 +205,7 @@ export interface StudioDispatchRequest {
   moduleId?: string
   sectionTitle?: string
   annotationIds?: string[]
+  modelTier?: StudioDispatchModelTier
   summary: string
   requestedAt: string
   triggerEventSeqs?: number[]

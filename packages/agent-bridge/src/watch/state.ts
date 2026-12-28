@@ -18,6 +18,7 @@ import {
   WATCH_STATE_FILENAME,
   isWatchRunnerKind,
   type ProjectWatchState,
+  type StudioDispatchModelTier,
   type StudioDispatchRequest,
   type StudioDispatchTaskType,
   type StudioStatusFile,
@@ -509,6 +510,10 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
       parsed.challengeRound > 0
         ? parsed.challengeRound
         : undefined
+    const rawModelTier =
+      typeof parsed.modelTier === 'string' ? parsed.modelTier.trim().toLowerCase() : ''
+    const modelTier: StudioDispatchModelTier | undefined =
+      rawModelTier === 'fast' || rawModelTier === 'heavy' ? rawModelTier : undefined
     return {
       ...(dispatchId ? { dispatchId } : {}),
       ...(waveId ? { waveId } : {}),
@@ -520,6 +525,7 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
       ...(moduleId ? { moduleId } : {}),
       ...(sectionTitle ? { sectionTitle } : {}),
       ...(annotationIds && annotationIds.length > 0 ? { annotationIds } : {}),
+      ...(modelTier ? { modelTier } : {}),
       ...(wavePhase ? { wavePhase } : {}),
       ...(challengeRound !== undefined ? { challengeRound } : {}),
       summary,

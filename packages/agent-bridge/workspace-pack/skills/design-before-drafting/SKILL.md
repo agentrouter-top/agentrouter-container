@@ -21,6 +21,7 @@ description: >-
 
 ## 3. Production, Visual Elevation & Artifact Separation
 - **Draft substantively, then elevate**: Hand the confirmed skeleton to background specialists for evidence, data, and cross-document consistency, then polish layout and export. Where purposeful diagrams, charts, or visual continuity from reference materials sharpen understanding, elevate beyond dry text walls without decorative clutter.
+- **Match model tier to stage**: Override `invoke_subagent`'s `"inherit"` default with `Model: "flash"` / `"flash_lite"` (or `modelTier: "fast"` on `container_dispatch_specialist`) for coarse rough sketches, format/placeholder checks, and table diffs; reserve `"inherit"` / `"pro"` (or `modelTier: "heavy"`) for core architecture, complex reasoning, and final drafting.
 - **Separate formal deliverables from coaching aids**: Register client-facing formal outputs as `official` (`includeInPack: true`) and internal prep notes (speaker scripts, Q&A aids) as `companion` (`includeInPack: false`).
 - **Keep critique at the right gate**: Do not derail early exploration or mid-drafting with premature adversarial review; reserve independent pre-delivery verification for the final gate on substantial deliverables.
 
