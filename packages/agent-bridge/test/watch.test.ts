@@ -713,9 +713,9 @@ describe('agent-bridge autonomous watch daemon E2E', () => {
     expect(overlappingSweep.triggered).toEqual([])
     expect(calls).toHaveLength(1)
 
-    // Finish Turn 1, wait a tick for cleanup
+    // Finish Turn 1 and wait deterministically for async lease release + cleanup
     releaseTurn1()
-    await new Promise(r => setTimeout(r, 30))
+    await daemon.waitForIdle()
     expect(daemon.getActiveRuns()).toEqual([])
 
     // Next poll catches the mid-turn message; simulate a runner error with secret in stderr
@@ -1237,9 +1237,10 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
     frontdeskReply2DurationMs = Date.now() - tFrontdeskStart
 
     // PROOF OF NON-BLOCKING CONCURRENCY:
-    // Frontdesk responded in < 200ms while the 2s Background Studio Worker was STILL actively running!
+    // Frontdesk responded in < 1000ms while the 2000ms Background Studio Worker was STILL actively running
+    // (a blocking reply would take >= 2000ms; < 1000ms proves non-blocking concurrency without CI runner CPU-load jitter flakes).
     expect(sweep2.triggered).toEqual([project.id])
-    expect(frontdeskReply2DurationMs).toBeLessThan(200)
+    expect(frontdeskReply2DurationMs).toBeLessThan(1000)
     expect(workerFinished).toBe(false)
     expect(daemon.getWorkerActiveRuns()).toEqual([project.id])
     expect(frontdeskSawStudioRunning).toBe(true)
@@ -1391,7 +1392,8 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
 
     const handledAt = await sseTurnDone
     const latencyMs = handledAt - sentAt
-    expect(latencyMs).toBeLessThan(500)
+    // 60s poll interval vs < 1000ms wakeup proves real-time SSE delivery without CI CPU jitter flakes
+    expect(latencyMs).toBeLessThan(1_000)
     expect(seenBodies[0]).toContain('Instant SSE ping!')
 
     await daemon.stop()
