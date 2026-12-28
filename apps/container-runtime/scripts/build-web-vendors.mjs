@@ -3,7 +3,7 @@
 // Run from repo root or apps/container-runtime:
 //   npm run build:vendors --workspace @agentrouter-top/container-runtime
 
-import { copyFile, mkdir, stat } from 'node:fs/promises'
+import { copyFile, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
@@ -267,7 +267,8 @@ async function main() {
   // Non-legacy `build/` in pdfjs-dist@6.x requires Chrome/Edge >= 145, Firefox >= 144, Safari >= 26.2
   // and throws `TypeError: ...getOrInsertComputed is not a function` on every `page.render()` in
   // older Chromium/Safari/WeChat/360/QQ browsers.
-  const pdfjsBuildDir = path.join(repoRoot, 'node_modules', 'pdfjs-dist', 'legacy', 'build')
+  const pdfjsPkgDir = path.join(repoRoot, 'node_modules', 'pdfjs-dist')
+  const pdfjsBuildDir = path.join(pdfjsPkgDir, 'legacy', 'build')
   const pdfCoreSrc = path.join(pdfjsBuildDir, 'pdf.min.mjs')
   const pdfWorkerSrc = path.join(pdfjsBuildDir, 'pdf.worker.min.mjs')
   const pdfCoreOut = path.join(pdfjsOutDir, 'pdf.min.mjs')
@@ -275,6 +276,34 @@ async function main() {
 
   await copyFile(pdfCoreSrc, pdfCoreOut)
   await copyFile(pdfWorkerSrc, pdfWorkerOut)
+
+  // Copy self-hosted CMap, Standard Font, WASM image/color decoder & ICC assets so multi-slide
+  // CJK PPTX->PDF decks with CID fonts, JPEG2000/JBIG2 images, or CMYK ICC profiles never fail page.render().
+  const pdfAuxDirs = [
+    { name: 'cmaps', filter: (f) => f.endsWith('.bcmap') },
+    { name: 'standard_fonts', filter: (f) => /\.(?:pfb|ttf)$/i.test(f) },
+    {
+      name: 'wasm',
+      filter: (f) =>
+        /^(?:openjpeg|jbig2|qcms_bg)/i.test(f) && /\.(?:wasm|js)$/i.test(f),
+    },
+    { name: 'iccs', filter: (f) => f.endsWith('.icc') },
+  ]
+  const pdfAuxCounts = {}
+  for (const { name, filter } of pdfAuxDirs) {
+    const srcDir = path.join(pdfjsPkgDir, name)
+    const destDir = path.join(pdfjsOutDir, name)
+    await rm(destDir, { recursive: true, force: true })
+    await mkdir(destDir, { recursive: true })
+    const entries = await readdir(srcDir, { withFileTypes: true })
+    let copied = 0
+    for (const entry of entries) {
+      if (!entry.isFile() || !filter(entry.name)) continue
+      await copyFile(path.join(srcDir, entry.name), path.join(destDir, entry.name))
+      copied += 1
+    }
+    pdfAuxCounts[name] = copied
+  }
 
   // 4. Spreadsheet Engine unified ESM bundle (@borgar/xlsx-convert + numfmt + papaparse)
   // Lazy-loaded on demand by web/modules/sheet-ooxml.js -> 0 KB overhead on initial app.bundle.js.
@@ -333,6 +362,9 @@ async function main() {
   console.log(`  - ${path.relative(appDir, docxPreviewOut)} (${await formatSize(docxPreviewOut)})`)
   console.log(`  - ${path.relative(appDir, pdfCoreOut)} (${await formatSize(pdfCoreOut)})`)
   console.log(`  - ${path.relative(appDir, pdfWorkerOut)} (${await formatSize(pdfWorkerOut)})`)
+  console.log(
+    `  - web/vendor/pdfjs/{cmaps:${pdfAuxCounts.cmaps}, standard_fonts:${pdfAuxCounts.standard_fonts}, wasm:${pdfAuxCounts.wasm}, iccs:${pdfAuxCounts.iccs}}`,
+  )
   console.log(`  - ${path.relative(appDir, sheetEngineOut)} (${await formatSize(sheetEngineOut)})`)
   console.log(`  - ${path.relative(appDir, markedKitOut)} (${await formatSize(markedKitOut)})`)
 }

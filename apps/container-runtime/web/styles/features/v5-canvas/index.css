@@ -168,7 +168,14 @@
 .v5-pdf-text-layer::selection, .v5-pdf-text-layer ::selection, .v5-pdf-text-span::selection { color: transparent; -webkit-text-fill-color: transparent; background: rgba(91, 77, 150, 0.24); }
 .v5-a4-page, .v5-md-sheet, .v5-md-porcelain, .v5-code-pre { user-select: text; -webkit-user-select: text; }
 .v5-a4-desk:focus, .v5-pdf-desk:focus, .v5-reader-desk:focus, .v5-editorial-desk:focus, .v5-img-desk:focus, .v5-sheet-scroll:focus { outline: none; }
-.v5-pdf-page-placeholder, .v5-pdf-page-fallback { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font-family: var(--v5-font-mono); font-size: 13px; color: var(--v5-ink-faint); }
+.v5-pdf-page-placeholder { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font-family: var(--v5-font-mono); font-size: 13px; color: var(--v5-ink-faint); }
+.v5-pdf-page-fallback { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 28px 24px; box-sizing: border-box; text-align: center; background: var(--v5-paper); color: var(--v5-ink-sec); }
+.v5-pdf-fallback-title { font-size: 14px; font-weight: 640; color: var(--v5-ink); }
+.v5-pdf-fallback-hint { max-width: 380px; font-size: 12px; line-height: 1.55; color: var(--v5-ink-muted); }
+.v5-pdf-fallback-actions { display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.v5-pdf-fallback-retry, .v5-pdf-fallback-dl { border: 1px solid var(--v5-line-mid); background: var(--v5-paper); height: 28px; padding: 0 12px; border-radius: 7px; text-decoration: none; font-size: 11.4px; }
+.v5-pdf-fallback-retry { border-color: var(--v5-indigo-line); color: var(--v5-indigo-deep); background: var(--v5-indigo-soft); }
+.v5-pdf-fallback-retry:hover { background: var(--v5-indigo); border-color: var(--v5-indigo); color: #FFFFFF; }
 
 /* Image / Scan Porcelain Mat */
 .v5-img-desk { flex: 1; min-height: 0; overflow: auto; background: var(--v5-desk); padding: 26px 28px 30px; display: flex; flex-direction: column; align-items: center; gap: 16px; }
@@ -205,7 +212,7 @@
 
 .v5-sheet-desk { flex: 1; min-height: 0; background: var(--v5-desk); padding: 14px 18px 18px; display: flex; flex-direction: column; overflow: hidden; }
 .v5-sheet-card { flex: 1; min-height: 0; background: var(--v5-paper); border: 1px solid var(--v5-line-cli); border-radius: 10px; box-shadow: 0 12px 32px -24px rgba(21, 19, 32, 0.18); display: flex; flex-direction: column; overflow: hidden; }
-.v5-sheet-scroll { flex: 1; min-height: 0; overflow: auto; background: var(--v5-paper); }
+.v5-sheet-scroll { flex: 1; min-height: 0; overflow: auto; background: var(--v5-paper); overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .v5-sheet-table { --v5-sheet-zoom: 1; width: 100%; border-collapse: separate; border-spacing: 0; font-size: calc(11.4px * var(--v5-sheet-zoom, 1)); font-variant-numeric: tabular-nums; user-select: none; -webkit-user-select: none; }
 .v5-sheet-table.has-col-widths { table-layout: fixed; }
 .v5-sheet-table td, .v5-sheet-table th { max-width: 320px; min-width: 52px; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; line-height: 1.48; padding: calc(7px * var(--v5-sheet-zoom, 1)) calc(9px * var(--v5-sheet-zoom, 1)); height: auto; min-height: calc(32px * var(--v5-sheet-zoom, 1)); vertical-align: top; box-sizing: border-box; user-select: none; -webkit-user-select: none; }

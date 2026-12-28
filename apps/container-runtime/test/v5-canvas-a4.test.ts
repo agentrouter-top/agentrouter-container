@@ -1307,8 +1307,8 @@ describe('XuZhang V5 FE-2 Canvas: Universal README, Rigid A4 (794×1123), SSE Ca
       expect(fallback?.textContent).toContain('第 1 页渲染失败')
       expect(warnSpy).toHaveBeenCalled()
       const retryBtn = fallback?.querySelector('[data-pdf-retry-page="1"]')
-      expect(retryBtn?.textContent).toBe('重试本页')
-      expect(fallback?.querySelector('a.v5-z-btn')?.textContent).toBe('下载原文件')
+      expect(retryBtn?.textContent).toBe('重新渲染该页')
+      expect(fallback?.querySelector('a.v5-z-btn')?.textContent).toBe('直接下载原文件')
 
       // Clicking retry recovers the page cleanly
       retryBtn?.click()

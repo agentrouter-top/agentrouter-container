@@ -6,24 +6,33 @@ import { isVoiceCaptureSupported, negotiateAudioMimeType } from '../../modules/v
 import { createEl } from './dom-svg.js'
 import {
   acquireVoiceMediaStream,
+  classifyVoiceCapturePrecheck,
   closeAudioContextSafely,
   createMediaRecorderSafe,
   createMicIconSvg,
   createVoiceAudioMonitorAndCapture,
   createVoiceLevelMeter,
+  EMPTY_ASR_TOAST,
   formatVoiceTimer,
+  MIC_TRACK_ENDED_TOAST,
+  MIC_TRACK_MUTED_TOAST,
   prewarmAudioContext,
   resolveAudioFilename,
-  SILENT_MIC_PEAK_RMS,
+  SILENT_MIC_TOAST,
   stopMediaStreamTracks,
 } from './voice-pcm-capture.js'
 
-export { createMicIconSvg, formatVoiceTimer }
+export {
+  classifyVoiceCapturePrecheck,
+  createMicIconSvg,
+  EMPTY_ASR_TOAST,
+  formatVoiceTimer,
+  MIC_TRACK_ENDED_TOAST,
+  MIC_TRACK_MUTED_TOAST,
+  SILENT_MIC_TOAST,
+}
 export const MIN_DICTATION_DURATION_MS = 500
 export const MAX_DICTATION_DURATION_MS = 60_000
-export const SILENT_MIC_TOAST =
-  '未检测到麦克风声音，请检查电脑麦克风是否静音或浏览器麦克风权限'
-export const EMPTY_ASR_TOAST = '未识别到清晰人声，请靠近麦克风重试'
 const TOAST_AUTO_HIDE_MS = 5_200
 
 export function insertTextAtTextareaCursor(inputEl, rawText, savedSelection = null) {
@@ -91,37 +100,24 @@ export function mapVoiceDictationError(err) {
   const code = String(err?.code || err?.error || '')
   const status = Number(err?.status || 0)
 
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-    return '请允许浏览器访问麦克风'
-  }
-  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-    return '未检测到可用麦克风设备'
-  }
-  if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return '麦克风正被其他应用占用，请关闭后重试'
-  }
-  if (
-    status === 402 ||
-    code === 'insufficient_credits_for_overage' ||
-    code === 'project_quota_hard_cap' ||
-    code === 'member_monthly_limit_reached'
-  ) {
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') return '请允许浏览器访问麦克风'
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return '未检测到可用麦克风设备'
+  if (name === 'NotReadableError' || name === 'TrackStartError') return '麦克风正被其他应用占用，请关闭后重试'
+  if (name === 'OverconstrainedError') return '当前麦克风不支持所选音频参数，请切换设备后重试'
+  if (code === 'empty_audio') return '录音内容为空，请靠近麦克风重新录制'
+  if (code === 'invalid_audio_type') return '当前浏览器录音格式不受支持，请升级浏览器或改用文字输入'
+  if (status === 402 || code === 'insufficient_credits_for_overage' || code === 'project_quota_hard_cap' || code === 'member_monthly_limit_reached') {
     return err?.message || '当前账户额度或余额不足，请充值或开通月卡后再试'
   }
   if (status === 429 || code === 'RATE_LIMIT_EXCEEDED' || code === 'DAILY_QUOTA_EXCEEDED') {
     return err?.message || '语音转写请求过于频繁或今日额度已达上限，请稍后再试'
   }
-  if (status === 403 && code === 'AI_ACCESS_REQUIRES_INVITE') {
-    return err?.message || '当前账号暂未开通 AI 语音转写权限'
-  }
-  if (status === 413 || code === 'payload_too_large') {
-    return '录音文件过大，请缩短单次录音时长'
-  }
-  if (code === 'asr_not_configured') {
-    return '语音转写服务暂未开启，请使用文字输入'
-  }
-  if (status === 504 || code === 'asr_timeout') {
-    return '语音转写超时，请缩短录音时长后重试'
+  if (status === 403 && code === 'AI_ACCESS_REQUIRES_INVITE') return err?.message || '当前账号暂未开通 AI 语音转写权限'
+  if (status === 413 || code === 'payload_too_large') return '录音文件过大，请缩短单次录音时长'
+  if (code === 'asr_not_configured') return '语音转写服务暂未开启，请使用文字输入'
+  if (status === 504 || code === 'asr_timeout') return '语音转写超时，请缩短录音时长后重试'
+  if (status === 502 || code === 'asr_upstream_unreachable' || code === 'asr_upstream_error' || code === 'asr_invalid_response') {
+    return '语音转写服务暂不可用，请稍后重试'
   }
   if (status === 503 || code === 'SITE_DAILY_BUDGET_REACHED' || code === 'asr_upstream_rate_limited') {
     return err?.message || '语音转写服务暂不可用，请稍后重试'
@@ -440,13 +436,14 @@ export function createVoiceDictationController({
     }
 
     const wav = session.wavResult
-    if (wav && wav.trustedMeter && wav.peakRms < SILENT_MIC_PEAK_RMS) {
+    const precheck = classifyVoiceCapturePrecheck(wav)
+    if (!precheck.ok) {
       setMode('idle')
-      showToast(SILENT_MIC_TOAST, 'warn')
+      showToast(precheck.toast, 'warn')
       return
     }
 
-    const useWav = Boolean(wav?.blob && wav.blob.size > 44)
+    const useWav = Boolean(wav?.blob && wav.blob.size > 44 && !wav.allZeroPcm)
     const uploadBlob = useWav ? wav.blob : recorderBlob
     const uploadMime = useWav ? 'audio/wav' : resolvedMime || 'audio/webm'
     if (!uploadBlob || uploadBlob.size === 0) {
@@ -643,10 +640,22 @@ export function createVoiceDictationController({
         }
 
         try {
-          recorder.start()
+          const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : ''
+          const isAppleWebKit =
+            /iP(hone|ad|od)|Macintosh.*AppleWebKit/i.test(ua) &&
+            !/Chrome|CriOS|Android|Edg|Quark/i.test(ua)
+          if (!isAppleWebKit && recorder.start.length >= 1) {
+            recorder.start(250)
+          } else {
+            recorder.start()
+          }
         } catch (startErr) {
-          if (!session.audioCapture) throw startErr
-          session.recorder = null
+          try {
+            recorder.start()
+          } catch {
+            if (!session.audioCapture) throw startErr
+            session.recorder = null
+          }
         }
       }
       labelEl.textContent = '0:00 / 1:00'

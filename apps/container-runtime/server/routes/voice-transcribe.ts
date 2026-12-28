@@ -82,6 +82,24 @@ function buildSafeAudioFilename(rawFilename: string, ext: string): string {
   return `voice-${Date.now()}${ext}`
 }
 
+function assertNonEmptyAudioPayload(bytes: Uint8Array, baseMime: string): void {
+  if (bytes.byteLength === 0) {
+    throw new HttpError(400, 'empty_audio', 'Audio payload cannot be empty')
+  }
+  const isWavMime = baseMime === 'audio/wav' || baseMime === 'audio/wave' || baseMime === 'audio/x-wav'
+  if (
+    isWavMime &&
+    bytes.byteLength <= 44 &&
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 // F
+  ) {
+    throw new HttpError(400, 'empty_audio', 'WAV audio payload contains no PCM frames')
+  }
+}
+
 async function readAudioUpload(
   req: IncomingMessage,
   maxBytes: number,
@@ -138,8 +156,11 @@ async function readAudioUpload(
       (typeof (fileEntry as File).name === 'string' ? (fileEntry as File).name.trim() : '') ||
       decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '').trim()
 
+    const audioBytes = new Uint8Array(arrayBuf)
+    assertNonEmptyAudioPayload(audioBytes, baseMime)
+
     return {
-      bytes: new Uint8Array(arrayBuf),
+      bytes: audioBytes,
       mimeType: baseMime,
       filename: buildSafeAudioFilename(rawFilename, ext),
       hintDurationSeconds,
@@ -158,9 +179,7 @@ async function readAudioUpload(
   }
 
   const bytes = await readRawBody(req, maxBytes)
-  if (bytes.byteLength === 0) {
-    throw new HttpError(400, 'empty_audio', 'Audio payload cannot be empty')
-  }
+  assertNonEmptyAudioPayload(bytes, baseMime)
   const rawFilename = decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '').trim()
   return {
     bytes,

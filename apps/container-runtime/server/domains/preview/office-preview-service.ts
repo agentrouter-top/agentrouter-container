@@ -11,9 +11,39 @@ import {
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/
 export const DEFAULT_OFFICE_PREVIEW_TIMEOUT_MS = 60_000
+export const DEFAULT_PRESENTATION_PREVIEW_TIMEOUT_MS = 120_000
+const CONFIG_DEFAULT_PREVIEW_TIMEOUT_MS = 45_000
+const LARGE_OFFICE_PREVIEW_BYTES_THRESHOLD = 1_500_000
+const PRESENTATION_PREVIEW_EXTS = new Set(['.ppt', '.pptx', '.pptm', '.odp', '.dps'])
 const DEFAULT_RETRY_DELAY_MS = 350
 const DEFAULT_MAX_BYTES = 40 * 1024 * 1024
 export const DEFAULT_MAX_CONVERTED_PDF_BYTES = 50 * 1024 * 1024
+
+export function resolveEffectivePreviewTimeoutMs({
+  safeExt,
+  fileBytesLength,
+  requestedTimeoutMs,
+}: {
+  safeExt: string
+  fileBytesLength: number
+  requestedTimeoutMs?: number
+}): number {
+  const base =
+    typeof requestedTimeoutMs === 'number' && Number.isFinite(requestedTimeoutMs)
+      ? Math.max(1_000, Math.floor(requestedTimeoutMs))
+      : DEFAULT_OFFICE_PREVIEW_TIMEOUT_MS
+  const isDefaultBudget =
+    requestedTimeoutMs === undefined ||
+    base === CONFIG_DEFAULT_PREVIEW_TIMEOUT_MS ||
+    base === DEFAULT_OFFICE_PREVIEW_TIMEOUT_MS
+  const isHeavyDeck =
+    PRESENTATION_PREVIEW_EXTS.has(safeExt.toLowerCase()) ||
+    fileBytesLength >= LARGE_OFFICE_PREVIEW_BYTES_THRESHOLD
+  if (isDefaultBudget && isHeavyDeck) {
+    return Math.max(base, DEFAULT_PRESENTATION_PREVIEW_TIMEOUT_MS)
+  }
+  return base
+}
 
 const MIME_TO_SAFE_EXT: Record<string, string> = {
   'application/msword': '.doc',
@@ -312,7 +342,11 @@ export async function convertOfficeFileToPdf(
     const endpoint = `${cleanGotenbergUrl}/forms/libreoffice/convert`
     const traceId = `ar-prev-${randomUUID().slice(0, 12)}`
     const startedAt = Date.now()
-    const totalTimeoutMs = Math.max(1_000, timeoutMs)
+    const totalTimeoutMs = resolveEffectivePreviewTimeoutMs({
+      safeExt,
+      fileBytesLength: fileBytes.byteLength,
+      requestedTimeoutMs: options.timeoutMs,
+    })
     const deadline = startedAt + totalTimeoutMs
     const maxAttempts = 2
     const logBase = {
@@ -321,6 +355,7 @@ export async function convertOfficeFileToPdf(
       ext: safeExt,
       bytes: fileBytes.byteLength,
       sha256: cleanSha.slice(0, 12),
+      timeoutMs: totalTimeoutMs,
     }
 
     let response: Response | null = null
@@ -368,6 +403,20 @@ export async function convertOfficeFileToPdf(
             'preview_conversion_timeout',
             '文档在线转换超时，请稍后重试或下载原件查看',
           )
+        }
+        const canRetryNetwork =
+          attempt < maxAttempts && deadline - Date.now() > Math.max(5_000, retryDelayMs + 1_000)
+        if (canRetryNetwork) {
+          logWarn('conversion_network_retry', {
+            ...logBase,
+            attempt,
+            status: 502,
+            elapsedMs,
+            attemptMs: Date.now() - attemptStartedAt,
+            error: errMsg.slice(0, 240),
+          })
+          await sleepMs(Math.min(retryDelayMs, Math.max(0, deadline - Date.now() - 1_000)))
+          continue
         }
         logWarn('conversion_network_error', {
           ...logBase,
