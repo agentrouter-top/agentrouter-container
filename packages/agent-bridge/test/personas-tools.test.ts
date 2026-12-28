@@ -244,8 +244,8 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
     const heartbeats = new HeartbeatManager(client)
     const tools = createBridgeTools({ client, heartbeats, workDir: '/tmp/persona-test' })
 
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(53)
-    expect(tools).toHaveLength(53)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(55)
+    expect(tools).toHaveLength(55)
     const toolNames = tools.map((t) => t.name)
     for (const expectedName of [
       'container_persona_list',
@@ -289,7 +289,7 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
 
     const listResp = await rpc(1, 'tools/list')
     const listedTools = (listResp.result as { tools: Array<{ name: string }> }).tools
-    expect(listedTools).toHaveLength(53)
+    expect(listedTools).toHaveLength(55)
 
     const callList = await rpc(2, 'tools/call', {
       name: 'container_persona_list',

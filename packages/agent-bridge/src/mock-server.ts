@@ -1207,6 +1207,11 @@ export class InMemoryContainerServer {
       const projectFiles = [...this.files.values()]
         .filter((f) => f.meta.projectId === project.id)
         .map((f) => f.meta)
+        .sort((a, b) => {
+          const bTs = Date.parse(b.updatedAt ?? b.createdAt) || 0
+          const aTs = Date.parse(a.updatedAt ?? a.createdAt) || 0
+          return bTs - aTs || a.id.localeCompare(b.id)
+        })
       const directoryIndex = buildMockDirectoryIndex(projectFiles, {
         sharedCustomer: sharedCustomer.length,
         sharedStudio: sharedStudio.length,
@@ -1536,7 +1541,7 @@ export class InMemoryContainerServer {
             sha256,
             version: nextVerLabel,
             versionNum: nextVerNum,
-            updatedAt: nowIso(),
+            updatedAt: monotonicIso(existing.meta.updatedAt ?? existing.meta.createdAt),
           }
           existing.bytes = bytes
           const agentId = headerStr(req, 'x-agent-id')?.trim() || project.claimedBy || 'agent'
@@ -1561,6 +1566,7 @@ export class InMemoryContainerServer {
           return
         }
       }
+      const createdTs = nowIso()
       const meta: SandboxFile = {
         id: `fil_${randomUUID().slice(0, 12)}`,
         projectId: project.id,
@@ -1574,7 +1580,8 @@ export class InMemoryContainerServer {
         version: nextVersion,
         versionNum: 1,
         uploadedBy: 'agent',
-        createdAt: nowIso(),
+        createdAt: createdTs,
+        updatedAt: createdTs,
       }
       this.files.set(meta.id, { meta, bytes })
       sendJson(res, 201, {
@@ -1836,6 +1843,8 @@ export class InMemoryContainerServer {
           mimeType: stored.meta.mimeType,
           bytes: stored.meta.bytes,
           sha256: stored.meta.sha256,
+          ...(stored.meta.versionNum ? { versionNum: stored.meta.versionNum } : {}),
+          updatedAt: stored.meta.updatedAt ?? stored.meta.createdAt,
           role: ref.role,
           description: ref.description,
         })
@@ -3169,6 +3178,13 @@ export class InMemoryContainerServer {
 
 function nowIso(): string {
   return new Date().toISOString()
+}
+
+function monotonicIso(prev?: string | null): string {
+  const nowMs = Date.now()
+  const prevMs = prev ? Date.parse(prev) : NaN
+  const nextMs = Number.isFinite(prevMs) ? Math.max(nowMs, prevMs + 1) : nowMs
+  return new Date(nextMs).toISOString()
 }
 
 function headerStr(req: IncomingMessage, name: string): string | undefined {

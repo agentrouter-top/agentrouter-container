@@ -349,6 +349,7 @@ export class CloudTextDomain {
             ],
           )
           file = mapSandboxFile(updatedRes.rows[0]!)
+          await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
           created = false
         } else {
           await assertProjectStorageDeltaTx(
@@ -610,6 +611,7 @@ export class CloudTextDomain {
               [draftId, project.id, stored.bytes, stored.sha256, stored.storageRelPath, draftVersion],
             )
             file = mapSandboxFile(updatedRes.rows[0]!)
+            await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
           } else {
             if (isSha256Equal(nextSha256, currentSha)) {
               return {
@@ -717,6 +719,7 @@ export class CloudTextDomain {
             ],
           )
           file = mapSandboxFile(updatedRes.rows[0]!)
+          await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [project.id])
         }
 
         let event: ProjectEvent | null = null

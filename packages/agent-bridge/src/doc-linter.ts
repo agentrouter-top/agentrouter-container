@@ -14,6 +14,7 @@ import { assertPathSafelyInsideRoot, isPathSafelyInsideRoot } from './path-safet
 export const DEFAULT_FORBIDDEN_TERMS: readonly string[] = [] as const
 
 export const DOC_CI_CONFIG_FILENAME = '.doc-ci.json'
+export const DOC_CI_ALT_CONFIG_FILENAME = '.docci.json'
 
 const GENERIC_UPPER_NOISE = new Set([
   'ID', 'OK', 'NO', 'VS', 'TBD', 'TODO', 'FIXME', 'HTTP', 'HTTPS', 'JSON',
@@ -254,23 +255,31 @@ function segmentMarkdownGroups(lines: readonly string[]): DocItem[][] {
   return groups
 }
 
-/** Load optional `<sandboxDir>/.doc-ci.json` (returns null if absent; rejects symlinks). */
+/** Load optional `<sandboxDir>/.doc-ci.json` or `.docci.json` (returns null if absent; rejects symlinks). */
 export async function loadProjectDocCiConfig(sandboxDir: string): Promise<ProjectDocCiConfig | null> {
   const root = path.resolve(sandboxDir)
-  const cfgPath = path.join(root, DOC_CI_CONFIG_FILENAME)
+  let cfgPath = path.join(root, DOC_CI_CONFIG_FILENAME)
+  let activeFilename = DOC_CI_CONFIG_FILENAME
   let st
   try {
     st = await lstat(cfgPath)
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null
-    throw err
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+    cfgPath = path.join(root, DOC_CI_ALT_CONFIG_FILENAME)
+    activeFilename = DOC_CI_ALT_CONFIG_FILENAME
+    try {
+      st = await lstat(cfgPath)
+    } catch (err2) {
+      if ((err2 as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      throw err2
+    }
   }
   if (st.isSymbolicLink() || !(await isPathSafelyInsideRoot(root, cfgPath))) {
-    throw new Error(`Refusing unsafe ${DOC_CI_CONFIG_FILENAME} outside sandbox`)
+    throw new Error(`Refusing unsafe ${activeFilename} outside sandbox`)
   }
   const parsed = JSON.parse(await readFile(cfgPath, 'utf8')) as unknown
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`${DOC_CI_CONFIG_FILENAME} must be a JSON object`)
+    throw new Error(`${activeFilename} must be a JSON object`)
   }
   const obj = parsed as Record<string, unknown>
   const toStrArray = (v: unknown): string[] | undefined =>

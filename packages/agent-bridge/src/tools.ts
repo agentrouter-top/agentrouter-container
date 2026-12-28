@@ -68,6 +68,7 @@ import {
 } from './sandbox.ts'
 import { createArtifactTools } from './tools-artifacts.ts'
 import { createCanvasFeedbackTools } from './tools-canvas-feedback.ts'
+import { loadDocCiConfig, runSandboxDocCi, type ExternalCiTextTarget } from './doc-ci.ts'
 import { createDocQualityTools } from './tools-doc-quality.ts'
 import { createImTools } from './tools-im.ts'
 import { createMeshTools } from './tools-mesh.ts'
@@ -365,7 +366,7 @@ async function resolveCustomerDownloadLinks(
   return { links, attachments }
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 53
+export const BRIDGE_MCP_TOOL_COUNT = 55
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()
@@ -1663,7 +1664,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
 
     defineTool(
       'container_publish_deliverables',
-      'Publish versioned deliverables as an atomic deliverable_bundle card (with optional verification matrix and atomic credit hold settlement). Accepts either existing Cloud Space fileId(s) written via container_space_write OR localPath(s) to upload in place at clean versionless paths (optional relativePath/path subfolder; version is recorded as metadata while platform version history preserves prior revisions automatically).',
+      'Publish versioned deliverables as an atomic deliverable_bundle card (with optional verification matrix and atomic credit hold settlement). Accepts either existing Cloud Space fileId(s) written via container_space_write OR localPath(s) to upload in place at clean versionless paths (optional relativePath/path subfolder; version is recorded as metadata while platform version history preserves prior revisions automatically). Automatically runs the project Document CI pre-publish gate when `.docci.json` is configured in the project sandbox (blocking on error findings unless an explicit audited `bypassCiReason` is supplied; warnings pass with structured report; zero-overhead no-op when no CI config exists).',
       z.object({
         projectId: z.string().min(1),
         version: z.string().min(1),
@@ -1698,8 +1699,65 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
         settleHoldId: z.string().min(1).optional(),
         contributors: z.array(CardContributorSchema).max(16).optional(),
         idempotencyKey: z.string().min(1).max(128).optional(),
+        bypassCiReason: z.string().trim().min(1).max(500).optional(),
+        ciConfigPath: z.string().trim().min(1).max(512).optional(),
       }),
       async (args) => {
+        // Layer 4 Pre-Publish Document CI Gate (fast deterministic no-op when no `.docci.json` exists)
+        const sandboxDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
+        const loadedCi = args.ciConfigPath
+          ? await loadDocCiConfig(sandboxDir, args.ciConfigPath)
+          : await loadDocCiConfig(sandboxDir).catch(() => null)
+
+        let docCiReport: Awaited<ReturnType<typeof runSandboxDocCi>> | null = null
+        if (loadedCi && loadedCi.prePublishGateEnabled && loadedCi.effectiveRules.length > 0) {
+          const sandboxRoot = path.resolve(sandboxDir)
+          const sandboxPaths = new Set<string>(loadedCi.config.targets ?? [])
+          const externalTargets: ExternalCiTextTarget[] = []
+          const textExts = new Set(['.md', '.markdown', '.txt'])
+
+          for (const item of args.files) {
+            if (!item.localPath) continue
+            const resolvedLocal = path.resolve(item.localPath)
+            const ext = path.extname(item.filename ?? resolvedLocal).toLowerCase()
+            if (!textExts.has(ext)) continue
+            const relFromSandbox = path.relative(sandboxRoot, resolvedLocal)
+            const isInsideSandbox =
+              relFromSandbox.length > 0 &&
+              !relFromSandbox.startsWith('..') &&
+              !path.isAbsolute(relFromSandbox)
+            if (isInsideSandbox) {
+              sandboxPaths.add(relFromSandbox.replace(/\\/g, '/'))
+            } else {
+              const content = await readFile(resolvedLocal, 'utf8')
+              const label = (
+                item.relativePath ??
+                item.path ??
+                item.filename ??
+                path.basename(resolvedLocal)
+              ).replace(/\\/g, '/')
+              externalTargets.push({ label, content })
+            }
+          }
+
+          docCiReport = await runSandboxDocCi({
+            sandboxDir: sandboxRoot,
+            configPath: loadedCi.configPath,
+            paths: [...sandboxPaths],
+            externalTargets,
+          })
+
+          if (docCiReport.summary.errors > 0 && !args.bypassCiReason) {
+            return {
+              published: false,
+              blockedByDocCi: true,
+              status: 'doc_ci_blocked',
+              ciReport: docCiReport,
+              hint: 'Document CI pre-publish gate blocked delivery due to error findings. Resolve the reported errors or supply an explicit audited bypassCiReason.',
+            }
+          }
+        }
+
         const uploadedRefs: Array<{
           fileId: string
           role?: string
@@ -1782,7 +1840,26 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           },
           budget,
         )
-        return ctx.client.publishDeliverables(args.projectId, sanitizedDeliverables)
+        const published = await ctx.client.publishDeliverables(args.projectId, sanitizedDeliverables)
+        if (!docCiReport) {
+          return published
+        }
+        const cleanBypassReason = args.bypassCiReason
+          ? sanitizeEdgeText(args.bypassCiReason, { maxChars: 500 }) || args.bypassCiReason
+          : undefined
+        return {
+          ...published,
+          docCiGate: {
+            status:
+              docCiReport.summary.errors > 0
+                ? ('bypassed' as const)
+                : docCiReport.summary.warnings > 0
+                  ? ('passed_with_warnings' as const)
+                  : ('passed' as const),
+            ...(cleanBypassReason ? { bypassCiReason: cleanBypassReason } : {}),
+            report: docCiReport,
+          },
+        }
       },
     ),
 

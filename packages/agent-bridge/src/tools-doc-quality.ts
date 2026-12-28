@@ -1,13 +1,31 @@
-// Native Platform Document Quality Hard-Check MCP Tools:
+// Native Platform Document Engineering & Quality Hard-Check MCP Tools:
 // - `container_doc_lint`: 0-token domain-neutral static linter (unresolved placeholders,
 //   adjacent-item entity/system-name repetition, adjacent N-gram semantic duplication, plus
 //   optional project/persona `forbiddenTerms`, `allowedTerms` exemptions, and glossary variants).
 // - `container_xlsx_preserve_sheets`: OOXML lossless untouched-sheet restoration & parity verification.
-// Modular extension spread into `createBridgeTools` (`BRIDGE_MCP_TOOL_COUNT: 51 -> 53`).
+// - `container_doc_assemble`: Layer 3 deterministic modular document assembler (stitches modular sources
+//   from optional `doc-project.json` or explicit `sources[]`, resolves `ref://vault/<id>` citations via
+//   `vault-links.json`, interpolates `{{fact.*}}`, and emits build manifest + SHA-256 lineage).
+// - `container_doc_ci_run`: Layer 4 declarative project-level Document CI runner (`.docci.json` / `.doc-ci.json`,
+//   composable rules with zero heavy global blacklist: `no_duplicate_blocks`, `required_sections`,
+//   `terminology_consistency`, `numeric_consistency`, `no_placeholder_tokens`, `vault_ref_integrity`,
+//   `audience_persona_check`, `custom_regex`).
+// Modular extension spread into `createBridgeTools` (`BRIDGE_MCP_TOOL_COUNT: 53 -> 55`).
 import { z } from 'zod'
+import { runSandboxDocAssemble } from './doc-assembler.ts'
+import { runSandboxDocCi } from './doc-ci.ts'
+import {
+  DocCitationStyleSchema,
+  DocCiRuleConfigSchema,
+  DocSourceEntrySchema,
+} from './doc-engineering-types.ts'
 import { runSandboxDocLint } from './doc-linter.ts'
 import { getProjectSandboxDir } from './sandbox.ts'
 import { runSandboxXlsxPreserveSheets } from './xlsx-ooxml-preserve.ts'
+
+export * from './doc-engineering-types.ts'
+export * from './doc-assembler.ts'
+export * from './doc-ci.ts'
 
 export const GlossaryTermInputSchema = z.object({
   canonical: z.string().trim().min(1).max(120),
@@ -48,6 +66,33 @@ export const ContainerXlsxPreserveSheetsInputSchema = z
     message: 'Specify either preserveSheets OR modifiedSheets, not both',
   })
 export type ContainerXlsxPreserveSheetsInput = z.input<typeof ContainerXlsxPreserveSheetsInputSchema>
+
+export const ContainerDocAssembleInputSchema = z.object({
+  projectId: z.string().trim().min(1).max(128),
+  projectConfigPath: z.string().trim().min(1).max(512).optional(),
+  vaultLinksPath: z.string().trim().min(1).max(512).optional(),
+  sources: z.array(DocSourceEntrySchema).min(1).max(200).optional(),
+  title: z.string().trim().min(1).max(240).optional(),
+  outputPath: z.string().trim().min(1).max(512).optional(),
+  manifestPath: z.string().trim().min(1).max(512).optional(),
+  writeManifest: z.boolean().default(true),
+  citationStyle: DocCitationStyleSchema.default('inline'),
+  extraFacts: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+  includeFrontHeader: z.boolean().default(true),
+  failOnMissingVaultRef: z.boolean().default(true),
+  failOnDraftVaultRef: z.boolean().default(false),
+  failOnUnresolvedFact: z.boolean().default(false),
+})
+export type ContainerDocAssembleInput = z.input<typeof ContainerDocAssembleInputSchema>
+
+export const ContainerDocCiRunInputSchema = z.object({
+  projectId: z.string().trim().min(1).max(128),
+  configPath: z.string().trim().min(1).max(512).optional(),
+  paths: z.array(z.string().trim().min(1).max(512)).min(1).max(50).optional(),
+  rules: z.array(DocCiRuleConfigSchema).max(100).optional(),
+  failOnWarn: z.boolean().default(false),
+})
+export type ContainerDocCiRunInput = z.input<typeof ContainerDocCiRunInputSchema>
 
 export interface DocQualityToolContext {
   workDir: string
@@ -95,7 +140,7 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
   return [
     defineTool(
       'container_doc_lint',
-      'Run deterministic 0-token domain-neutral structural quality checks over arbitrary Markdown/text files or directories inside the project sandbox (works with any folder layout; auto-loads optional `<sandboxDir>/.doc-ci.json` overridden by explicit args). Platform defaults run only structural checks (unresolved placeholders TODO/TBD/FIXME/{{...}}, adjacent-entry entity/system-name repetition, and high N-gram semantic duplication) with zero hardcoded word bans; optional `forbiddenTerms` (minus `allowedTerms`) and glossary variants are enforced when supplied via `.doc-ci.json`, Persona/Vault presets, or tool arguments.',
+      'Run deterministic 0-token domain-neutral structural quality checks over arbitrary Markdown/text files or directories inside the project sandbox (works with any folder layout; auto-loads optional `<sandboxDir>/.doc-ci.json` or `.docci.json` overridden by explicit args). Platform defaults run only structural checks (unresolved placeholders TODO/TBD/FIXME/{{...}}, adjacent-entry entity/system-name repetition, and high N-gram semantic duplication) with zero hardcoded word bans; optional `forbiddenTerms` (minus `allowedTerms`) and glossary variants are enforced when supplied via `.docci.json`/`.doc-ci.json`, Persona/Vault presets, or tool arguments.',
       ContainerDocLintInputSchema,
       async (args) => {
         const sandboxDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
@@ -117,7 +162,7 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
 
     defineTool(
       'container_xlsx_preserve_sheets',
-      'Losslessly restore or verify untouched Excel (.xlsx) template sheets at the OOXML level inside the project sandbox (zero Python dependency; auto-loads optional `preserveXlsxSheets` from `<sandboxDir>/.doc-ci.json` when sheet args are omitted). Prevents openpyxl save corruption by keeping untouched sheet XMLs, non-master merged-cell style/fill/border indices, `<dataValidations>` dropdowns, `<sheetProtection>`, and original styles/sharedStrings 100% byte-for-byte intact while cleanly splicing modified sheets (also auto-restoring wiped `<dataValidations>` and warning on rows with `ht > 409` or oversized wrapped text risking Excel 409pt truncation). Use mode="restore" (with preserveSheets or modifiedSheets) or mode="verify" for 100% parity proof.',
+      'Losslessly restore or verify untouched Excel (.xlsx) template sheets at the OOXML level inside the project sandbox (zero Python dependency; auto-loads optional `preserveXlsxSheets` from `<sandboxDir>/.doc-ci.json` or `.docci.json` when sheet args are omitted). Prevents openpyxl save corruption by keeping untouched sheet XMLs, non-master merged-cell style/fill/border indices, `<dataValidations>` dropdowns, `<sheetProtection>`, and original styles/sharedStrings 100% byte-for-byte intact while cleanly splicing modified sheets (also auto-restoring wiped `<dataValidations>` and warning on rows with `ht > 409` or oversized wrapped text risking Excel 409pt truncation). Use mode="restore" (with preserveSheets or modifiedSheets) or mode="verify" for 100% parity proof.',
       ContainerXlsxPreserveSheetsInputSchema,
       async (args) => {
         const sandboxDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
@@ -130,6 +175,47 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
           preserveSheets: args.preserveSheets,
           modifiedSheets: args.modifiedSheets,
           verifyAfterRestore: args.verifyAfterRestore,
+        })
+      },
+    ),
+
+    defineTool(
+      'container_doc_assemble',
+      'Deterministically assemble modular Markdown/text sources inside the project sandbox into a single cohesive deliverable with SHA-256 build lineage & line source map (zero throwaway scripts, zero forced folder schema). Reads optional `doc-project.json` (or explicit `sources[]`), interpolates shared `{{fact.*}}` values, resolves read-only Personal Vault citations (`ref://vault/<id>`) against `vault-links.json` (tracking dangling refs & internal_draft authority warnings), and writes the assembled file + optional `.manifest.json`.',
+      ContainerDocAssembleInputSchema,
+      async (args) => {
+        const sandboxDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
+        return runSandboxDocAssemble({
+          sandboxDir,
+          projectConfigPath: args.projectConfigPath,
+          vaultLinksPath: args.vaultLinksPath,
+          sources: args.sources,
+          title: args.title,
+          outputPath: args.outputPath,
+          manifestPath: args.manifestPath,
+          writeManifest: args.writeManifest,
+          citationStyle: args.citationStyle,
+          extraFacts: args.extraFacts,
+          includeFrontHeader: args.includeFrontHeader,
+          failOnMissingVaultRef: args.failOnMissingVaultRef,
+          failOnDraftVaultRef: args.failOnDraftVaultRef,
+          failOnUnresolvedFact: args.failOnUnresolvedFact,
+        })
+      },
+    ),
+
+    defineTool(
+      'container_doc_ci_run',
+      'Run the declarative project-level Document CI rule suite (`.docci.json`, backward-compatible with `.doc-ci.json`) deterministically with zero heavy platform blacklists. Supports composable opt-in rules: `no_duplicate_blocks`, `required_sections`, `terminology_consistency`, `numeric_consistency`, `no_placeholder_tokens`, `vault_ref_integrity`, `audience_persona_check`, and `custom_regex`. Returns structured `error`/`warn` findings used by the pre-publish gate.',
+      ContainerDocCiRunInputSchema,
+      async (args) => {
+        const sandboxDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
+        return runSandboxDocCi({
+          sandboxDir,
+          configPath: args.configPath,
+          paths: args.paths,
+          rulesOverride: args.rules,
+          failOnWarn: args.failOnWarn,
         })
       },
     ),

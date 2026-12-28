@@ -11,6 +11,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AgentBridgeClient } from './client.ts'
+import { runSandboxDocAssemble } from './doc-assembler.ts'
+import { runSandboxDocCi } from './doc-ci.ts'
+import { DocCitationStyleSchema, type DocCitationStyle } from './doc-engineering-types.ts'
 import { HeartbeatManager } from './heartbeat.ts'
 import { McpStdioServer } from './mcp-server.ts'
 import {
@@ -89,6 +92,26 @@ export interface WatchDrainCliResult {
   elapsedMs: number
 }
 
+export interface DocAssembleCliConfig {
+  sandboxDir: string
+  projectConfigPath?: string
+  vaultLinksPath?: string
+  outputPath?: string
+  manifestPath?: string
+  writeManifest: boolean
+  citationStyle: DocCitationStyle
+  failOnMissingVaultRef: boolean
+  failOnDraftVaultRef: boolean
+  failOnUnresolvedFact: boolean
+}
+
+export interface DocCiCliConfig {
+  sandboxDir: string
+  configPath?: string
+  paths?: string[]
+  failOnWarn: boolean
+}
+
 export type ParsedCliArgs =
   | { mode: 'run'; config: BridgeCliConfig }
   | { mode: 'watch'; config: WatchConfig }
@@ -97,6 +120,8 @@ export type ParsedCliArgs =
   | { mode: 'signal-wait'; config: SignalWaitConfig }
   | { mode: 'signal-ack'; config: SignalAckConfig }
   | { mode: 'signal-reply'; config: SignalReplyConfig }
+  | { mode: 'doc-assemble'; config: DocAssembleCliConfig }
+  | { mode: 'doc-ci'; config: DocCiCliConfig }
   | ParsedOperatorCliCommand
   | { mode: 'help' }
   | { mode: 'version' }
@@ -112,6 +137,8 @@ Subcommands:
   signal-wait                          0-token blocking waiter for unread platform signals (spool or SSE)
   signal-ack <signalId>                Acknowledge or resolve a platform signal (POST /api/bridge/v1/signals/:id/ack)
   signal-reply <signalId>              Reply to a platform signal & deliver <platform_ops_reply> to Project Frontdesk
+  doc-assemble [--sandbox <dir>]       Deterministically assemble modular docs + resolve ref://vault/* citations + manifest
+  doc-ci [--sandbox <dir>]             Run declarative project Document CI (.docci.json / .doc-ci.json) with exit code 0/1
   op-pulse <subject>                   Operator v1: single-call tenant pulse (AR_OPERATOR_TOKEN required)
   op-fleet                             Operator v1: single-call live fleet health, executors & errors
   op-audit                             Operator v1: reverse-chronological immutable audit ledger
@@ -268,6 +295,94 @@ export function parseCliArgs(
     if (rest.includes('--help') || rest.includes('-h')) return { mode: 'help' }
     if (rest.includes('--version') || rest.includes('-v')) return { mode: 'version' }
     return parseOperatorCliArgs(argv[0], rest, env)
+  }
+
+  if (argv[0] === 'doc-assemble') {
+    const rest = argv.slice(1)
+    if (rest.includes('--help') || rest.includes('-h')) return { mode: 'help' }
+    if (rest.includes('--version') || rest.includes('-v')) return { mode: 'version' }
+    let sandboxDir = process.cwd()
+    let projectConfigPath: string | undefined
+    let vaultLinksPath: string | undefined
+    let outputPath: string | undefined
+    let manifestPath: string | undefined
+    let writeManifest = true
+    let citationStyle: DocCitationStyle = 'inline'
+    let failOnMissingVaultRef = true
+    let failOnDraftVaultRef = false
+    let failOnUnresolvedFact = false
+
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]!
+      const next = () => {
+        const val = rest[i + 1]
+        if (!val || val.startsWith('--')) throw new Error(`Missing value for ${arg}`)
+        i += 1
+        return val
+      }
+      if (arg === '--sandbox') sandboxDir = path.resolve(next())
+      else if (arg === '--config') projectConfigPath = next()
+      else if (arg === '--vault-links') vaultLinksPath = next()
+      else if (arg === '--output') outputPath = next()
+      else if (arg === '--manifest-path') manifestPath = next()
+      else if (arg === '--no-manifest') writeManifest = false
+      else if (arg === '--citation-style') citationStyle = DocCitationStyleSchema.parse(next())
+      else if (arg === '--allow-missing-vault-ref') failOnMissingVaultRef = false
+      else if (arg === '--fail-on-draft-vault-ref') failOnDraftVaultRef = true
+      else if (arg === '--fail-on-unresolved-fact') failOnUnresolvedFact = true
+      else throw new Error(`Unknown flag for doc-assemble: ${arg}`)
+    }
+    return {
+      mode: 'doc-assemble',
+      config: {
+        sandboxDir,
+        ...(projectConfigPath ? { projectConfigPath } : {}),
+        ...(vaultLinksPath ? { vaultLinksPath } : {}),
+        ...(outputPath ? { outputPath } : {}),
+        ...(manifestPath ? { manifestPath } : {}),
+        writeManifest,
+        citationStyle,
+        failOnMissingVaultRef,
+        failOnDraftVaultRef,
+        failOnUnresolvedFact,
+      },
+    }
+  }
+
+  if (argv[0] === 'doc-ci') {
+    const rest = argv.slice(1)
+    if (rest.includes('--help') || rest.includes('-h')) return { mode: 'help' }
+    if (rest.includes('--version') || rest.includes('-v')) return { mode: 'version' }
+    let sandboxDir = process.cwd()
+    let configPath: string | undefined
+    const paths: string[] = []
+    let failOnWarn = false
+
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]!
+      const next = () => {
+        const val = rest[i + 1]
+        if (!val || val.startsWith('--')) throw new Error(`Missing value for ${arg}`)
+        i += 1
+        return val
+      }
+      if (arg === '--sandbox') sandboxDir = path.resolve(next())
+      else if (arg === '--config') configPath = next()
+      else if (arg === '--paths') {
+        for (const p of next().split(',').map((s) => s.trim()).filter(Boolean)) paths.push(p)
+      } else if (arg === '--fail-on-warn') failOnWarn = true
+      else if (!arg.startsWith('--')) paths.push(arg)
+      else throw new Error(`Unknown flag for doc-ci: ${arg}`)
+    }
+    return {
+      mode: 'doc-ci',
+      config: {
+        sandboxDir,
+        ...(configPath ? { configPath } : {}),
+        ...(paths.length > 0 ? { paths } : {}),
+        failOnWarn,
+      },
+    }
   }
 
   let subcommand: 'mcp' | 'watch' | 'sidecar' | 'signal-wait' | 'signal-ack' | 'signal-reply' =
@@ -1080,6 +1195,20 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
   }
   if (parsed.mode === 'version') {
     process.stderr.write('agentrouter-bridge 0.1.0\n')
+    return
+  }
+
+  if (parsed.mode === 'doc-assemble') {
+    const result = await runSandboxDocAssemble(parsed.config)
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    if (!result.ok) process.exitCode = 1
+    return
+  }
+
+  if (parsed.mode === 'doc-ci') {
+    const result = await runSandboxDocCi(parsed.config)
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    if (!result.ok) process.exitCode = 1
     return
   }
 

@@ -80,7 +80,7 @@ describe('StoreExecutorHeartbeatReporter', () => {
       workDir: os.tmpdir(),
     })
     expect(tools.length).toBe(BRIDGE_MCP_TOOL_COUNT)
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(53)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(55)
   })
 
   it('detects host OS names cleanly across Windows, macOS, and Linux', () => {
