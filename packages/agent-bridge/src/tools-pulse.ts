@@ -6,6 +6,7 @@ import {
   AgentPulseSourceSchema,
   AgentPulseStatusSchema,
   CreateBridgePulseRequestBaseSchema,
+  isForbiddenAgentPulseFactKey,
   stripInternalXmlTags,
   validateBridgePulseScheduleInput,
   type AgentPulseFacts,
@@ -75,6 +76,7 @@ function scrubPulseFactsForTransport(
   if (!rawFacts) return undefined
   const out: AgentPulseFacts = {}
   for (const [k, v] of Object.entries(rawFacts)) {
+    if (!k || isForbiddenAgentPulseFactKey(k)) continue
     if (typeof v === 'string') {
       out[k] = scrubSignalText(stripInternalXmlTags(v), secrets).trim().slice(0, 500)
     } else {

@@ -148,7 +148,11 @@ export class BillingAccountsDomain {
        WHERE billing_account_id = $1
          AND status = 'active'
          AND period_end > NOW()
-       ORDER BY CASE WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 1 ELSE 0 END ASC, period_end DESC
+       ORDER BY CASE
+         WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 2
+         WHEN COALESCE(plan_kind, 'monthly_pool') = 'project_pack' THEN 1
+         ELSE 0
+       END ASC, period_end DESC
        LIMIT 1${forUpdate ? ' FOR UPDATE' : ''}`
     const { rows } = await client.query(sql, [billingAccountId])
     return rows[0] ? mapBillingSubscription(rows[0]) : null

@@ -51,6 +51,156 @@ export const DEFAULT_ROLLING_WINDOW_SECONDS = 18_000 as const
 export const WEEKLY_ROLLING_SECONDS = 604_800 as const
 export const MONTHLY_CYCLE_SECONDS = 2_592_000 as const
 export const DAILY_RESET_SECONDS = 86_400 as const
+export const WEEKLY_PLAN_CYCLE_DAYS = 28 as const
+export const WEEKLY_PLAN_WINDOWS_PER_CYCLE = 4 as const
+export const TOPUP_PACK_DEFAULT_CYCLE_DAYS = 90 as const
+export const MONTHLY_PLAN_DEFAULT_CYCLE_DAYS = 30 as const
+export const TRIAL_DEFAULT_CYCLE_DAYS = 14 as const
+
+/**
+ * Canonical default cycle duration (in days) when a declarative plan catalog entry omits `billingCycleDays`:
+ * - `weekly_rolling` plans default to `28` days (exact 4 × 7-day weekly reset windows — never a 5th reset!)
+ * - `project_pack` top-up packs default to `90` days (non-resetting)
+ * - `trial_welcome` / `referral_trial` default to `14` days
+ * - legacy `monthly_pool` defaults to `30` days
+ */
+export function resolveDefaultBillingCycleDays(
+  planKind?: PlanKind | null,
+  resetPolicy?: PoolResetPolicy | null,
+): number {
+  if (planKind === 'weekly_rolling' || resetPolicy === 'weekly_rolling') {
+    return WEEKLY_PLAN_CYCLE_DAYS
+  }
+  if (planKind === 'project_pack') {
+    return TOPUP_PACK_DEFAULT_CYCLE_DAYS
+  }
+  if (planKind === 'trial_welcome' || planKind === 'referral_trial') {
+    return TRIAL_DEFAULT_CYCLE_DAYS
+  }
+  return MONTHLY_PLAN_DEFAULT_CYCLE_DAYS
+}
+
+export interface PlanCycleWindow {
+  /** 1-based window index within the subscription cycle (1..4 for 28-day weekly-pool plans). */
+  index: number
+  startAt: string
+  endAt: string
+  isFinalWindow: boolean
+}
+
+export interface PlanResetSchedule {
+  periodStart: string
+  periodEnd: string
+  cycleDays: number
+  resetPolicy: PoolResetPolicy
+  windowCount: number
+  windows: PlanCycleWindow[]
+  /** Exact mid-cycle reset timestamps strictly inside `(periodStart, periodEnd)`. Never includes `periodEnd`. */
+  resetTimestamps: string[]
+}
+
+export function resetWindowSecondsForPolicy(policy: PoolResetPolicy): number | null {
+  if (policy === 'weekly_rolling') return WEEKLY_ROLLING_SECONDS
+  if (policy === 'monthly_cycle') return MONTHLY_CYCLE_SECONDS
+  if (policy === 'daily_soft_spill') return DAILY_RESET_SECONDS
+  return null
+}
+
+/**
+ * Pure deterministic subscription cycle & reset window calculator.
+ * For a 28-day `weekly_rolling` plan (`cycleDays: 28`), produces exact 4 × 7-day windows:
+ *   Window 1: [Day 0, Day 7)  -> reset #1 at Day 7
+ *   Window 2: [Day 7, Day 14) -> reset #2 at Day 14
+ *   Window 3: [Day 14, Day 21) -> reset #3 at Day 21
+ *   Window 4: [Day 21, Day 28) -> final window, expires at Day 28 (NEVER a 5th reset!).
+ * For a 90-day `project_pack` (`resetPolicy: 'never'`), produces 1 non-resetting 90-day window.
+ */
+export function computePlanResetSchedule(input: {
+  periodStart: Date | number | string
+  cycleDays: number
+  resetPolicy: PoolResetPolicy
+}): PlanResetSchedule {
+  const startMs =
+    input.periodStart instanceof Date
+      ? input.periodStart.getTime()
+      : typeof input.periodStart === 'number'
+        ? input.periodStart
+        : Date.parse(input.periodStart)
+  if (!Number.isFinite(startMs)) {
+    throw new Error('Invalid periodStart timestamp for computePlanResetSchedule')
+  }
+  const cycleDays = Math.max(1, Math.floor(input.cycleDays))
+  const periodEndMs = startMs + cycleDays * DAILY_RESET_SECONDS * 1000
+  const resetSec = resetWindowSecondsForPolicy(input.resetPolicy)
+
+  if (resetSec === null) {
+    return {
+      periodStart: new Date(startMs).toISOString(),
+      periodEnd: new Date(periodEndMs).toISOString(),
+      cycleDays,
+      resetPolicy: input.resetPolicy,
+      windowCount: 1,
+      windows: [
+        {
+          index: 1,
+          startAt: new Date(startMs).toISOString(),
+          endAt: new Date(periodEndMs).toISOString(),
+          isFinalWindow: true,
+        },
+      ],
+      resetTimestamps: [],
+    }
+  }
+
+  const stepMs = resetSec * 1000
+  const windows: PlanCycleWindow[] = []
+  const resetTimestamps: string[] = []
+  let cursor = startMs
+  let idx = 1
+  while (cursor < periodEndMs) {
+    const nextEnd = Math.min(cursor + stepMs, periodEndMs)
+    const isFinalWindow = nextEnd >= periodEndMs
+    windows.push({
+      index: idx,
+      startAt: new Date(cursor).toISOString(),
+      endAt: new Date(nextEnd).toISOString(),
+      isFinalWindow,
+    })
+    if (!isFinalWindow) {
+      resetTimestamps.push(new Date(nextEnd).toISOString())
+    }
+    cursor = nextEnd
+    idx += 1
+  }
+
+  return {
+    periodStart: new Date(startMs).toISOString(),
+    periodEnd: new Date(periodEndMs).toISOString(),
+    cycleDays,
+    resetPolicy: input.resetPolicy,
+    windowCount: windows.length,
+    windows,
+    resetTimestamps,
+  }
+}
+
+/**
+ * Locate the active cycle window at `now`, or `null` when before `periodStart` or at/after `periodEnd` (expired).
+ */
+export function getActivePlanCycleWindow(
+  schedule: PlanResetSchedule,
+  now: Date | number | string = Date.now(),
+): PlanCycleWindow | null {
+  const nowMs =
+    now instanceof Date ? now.getTime() : typeof now === 'number' ? now : Date.parse(now)
+  if (!Number.isFinite(nowMs)) return null
+  for (const win of schedule.windows) {
+    const startMs = Date.parse(win.startAt)
+    const endMs = Date.parse(win.endAt)
+    if (nowMs >= startMs && nowMs < endMs) return win
+  }
+  return null
+}
 
 export const CANONICAL_ENTITLEMENT_KEYS = [
   'collaborationModes',
@@ -88,44 +238,52 @@ export type ObjectiveMeterObservation = z.infer<typeof ObjectiveMeterObservation
 
 // ---- 2. Declarative Plan Catalog & Buy-Time Immutable Plan Snapshot --------------------------------------
 
-export const PlanCatalogEntrySchema = z.object({
-  planId: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{1,63}$/),
-  revision: z.string().trim().min(1).max(32).default('r1'),
-  label: z.string().trim().min(1).max(120),
-  badge: z.string().trim().max(40).optional(),
-  summary: z.string().trim().min(1).max(400),
-  tierOrder: z.number().int().min(0).max(999).default(0),
+export const PlanCatalogEntrySchema = z
+  .object({
+    planId: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{1,63}$/),
+    revision: z.string().trim().min(1).max(32).default('r1'),
+    label: z.string().trim().min(1).max(120),
+    badge: z.string().trim().max(40).optional(),
+    summary: z.string().trim().min(1).max(400),
+    tierOrder: z.number().int().min(0).max(999).default(0),
 
-  scope: PlanScopeSchema.default('app_scoped'),
-  planKind: PlanKindSchema.default('monthly_pool'),
-  /** Null/omitted for non-purchasable grant plans (trial_welcome / referral_trial); founder-configured only. */
-  priceFen: z.number().int().nonnegative().nullable().default(null),
-  priceCredits: z.number().int().nonnegative().nullable().default(null),
-  billingCycleDays: z.number().int().min(1).max(3660).nullable().default(30),
-  resetPolicy: PoolResetPolicySchema.default('monthly_cycle'),
-  /** Pool allowance in unified integer Points (¥1.00 = 100 points) and optional legacy billable tokens. */
-  poolPoints: z.number().int().nonnegative().default(0),
-  monthlyTokens: z.number().int().nonnegative().optional(),
-  /** Optional explicit gated-lane (worker) ceiling inside this pool; remainder stays protected Frontdesk reserve. */
-  workerPoolCapPoints: z.number().int().nonnegative().nullable().default(null),
-  /** Optional first-spend rolling burst window length in seconds (default 18_000 = 5h when windowCapPoints > 0). */
-  windowSeconds: z.number().int().positive().nullable().default(null),
-  /** Optional first-spend rolling burst cap in unified Points (`T0 + windowSeconds`); null/0 disables. */
-  windowCapPoints: z.number().int().nonnegative().nullable().default(null),
-  carryOverUnusedOnRenew: z.boolean().default(false),
-  walletOverflow: z.boolean().default(true),
-  waiveOutcomeFee: z.boolean().default(true),
-  allowImmediateUpload: z.boolean().default(true),
+    scope: PlanScopeSchema.default('app_scoped'),
+    planKind: PlanKindSchema.default('monthly_pool'),
+    /** Null/omitted for non-purchasable grant plans (trial_welcome / referral_trial); founder-configured only. */
+    priceFen: z.number().int().nonnegative().nullable().default(null),
+    priceCredits: z.number().int().nonnegative().nullable().default(null),
+    billingCycleDays: z.number().int().min(1).max(3660).nullable().optional(),
+    resetPolicy: PoolResetPolicySchema.default('monthly_cycle'),
+    /** Pool allowance in unified integer Points (¥1.00 = 100 points) and optional legacy billable tokens. */
+    poolPoints: z.number().int().nonnegative().default(0),
+    monthlyTokens: z.number().int().nonnegative().optional(),
+    /** Optional explicit gated-lane (worker) ceiling inside this pool; remainder stays protected Frontdesk reserve. */
+    workerPoolCapPoints: z.number().int().nonnegative().nullable().default(null),
+    /** Optional first-spend rolling burst window length in seconds (default 18_000 = 5h when windowCapPoints > 0). */
+    windowSeconds: z.number().int().positive().nullable().default(null),
+    /** Optional first-spend rolling burst cap in unified Points (`T0 + windowSeconds`); null/0 disables. */
+    windowCapPoints: z.number().int().nonnegative().nullable().default(null),
+    carryOverUnusedOnRenew: z.boolean().default(false),
+    walletOverflow: z.boolean().default(true),
+    waiveOutcomeFee: z.boolean().default(true),
+    allowImmediateUpload: z.boolean().default(true),
 
-  allowedApps: z.union([z.literal('*'), z.array(z.string().min(1).max(64)).min(1)]).default('*'),
-  dailyCapByApp: z.record(z.string().min(1).max(64), z.number().int().nonnegative()).default({}),
-  appBurnMultiplier: z.record(z.string().min(1).max(64), z.number().positive().max(10)).default({}),
+    allowedApps: z.union([z.literal('*'), z.array(z.string().min(1).max(64)).min(1)]).default('*'),
+    dailyCapByApp: z.record(z.string().min(1).max(64), z.number().int().nonnegative()).default({}),
+    appBurnMultiplier: z.record(z.string().min(1).max(64), z.number().positive().max(10)).default({}),
 
-  entitlements: EntitlementMapSchema.default({}),
-  laneQuotaPolicy: PlanLaneQuotaPolicyPatchSchema.optional(),
-  featureHighlights: z.array(z.string().trim().min(1).max(160)).max(20).default([]),
-  visibleOnPricingPage: z.boolean().default(true),
-})
+    entitlements: EntitlementMapSchema.default({}),
+    laneQuotaPolicy: PlanLaneQuotaPolicyPatchSchema.optional(),
+    featureHighlights: z.array(z.string().trim().min(1).max(160)).max(20).default([]),
+    visibleOnPricingPage: z.boolean().default(true),
+  })
+  .transform((val) => ({
+    ...val,
+    billingCycleDays:
+      val.billingCycleDays === undefined
+        ? resolveDefaultBillingCycleDays(val.planKind, val.resetPolicy)
+        : val.billingCycleDays,
+  }))
 export type PlanCatalogEntry = z.infer<typeof PlanCatalogEntrySchema>
 export type PlanCatalogEntryInput = z.input<typeof PlanCatalogEntrySchema>
 
@@ -142,6 +300,7 @@ export const PlanSnapshotSchema = z.object({
   scope: PlanScopeSchema.default('app_scoped'),
   planKind: PlanKindSchema.default('monthly_pool'),
   resetPolicy: PoolResetPolicySchema.default('monthly_cycle'),
+  billingCycleDays: z.number().int().min(1).max(3660).nullable().optional(),
   tierOrder: z.number().int().default(0),
   priceFen: z.number().int().nonnegative().nullable().default(null),
   priceCredits: z.number().int().nonnegative().nullable().default(null),
@@ -578,5 +737,125 @@ export function evaluateWaterfallDeduction(
     unsettledArrearsPoints: remainingGross,
     softSpillTriggered,
     lines,
+  }
+}
+
+// ---- 5. Soft 5-Hour Pace Advisory (Non-Blocking; Zero Cache-Miss Telemetry) -----------------------------
+
+export const DEFAULT_SOFT_5H_PACE_WINDOW_SECONDS = DEFAULT_ROLLING_WINDOW_SECONDS
+export const DEFAULT_SOFT_5H_PACE_WARN_RATIO_BPS = 2500 as const
+export const DEFAULT_SOFT_5H_PACE_COOLDOWN_SECONDS = 3600 as const
+
+export const Soft5hPaceAdvisoryConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  windowSeconds: z
+    .number()
+    .int()
+    .min(300)
+    .max(86_400)
+    .default(DEFAULT_SOFT_5H_PACE_WINDOW_SECONDS),
+  /** Basis points of the weekly pool burned in the rolling 5h window that triggers a gentle pace hint (default 2500 = 25%). */
+  warnRatioBps: z
+    .number()
+    .int()
+    .min(100)
+    .max(10_000)
+    .default(DEFAULT_SOFT_5H_PACE_WARN_RATIO_BPS),
+  /** Minimum cooldown between consecutive pace hints per project (seconds). */
+  cooldownSeconds: z
+    .number()
+    .int()
+    .min(0)
+    .max(86_400)
+    .default(DEFAULT_SOFT_5H_PACE_COOLDOWN_SECONDS),
+})
+export type Soft5hPaceAdvisoryConfig = z.infer<typeof Soft5hPaceAdvisoryConfigSchema>
+
+export const Soft5hPaceAdvisorySchema = z.object({
+  triggered: z.boolean(),
+  enabled: z.boolean(),
+  /** Always false: soft 5h pace advisory NEVER hard-blocks tool calls or worker dispatches. */
+  hardBlocked: z.literal(false),
+  windowHours: z.number().positive(),
+  rolling5hPointsBurned: z.number().int().nonnegative(),
+  weeklyPoolTotalPoints: z.number().int().nonnegative(),
+  weeklyPoolRemainingPoints: z.number().int().nonnegative(),
+  burnPercentOfWeeklyPool: z.number().int().nonnegative(),
+  warnThresholdPercent: z.number().int().min(1).max(100),
+  nextWeeklyResetAt: z.string().datetime().nullable(),
+  /** Concise non-intrusive hint for the primary Agent (null when not triggered or disabled). */
+  agentHint: z.string().max(400).nullable(),
+})
+export type Soft5hPaceAdvisory = z.infer<typeof Soft5hPaceAdvisorySchema>
+
+export interface EvaluateSoft5hPaceAdvisoryInput {
+  config: Partial<Soft5hPaceAdvisoryConfig>
+  rolling5hPointsBurned: number
+  weeklyPoolTotalPoints: number
+  weeklyPoolRemainingPoints: number
+  nextWeeklyResetAt?: string | null
+}
+
+/**
+ * Pure deterministic evaluator for the Soft 5h Pace Advisory.
+ * - Compares rolling 5h weighted points burn against the active weekly pool threshold.
+ * - NEVER hard-blocks (`hardBlocked: false` invariant); only weekly/total pool enforces hard quota.
+ * - Strictly omits all cache-miss / cache-drop / cache-hit telemetry fields.
+ */
+export function evaluateSoft5hPaceAdvisory(
+  input: EvaluateSoft5hPaceAdvisoryInput,
+): Soft5hPaceAdvisory {
+  const cfg = Soft5hPaceAdvisoryConfigSchema.parse(input.config)
+  const burned = Math.max(
+    0,
+    Math.floor(Number.isFinite(input.rolling5hPointsBurned) ? input.rolling5hPointsBurned : 0),
+  )
+  const total = Math.max(
+    0,
+    Math.floor(Number.isFinite(input.weeklyPoolTotalPoints) ? input.weeklyPoolTotalPoints : 0),
+  )
+  const remaining = Math.max(
+    0,
+    Math.floor(Number.isFinite(input.weeklyPoolRemainingPoints) ? input.weeklyPoolRemainingPoints : 0),
+  )
+  const windowHours = Math.max(0.5, Math.round((cfg.windowSeconds / 3600) * 10) / 10)
+  const warnThresholdPercent = Math.max(1, Math.min(100, Math.round(cfg.warnRatioBps / 100)))
+  const nextReset = input.nextWeeklyResetAt ?? null
+
+  if (!cfg.enabled || total <= 0) {
+    return {
+      triggered: false,
+      enabled: cfg.enabled,
+      hardBlocked: false,
+      windowHours,
+      rolling5hPointsBurned: burned,
+      weeklyPoolTotalPoints: total,
+      weeklyPoolRemainingPoints: remaining,
+      burnPercentOfWeeklyPool: total > 0 ? Math.floor((burned * 100) / total) : 0,
+      warnThresholdPercent,
+      nextWeeklyResetAt: nextReset,
+      agentHint: null,
+    }
+  }
+
+  const burnBps = Number((BigInt(burned) * 10_000n) / BigInt(total))
+  const burnPercentOfWeeklyPool = Math.floor(burnBps / 100)
+  const triggered = burned > 0 && burnBps >= cfg.warnRatioBps
+  const agentHint = triggered
+    ? `Soft pace advisory (non-blocking): ~${burnPercentOfWeeklyPool}% of the weekly pool (${burned}/${total} pts) was used in the last ${windowHours}h (${remaining} pts left this week). Consider pacing heavy multi-agent work smoothly.`
+    : null
+
+  return {
+    triggered,
+    enabled: true,
+    hardBlocked: false,
+    windowHours,
+    rolling5hPointsBurned: burned,
+    weeklyPoolTotalPoints: total,
+    weeklyPoolRemainingPoints: remaining,
+    burnPercentOfWeeklyPool,
+    warnThresholdPercent,
+    nextWeeklyResetAt: nextReset,
+    agentHint,
   }
 }

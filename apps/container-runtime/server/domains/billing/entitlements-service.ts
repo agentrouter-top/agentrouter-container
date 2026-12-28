@@ -498,7 +498,11 @@ export class EntitlementsService {
            AND status = 'active'
            AND period_end > NOW()
          ORDER BY
-           CASE WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 1 ELSE 0 END ASC,
+           CASE
+             WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 2
+             WHEN COALESCE(plan_kind, 'monthly_pool') = 'project_pack' THEN 1
+             ELSE 0
+           END ASC,
            period_end DESC
          LIMIT 1`,
         [billingAccountId],

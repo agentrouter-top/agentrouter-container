@@ -8,6 +8,7 @@ import {
   DEFAULT_LANE_QUOTA_MESSAGES,
   DEFAULT_LANE_QUOTA_POLICY,
   DEFAULT_ROLLING_WINDOW_SECONDS,
+  DEFAULT_SOFT_5H_PACE_WARN_RATIO_BPS,
   LaneQuotaPolicySchema,
   PLAN_KINDS,
   PLAN_SCOPES,
@@ -17,13 +18,22 @@ import {
   PlanScopeSchema,
   PlanSnapshotSchema,
   RuntimeEntitlementsSummarySchema,
+  TOPUP_PACK_DEFAULT_CYCLE_DAYS,
+  WEEKLY_PLAN_CYCLE_DAYS,
+  WEEKLY_PLAN_WINDOWS_PER_CYCLE,
   WEEKLY_ROLLING_SECONDS,
   buildLaneQuotaSummary,
   computeEffectiveWindowUsage,
+  computePlanResetSchedule,
   computeTotalPoolWorkerAllowance,
   evaluateLaneQuota,
+  evaluateSoft5hPaceAdvisory,
   evaluateWaterfallDeduction,
+  getActivePlanCycleWindow,
+  isForbiddenAgentPulseFactKey,
+  resolveDefaultBillingCycleDays,
   resolvePoolPriority,
+  stripForbiddenAgentPulseFacts,
   type BillingQuotaPool,
   type LaneQuotaAccountSnapshot,
 } from '../src/index.ts'
@@ -469,5 +479,134 @@ describe('Unified Billing Authority, Plan Catalog, LaneQuota v2 & 4-Tier Waterfa
     expect(wkRecovered.allowed).toBe(true)
     expect(wkRecovered.state).toBe('available')
     expect(wkRecovered.reason).toBe('allowed_quota_pool')
+  })
+
+  it('computes exact 28-day weekly-pool cycle (4 x 7d windows, never a 5th reset), 90-day top-up pack, and non-blocking soft 5h pace advisory with zero cache-miss telemetry', () => {
+    expect(WEEKLY_PLAN_CYCLE_DAYS).toBe(28)
+    expect(WEEKLY_PLAN_WINDOWS_PER_CYCLE).toBe(4)
+    expect(TOPUP_PACK_DEFAULT_CYCLE_DAYS).toBe(90)
+    expect(resolveDefaultBillingCycleDays('weekly_rolling', 'weekly_rolling')).toBe(28)
+    expect(resolveDefaultBillingCycleDays('project_pack', 'never')).toBe(90)
+    expect(resolveDefaultBillingCycleDays('trial_welcome', 'never')).toBe(14)
+    expect(resolveDefaultBillingCycleDays('monthly_pool', 'monthly_cycle')).toBe(30)
+
+    // Declarative plan catalog defaults cleanly with zero hardcoded commercial prices
+    const weeklyPlan = PlanCatalogEntrySchema.parse({
+      planId: 'week_28d_cfg',
+      label: '28天周池卡',
+      summary: '配置驱动的 28 天 4 周滚动池',
+      scope: 'platform_universal',
+      planKind: 'weekly_rolling',
+      resetPolicy: 'weekly_rolling',
+      poolPoints: 6500,
+    })
+    expect(weeklyPlan.billingCycleDays).toBe(28)
+    expect(weeklyPlan.priceFen).toBeNull()
+    expect(weeklyPlan.priceCredits).toBeNull()
+    expect(weeklyPlan.windowCapPoints).toBeNull()
+
+    const pack90 = PlanCatalogEntrySchema.parse({
+      planId: 'pack_90d_cfg',
+      label: '90天项目加油包',
+      summary: '90 天非重置补充池',
+      scope: 'app_scoped',
+      planKind: 'project_pack',
+      resetPolicy: 'never',
+      poolPoints: 10_000,
+    })
+    expect(pack90.billingCycleDays).toBe(90)
+
+    // 28-day plan -> exact 4 weekly windows (days 0, 7, 14, 21) and expires at day 28 (NEVER a 5th reset!)
+    const startIso = '2026-12-01T00:00:00.000Z'
+    const sched28 = computePlanResetSchedule({
+      periodStart: startIso,
+      cycleDays: 28,
+      resetPolicy: 'weekly_rolling',
+    })
+    expect(sched28.windowCount).toBe(4)
+    expect(sched28.periodEnd).toBe('2026-12-29T00:00:00.000Z')
+    expect(sched28.resetTimestamps).toEqual([
+      '2026-12-08T00:00:00.000Z',
+      '2026-12-15T00:00:00.000Z',
+      '2026-12-22T00:00:00.000Z',
+    ])
+    expect(sched28.resetTimestamps).not.toContain(sched28.periodEnd)
+    expect(sched28.windows.map((w) => [w.index, w.startAt, w.endAt, w.isFinalWindow])).toEqual([
+      [1, '2026-12-01T00:00:00.000Z', '2026-12-08T00:00:00.000Z', false],
+      [2, '2026-12-08T00:00:00.000Z', '2026-12-15T00:00:00.000Z', false],
+      [3, '2026-12-15T00:00:00.000Z', '2026-12-22T00:00:00.000Z', false],
+      [4, '2026-12-22T00:00:00.000Z', '2026-12-29T00:00:00.000Z', true],
+    ])
+    expect(getActivePlanCycleWindow(sched28, '2026-12-01T00:00:00.000Z')?.index).toBe(1)
+    expect(getActivePlanCycleWindow(sched28, '2026-12-08T00:00:00.000Z')?.index).toBe(2)
+    expect(getActivePlanCycleWindow(sched28, '2026-12-15T00:00:00.000Z')?.index).toBe(3)
+    expect(getActivePlanCycleWindow(sched28, '2026-12-22T00:00:00.000Z')?.index).toBe(4)
+    expect(getActivePlanCycleWindow(sched28, '2026-12-29T00:00:00.000Z')).toBeNull()
+
+    // 90-day top-up pack -> single 90-day window, zero resets
+    const sched90 = computePlanResetSchedule({
+      periodStart: startIso,
+      cycleDays: 90,
+      resetPolicy: 'never',
+    })
+    expect(sched90.windowCount).toBe(1)
+    expect(sched90.resetTimestamps).toEqual([])
+    expect(sched90.windows[0]?.isFinalWindow).toBe(true)
+
+    // Soft 5h pace advisory: non-blocking when triggered, clean off-toggle, zero cache-miss fields
+    const quietPace = evaluateSoft5hPaceAdvisory({
+      config: { enabled: true, warnRatioBps: DEFAULT_SOFT_5H_PACE_WARN_RATIO_BPS },
+      rolling5hPointsBurned: 1200,
+      weeklyPoolTotalPoints: 6500,
+      weeklyPoolRemainingPoints: 5300,
+      nextWeeklyResetAt: '2026-12-08T00:00:00.000Z',
+    })
+    expect(quietPace.triggered).toBe(false)
+    expect(quietPace.hardBlocked).toBe(false)
+    expect(quietPace.agentHint).toBeNull()
+
+    const fastPace = evaluateSoft5hPaceAdvisory({
+      config: { enabled: true, warnRatioBps: 2500 },
+      rolling5hPointsBurned: 2000,
+      weeklyPoolTotalPoints: 6500,
+      weeklyPoolRemainingPoints: 4500,
+      nextWeeklyResetAt: '2026-12-08T00:00:00.000Z',
+    })
+    expect(fastPace.triggered).toBe(true)
+    expect(fastPace.hardBlocked).toBe(false)
+    expect(fastPace.burnPercentOfWeeklyPool).toBe(30)
+    expect(fastPace.agentHint).toContain('non-blocking')
+    expect(JSON.stringify(fastPace).toLowerCase()).not.toMatch(/cache[_-]?(miss|drop|hit|read)/)
+
+    const disabledPace = evaluateSoft5hPaceAdvisory({
+      config: { enabled: false, warnRatioBps: 2500 },
+      rolling5hPointsBurned: 5000,
+      weeklyPoolTotalPoints: 6500,
+      weeklyPoolRemainingPoints: 1500,
+    })
+    expect(disabledPace.enabled).toBe(false)
+    expect(disabledPace.triggered).toBe(false)
+    expect(disabledPace.hardBlocked).toBe(false)
+    expect(disabledPace.agentHint).toBeNull()
+
+    // AgentPulse forbidden cache-miss/drop fact key scrubber
+    expect(isForbiddenAgentPulseFactKey('cacheMissRate')).toBe(true)
+    expect(isForbiddenAgentPulseFactKey('cache_drop_count')).toBe(true)
+    expect(isForbiddenAgentPulseFactKey('cacheHitRatio')).toBe(true)
+    expect(isForbiddenAgentPulseFactKey('cache_read_tokens')).toBe(true)
+    expect(isForbiddenAgentPulseFactKey('promptCacheMiss')).toBe(true)
+    expect(isForbiddenAgentPulseFactKey('rolling5hPointsBurned')).toBe(false)
+    expect(
+      stripForbiddenAgentPulseFacts({
+        windowHours: 5,
+        rolling5hPointsBurned: 2000,
+        cacheMissRate: 0.42,
+        cache_drop_tokens: 15_000,
+        cacheHitRatio: 0.58,
+      }),
+    ).toEqual({
+      windowHours: 5,
+      rolling5hPointsBurned: 2000,
+    })
   })
 })

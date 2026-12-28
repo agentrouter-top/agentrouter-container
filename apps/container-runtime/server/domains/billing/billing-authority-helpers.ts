@@ -134,8 +134,11 @@ export const sortBillingPools = (pools: BillingQuotaPool[]): BillingQuotaPool[] 
   })
 
 export const rankActivePlan = (plan: NonNullable<BillingSnapshot['activePlan']>): number =>
-  (plan.planKind === 'trial_welcome' || plan.planKind === 'referral_trial' ? 0 : 1000) +
-  (plan.tierOrder ?? 0)
+  (plan.planKind === 'trial_welcome' || plan.planKind === 'referral_trial'
+    ? 0
+    : plan.planKind === 'project_pack'
+      ? 500
+      : 1000) + (plan.tierOrder ?? 0)
 
 export function emptyRemoteDebitResult(
   authorityMode: BillingAuthorityMode,
@@ -534,7 +537,11 @@ export async function loadLocalActiveLanePoolsByAccountsTx(
        AND status = 'active'
        AND period_end > NOW()
      ORDER BY billing_account_id,
-              CASE WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 1 ELSE 0 END ASC,
+              CASE
+                WHEN COALESCE(plan_kind, 'monthly_pool') IN ('trial_welcome', 'referral_trial') THEN 2
+                WHEN COALESCE(plan_kind, 'monthly_pool') = 'project_pack' THEN 1
+                ELSE 0
+              END ASC,
               period_end DESC,
               created_at ASC`,
     [billingAccountIds],

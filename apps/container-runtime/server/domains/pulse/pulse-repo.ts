@@ -9,6 +9,7 @@ import {
   CreateBridgePulseRequestSchema,
   OperatorPatchPulseRequestSchema,
   formatEndpointUri,
+  isForbiddenAgentPulseFactKey,
   stripInternalXmlTags,
   type AgentPulseDeferReason,
   type AgentPulseFacts,
@@ -76,6 +77,7 @@ export function scrubPulseFacts(raw: unknown): AgentPulseFacts {
   const out: AgentPulseFacts = {}
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (!k || k.length > 64) continue
+    if (isForbiddenAgentPulseFactKey(k)) continue
     if (v === null || typeof v === 'boolean') {
       out[k] = v
     } else if (typeof v === 'number' && Number.isFinite(v)) {

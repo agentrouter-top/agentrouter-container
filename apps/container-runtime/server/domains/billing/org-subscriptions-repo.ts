@@ -4,6 +4,7 @@ import { z } from 'zod'
 import {
   DEFAULT_ROLLING_WINDOW_SECONDS,
   PlanCatalogEntrySchema,
+  resolveDefaultBillingCycleDays,
   type BillingAccountMember,
   type BillingMemberRole,
   type BillingSubscription,
@@ -517,19 +518,6 @@ export class OrgSubscriptionsDomain {
         await clearFrozenUnpaidTrialsOnPaidFundingTx(client, subject, targetAccount.id)
       }
 
-      let carryRemaining = 0
-      if (existingSub) {
-        const existingIsTrial =
-          existingSub.planKind === 'trial_welcome' || existingSub.planKind === 'referral_trial'
-        carryRemaining = existingIsTrial
-          ? 0
-          : Math.max(0, existingSub.monthlyTokensTotal - existingSub.monthlyTokensUsed)
-        await client.query(
-          `UPDATE billing_subscriptions SET status = 'cancelled', updated_at = NOW() WHERE id = $1`,
-          [existingSub.id],
-        )
-      }
-
       // Freeze buy-time immutable PlanSnapshot so future catalog/price edits never corrupt running subscriptions
       const catalogEntry: PlanCatalogEntry =
         this.ctx.findPlanCatalogEntry?.(plan.id) ??
@@ -552,11 +540,38 @@ export class OrgSubscriptionsDomain {
               ? { maxActiveProjects: plan.maxActiveProjects }
               : {},
         })
+
+      // Additive 90-day top-up packs (`project_pack`) coexist alongside active weekly/monthly plans!
+      // Conversely, activating a new recurring plan never cancels an existing 90-day `project_pack`.
+      const isAdditivePack = catalogEntry.planKind === 'project_pack'
+      let carryRemaining = 0
+      if (existingSub && !isAdditivePack && existingSub.planKind !== 'project_pack') {
+        const existingIsTrial =
+          existingSub.planKind === 'trial_welcome' || existingSub.planKind === 'referral_trial'
+        carryRemaining = existingIsTrial
+          ? 0
+          : Math.max(0, existingSub.monthlyTokensTotal - existingSub.monthlyTokensUsed)
+        await client.query(
+          `UPDATE billing_subscriptions SET status = 'cancelled', updated_at = NOW() WHERE id = $1`,
+          [existingSub.id],
+        )
+      }
+
       const planSnapshot = buildImmutablePlanSnapshot(catalogEntry)
-      const cycleDays = catalogEntry.billingCycleDays ?? 30
+      const cycleDays =
+        catalogEntry.billingCycleDays ??
+        resolveDefaultBillingCycleDays(catalogEntry.planKind, catalogEntry.resetPolicy)
       const poolUnit: 'points' | 'billable_tokens' =
         catalogEntry.poolPoints > 0 ? 'points' : 'billable_tokens'
-      const initialNextResetAt = computeInitialNextResetAt(catalogEntry.resetPolicy)
+      // Anchor period_start, period_end, and initialNextResetAt to the exact same wall-clock ms so
+      // 28-day weekly-rolling plans execute exact 4 × 7d windows (resets on days 7, 14, 21; expire day 28).
+      const activatedAt = new Date()
+      const periodEnd = new Date(activatedAt.getTime() + cycleDays * 86_400_000)
+      const initialNextResetAt = computeInitialNextResetAt(
+        catalogEntry.resetPolicy,
+        activatedAt,
+        periodEnd,
+      )
       const windowCapPoints =
         catalogEntry.windowCapPoints !== null &&
         catalogEntry.windowCapPoints !== undefined &&
@@ -592,7 +607,7 @@ export class OrgSubscriptionsDomain {
            $14, $15, 0,
            NULL, NULL,
            $16::jsonb,
-           NOW(), NOW() + ($17::int * INTERVAL '1 day'), NOW(), NOW()
+           $17::timestamptz, $18::timestamptz, NOW(), NOW()
          )
          RETURNING *`,
         [
@@ -612,7 +627,8 @@ export class OrgSubscriptionsDomain {
           windowSeconds,
           windowCapPoints,
           JSON.stringify(planSnapshot),
-          cycleDays,
+          activatedAt.toISOString(),
+          periodEnd.toISOString(),
         ],
       )
 

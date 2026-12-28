@@ -9,6 +9,7 @@ import {
   type ProjectEvent,
   type ProjectQuotaStatus,
   type ProjectUsageSummary,
+  type Soft5hPaceAdvisory,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
@@ -28,6 +29,11 @@ import {
   resolveLaneQuotaMessages,
 } from './lane-quota-engine.ts'
 import { attributeUsageLanesAndTiers } from './model-tier-metering.ts'
+import {
+  buildSoft5hPacePulseFacts,
+  evaluateAccountSoft5hPaceTx,
+  loadSoft5hPaceConfig,
+} from './soft-5h-pace.ts'
 import { computeAndAdvanceUsageStepDeltasTx } from './usage-steps-helper.ts'
 
 export class UsageReportDomain {
@@ -50,6 +56,7 @@ export class UsageReportDomain {
     chargedCredits: number
     ledgerEntry: CreditLedgerEntry | null
     emittedEvents: ProjectEvent[]
+    soft5hPaceAdvisory?: Soft5hPaceAdvisory | null
   }> {
     const body = ReportProjectUsageRequestSchema.parse(rawBody)
     const policy = this.ctx.getUsageQuotaPolicy()
@@ -275,7 +282,7 @@ export class UsageReportDomain {
         const subNextReset = (billingCtx.subscription as { nextResetAt?: string | null }).nextResetAt ?? null
         await client.query(
           `UPDATE billing_subscriptions
-           SET monthly_tokens_used = $2, next_reset_at = COALESCE($3::timestamptz, next_reset_at), updated_at = NOW()
+           SET monthly_tokens_used = $2, next_reset_at = $3::timestamptz, updated_at = NOW()
            WHERE id = $1`,
           [billingCtx.subscription.id, nextSubTokensUsed, subNextReset],
         )
@@ -691,6 +698,18 @@ export class UsageReportDomain {
         },
       })
 
+      const soft5hPaceConfig =
+        billingAuth?.soft5hPaceConfig ?? loadSoft5hPaceConfig(process.env)
+      const soft5hPace = await evaluateAccountSoft5hPaceTx(client, {
+        config: soft5hPaceConfig,
+        billingAccountId: billingCtx.account.id,
+        subject,
+        pools: effectivePools,
+        usageQuotaPolicy: policy,
+        reportId,
+        now: new Date(nowIso),
+      })
+
       const refreshed = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
       const overlay = this.ctx.buildBillingOverlayFromContext(
         refreshedSub ? { ...billingCtx, subscription: refreshedSub } : billingCtx,
@@ -720,6 +739,7 @@ export class UsageReportDomain {
         emittedEvents,
         remoteOutboxIds,
         enteredReserveNow,
+        soft5hPace,
         ownerSubject: subject,
         reportId,
         planLabel: billingCtx.subscription?.planLabel ?? null,
@@ -752,11 +772,21 @@ export class UsageReportDomain {
           idempotencyKey: `reserve:${projectId}:${result.reportId}`,
         })
       }
+      if ('soft5hPace' in result && result.soft5hPace?.advisory.triggered) {
+        this.ctx.eventsBus.emit('agent_pulse_cue', {
+          topic: 'quota.pace_5h_advisory',
+          ownerSubject: result.ownerSubject,
+          projectId,
+          facts: buildSoft5hPacePulseFacts(result.soft5hPace.advisory),
+          idempotencyKey: `pace5h:${projectId}:${result.soft5hPace.cooldownBucket}`,
+        })
+      }
     }
     return {
       project: result.project, usageSummary: result.usageSummary, deduplicated: result.deduplicated,
       appliedSteps: result.appliedSteps, deltaBillableTokens: result.deltaBillableTokens,
       chargedCredits: finalChargedCredits, ledgerEntry: result.ledgerEntry, emittedEvents: result.emittedEvents,
+      ...('soft5hPace' in result ? { soft5hPaceAdvisory: result.soft5hPace?.advisory ?? null } : {}),
     }
   }
 
