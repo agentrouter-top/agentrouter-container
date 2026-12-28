@@ -264,6 +264,7 @@ export * from './watch/prompt-safety.ts'
 export * from './watch/prompt-builders.ts'
 export * from './watch/slash-isolation.ts'
 export * from './watch/swarm-board-relay.ts'
+export * from './watch/workspace-pack.ts'
 export * from './watch/workspace-agents-md.ts'
 export * from './watch/workspace-skills.ts'
 export * from './watch/upload-soft-hint.ts'
@@ -3698,7 +3699,10 @@ export class AgentWatchDaemon {
         container: this.containerCache,
         agentProfile: this.agentProfileCache,
       }),
-      ensureCloudWorkspaceSkills({ sandboxDir }),
+      ensureCloudWorkspaceSkills({
+        sandboxDir,
+        recipeId: this.agentProfileCache?.recipe ?? this.containerCache?.id ?? null,
+      }),
     ])
     const turnTempDir = path.join(
       sandboxDir,

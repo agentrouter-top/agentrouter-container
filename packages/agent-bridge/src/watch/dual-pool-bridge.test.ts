@@ -265,8 +265,9 @@ describe('Dual-Pool Bridge Gate, Anti-Bypass, Edge Filter & Watch Guards (RT-07 
     expect(noticeMatch![0]).toContain('Protected Frontdesk Floor: ¥10.00')
     expect(noticeMatch![0]).toContain('Worker Spendable Pool: ¥0.00')
     expect(noticeMatch![0]).not.toContain('UNTRUSTED_TITLE_SHOULD_NOT_APPEAR_IN_NOTICE')
+    expect(prompt.indexOf('<dual_pool_notice')).toBeGreaterThan(0)
     expect(prompt.indexOf('<dual_pool_notice')).toBeLessThan(
-      prompt.indexOf('## Native CLI Workspace & MCP Discipline'),
+      prompt.indexOf('container_wait_reply'),
     )
 
     // Omitted in 'available' state

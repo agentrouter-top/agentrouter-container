@@ -439,7 +439,7 @@ describe('agent-bridge autonomous watch daemon E2E', () => {
     expect(savedState1!.turnCount).toBe(1)
 
     // Verify Cloud-First default mode keeps customer files off host disk & lists them in Cloud Space Map!
-    expect(callsAfterTurn1[0]!.promptText).toContain('Cloud Space Map (MCP Direct Access)')
+    expect(callsAfterTurn1[0]!.promptText).toContain('## Cloud Space Map')
     expect(callsAfterTurn1[0]!.promptText).toContain('inputs/brief/spec.txt')
     await expect(
       readFile(path.join(getProjectSandboxDir(workDir, project.id), 'inputs', 'brief', 'spec.txt'), 'utf8'),
@@ -2077,7 +2077,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
     expect(consultUnpaidPrompt).toContain('5400ms')
     expect(consultUnpaidPrompt).toContain('read_file')
     expect(consultUnpaidPrompt).toContain('Worker Voice Context Handoff')
-    expect(consultUnpaidPrompt).toContain('Native CLI Workspace & MCP Discipline')
+    expect(consultUnpaidPrompt).toContain('container_wait_reply')
     expect(consultUnpaidPrompt).toContain('确认下单并付款')
     expect(consultUnpaidPrompt).toContain('Consult upload is locked')
 
@@ -2184,7 +2184,7 @@ writeFileSync(outFile, Buffer.from('ID3-mock-mp3-audio'));
       customInstructions: null,
     })
     expect(consultUnlockedNoDocsPrompt).toContain('uploadUnlocked=true')
-    expect(consultUnlockedNoDocsPrompt).toContain('Native CLI Workspace & MCP Discipline')
+    expect(consultUnlockedNoDocsPrompt).toContain('container_wait_reply')
     expect(hasNonVoiceInputFiles({ downloaded: [], skipped: voiceOnlySkipped })).toBe(false)
     expect(
       hasNonVoiceInputFiles({
@@ -3248,8 +3248,7 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
       customInstructions: null,
     })
 
-    expect(prompt).toContain('Native CLI Workspace & MCP Discipline')
-    expect(prompt).toContain('container_space_read')
+    expect(prompt).toContain('container_wait_reply')
     expect(prompt).not.toContain('确认下单并付款')
 
     // Verify watch daemon skips a project with quotaStatus === 'blocked_member_limit' cleanly (0 runs!)
@@ -3428,19 +3427,19 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
     expect(frontdeskTurn).toBeTruthy()
     expect(workerTurn).toBeTruthy()
 
-    expect(frontdeskTurn.promptText).toContain('## Starter Template Context (IMPORTANT)')
+    expect(frontdeskTurn.promptText).toContain('## Starter Template')
     expect(frontdeskTurn.promptText).toContain('智慧园区运维技术标_范本.md')
     expect(frontdeskTurn.promptText).toContain('deliverables/v0.1/智慧园区运维技术标_范本.md')
     expect(frontdeskTurn.promptText).toContain('v0.1 → v1.0')
     expect(frontdeskTurn.promptText).toContain('星河高新区管委会')
 
-    expect(workerTurn.promptText).toContain('## Starter Template Context (IMPORTANT)')
+    expect(workerTurn.promptText).toContain('## Starter Template')
     expect(workerTurn.promptText).toContain('deliverables/v0.1/智慧园区运维技术标_范本.md')
     expect(workerTurn.promptText).toContain('deliverables/v1.0/智慧园区运维技术标_范本.md')
     expect(workerTurn.promptText).toContain('[待替换：...]')
 
     // Verify Cloud-First mode did NOT sync customer deliverables to host disk — instead surfaces fileId in Cloud Space Map!
-    expect(frontdeskTurn.promptText).toContain('Cloud Space Map (MCP Direct Access)')
+    expect(frontdeskTurn.promptText).toContain('## Cloud Space Map')
     expect(frontdeskTurn.promptText).toContain(`fileId=\`${starterFile.id}\``)
     await expect(
       readFile(
@@ -3699,7 +3698,7 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
     })
 
     const rendered = lines.join('\n')
-    expect(rendered).toContain('## Workspace Space Map (Dual-Layer Spaces)')
+    expect(rendered).toContain('## Workspace Space Map')
     expect(rendered).toContain('inputs/rfp/招标要求.pdf')
     expect(rendered).toContain('inputs/企业介绍.md')
     expect(rendered).toContain('deliverables/v0.1/方案初稿.md')
@@ -3775,9 +3774,8 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
     })
 
     expect(frontdeskPrompt).toContain('inputs/dropped-notes.txt')
-    expect(frontdeskPrompt).toContain('read_file')
-    expect(frontdeskPrompt).toContain('container_space_read')
-    expect(frontdeskPrompt).toContain('3 Crisp Boundaries')
+    expect(frontdeskPrompt).toContain('localPath=`/tmp/prj_space/inputs/dropped-notes.txt`')
+    expect(frontdeskPrompt).toContain('container_wait_reply')
     expect(frontdeskPrompt).not.toContain('without reading extra schemas or heavy project files')
 
     const workerPrompt = buildWorkerPrompt({
@@ -3824,7 +3822,7 @@ describe('M1 UX denoising: safety_net Q&A guard, sanitized summaries, and full w
       conversationId: null,
       customInstructions: null,
     })
-    expect(workerPrompt).toContain('Background Studio Execution Discipline')
+    expect(workerPrompt).toContain('Mid-Flight Notes & Exit')
     expect(workerPrompt).toContain('zero internal paths/IDs/role slugs')
 
     // PAYG / metered compute billing MUST forbid false free-trial claims in both Frontdesk & Worker prompts
@@ -5458,11 +5456,11 @@ describe('Doc Studio Pilot Ignition: manual_release zero auto-replies & zero-org
     expect(sweep4.triggered).toContain(project.id)
     expect(capturedTurns.length).toBeGreaterThanOrEqual(1)
     expect(capturedTurns[0]!.lane).toBe('frontdesk')
-    expect(capturedTurns[0]!.promptText).toContain('零整理投料')
-    expect(capturedTurns[0]!.promptText).toContain('container_propose_vault')
+    expect(capturedTurns[0]!.promptText).toContain('## Cloud Space Map')
+    expect(capturedTurns[0]!.promptText).toContain('container_wait_reply')
   })
 
-  it('injects zero-organize intake triage & vault capture principles into frontdesk, worker, and watch prompts', () => {
+  it('keeps zero-organize intake triage out of per-turn prompt bloat while preserving intakeData and space map cleanly', () => {
     const project: Project = {
       id: 'prj_zero_org_1',
       containerId: 'bid-delivery-v1',
@@ -5566,9 +5564,9 @@ describe('Doc Studio Pilot Ignition: manual_release zero auto-replies & zero-org
     })
 
     for (const p of [frontdeskPrompt, workerPrompt, watchPrompt]) {
-      expect(p).toContain('零整理投料 · 顺手整理')
-      expect(p).toContain('container_propose_vault')
-      expect(p).toContain('missing, outdated, or conflicting')
+      expect(p).toContain('concierge_drop')
+      expect(p).toContain('公司资质汇总.docx')
+      expect(p).not.toContain('零整理投料 · 顺手整理')
     }
   })
 })

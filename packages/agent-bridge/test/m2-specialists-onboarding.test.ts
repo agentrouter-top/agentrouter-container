@@ -857,10 +857,8 @@ process.stdout.write(JSON.stringify({ conversation_id: 'conv_' + process.env.AR_
     expect(prompt).toContain('Quoted: SLA response within 15 minutes')
     expect(prompt).toContain('Comment: Confirm against contract table')
     expect(prompt).toContain('[annotation_batch] batchId=bat_9 count=2 annotationIds=["ann_102","ann_103"]')
-    expect(prompt).toContain('Native CLI Workspace & MCP Discipline')
-    expect(prompt).toContain('container_list_annotations')
-    expect(prompt).toContain('container_resolve_annotations')
-    expect(prompt).toContain('container_dispatch_specialist')
+    expect(prompt).toContain('container_wait_reply')
+    expect(prompt).not.toContain('container_list_annotations')
   })
 
   it('enforces SSRF, size limit (256KB), and SHA-256 verification on bundleRef, and preserves legacy sandbox dirs unless strictIsolation is set', async () => {
@@ -1268,7 +1266,7 @@ process.stdout.write(JSON.stringify({ conversation_id: 'conv_' + process.env.AR_
     const toolsPath = path.resolve(import.meta.dirname, '../src/tools.ts')
     const clientPath = path.resolve(import.meta.dirname, '../src/client.ts')
     const hbPath = path.resolve(import.meta.dirname, '../src/heartbeat.ts')
-    const childScript = path.join(workDir, 'child-mcp-check.ts')
+    const childScript = path.join(workDir, 'child-mcp-check.mts')
     const capturedPath = path.join(workDir, 'child-env.json')
 
     await writeFile(
