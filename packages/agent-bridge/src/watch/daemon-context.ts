@@ -30,6 +30,7 @@ import type {
 } from './types.ts'
 import type { DirtyUsageReportEntry } from './usage-metering.ts'
 import type { AgyWarmFrontdeskPool } from './warm-pool.ts'
+import type { WorkerQuotaProbe } from './worker-quota-probe.ts'
 
 export type WatchLogLevel = 'INFO' | 'WARN' | 'ERROR'
 
@@ -92,6 +93,7 @@ export interface WatchDaemonMutableState {
   drainPromise: Promise<void> | null
   shutdownCleanupPromise: Promise<void> | null
   drainPollTimer: ReturnType<typeof setInterval> | null
+  workerHeartbeatTimer: ReturnType<typeof setInterval> | null
   drainCheckInFlight: boolean
   activeDrainMarkerPath: string | null
   startedAtMs: number
@@ -130,6 +132,7 @@ export interface WatchDaemonContext {
     hostname: string,
   ) => Promise<Array<{ address: string; family: number }>>
   readonly warmFrontdeskPool: AgyWarmFrontdeskPool
+  readonly quotaProbe: WorkerQuotaProbe
   readonly imContextTracker: ImSenderContextTracker
   readonly baseRetryMs: number
   readonly sseBaseReconnectMs: number
@@ -150,6 +153,7 @@ export interface WatchDaemonContext {
   readonly activeWaveAnnotations: Map<string, Set<string>>
   readonly teamRuntimeStates: Map<string, ProjectTeamRuntimeState>
   readonly activeChildren: Map<string, ChildProcess>
+  readonly activeTurnControllers: Map<string, Set<AbortController>>
   readonly activeSwarmRelays: Map<string, SwarmBoardRelay>
   readonly teamworkMilestoneKeys: Map<string, Set<string>>
   readonly frontdeskRetryState: Map<string, { failures: number; nextRetryAt: number }>
@@ -193,4 +197,7 @@ export interface WatchDaemonContext {
   readonly clearAffinityWakeup: (projectId: string) => void
   readonly clearAllAffinityWakeups: () => void
   readonly triggerSseWakeup: (projectId: string) => Promise<void>
+  readonly abortProjectRuns: (projectId: string, reason: string) => void
+  readonly sendWorkerHeartbeatNow: (statusOverride?: 'online' | 'draining' | 'cooldown' | 'offline') => Promise<void>
+  readonly reportUpstreamRateLimit429: (retryAfterMs?: number, source?: string) => Promise<void>
 }

@@ -92,7 +92,12 @@ export async function executeWorkerTurn(
     if (!admission.admitted) {
       return false
     }
-    ctx.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
+    ctx.heartbeats.start(
+      project.id,
+      claimed.leaseTtlSeconds,
+      claimed.leaseExpiresAt,
+      claimed.leaseEpoch,
+    )
 
     // 2. Prepare Cloud-First workspace manifest (zero full-dir disk sync in cloud_mcp mode!)
     const sandboxOpts = ctx.getSandboxOptions()

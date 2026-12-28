@@ -94,9 +94,13 @@ export type ListProjectsResponse = z.infer<typeof ListProjectsResponseSchema>
 export const ClaimProjectRequestSchema = z.object({
   agentId: z.string().min(1).max(128),
   executorId: z.string().min(1).max(128).optional(),
-  leaseTtlSeconds: z.number().int().min(30).max(3600).default(300),
+  workerId: z.string().trim().min(1).max(128).optional(),
+  leaseTtlSeconds: z.number().int().min(15).max(3600).default(300),
   activeRuns: z.number().int().nonnegative().max(1000).optional(),
   maxConcurrent: z.number().int().positive().max(1000).optional(),
+  quotaHeadroomPct: z.number().int().min(0).max(100).optional(),
+  draining: z.boolean().optional(),
+  cooldownUntil: z.string().datetime().nullable().optional(),
 })
 export type ClaimProjectRequest = z.infer<typeof ClaimProjectRequestSchema>
 
@@ -104,15 +108,22 @@ export const ClaimProjectResponseSchema = z.object({
   project: ProjectSchema,
   leaseTtlSeconds: z.number().int().positive(),
   leaseExpiresAt: z.string().datetime(),
+  leaseEpoch: z.number().int().nonnegative().optional(),
+  workerId: z.string().min(1).optional(),
 })
 export type ClaimProjectResponse = z.infer<typeof ClaimProjectResponseSchema>
 
 export const HeartbeatRequestSchema = z.object({
   agentId: z.string().min(1).max(128),
   executorId: z.string().min(1).max(128).optional(),
-  leaseTtlSeconds: z.number().int().min(30).max(3600).default(300),
+  workerId: z.string().trim().min(1).max(128).optional(),
+  leaseEpoch: z.number().int().nonnegative().optional(),
+  leaseTtlSeconds: z.number().int().min(15).max(3600).default(300),
   activeRuns: z.number().int().nonnegative().max(1000).optional(),
   maxConcurrent: z.number().int().positive().max(1000).optional(),
+  quotaHeadroomPct: z.number().int().min(0).max(100).optional(),
+  draining: z.boolean().optional(),
+  cooldownUntil: z.string().datetime().nullable().optional(),
 })
 export type HeartbeatRequest = z.infer<typeof HeartbeatRequestSchema>
 
@@ -120,12 +131,17 @@ export const HeartbeatResponseSchema = z.object({
   projectId: z.string().min(1),
   agentId: z.string().min(1),
   leaseExpiresAt: z.string().datetime(),
+  leaseEpoch: z.number().int().nonnegative().optional(),
+  workerId: z.string().min(1).optional(),
 })
 export type HeartbeatResponse = z.infer<typeof HeartbeatResponseSchema>
 
 export const ReleaseProjectRequestSchema = z.object({
   agentId: z.string().min(1).max(128),
   executorId: z.string().min(1).max(128).optional(),
+  workerId: z.string().trim().min(1).max(128).optional(),
+  leaseEpoch: z.number().int().nonnegative().optional(),
+  handoverTargetWorkerId: z.string().trim().min(1).max(128).optional(),
   reason: z.string().max(500).optional(),
   clearAffinity: z.boolean().default(true),
   silent: z.boolean().default(false),
@@ -135,6 +151,7 @@ export type ReleaseProjectRequest = z.infer<typeof ReleaseProjectRequestSchema>
 export const ReleaseProjectResponseSchema = z.object({
   project: ProjectSchema,
   releasedBy: z.string().min(1),
+  leaseEpoch: z.number().int().nonnegative().optional(),
 })
 export type ReleaseProjectResponse = z.infer<typeof ReleaseProjectResponseSchema>
 
@@ -761,6 +778,67 @@ export type WorkspaceTreeResponse = z.infer<typeof WorkspaceTreeResponseSchema>
 
 // ---- 10. Two-Layer Conversation Memory (Soft Executor Affinity + Cloud Rolling Handoff Memory) -----------
 
+export const WatchWorkerAuthModeSchema = z.enum(['keyring', 'adc_payg', 'api_key'])
+export type WatchWorkerAuthMode = z.infer<typeof WatchWorkerAuthModeSchema>
+
+export const WatchWorkerStatusSchema = z.enum(['online', 'draining', 'cooldown', 'offline'])
+export type WatchWorkerStatus = z.infer<typeof WatchWorkerStatusSchema>
+
+export const WatchWorkerQuotaSourceSchema = z.enum([
+  'agy_usage',
+  'soft_5h',
+  'rate_limit_429',
+  'unknown',
+])
+export type WatchWorkerQuotaSource = z.infer<typeof WatchWorkerQuotaSourceSchema>
+
+export const WatchWorkerHeartbeatRequestSchema = z.object({
+  workerId: z.string().trim().min(1).max(128),
+  agentId: z.string().trim().min(1).max(128).optional(),
+  hostOs: z.string().trim().min(1).max(32).optional(),
+  authMode: WatchWorkerAuthModeSchema.optional(),
+  accountFingerprint: z.string().trim().max(64).nullable().optional(),
+  status: WatchWorkerStatusSchema.default('online'),
+  draining: z.boolean().optional(),
+  activeRuns: z.number().int().nonnegative().max(1000).optional(),
+  activeProjects: z.number().int().nonnegative().max(1000).optional(),
+  maxConcurrent: z.number().int().positive().max(1000).optional(),
+  maxConcurrency: z.number().int().positive().max(1000).optional(),
+  quotaHeadroomPct: z.number().int().min(0).max(100).default(100),
+  quota5hUsedPct: z.number().int().min(0).max(100).nullable().optional(),
+  quotaSource: WatchWorkerQuotaSourceSchema.default('unknown'),
+  quotaResetAt: z.string().datetime().nullable().optional(),
+  cooldownUntil: z.string().datetime().nullable().optional(),
+  capabilities: z.record(z.string(), z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  pid: z.number().int().positive().max(4_194_304).optional(),
+  runner: z.string().trim().min(1).max(32).optional(),
+  bridgeVersion: z.string().trim().min(1).max(32).optional(),
+})
+export type WatchWorkerHeartbeatRequest = z.input<typeof WatchWorkerHeartbeatRequestSchema>
+
+export const WatchWorkerHeartbeatResponseSchema = z.object({
+  workerId: z.string().min(1),
+  agentId: z.string(),
+  hostOs: z.string().min(1),
+  authMode: WatchWorkerAuthModeSchema,
+  accountFingerprint: z.string().nullable().optional(),
+  status: WatchWorkerStatusSchema,
+  draining: z.boolean(),
+  activeRuns: z.number().int().nonnegative(),
+  activeProjects: z.number().int().nonnegative(),
+  maxConcurrent: z.number().int().positive(),
+  maxConcurrency: z.number().int().positive(),
+  quotaHeadroomPct: z.number().int().min(0).max(100),
+  quota5hUsedPct: z.number().int().min(0).max(100).nullable().optional(),
+  quotaSource: WatchWorkerQuotaSourceSchema,
+  quotaResetAt: z.string().datetime().nullable().optional(),
+  cooldownUntil: z.string().datetime().nullable().optional(),
+  capabilities: z.record(z.string(), z.unknown()).default({}),
+  lastHeartbeatAt: z.string().datetime(),
+})
+export type WatchWorkerHeartbeatResponse = z.infer<typeof WatchWorkerHeartbeatResponseSchema>
+
 export const BridgeExecutorStatusSchema = z.enum(['online', 'draining', 'offline'])
 export type BridgeExecutorStatus = z.infer<typeof BridgeExecutorStatusSchema>
 
@@ -772,6 +850,13 @@ export const BridgeExecutorHeartbeatRequestSchema = z.object({
   pid: z.number().int().positive().max(4_194_304).optional(),
   runner: z.string().trim().min(1).max(32).optional(),
   bridgeVersion: z.string().trim().min(1).max(32).optional(),
+  quotaHeadroomPct: z.number().int().min(0).max(100).optional(),
+  quota5hUsedPct: z.number().int().min(0).max(100).nullable().optional(),
+  quotaSource: WatchWorkerQuotaSourceSchema.optional(),
+  cooldownUntil: z.string().datetime().nullable().optional(),
+  draining: z.boolean().optional(),
+  authMode: WatchWorkerAuthModeSchema.optional(),
+  hostOs: z.string().trim().min(1).max(32).optional(),
 })
 export type BridgeExecutorHeartbeatRequest = z.input<typeof BridgeExecutorHeartbeatRequestSchema>
 

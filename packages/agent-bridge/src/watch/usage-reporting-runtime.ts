@@ -377,6 +377,28 @@ export async function reportTurnUsage(
     return ctx.knownProjects.get(projectId) ?? null
   }
 
+  // Feed estimated token burn into WorkerQuotaProbe (`soft_5h` rolling 5h estimator fallback)
+  let turnTokensBurned = 0
+  for (const entry of entries) {
+    const p = entry.payload
+    if (Array.isArray(p.conversationSteps) && p.conversationSteps.length > 0) {
+      for (const conv of p.conversationSteps) {
+        for (const step of conv.steps) {
+          turnTokensBurned += (step.inputTokens ?? 0) + (step.outputTokens ?? 0)
+        }
+      }
+    } else if (Array.isArray(p.steps) && p.steps.length > 0) {
+      for (const step of p.steps) {
+        turnTokensBurned += (step.inputTokens ?? 0) + (step.outputTokens ?? 0)
+      }
+    } else {
+      turnTokensBurned += (p.inputTokens ?? 0) + (p.outputTokens ?? 0)
+    }
+  }
+  if (turnTokensBurned > 0) {
+    ctx.quotaProbe.recordTokenBurn(turnTokensBurned)
+  }
+
   return submitUsageEntries(ctx, {
     projectId,
     lane,

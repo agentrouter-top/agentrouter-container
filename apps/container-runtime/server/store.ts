@@ -51,6 +51,7 @@ import { UsageReportDomain } from './domains/billing/usage-report-repo.ts'
 import { WalletHoldsDomain } from './domains/billing/wallet-holds-repo.ts'
 import { WalletDomain } from './domains/billing/wallet-repo.ts'
 import { HandoffDomain } from './domains/handoff/handoff-repo.ts'
+import { WatchLeasesDomain } from './domains/handoff/watch-leases-repo.ts'
 import { MeetingsDomain } from './domains/meetings/meetings-repo.ts'
 import { OperatorControlPlaneFacade } from './domains/operator/index.ts'
 import { AnnotationsDomain } from './domains/projects/annotations-repo.ts'
@@ -99,6 +100,11 @@ export class ContainerStore {
   readonly laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
   readonly executorAffinityGraceMs: number
   readonly executorOnlineTtlMs: number
+  readonly strictLeaseFencing: boolean
+  readonly minClaimHeadroomPct: number
+  readonly quotaYieldDeltaPct: number
+  readonly affinityMinHeadroomPct: number
+  readonly watchWorkerRoutingTtlMs: number
   readonly eventsBus = new EventEmitter()
 
   private onBusinessMutation?: () => void
@@ -119,6 +125,7 @@ export class ContainerStore {
   private readonly dualPoolLeasesDomain: DualPoolLeasesDomain
   private readonly vaultDomain: VaultDomain
   private readonly handoffDomain: HandoffDomain
+  readonly watchLeases: WatchLeasesDomain
   private readonly projectsDomain: ProjectsDomain
   private readonly operatorReleaseDomain: OperatorReleaseDomain
   private readonly eventsDomain: EventsDomain
@@ -164,6 +171,11 @@ export class ContainerStore {
     operatorSubjects?: readonly string[]
     executorAffinityGraceMs?: number
     executorOnlineTtlMs?: number
+    strictLeaseFencing?: boolean
+    minClaimHeadroomPct?: number
+    quotaYieldDeltaPct?: number
+    affinityMinHeadroomPct?: number
+    watchWorkerRoutingTtlMs?: number
     onBusinessMutation?: () => void
   }) {
     this.pool = options.pool
@@ -200,6 +212,11 @@ export class ContainerStore {
     this.laneQuotaEnvOverride = options.laneQuotaEnvOverride ?? null
     this.executorAffinityGraceMs = options.executorAffinityGraceMs ?? 4_000
     this.executorOnlineTtlMs = options.executorOnlineTtlMs ?? 90_000
+    this.strictLeaseFencing = options.strictLeaseFencing ?? false
+    this.minClaimHeadroomPct = options.minClaimHeadroomPct ?? 10
+    this.quotaYieldDeltaPct = options.quotaYieldDeltaPct ?? 15
+    this.affinityMinHeadroomPct = options.affinityMinHeadroomPct ?? 15
+    this.watchWorkerRoutingTtlMs = options.watchWorkerRoutingTtlMs ?? 45_000
     this.eventsBus.setMaxListeners(200)
 
     this.traffic = new TrafficDomain(this.pool)
@@ -220,6 +237,11 @@ export class ContainerStore {
       operatorSubjects: this.operatorSubjects,
       executorAffinityGraceMs: this.executorAffinityGraceMs,
       executorOnlineTtlMs: this.executorOnlineTtlMs,
+      strictLeaseFencing: this.strictLeaseFencing,
+      minClaimHeadroomPct: this.minClaimHeadroomPct,
+      quotaYieldDeltaPct: this.quotaYieldDeltaPct,
+      affinityMinHeadroomPct: this.affinityMinHeadroomPct,
+      watchWorkerRoutingTtlMs: this.watchWorkerRoutingTtlMs,
       eventsBus: this.eventsBus,
 
       emitBusinessMutation: () => this.emitBusinessMutation(),
@@ -368,6 +390,8 @@ export class ContainerStore {
     this.usageReconcileDomain = new UsageReconcileDomain(ctx)
     this.dualPoolLeasesDomain = new DualPoolLeasesDomain(ctx)
     this.vaultDomain = new VaultDomain(ctx)
+    this.watchLeases = new WatchLeasesDomain(ctx)
+    ;(ctx as { watchLeases?: WatchLeasesDomain }).watchLeases = this.watchLeases
     this.handoffDomain = new HandoffDomain(ctx)
     this.projectsDomain = new ProjectsDomain(ctx)
     this.operatorReleaseDomain = new OperatorReleaseDomain(ctx)
@@ -669,6 +693,11 @@ export class ContainerStore {
   listVaultItems: VaultDomain['listVaultItems'] = (...a) => this.vaultDomain.listVaultItems(...a)
   createVaultItem: VaultDomain['createVaultItem'] = (...a) => this.vaultDomain.createVaultItem(...a)
   recordExecutorHeartbeat: HandoffDomain['recordExecutorHeartbeat'] = (...a) => this.handoffDomain.recordExecutorHeartbeat(...a)
+  recordWorkerHeartbeat: WatchLeasesDomain['recordWorkerHeartbeat'] = (...a) => this.watchLeases.recordWorkerHeartbeat(...a)
+  listWatchWorkers: WatchLeasesDomain['listRoutingCandidates'] = (...a) => this.watchLeases.listRoutingCandidates(...a)
+  selectPreferredWatchWorker: WatchLeasesDomain['selectPreferredWorker'] = (...a) => this.watchLeases.selectPreferredWorker(...a)
+  getProjectWatchLease: WatchLeasesDomain['getProjectLease'] = (...a) => this.watchLeases.getProjectLease(...a)
+  assertLeaseEpochForMutation: WatchLeasesDomain['assertLeaseEpochForMutation'] = (...a) => this.watchLeases.assertLeaseEpochForMutation(...a)
   recordPassiveExecutorPresence = (input: ExecutorPresenceInput): Promise<void> => this.handoffDomain.recordPassiveExecutorPresence(input)
   getHandoffContext: HandoffDomain['getHandoffContext'] = (...a) => this.handoffDomain.getHandoffContext(...a)
   updateHandoffSummary: HandoffDomain['updateHandoffSummary'] = (...a) => this.handoffDomain.updateHandoffSummary(...a)

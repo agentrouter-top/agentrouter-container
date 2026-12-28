@@ -50,6 +50,7 @@ import {
   UpdateStudioStatusResponseSchema,
   UploadSandboxFileResponseSchema,
   UpsertProjectArtifactResponseSchema,
+  WatchWorkerHeartbeatResponseSchema,
   type AckMeshDeliveryRequest,
   type AckMeshDeliveryResponse,
   type AcquireWorkerLeaseRequest,
@@ -122,6 +123,8 @@ import {
   type UploadSandboxFileResponse,
   type UpsertProjectArtifactInput,
   type UpsertProjectArtifactResponse,
+  type WatchWorkerHeartbeatRequest,
+  type WatchWorkerHeartbeatResponse,
 } from '@agentrouter-top/container-protocol'
 
 import {
@@ -175,9 +178,13 @@ export class BridgeHttpError extends Error {
 
 export interface ExecutorLoadSnapshot {
   executorId?: string
+  workerId?: string
   activeRuns: number
   maxConcurrent: number
-  status?: BridgeExecutorStatus
+  status?: BridgeExecutorStatus | 'cooldown'
+  quotaHeadroomPct?: number
+  draining?: boolean
+  cooldownUntil?: string | null
 }
 
 export interface AgentBridgeClientOptions {
@@ -185,7 +192,9 @@ export interface AgentBridgeClientOptions {
   token: string
   agentId: string
   executorId?: string
+  workerId?: string
   getExecutorLoad?: () => ExecutorLoadSnapshot
+  onStaleLeaseEpoch?: (projectId: string, err: BridgeHttpError) => void
   fetchImpl?: typeof fetch
   requestTimeoutMs?: number
 }
@@ -229,6 +238,8 @@ export class AgentBridgeClient {
   readonly agentId: string
   private executorId?: string
   private getExecutorLoad?: () => ExecutorLoadSnapshot
+  private onStaleLeaseEpoch?: (projectId: string, err: BridgeHttpError) => void
+  private readonly projectLeaseEpochs = new Map<string, number>()
   private readonly fetchImpl: typeof fetch
   private readonly requestTimeoutMs: number
   private trafficBytesIn = 0
@@ -239,8 +250,9 @@ export class AgentBridgeClient {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '')
     this.token = options.token
     this.agentId = options.agentId
-    this.executorId = options.executorId?.trim() || undefined
+    this.executorId = options.workerId?.trim() || options.executorId?.trim() || undefined
     this.getExecutorLoad = options.getExecutorLoad
+    this.onStaleLeaseEpoch = options.onStaleLeaseEpoch
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
   }
@@ -252,9 +264,33 @@ export class AgentBridgeClient {
     }
   }
 
+  setOnStaleLeaseEpoch(handler: ((projectId: string, err: BridgeHttpError) => void) | undefined): void {
+    this.onStaleLeaseEpoch = handler
+  }
+
+  setProjectLeaseEpoch(projectId: string, leaseEpoch: number | null | undefined): void {
+    if (leaseEpoch === null || leaseEpoch === undefined || !Number.isInteger(leaseEpoch) || leaseEpoch < 0) {
+      this.projectLeaseEpochs.delete(projectId)
+      return
+    }
+    this.projectLeaseEpochs.set(projectId, leaseEpoch)
+  }
+
+  getProjectLeaseEpoch(projectId: string): number | undefined {
+    return this.projectLeaseEpochs.get(projectId)
+  }
+
+  clearProjectLeaseEpoch(projectId: string): void {
+    this.projectLeaseEpochs.delete(projectId)
+  }
+
   getExecutorId(): string {
     const snap = this.getExecutorLoad?.()
-    return snap?.executorId?.trim() || this.executorId || this.agentId
+    return snap?.workerId?.trim() || snap?.executorId?.trim() || this.executorId || this.agentId
+  }
+
+  getWorkerId(): string {
+    return this.getExecutorId()
   }
 
   getTrafficStats(): BridgeClientTrafficStats {
@@ -297,12 +333,18 @@ export class AgentBridgeClient {
 
   private headers(extra?: Record<string, string>): Record<string, string> {
     const load = this.getExecutorLoad?.()
-    const execId = load?.executorId?.trim() || this.executorId
+    const execId = load?.workerId?.trim() || load?.executorId?.trim() || this.executorId
     return {
       Authorization: `Bearer ${this.token}`,
       'X-Agent-Id': this.agentId,
       'X-ABP-Version': ABP_PROTOCOL_VERSION,
-      ...(execId ? { 'X-Executor-Id': execId, 'X-Executor-Pid': String(process.pid) } : {}),
+      ...(execId
+        ? {
+            'X-Worker-Id': execId,
+            'X-Executor-Id': execId,
+            'X-Executor-Pid': String(process.pid),
+          }
+        : {}),
       ...(load
         ? {
             'X-Executor-Active-Runs': String(Math.max(0, Math.trunc(load.activeRuns))),
@@ -311,6 +353,26 @@ export class AgentBridgeClient {
         : {}),
       ...extra,
     }
+  }
+
+  private resolveProjectMutationLeaseHeaders(
+    method: string,
+    endpointPath: string,
+    projectId: string | null,
+    extraHeaders?: Record<string, string>,
+  ): Record<string, string> {
+    if (!projectId) return {}
+    if (method === 'GET' || method === 'HEAD') return {}
+    if (endpointPath.endsWith('/claim')) return {}
+    if (
+      extraHeaders &&
+      Object.keys(extraHeaders).some((k) => k.toLowerCase() === 'x-lease-epoch')
+    ) {
+      return {}
+    }
+    const epoch = this.projectLeaseEpochs.get(projectId)
+    if (epoch === undefined) return {}
+    return { 'X-Lease-Epoch': String(epoch) }
   }
 
   private async requestJson<T>(
@@ -335,10 +397,17 @@ export class AgentBridgeClient {
     const reqBytes = bodyText !== undefined ? Buffer.byteLength(bodyText, 'utf8') : 0
 
     try {
+      const leaseHeaders = this.resolveProjectMutationLeaseHeaders(
+        method,
+        endpointPath,
+        projectId,
+        extraHeaders,
+      )
       const response = await this.fetchImpl(url, {
         method,
         headers: this.headers({
           ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...leaseHeaders,
           ...(extraHeaders ?? {}),
         }),
         body: bodyText,
@@ -347,7 +416,7 @@ export class AgentBridgeClient {
 
       if (!response.ok) {
         this.recordTraffic(projectId, 0, reqBytes)
-        await this.throwHttpError(response)
+        await this.throwHttpError(response, projectId)
       }
       let json: unknown
       let respBytes = 0
@@ -366,18 +435,27 @@ export class AgentBridgeClient {
     }
   }
 
-  private async throwHttpError(response: Response): Promise<never> {
+  private async throwHttpError(response: Response, projectId?: string | null): Promise<never> {
     let rawText = ''
     try {
       rawText = await response.text()
       const parsed = BridgeErrorResponseSchema.safeParse(JSON.parse(rawText))
       if (parsed.success) {
-        throw new BridgeHttpError(
+        const err = new BridgeHttpError(
           response.status,
           parsed.data.error.code,
           parsed.data.error.message,
           parsed.data.error.details,
         )
+        if (projectId && err.status === 409 && err.code === 'stale_lease_epoch') {
+          this.projectLeaseEpochs.delete(projectId)
+          try {
+            this.onStaleLeaseEpoch?.(projectId, err)
+          } catch {
+            // Never mask the original 409 error
+          }
+        }
+        throw err
       }
     } catch (err) {
       if (err instanceof BridgeHttpError) throw err
@@ -468,67 +546,181 @@ export class AgentBridgeClient {
   async claimProject(
     projectId: string,
     leaseTtlSeconds = 300,
-    extra?: { executorId?: string; activeRuns?: number; maxConcurrent?: number },
+    extra?: {
+      executorId?: string
+      workerId?: string
+      activeRuns?: number
+      maxConcurrent?: number
+      quotaHeadroomPct?: number
+      draining?: boolean
+      cooldownUntil?: string | null
+    },
   ): Promise<ClaimProjectResponse> {
     const load = this.getExecutorLoad?.()
-    const executorId = extra?.executorId?.trim() || load?.executorId?.trim() || this.executorId
+    const workerId =
+      extra?.workerId?.trim() ||
+      extra?.executorId?.trim() ||
+      load?.workerId?.trim() ||
+      load?.executorId?.trim() ||
+      this.executorId
     const activeRuns = extra?.activeRuns ?? load?.activeRuns
     const maxConcurrent = extra?.maxConcurrent ?? load?.maxConcurrent
-    return this.requestJson(
+    const quotaHeadroomPct = extra?.quotaHeadroomPct ?? load?.quotaHeadroomPct
+    const draining = extra?.draining ?? load?.draining
+    const cooldownUntil = extra?.cooldownUntil !== undefined ? extra.cooldownUntil : load?.cooldownUntil
+    const res = await this.requestJson(
       'POST',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/claim`,
       ClaimProjectResponseSchema,
       {
         agentId: this.agentId,
         leaseTtlSeconds,
-        ...(executorId ? { executorId } : {}),
+        ...(workerId ? { executorId: workerId, workerId } : {}),
         ...(activeRuns !== undefined ? { activeRuns } : {}),
         ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+        ...(quotaHeadroomPct !== undefined ? { quotaHeadroomPct } : {}),
+        ...(draining !== undefined ? { draining } : {}),
+        ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
       },
     )
+    if (res.leaseEpoch !== undefined) {
+      this.setProjectLeaseEpoch(projectId, res.leaseEpoch)
+    }
+    return res
   }
 
   async heartbeat(
     projectId: string,
     leaseTtlSeconds = 300,
-    extra?: { executorId?: string; activeRuns?: number; maxConcurrent?: number },
+    extra?: {
+      executorId?: string
+      workerId?: string
+      leaseEpoch?: number
+      activeRuns?: number
+      maxConcurrent?: number
+      quotaHeadroomPct?: number
+      draining?: boolean
+      cooldownUntil?: string | null
+    },
   ): Promise<HeartbeatResponse> {
     const load = this.getExecutorLoad?.()
-    const executorId = extra?.executorId?.trim() || load?.executorId?.trim() || this.executorId
+    const workerId =
+      extra?.workerId?.trim() ||
+      extra?.executorId?.trim() ||
+      load?.workerId?.trim() ||
+      load?.executorId?.trim() ||
+      this.executorId
     const activeRuns = extra?.activeRuns ?? load?.activeRuns
     const maxConcurrent = extra?.maxConcurrent ?? load?.maxConcurrent
-    return this.requestJson(
+    const quotaHeadroomPct = extra?.quotaHeadroomPct ?? load?.quotaHeadroomPct
+    const draining = extra?.draining ?? load?.draining
+    const cooldownUntil = extra?.cooldownUntil !== undefined ? extra.cooldownUntil : load?.cooldownUntil
+    const leaseEpoch = extra?.leaseEpoch ?? this.projectLeaseEpochs.get(projectId)
+    const res = await this.requestJson(
       'POST',
       `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/heartbeat`,
       HeartbeatResponseSchema,
       {
         agentId: this.agentId,
         leaseTtlSeconds,
-        ...(executorId ? { executorId } : {}),
+        ...(workerId ? { executorId: workerId, workerId } : {}),
+        ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
         ...(activeRuns !== undefined ? { activeRuns } : {}),
         ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+        ...(quotaHeadroomPct !== undefined ? { quotaHeadroomPct } : {}),
+        ...(draining !== undefined ? { draining } : {}),
+        ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
       },
+      undefined,
+      leaseEpoch !== undefined ? { 'X-Lease-Epoch': String(leaseEpoch) } : undefined,
     )
+    if (res.leaseEpoch !== undefined) {
+      this.setProjectLeaseEpoch(projectId, res.leaseEpoch)
+    }
+    return res
   }
 
   async releaseProject(
     projectId: string,
     reason?: string,
-    options?: { clearAffinity?: boolean; silent?: boolean; executorId?: string },
+    options?: {
+      clearAffinity?: boolean
+      silent?: boolean
+      executorId?: string
+      workerId?: string
+      leaseEpoch?: number
+      handoverTargetWorkerId?: string
+    },
   ): Promise<ReleaseProjectResponse> {
     const load = this.getExecutorLoad?.()
-    const executorId = options?.executorId?.trim() || load?.executorId?.trim() || this.executorId
+    const workerId =
+      options?.workerId?.trim() ||
+      options?.executorId?.trim() ||
+      load?.workerId?.trim() ||
+      load?.executorId?.trim() ||
+      this.executorId
+    const leaseEpoch = options?.leaseEpoch ?? this.projectLeaseEpochs.get(projectId)
     const body: Record<string, unknown> = { agentId: this.agentId }
-    if (executorId) body.executorId = executorId
+    if (workerId) {
+      body.executorId = workerId
+      body.workerId = workerId
+    }
+    if (leaseEpoch !== undefined) body.leaseEpoch = leaseEpoch
+    if (options?.handoverTargetWorkerId) body.handoverTargetWorkerId = options.handoverTargetWorkerId
     if (reason !== undefined) body.reason = reason
     if (options?.clearAffinity !== undefined) body.clearAffinity = options.clearAffinity
     if (options?.silent !== undefined) body.silent = options.silent
-    return this.requestJson(
-      'POST',
-      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/release`,
-      ReleaseProjectResponseSchema,
-      body,
-    )
+    try {
+      return await this.requestJson(
+        'POST',
+        `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/release`,
+        ReleaseProjectResponseSchema,
+        body,
+        undefined,
+        leaseEpoch !== undefined ? { 'X-Lease-Epoch': String(leaseEpoch) } : undefined,
+      )
+    } finally {
+      this.projectLeaseEpochs.delete(projectId)
+    }
+  }
+
+  async sendWorkerHeartbeat(
+    input: WatchWorkerHeartbeatRequest,
+  ): Promise<WatchWorkerHeartbeatResponse | null> {
+    try {
+      const payload: WatchWorkerHeartbeatRequest = {
+        ...input,
+        agentId: input.agentId ?? this.agentId,
+        pid: input.pid ?? process.pid,
+        bridgeVersion: input.bridgeVersion ?? '0.1.0',
+      }
+      return await this.requestJson(
+        'POST',
+        '/api/bridge/v1/workers/heartbeat',
+        WatchWorkerHeartbeatResponseSchema,
+        payload,
+      )
+    } catch (err) {
+      if (err instanceof BridgeHttpError && err.status === 404) {
+        // Backwards-compatible fallback for older servers without `/workers/heartbeat`
+        await this.sendExecutorHeartbeat({
+          executorId: input.workerId,
+          activeRuns: input.activeRuns ?? input.activeProjects ?? 0,
+          maxConcurrent: input.maxConcurrent ?? input.maxConcurrency ?? 3,
+          status:
+            input.status === 'offline'
+              ? 'offline'
+              : input.status === 'draining' || input.status === 'cooldown' || input.draining
+                ? 'draining'
+                : 'online',
+          pid: input.pid ?? process.pid,
+          runner: input.runner,
+          bridgeVersion: input.bridgeVersion ?? '0.1.0',
+        }).catch(() => null)
+        return null
+      }
+      throw err
+    }
   }
 
   async sendExecutorHeartbeat(
@@ -811,6 +1003,7 @@ export class AgentBridgeClient {
   async uploadFile(projectId: string, input: UploadFileInput): Promise<UploadSandboxFileResponse> {
     const sha256 = createHash('sha256').update(input.data).digest('hex')
     const url = `${this.baseUrl}/api/bridge/v1/projects/${encodeURIComponent(projectId)}/sandbox/files`
+    const leaseEpoch = this.projectLeaseEpochs.get(projectId)
     const headers: Record<string, string> = this.headers({
       'Content-Type': 'application/octet-stream',
       'X-Sandbox-Area': input.area,
@@ -818,6 +1011,7 @@ export class AgentBridgeClient {
       'X-Sandbox-Filename': encodeURIComponent(input.filename),
       'X-Sandbox-Mime-Type': input.mimeType ?? 'application/octet-stream',
       'X-Sandbox-Sha256': sha256,
+      ...(leaseEpoch !== undefined ? { 'X-Lease-Epoch': String(leaseEpoch) } : {}),
     })
     if (input.version) {
       headers['X-Sandbox-Version'] = encodeURIComponent(input.version)
@@ -831,7 +1025,7 @@ export class AgentBridgeClient {
     })
     if (!response.ok) {
       this.recordTraffic(projectId, 0, bodyBytes.byteLength)
-      await this.throwHttpError(response)
+      await this.throwHttpError(response, projectId)
     }
     let json: unknown
     let respBytes = 0

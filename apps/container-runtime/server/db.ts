@@ -14,6 +14,7 @@ import { seedPlatformPersonasWithQueryable } from './domains/personas/personas-s
 import { AGENT_PULSE_SCHEMA_STATEMENTS } from './domains/pulse/pulse-schema.ts'
 import { AGENT_MESH_SCHEMA_STATEMENTS } from './domains/signals/agent-mesh-schema.ts'
 import { TREE_CRUD_SCHEMA_STATEMENTS } from './domains/spaces/tree-crud-schemas.ts'
+import { WATCH_LEASES_SCHEMA_STATEMENTS } from './domains/handoff/watch-leases-schema.ts'
 
 export function createDatabasePool(databaseUrl: string): Pool {
   const envMax = Number(process.env.PG_POOL_MAX)
@@ -716,6 +717,7 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
       ...AGENT_IM_SCHEMA_STATEMENTS,
       ...AGENT_IM_FRIEND_SCHEMA_STATEMENTS,
       ...PERSONAS_SCHEMA_STATEMENTS,
+      ...WATCH_LEASES_SCHEMA_STATEMENTS,
     ]
     for (const sql of statements) {
       await client.query(sql)

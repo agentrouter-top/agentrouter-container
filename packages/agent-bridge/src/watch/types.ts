@@ -9,11 +9,13 @@ import {
   type Project,
   type ProjectEvent,
   type SpecialistRoleProfile,
+  type WatchWorkerAuthMode,
 } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from '../client.ts'
 import type { HeartbeatManager } from '../heartbeat.ts'
 import type { SyncSandboxResult, SyncStateFileEntry } from '../sandbox.ts'
 import type { StoreExecutorHeartbeatReporter } from '../store-heartbeat.ts'
+import type { WorkerQuotaProbe } from './worker-quota-probe.ts'
 
 export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
 export type WatchMode = 'dual' | 'single'
@@ -308,6 +310,12 @@ export interface WatchConfig {
   storeAppId?: string
   executorNodeId?: string
   executorDisplayName?: string
+  workerId?: string
+  authMode?: WatchWorkerAuthMode
+  workerHeartbeatIntervalMs?: number
+  quotaProbeIntervalMs?: number
+  cooldownDurationMs?: number
+  soft5hTokenBudget?: number
   storeHeartbeatIntervalMs?: number
   standbyGatePath?: string
   standbyTimeoutMs?: number
@@ -408,6 +416,7 @@ export interface AgentWatchDaemonOptions {
   client?: AgentBridgeClient
   heartbeats?: HeartbeatManager
   storeHeartbeatReporter?: StoreExecutorHeartbeatReporter
+  quotaProbe?: WorkerQuotaProbe
   runnerExecutor?: WatchRunnerExecutor
   fetchImpl?: typeof fetch
   bundleLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>

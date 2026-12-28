@@ -3,7 +3,14 @@ import { rename, rm } from 'node:fs/promises'
 import { TurnEdgeBudget, redactSecrets } from '../edge-filter.ts'
 import { sanitizeSegment } from '../path-safety.ts'
 import type { WatchDaemonContext, WorkerTurnParams } from './daemon-context.ts'
-import { computeAffinityRetryDelayMs, isAffinityGraceConflict } from './handoff.ts'
+import {
+  computeAffinityRetryDelayMs,
+  isAffinityGraceConflict,
+  isStaleLeaseEpochError,
+  isWorkerDrainingError,
+  isWorkerLowHeadroomError,
+} from './handoff.ts'
+import { detectRateLimit429InText } from './worker-quota-probe.ts'
 import { updateWatchStateAtomic } from './profile-lease-runtime.ts'
 import { recordRetryBackoff } from './runner-exec-runtime.ts'
 import {
@@ -58,6 +65,12 @@ export async function settleWorkerTurnFailure(
     result.errorMessage || result.stderrSummary || `Worker exited with code ${result.exitCode}`,
     ctx.secretsToRedact,
   )
+  const rateLimitHit = detectRateLimit429InText(
+    `${result.errorMessage ?? ''}\n${result.stderrSummary ?? ''}`,
+  )
+  if (rateLimitHit.is429) {
+    await ctx.reportUpstreamRateLimit429(rateLimitHit.retryAfterMs, `worker:${project.id}`)
+  }
   // Re-queue inflight dispatch if no newer dispatch superseded it so transient errors auto-retry
   const hasNewerLegacy = await hasLegacyPendingDispatchFile(syncResult.sandboxDir)
   if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewerLegacy) {
@@ -227,7 +240,7 @@ export async function handleWorkerTurnException(
   const { project, sandboxDir, dispatch, dispatchId, inflightPath, requeuePath } = params
   const durationMs = Date.now() - startedAt
 
-  if (isAffinityGraceConflict(err)) {
+  if (isAffinityGraceConflict(err) || isWorkerLowHeadroomError(err) || isWorkerDrainingError(err)) {
     const hasNewerLegacy = await hasLegacyPendingDispatchFile(sandboxDir)
     if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewerLegacy) {
       await rm(inflightPath, { force: true }).catch(() => {})
@@ -243,11 +256,34 @@ export async function handleWorkerTurnException(
       projectId: project.id,
       lane: 'worker',
       dispatchId,
-      preferredExecutorId: String(err.details?.preferredExecutorId ?? ''),
+      code: err.code,
+      preferredExecutorId: String(err.details?.preferredExecutorId ?? err.details?.preferredWorkerId ?? ''),
       retryAfterMs,
       durationMs,
     })
     return false
+  }
+
+  if (isStaleLeaseEpochError(err)) {
+    ctx.abortProjectRuns(project.id, `worker_exception:${err.message}`)
+    const hasNewerLegacy = await hasLegacyPendingDispatchFile(sandboxDir)
+    if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewerLegacy) {
+      await rm(inflightPath, { force: true }).catch(() => {})
+    } else {
+      await rename(inflightPath, requeuePath).catch(() => {})
+    }
+    ctx.log('WARN', 'worker_stale_lease_epoch_aborted', {
+      projectId: project.id,
+      lane: 'worker',
+      dispatchId,
+      durationMs,
+    })
+    return false
+  }
+
+  const rateLimitExc = detectRateLimit429InText(err instanceof Error ? err.message : String(err))
+  if (rateLimitExc.is429) {
+    await ctx.reportUpstreamRateLimit429(rateLimitExc.retryAfterMs, `worker_exc:${project.id}`)
   }
 
   const msg = redactSecrets(

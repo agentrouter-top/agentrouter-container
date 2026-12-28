@@ -12,12 +12,32 @@ import type { WatchConfig } from './types.ts'
 
 const MAX_CLIENT_SUMMARY_CHARS = 3_500
 
-export function resolveWatchExecutorId(config: Pick<WatchConfig, 'executorNodeId' | 'agentId'>): string {
-  return config.executorNodeId?.trim() || config.agentId
+export function resolveWatchWorkerId(
+  config: Pick<WatchConfig, 'workerId' | 'executorNodeId' | 'agentId'>,
+): string {
+  return config.workerId?.trim() || config.executorNodeId?.trim() || config.agentId
+}
+
+export function resolveWatchExecutorId(
+  config: Pick<WatchConfig, 'workerId' | 'executorNodeId' | 'agentId'>,
+): string {
+  return resolveWatchWorkerId(config)
 }
 
 export function isAffinityGraceConflict(err: unknown): err is BridgeHttpError {
   return err instanceof BridgeHttpError && err.status === 409 && err.code === 'affinity_grace_window'
+}
+
+export function isStaleLeaseEpochError(err: unknown): err is BridgeHttpError {
+  return err instanceof BridgeHttpError && err.status === 409 && err.code === 'stale_lease_epoch'
+}
+
+export function isWorkerLowHeadroomError(err: unknown): err is BridgeHttpError {
+  return err instanceof BridgeHttpError && err.status === 409 && err.code === 'worker_low_headroom'
+}
+
+export function isWorkerDrainingError(err: unknown): err is BridgeHttpError {
+  return err instanceof BridgeHttpError && err.status === 409 && err.code === 'worker_draining'
 }
 
 export function computeAffinityRetryDelayMs(err: BridgeHttpError): number {

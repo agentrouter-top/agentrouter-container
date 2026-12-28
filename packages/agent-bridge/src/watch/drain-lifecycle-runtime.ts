@@ -94,6 +94,10 @@ export async function performDrain(
   }
 
   stopDrainMarkerPoller(ctx)
+  if (ctx.rt.workerHeartbeatTimer) {
+    clearInterval(ctx.rt.workerHeartbeatTimer)
+    ctx.rt.workerHeartbeatTimer = null
+  }
   ctx.rt.sseEnabled = false
   stopAllSseSubscriptions(ctx)
   ctx.frontdeskPendingRecheck.clear()
@@ -111,12 +115,30 @@ export async function performDrain(
     await sleep(20)
   }
 
-  // Immediately stop lease heartbeats for any project not in activeProjectIds
+  // Immediately stop lease heartbeats AND release held leases for any project not in activeProjectIds
+  // so standby Account Hosts can acquire `lease_epoch + 1` in <1s.
   const initialActiveSet = new Set(ctx.getActiveRuns())
+  const idleReleaseTasks: Promise<unknown>[] = []
   for (const lease of ctx.heartbeats.list()) {
     if (!initialActiveSet.has(lease.projectId)) {
       ctx.heartbeats.stop(lease.projectId)
     }
+  }
+  for (const pid of [...ctx.heldLeaseProjectIds]) {
+    if (!initialActiveSet.has(pid)) {
+      ctx.heldLeaseProjectIds.delete(pid)
+      ctx.heartbeats.stop(pid)
+      if (typeof ctx.client.releaseProject === 'function') {
+        idleReleaseTasks.push(
+          ctx.client
+            .releaseProject(pid, undefined, { clearAffinity: true, silent: true })
+            .catch(() => {}),
+        )
+      }
+    }
+  }
+  if (idleReleaseTasks.length > 0) {
+    await Promise.allSettled(idleReleaseTasks)
   }
 
   const frontdeskActive = ctx.frontdeskActiveRuns.size
@@ -133,7 +155,9 @@ export async function performDrain(
 
   // Publish draining status & active project list immediately so peer/new Watch takes new traffic
   await syncDrainingMarkerSnapshot(ctx, reason, maxWaitMs)
-  if (typeof ctx.client.sendExecutorHeartbeat === 'function') {
+  if (typeof ctx.client.sendWorkerHeartbeat === 'function') {
+    await ctx.sendWorkerHeartbeatNow('draining')
+  } else if (typeof ctx.client.sendExecutorHeartbeat === 'function') {
     await ctx.client
       .sendExecutorHeartbeat({
         executorId: ctx.executorId,
@@ -255,16 +279,20 @@ export async function performShutdownCleanup(
   if (ctx.pendingHandoffUpdates.size > 0) {
     await Promise.allSettled([...ctx.pendingHandoffUpdates])
   }
-  // Explicitly release any still-held project leases (clearing affinity silently) so peers take over in 0ms
+  // Explicitly release any still-held project leases in parallel (clearing affinity silently)
+  // so standby Account Hosts take over in <1s.
   const leaseIdsToRelease = [...ctx.heldLeaseProjectIds]
   ctx.heldLeaseProjectIds.clear()
-  for (const pid of leaseIdsToRelease) {
-    ctx.heartbeats.stop(pid)
-    if (typeof ctx.client.releaseProject === 'function') {
-      await ctx.client
-        .releaseProject(pid, undefined, { clearAffinity: true, silent: true })
-        .catch(() => {})
-    }
+  if (leaseIdsToRelease.length > 0) {
+    await Promise.allSettled(
+      leaseIdsToRelease.map((pid) => {
+        ctx.heartbeats.stop(pid)
+        if (typeof ctx.client.releaseProject !== 'function') return Promise.resolve()
+        return ctx.client
+          .releaseProject(pid, undefined, { clearAffinity: true, silent: true })
+          .catch(() => {})
+      }),
+    )
   }
   const peerActive =
     (ctx.rt.draining || ctx.rt.standbyNotPromoted) &&
@@ -274,6 +302,8 @@ export async function performShutdownCleanup(
       pid: ctx.processPid,
       executorId: ctx.executorId,
     })
+  } else if (typeof ctx.client.sendWorkerHeartbeat === 'function') {
+    await ctx.sendWorkerHeartbeatNow('offline')
   } else if (typeof ctx.client.sendExecutorHeartbeat === 'function') {
     await ctx.client
       .sendExecutorHeartbeat({

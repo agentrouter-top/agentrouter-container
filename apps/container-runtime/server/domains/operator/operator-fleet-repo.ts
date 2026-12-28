@@ -66,17 +66,20 @@ export class OperatorFleetDomain {
 
     // 1. Active projects & fleet-wide blocked/reserve-only counts
     const activeProjRes = await pool.query(
-      `SELECT *
-       FROM projects
-       WHERE purged_at IS NULL
-         AND archived_at IS NULL
-         AND status <> 'purged'
+      `SELECT p.*,
+              pwl.holder_worker_id AS lease_holder_worker_id,
+              pwl.lease_epoch AS lease_epoch
+       FROM projects p
+       LEFT JOIN project_watch_leases pwl ON pwl.project_id = p.id
+       WHERE p.purged_at IS NULL
+         AND p.archived_at IS NULL
+         AND p.status <> 'purged'
          AND (
-           updated_at >= NOW() - ($1::int * INTERVAL '1 minute')
-           OR (studio_status IS NOT NULL AND studio_status->>'state' = 'running')
-           OR (claimed_by IS NOT NULL AND lease_expires_at > NOW())
+           p.updated_at >= NOW() - ($1::int * INTERVAL '1 minute')
+           OR (p.studio_status IS NOT NULL AND p.studio_status->>'state' = 'running')
+           OR (p.claimed_by IS NOT NULL AND p.lease_expires_at > NOW())
          )
-       ORDER BY updated_at DESC
+       ORDER BY p.updated_at DESC
        LIMIT 100`,
       [activeWindowMinutes],
     )
@@ -99,14 +102,23 @@ export class OperatorFleetDomain {
     ).length
     const reserveOnlyProjectsCount = Math.max(dbReserveOnlyCount, activeReserveOnlyCount)
 
-    // 2. Executors health evaluated against DB clock (immune to host clock skew)
+    // 2. Executors health evaluated against DB clock (immune to host clock skew),
+    // enriched with Bucket 4 `watch_workers` quota & cooldown telemetry when available.
     const onlineTtlMs = params.config.executorOnlineTtlMs
     const execRes = await pool.query(
-      `SELECT executor_id, status, active_runs, max_concurrent, pid, runner, bridge_version,
-              last_seen_at,
-              GREATEST(0, EXTRACT(EPOCH FROM (NOW() - last_seen_at)) * 1000)::bigint AS age_ms
-       FROM bridge_executors
-       ORDER BY last_seen_at DESC
+      `SELECT e.executor_id, e.status, e.active_runs, e.max_concurrent, e.pid, e.runner, e.bridge_version,
+              e.last_seen_at,
+              GREATEST(0, EXTRACT(EPOCH FROM (NOW() - e.last_seen_at)) * 1000)::bigint AS age_ms,
+              w.worker_id AS ww_worker_id,
+              w.status AS ww_status,
+              w.auth_mode AS ww_auth_mode,
+              w.quota_headroom_pct AS ww_quota_headroom_pct,
+              w.quota_source AS ww_quota_source,
+              w.cooldown_until AS ww_cooldown_until,
+              w.draining AS ww_draining
+       FROM bridge_executors e
+       LEFT JOIN watch_workers w ON w.worker_id = e.executor_id
+       ORDER BY e.last_seen_at DESC
        LIMIT 100`,
     )
     let onlineCount = 0
@@ -116,8 +128,15 @@ export class OperatorFleetDomain {
     let totalMaxConcurrent = 0
 
     const executorItems: OperatorFleetExecutorItem[] = execRes.rows.map((r) => {
+      const wwStatus = r.ww_status ? String(r.ww_status) : null
       const reportedStatus = (
-        r.status === 'draining' || r.status === 'offline' ? r.status : 'online'
+        wwStatus === 'cooldown'
+          ? 'cooldown'
+          : r.status === 'draining' || wwStatus === 'draining'
+            ? 'draining'
+            : r.status === 'offline' || wwStatus === 'offline'
+              ? 'offline'
+              : 'online'
       ) as OperatorFleetExecutorItem['reportedStatus']
       const ageMs = Math.max(0, Number(r.age_ms ?? 0))
       const stale = reportedStatus !== 'offline' && ageMs > onlineTtlMs
@@ -131,7 +150,7 @@ export class OperatorFleetDomain {
         onlineCount += 1
         totalActiveRuns += activeRuns
         totalMaxConcurrent += maxConcurrent
-      } else if (effectiveStatus === 'draining') {
+      } else if (effectiveStatus === 'draining' || effectiveStatus === 'cooldown') {
         drainingCount += 1
         totalActiveRuns += activeRuns
       } else {
@@ -150,6 +169,16 @@ export class OperatorFleetDomain {
         bridgeVersion: r.bridge_version ? String(r.bridge_version) : null,
         lastHeartbeatAt: toIso(r.last_seen_at),
         heartbeatAgeMs: ageMs,
+        ...(r.ww_worker_id
+          ? {
+              workerId: String(r.ww_worker_id),
+              authMode: (r.ww_auth_mode ?? 'keyring') as OperatorFleetExecutorItem['authMode'],
+              quotaHeadroomPct: Number(r.ww_quota_headroom_pct ?? 100),
+              quotaSource: (r.ww_quota_source ?? 'unknown') as OperatorFleetExecutorItem['quotaSource'],
+              cooldownUntil: toIsoOrNull(r.ww_cooldown_until),
+              draining: Boolean(r.ww_draining),
+            }
+          : {}),
       }
     })
 
@@ -253,6 +282,13 @@ export class OperatorFleetDomain {
             claimedBy: p.claimedBy,
             leaseExpiresAt: p.leaseExpiresAt,
             preferredExecutorId: p.preferredExecutorId ?? null,
+            holderWorkerId: rawRow.lease_holder_worker_id
+              ? String(rawRow.lease_holder_worker_id)
+              : null,
+            leaseEpoch:
+              rawRow.lease_epoch !== null && rawRow.lease_epoch !== undefined
+                ? Number(rawRow.lease_epoch)
+                : null,
             studioState: p.studioStatus?.state ?? null,
             coordinatorStage: p.studioStatus?.coordinatorStage ?? null,
             activeWavePhase: p.studioStatus?.activeWave?.phase ?? null,

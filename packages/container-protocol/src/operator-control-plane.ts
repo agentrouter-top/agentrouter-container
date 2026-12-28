@@ -427,8 +427,8 @@ export type OperatorUserPulseResponse = z.infer<typeof OperatorUserPulseResponse
 export const OperatorFleetExecutorItemSchema = z.object({
   executorId: z.string().min(1),
   /** Effective liveness status (stale 'online' past executorOnlineTtlMs is surfaced as 'offline'). */
-  status: z.enum(['online', 'draining', 'offline']),
-  reportedStatus: z.enum(['online', 'draining', 'offline']),
+  status: z.enum(['online', 'draining', 'cooldown', 'offline']),
+  reportedStatus: z.enum(['online', 'draining', 'cooldown', 'offline']),
   stale: z.boolean(),
   activeRuns: z.number().int().nonnegative(),
   maxConcurrent: z.number().int().positive(),
@@ -437,6 +437,12 @@ export const OperatorFleetExecutorItemSchema = z.object({
   bridgeVersion: z.string().nullable(),
   lastHeartbeatAt: z.string().datetime(),
   heartbeatAgeMs: z.number().int().nonnegative(),
+  workerId: z.string().min(1).optional(),
+  authMode: z.enum(['keyring', 'adc_payg', 'api_key']).optional(),
+  quotaHeadroomPct: z.number().int().min(0).max(100).optional(),
+  quotaSource: z.enum(['agy_usage', 'soft_5h', 'rate_limit_429', 'unknown']).optional(),
+  cooldownUntil: z.string().datetime().nullable().optional(),
+  draining: z.boolean().optional(),
 })
 export type OperatorFleetExecutorItem = z.infer<typeof OperatorFleetExecutorItemSchema>
 
@@ -474,6 +480,8 @@ export const OperatorFleetLiveResponseSchema = OperatorEnvelopeMetaSchema.extend
         claimedBy: z.string().nullable(),
         leaseExpiresAt: z.string().datetime().nullable(),
         preferredExecutorId: z.string().nullable(),
+        holderWorkerId: z.string().nullable().optional(),
+        leaseEpoch: z.number().int().nonnegative().nullable().optional(),
         studioState: z.enum(['idle', 'running']).nullable(),
         coordinatorStage: z.string().nullable(),
         activeWavePhase: z.string().nullable(),
