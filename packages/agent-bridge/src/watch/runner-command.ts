@@ -16,6 +16,7 @@ import {
   type WatchConfig,
 } from './types.ts'
 import { canPassAgyEffortFlag } from './entitlements-effort.ts'
+import { resolveWatchWorkerId } from './handoff.ts'
 import {
   normalizeDispatchModelTier,
   resolveWatchLaneEffort,
@@ -733,6 +734,17 @@ export function buildRunnerEnv(
       req.cliStreamProfile ?? resolveCliStreamProfile(null),
     ),
   }
+  const resolvedWorkerId = req.workerId?.trim() || resolveWatchWorkerId(config)
+  if (resolvedWorkerId) {
+    env.AR_WATCH_WORKER_ID = resolvedWorkerId
+    env.AGENTROUTER_WORKER_ID = resolvedWorkerId
+  }
+  if (req.leaseEpoch !== undefined && Number.isInteger(req.leaseEpoch) && req.leaseEpoch >= 0) {
+    env.AR_LEASE_EPOCH = String(req.leaseEpoch)
+  } else {
+    delete env.AR_LEASE_EPOCH
+  }
+
   const effectiveProfile = req.isolationProfileId ?? config.isolationProfileId
   if (effectiveProfile) {
     env.AR_WATCH_ISOLATION_PROFILE = effectiveProfile

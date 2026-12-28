@@ -94,6 +94,7 @@ export async function performDrain(
   }
 
   stopDrainMarkerPoller(ctx)
+  ctx.leaseManager.stopWorkerHeartbeatLoop()
   if (ctx.rt.workerHeartbeatTimer) {
     clearInterval(ctx.rt.workerHeartbeatTimer)
     ctx.rt.workerHeartbeatTimer = null
@@ -118,28 +119,17 @@ export async function performDrain(
   // Immediately stop lease heartbeats AND release held leases for any project not in activeProjectIds
   // so standby Account Hosts can acquire `lease_epoch + 1` in <1s.
   const initialActiveSet = new Set(ctx.getActiveRuns())
-  const idleReleaseTasks: Promise<unknown>[] = []
   for (const lease of ctx.heartbeats.list()) {
     if (!initialActiveSet.has(lease.projectId)) {
       ctx.heartbeats.stop(lease.projectId)
     }
   }
-  for (const pid of [...ctx.heldLeaseProjectIds]) {
-    if (!initialActiveSet.has(pid)) {
-      ctx.heldLeaseProjectIds.delete(pid)
-      ctx.heartbeats.stop(pid)
-      if (typeof ctx.client.releaseProject === 'function') {
-        idleReleaseTasks.push(
-          ctx.client
-            .releaseProject(pid, undefined, { clearAffinity: true, silent: true })
-            .catch(() => {}),
-        )
-      }
-    }
-  }
-  if (idleReleaseTasks.length > 0) {
-    await Promise.allSettled(idleReleaseTasks)
-  }
+  await ctx.leaseManager.releaseAllLeases({
+    excludeProjectIds: initialActiveSet,
+    clearAffinity: true,
+    silent: true,
+    reason: `drain:${reason}`,
+  })
 
   const frontdeskActive = ctx.frontdeskActiveRuns.size
   const workerActive = ctx.getTotalActiveWorkerJobs()
@@ -281,19 +271,11 @@ export async function performShutdownCleanup(
   }
   // Explicitly release any still-held project leases in parallel (clearing affinity silently)
   // so standby Account Hosts take over in <1s.
-  const leaseIdsToRelease = [...ctx.heldLeaseProjectIds]
-  ctx.heldLeaseProjectIds.clear()
-  if (leaseIdsToRelease.length > 0) {
-    await Promise.allSettled(
-      leaseIdsToRelease.map((pid) => {
-        ctx.heartbeats.stop(pid)
-        if (typeof ctx.client.releaseProject !== 'function') return Promise.resolve()
-        return ctx.client
-          .releaseProject(pid, undefined, { clearAffinity: true, silent: true })
-          .catch(() => {})
-      }),
-    )
-  }
+  await ctx.leaseManager.releaseAllLeases({
+    clearAffinity: true,
+    silent: true,
+    reason: 'watch_shutdown',
+  })
   const peerActive =
     (ctx.rt.draining || ctx.rt.standbyNotPromoted) &&
     (await hasOtherLiveWatchOwner(ctx.config.workDir, ctx.processPid, ctx.isProcessAliveFn))

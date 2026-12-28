@@ -265,7 +265,7 @@ export async function handleWorkerTurnException(
   }
 
   if (isStaleLeaseEpochError(err)) {
-    ctx.abortProjectRuns(project.id, `worker_exception:${err.message}`)
+    ctx.leaseManager.handleLeaseFenced(project.id, err, 'worker_exception')
     const hasNewerLegacy = await hasLegacyPendingDispatchFile(sandboxDir)
     if (requeuePath.endsWith(STUDIO_DISPATCH_FILENAME) && hasNewerLegacy) {
       await rm(inflightPath, { force: true }).catch(() => {})

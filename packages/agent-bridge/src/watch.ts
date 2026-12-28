@@ -50,12 +50,14 @@ import { evaluateProjectFrontdesk } from './watch/frontdesk-eval-runtime.ts'
 import { executeFrontdeskOrSingleTurn } from './watch/frontdesk-turn-runtime.ts'
 import { resolveWatchExecutorId } from './watch/handoff.ts'
 import { ImSenderContextTracker } from './watch/im-context.ts'
+import { WatchLeaseManager } from './watch/lease-manager.ts'
 import { runWatchPollOnce } from './watch/poll-cycle-runtime.ts'
 import {
   buildStoreHeartbeatSnapshot,
   ensureAgentProfileSynced as syncAgentProfile,
   ensureCatalogLoaded,
 } from './watch/profile-lease-runtime.ts'
+import { SandboxdClient } from './watch/sandboxd-client.ts'
 import {
   ensurePlatformReplyCursorLoaded,
   ensurePlatformReplySseSubscription,
@@ -118,6 +120,8 @@ export * from './watch/meeting-handoff-hint.ts'
 export * from './watch/im-context.ts'
 export * from './watch/usage-metering.ts'
 export * from './watch/worker-quota-probe.ts'
+export * from './watch/lease-manager.ts'
+export * from './watch/sandboxd-client.ts'
 
 export class AgentWatchDaemon {
   private readonly config: WatchConfig
@@ -136,6 +140,8 @@ export class AgentWatchDaemon {
   ) => Promise<Array<{ address: string; family: number }>>
   private readonly warmFrontdeskPool: AgyWarmFrontdeskPool
   private readonly quotaProbe: WorkerQuotaProbe
+  private readonly leaseManager: WatchLeaseManager
+  private readonly sandboxdClient: SandboxdClient | null
   private readonly imContextTracker = new ImSenderContextTracker()
   private readonly logToStdout: boolean
   private readonly baseRetryMs: number
@@ -199,6 +205,7 @@ export class AgentWatchDaemon {
     this.secretsToRedact = [
       options.config.token,
       options.config.storeTelemetryToken ?? '',
+      options.config.sandboxd?.tokenSecret ?? '',
     ].filter(Boolean)
 
     this.rt = {
@@ -254,7 +261,25 @@ export class AgentWatchDaemon {
         probeIntervalMs: options.config.quotaProbeIntervalMs,
         defaultCooldownMs: options.config.cooldownDurationMs,
         soft5hTokenBudget: options.config.soft5hTokenBudget,
+        quotaPctOverride: options.config.quotaPctOverride,
+        quotaProbeCmd: options.config.quotaProbeCmd,
       })
+
+    const resolvedSandboxdConfig =
+      options.config.sandboxd ??
+      (options.sandboxdClient ? options.sandboxdClient.config : undefined)
+    if (resolvedSandboxdConfig && !this.config.sandboxd) {
+      this.config.sandboxd = resolvedSandboxdConfig
+    }
+    this.sandboxdClient =
+      options.sandboxdClient !== undefined
+        ? options.sandboxdClient
+        : resolvedSandboxdConfig?.enabled
+          ? new SandboxdClient({
+              config: resolvedSandboxdConfig,
+              fetchImpl: options.fetchImpl,
+            })
+          : null
 
     this.fetchImpl = options.fetchImpl
     this.bundleLookupFn = options.bundleLookupFn
@@ -297,7 +322,7 @@ export class AgentWatchDaemon {
     }
     if (typeof this.client.setOnStaleLeaseEpoch === 'function') {
       this.client.setOnStaleLeaseEpoch((projectId, err) => {
-        this.abortProjectRuns(projectId, `stale_lease_epoch: ${err.message}`)
+        this.leaseManager.handleLeaseFenced(projectId, err, 'stale_lease_epoch')
       })
     }
     this.ownsHeartbeats = !options.heartbeats
@@ -305,8 +330,7 @@ export class AgentWatchDaemon {
       options.heartbeats ??
       new HeartbeatManager(this.client, {
         onLeaseLost: (projectId, err) => {
-          const msg = err instanceof Error ? err.message : String(err)
-          this.abortProjectRuns(projectId, `heartbeat_lease_lost: ${msg}`)
+          this.leaseManager.handleLeaseFenced(projectId, err, 'heartbeat_lease_lost')
         },
         onError: (projectId, err) => {
           const msg = err instanceof Error ? err.message : String(err)
@@ -316,6 +340,42 @@ export class AgentWatchDaemon {
           }
         },
       })
+
+    this.leaseManager = new WatchLeaseManager({
+      workerId: this.executorId,
+      machineLabel: options.config.machineLabel ?? options.config.executorDisplayName,
+      workerTier: options.config.workerTier,
+      config: this.config,
+      mode: this.mode,
+      workspaceMode: this.workspaceMode,
+      processPid:
+        typeof options.processPid === 'number' &&
+        Number.isInteger(options.processPid) &&
+        options.processPid > 0
+          ? options.processPid
+          : process.pid,
+      client: this.client,
+      heartbeats: this.heartbeats,
+      quotaProbe: this.quotaProbe,
+      sandboxdClient: this.sandboxdClient,
+      heldLeaseProjectIds: this.heldLeaseProjectIds,
+      resolveProjectSandboxDir: (projectId) => this.resolveProjectSandboxDir(projectId),
+      getLoadState: () => ({
+        stopping: this.rt.stopping,
+        draining: this.rt.draining,
+        activeRuns:
+          this.mode === 'dual'
+            ? this.frontdeskActiveRuns.size
+            : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs(),
+        activeProjects: this.getActiveRuns().length,
+        maxConcurrent:
+          this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
+      }),
+      onLeaseFenced: (projectId, reason) => {
+        this.abortProjectRuns(projectId, reason)
+      },
+      log: (level, event, fields) => this.log(level, event, fields),
+    })
     this.customRunnerExecutor = options.runnerExecutor
     this.warmFrontdeskPool = new AgyWarmFrontdeskPool({
       config: options.config,
@@ -382,6 +442,8 @@ export class AgentWatchDaemon {
       bundleLookupFn: this.bundleLookupFn,
       warmFrontdeskPool: this.warmFrontdeskPool,
       quotaProbe: this.quotaProbe,
+      leaseManager: this.leaseManager,
+      sandboxdClient: this.sandboxdClient,
       imContextTracker: this.imContextTracker,
       baseRetryMs: this.baseRetryMs,
       sseBaseReconnectMs: this.sseBaseReconnectMs,
@@ -605,6 +667,14 @@ export class AgentWatchDaemon {
     return this.quotaProbe
   }
 
+  getLeaseManager(): WatchLeaseManager {
+    return this.leaseManager
+  }
+
+  getSandboxdClient(): SandboxdClient | null {
+    return this.sandboxdClient
+  }
+
   abortProjectRuns(projectId: string, reason: string): void {
     this.heartbeats.stop(projectId)
     this.heldLeaseProjectIds.delete(projectId)
@@ -648,60 +718,7 @@ export class AgentWatchDaemon {
   async sendWorkerHeartbeatNow(
     statusOverride?: 'online' | 'draining' | 'cooldown' | 'offline',
   ): Promise<void> {
-    if (typeof this.client.sendWorkerHeartbeat !== 'function') return
-    const skipCliProbe =
-      statusOverride === 'offline' ||
-      statusOverride === 'draining' ||
-      statusOverride === 'cooldown' ||
-      this.rt.stopping ||
-      this.rt.draining
-    const qSnap = skipCliProbe
-      ? this.quotaProbe.getSnapshot()
-      : await this.quotaProbe.refreshIfStale(false)
-    const status =
-      statusOverride ??
-      (this.rt.stopping ? 'offline' : this.rt.draining ? 'draining' : qSnap.status)
-    const activeRuns =
-      this.mode === 'dual'
-        ? this.frontdeskActiveRuns.size
-        : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs()
-    const maxConcurrent =
-      this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns
-    const hostOs =
-      process.platform === 'win32'
-        ? 'windows'
-        : process.platform === 'darwin'
-          ? 'darwin'
-          : process.platform === 'linux'
-            ? 'linux'
-            : 'unknown'
-    await this.client
-      .sendWorkerHeartbeat({
-        workerId: this.executorId,
-        agentId: this.config.agentId,
-        hostOs,
-        authMode: this.config.authMode ?? 'keyring',
-        status,
-        draining: status === 'draining',
-        activeRuns,
-        activeProjects: this.getActiveRuns().length,
-        maxConcurrent,
-        maxConcurrency: maxConcurrent,
-        quotaHeadroomPct: status === 'cooldown' ? 0 : qSnap.quotaHeadroomPct,
-        quota5hUsedPct: qSnap.quota5hUsedPct,
-        quotaSource: qSnap.quotaSource,
-        quotaResetAt: qSnap.quotaResetAt,
-        cooldownUntil: qSnap.cooldownUntil,
-        capabilities: {
-          runner: this.config.runner,
-          workspaceMode: this.workspaceMode,
-          bridgeVersion: '0.1.0',
-        },
-        pid: this.processPid,
-        runner: this.config.runner,
-        bridgeVersion: '0.1.0',
-      })
-      .catch(() => {})
+    await this.leaseManager.sendWorkerHeartbeat(statusOverride)
   }
 
   async reportUpstreamRateLimit429(retryAfterMs?: number, source?: string): Promise<void> {
@@ -715,17 +732,11 @@ export class AgentWatchDaemon {
   }
 
   private startWorkerHeartbeatTimer(): void {
-    this.stopWorkerHeartbeatTimer()
-    const intervalMs = Math.max(1_000, this.config.workerHeartbeatIntervalMs ?? 15_000)
-    void this.sendWorkerHeartbeatNow()
-    this.rt.workerHeartbeatTimer = setInterval(() => {
-      if (this.rt.stopping || this.rt.draining) return
-      void this.sendWorkerHeartbeatNow()
-    }, intervalMs)
-    this.rt.workerHeartbeatTimer.unref?.()
+    this.leaseManager.startWorkerHeartbeatLoop()
   }
 
   private stopWorkerHeartbeatTimer(): void {
+    this.leaseManager.stopWorkerHeartbeatLoop()
     if (this.rt.workerHeartbeatTimer) {
       clearInterval(this.rt.workerHeartbeatTimer)
       this.rt.workerHeartbeatTimer = null
@@ -984,6 +995,24 @@ export class AgentWatchDaemon {
 
     await syncAgentProfile(this.ctx)
     await ensureCatalogLoaded(this.ctx)
+    if (this.sandboxdClient && this.config.sandboxd?.enabled) {
+      const sbxHealth = await this.sandboxdClient.checkHealth(true)
+      if (sbxHealth.healthy) {
+        this.log('INFO', 'sandboxd_health_ok', {
+          workerId: this.executorId,
+          backend: sbxHealth.backend ?? 'unknown',
+          strict: Boolean(this.config.sandboxd.strict),
+          endpoint: this.config.sandboxd.socketPath ?? this.config.sandboxd.endpoint,
+        })
+      } else {
+        this.log(this.config.sandboxd.strict ? 'ERROR' : 'WARN', 'sandboxd_health_degraded', {
+          workerId: this.executorId,
+          strict: Boolean(this.config.sandboxd.strict),
+          code: sbxHealth.code ?? 'SANDBOXD_UNAVAILABLE',
+          error: redactSecrets(sbxHealth.error ?? 'unhealthy', this.secretsToRedact).slice(0, 200),
+        })
+      }
+    }
     if (this.storeHeartbeatMissingEnv.length > 0) {
       this.log('WARN', 'store_heartbeat_disabled', {
         pid: this.processPid,
@@ -1026,11 +1055,14 @@ export class AgentWatchDaemon {
 
     if (this.config.once) {
       try {
+        await this.leaseManager.registerWorker()
         await this.pollOnce({ waitForRuns: true })
         if (this.storeHeartbeat) {
           await this.storeHeartbeat.sendNow('once')
         }
       } finally {
+        await this.leaseManager.releaseAllLeases({ clearAffinity: false, silent: true }).catch(() => {})
+        await this.sendWorkerHeartbeatNow('offline')
         this.storeHeartbeat?.stop()
         this.warmFrontdeskPool.closeAll()
         if (this.ownsHeartbeats) {
@@ -1100,23 +1132,12 @@ export class AgentWatchDaemon {
         pid: this.processPid,
         standbyMs: Date.now() - standbyStartedAt,
       })
-      // Immediately flip shared executor status from Blue's 'draining' back to 'online'
-      // so soft-affinity protection resumes immediately even while promoted Green is idle.
-      if (typeof this.client.sendExecutorHeartbeat === 'function') {
-        await this.client
-          .sendExecutorHeartbeat({
-            executorId: this.executorId,
-            activeRuns: 0,
-            maxConcurrent:
-              this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
-            status: 'online',
-            pid: this.processPid,
-            runner: this.config.runner,
-            bridgeVersion: '0.1.0',
-          })
-          .catch(() => {})
-      }
+      // Immediately flip shared worker status from Blue's 'draining' back to 'online'
+      // so soft-affinity protection & quota-aware routing resume immediately.
+      await this.leaseManager.registerWorker()
       await this.flushLogs()
+    } else {
+      await this.leaseManager.registerWorker()
     }
 
     this.storeHeartbeat?.start()

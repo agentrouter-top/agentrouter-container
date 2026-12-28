@@ -77,8 +77,7 @@ export async function executeWorkerTurn(
   let acquiredWorkerLease = false
   try {
     // 1. Ensure active project lease & heartbeat while background studio works
-    const claimed = await ctx.client.claimProject(project.id, ctx.config.leaseTtlSeconds)
-    ctx.heldLeaseProjectIds.add(project.id)
+    const claimed = await ctx.leaseManager.claimProjectLease(project, ctx.config.leaseTtlSeconds)
     ctx.knownProjects.set(project.id, claimed.project)
 
     const admission = await acquireWorkerTurnAdmission(ctx, {
@@ -92,7 +91,7 @@ export async function executeWorkerTurn(
     if (!admission.admitted) {
       return false
     }
-    ctx.heartbeats.start(
+    ctx.leaseManager.startLeaseRenewal(
       project.id,
       claimed.leaseTtlSeconds,
       claimed.leaseExpiresAt,
@@ -313,6 +312,8 @@ export async function executeWorkerTurn(
           cliStreamProfile: streamProfile,
           collaborationMode,
           dispatch,
+          leaseEpoch: claimed.leaseEpoch ?? ctx.leaseManager.getLeaseEpoch(project.id),
+          workerId: ctx.executorId,
           newCustomerEvents: [],
           lastEventSeq: claimed.project.lastEventSeq,
         },
@@ -344,6 +345,19 @@ export async function executeWorkerTurn(
 
     const nextWorkerConversationId = result.conversationId ?? specialistConversationId
     attachWorkerSwarmRelay(nextWorkerConversationId)
+
+    // Clean 409 lease-fenced step-down: never post duplicate status/activity events or enter error crash loops
+    if (ctx.leaseManager.isLeaseFencedOut(project.id)) {
+      ctx.log('WARN', 'worker_turn_stepped_down_lease_fenced', {
+        projectId: project.id,
+        lane: 'worker',
+        dispatchId,
+        workerId: ctx.executorId,
+        durationMs: result.durationMs,
+      })
+      return false
+    }
+
     const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
     const finishedAtIso = new Date().toISOString()
 

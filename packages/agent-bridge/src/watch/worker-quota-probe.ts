@@ -16,11 +16,20 @@ export const DEFAULT_COOLDOWN_DURATION_MS = 10 * 60_000
 export const DEFAULT_SOFT_5H_TOKEN_BUDGET = 10_000_000
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000
 
+export type WorkerQuotaTelemetrySource =
+  | 'rate_limit_429'
+  | 'env_override'
+  | 'custom_probe'
+  | 'agy_usage'
+  | 'soft_5h'
+  | 'unknown'
+
 export interface WorkerQuotaSnapshot {
   status: Extract<WatchWorkerStatus, 'online' | 'cooldown'>
   quotaHeadroomPct: number
   quota5hUsedPct: number | null
   quotaSource: WatchWorkerQuotaSource
+  quotaTelemetrySource: WorkerQuotaTelemetrySource
   quotaResetAt: string | null
   cooldownUntil: string | null
 }
@@ -30,6 +39,13 @@ export interface ParsedAgyUsageResult {
   quota5hUsedPct: number | null
   quotaResetAt: string | null
 }
+
+export type CustomQuotaProbeFn = () =>
+  | Promise<ParsedAgyUsageResult | number | null | undefined>
+  | ParsedAgyUsageResult
+  | number
+  | null
+  | undefined
 
 export type AgyUsageExecFn = (
   agyBin: string,
@@ -194,6 +210,52 @@ function defaultExecAgyUsage(
   })
 }
 
+function defaultExecShellQuotaProbe(command: string, timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, [], {
+      shell: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+    let stdout = ''
+    let settled = false
+    const finish = (err: Error | null, output?: string) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(output ?? '')
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      finish(new Error(`custom quota probe timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    timer.unref?.()
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < 64 * 1024) {
+        stdout += chunk.toString('utf8')
+      }
+    })
+    child.once('error', (err) => finish(err))
+    child.once('close', (code) => {
+      if (code === 0) finish(null, stdout)
+      else finish(new Error(`custom quota probe exited with code ${code ?? 'null'}`))
+    })
+  })
+}
+
+export function parseQuotaPctOverride(raw: string | number | undefined | null): number | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim().replace(/%$/, ''))
+  if (!Number.isFinite(num)) return null
+  return clampPct(num)
+}
+
 export interface WorkerQuotaProbeOptions {
   runner: string
   agyBin?: string
@@ -202,7 +264,16 @@ export interface WorkerQuotaProbeOptions {
   probeTimeoutMs?: number
   defaultCooldownMs?: number
   soft5hTokenBudget?: number
+  /** Static/env quota headroom override (0..100, e.g. AGENTROUTER_WORKER_QUOTA_PCT). */
+  quotaPctOverride?: number | null
+  /** Optional dynamic env reader for AGENTROUTER_WORKER_QUOTA_PCT / AR_WATCH_QUOTA_PCT. */
+  env?: Record<string, string | undefined>
+  /** Pluggable local quota probe callback returning 0..100 headroom or parsed usage result. */
+  customProbe?: CustomQuotaProbeFn
+  /** Optional local shell probe command (AGENTROUTER_WORKER_QUOTA_PROBE_CMD) outputting JSON or "%". */
+  quotaProbeCmd?: string
   execProbe?: AgyUsageExecFn
+  execShellProbe?: (command: string, timeoutMs: number) => Promise<string>
   nowFn?: () => number
 }
 
@@ -214,10 +285,17 @@ export class WorkerQuotaProbe {
   private readonly probeTimeoutMs: number
   private readonly defaultCooldownMs: number
   private readonly soft5hTokenBudget: number
+  private readonly staticQuotaPctOverride: number | null
+  private readonly envRef?: Record<string, string | undefined>
+  private readonly customProbe?: CustomQuotaProbeFn
+  private readonly quotaProbeCmd?: string
   private readonly execProbe: AgyUsageExecFn
+  private readonly execShellProbe: (command: string, timeoutMs: number) => Promise<string>
   private readonly nowFn: () => number
 
-  private cachedCliUsage: (ParsedAgyUsageResult & { fetchedAtMs: number }) | null = null
+  private cachedCliUsage:
+    | (ParsedAgyUsageResult & { fetchedAtMs: number; telemetrySource: 'custom_probe' | 'agy_usage' })
+    | null = null
   private lastProbeAttemptAtMs = 0
   private probeInFlight: Promise<void> | null = null
   private cooldownUntilMs: number | null = null
@@ -235,8 +313,23 @@ export class WorkerQuotaProbe {
       options.soft5hTokenBudget ??
         (Number(process.env.AR_WATCH_SOFT_5H_TOKEN_BUDGET) || DEFAULT_SOFT_5H_TOKEN_BUDGET),
     )
+    this.staticQuotaPctOverride = parseQuotaPctOverride(options.quotaPctOverride)
+    this.envRef = options.env
+    this.customProbe = options.customProbe
+    this.quotaProbeCmd = options.quotaProbeCmd?.trim() || undefined
     this.execProbe = options.execProbe ?? defaultExecAgyUsage
+    this.execShellProbe = options.execShellProbe ?? defaultExecShellQuotaProbe
     this.nowFn = options.nowFn ?? (() => Date.now())
+  }
+
+  private resolveEnvQuotaPctOverride(): number | null {
+    if (this.staticQuotaPctOverride !== null) {
+      return this.staticQuotaPctOverride
+    }
+    const sourceEnv = this.envRef ?? process.env
+    return parseQuotaPctOverride(
+      sourceEnv.AGENTROUTER_WORKER_QUOTA_PCT ?? sourceEnv.AR_WATCH_QUOTA_PCT,
+    )
   }
 
   recordTokenBurn(tokens: number, nowMs = this.nowFn()): void {
@@ -273,9 +366,12 @@ export class WorkerQuotaProbe {
 
   async refreshIfStale(force = false): Promise<WorkerQuotaSnapshot> {
     const nowMs = this.nowFn()
+    const hasProbeSource =
+      Boolean(this.customProbe) ||
+      Boolean(this.quotaProbeCmd) ||
+      (this.enableCliProbe && this.runner === 'agy')
     if (
-      this.enableCliProbe &&
-      this.runner === 'agy' &&
+      hasProbeSource &&
       (force ||
         this.lastProbeAttemptAtMs === 0 ||
         nowMs - this.lastProbeAttemptAtMs >= this.probeIntervalMs)
@@ -292,14 +388,70 @@ export class WorkerQuotaProbe {
   }
 
   private async runCliProbe(nowMs: number): Promise<void> {
-    try {
-      const stdout = await this.execProbe(this.agyBin, ['usage', '--json'], this.probeTimeoutMs)
-      const parsed = parseAgyUsageOutput(stdout)
-      if (parsed) {
-        this.cachedCliUsage = { ...parsed, fetchedAtMs: nowMs }
+    if (this.customProbe) {
+      try {
+        const res = await this.customProbe()
+        if (typeof res === 'number' && Number.isFinite(res)) {
+          const headroom = clampPct(res)
+          this.cachedCliUsage = {
+            quotaHeadroomPct: headroom,
+            quota5hUsedPct: 100 - headroom,
+            quotaResetAt: null,
+            fetchedAtMs: nowMs,
+            telemetrySource: 'custom_probe',
+          }
+          return
+        }
+        if (res && typeof res === 'object') {
+          this.cachedCliUsage = {
+            quotaHeadroomPct: clampPct(res.quotaHeadroomPct),
+            quota5hUsedPct: res.quota5hUsedPct !== null ? clampPct(res.quota5hUsedPct) : null,
+            quotaResetAt: res.quotaResetAt,
+            fetchedAtMs: nowMs,
+            telemetrySource: 'custom_probe',
+          }
+          return
+        }
+      } catch {
+        // Fall through to shell/CLI probe or soft_5h fallback
       }
-    } catch {
-      // Fail-open: `agy usage` may not exist or may time out; soft_5h/unknown fallback takes over
+    }
+
+    if (this.quotaProbeCmd) {
+      try {
+        const stdout = await this.execShellProbe(this.quotaProbeCmd, this.probeTimeoutMs)
+        const trimmed = stdout.trim()
+        const parsed =
+          parseAgyUsageOutput(trimmed) ??
+          (() => {
+            const numeric = parseQuotaPctOverride(trimmed)
+            return numeric !== null
+              ? { quotaHeadroomPct: numeric, quota5hUsedPct: 100 - numeric, quotaResetAt: null }
+              : null
+          })()
+        if (parsed) {
+          this.cachedCliUsage = {
+            ...parsed,
+            fetchedAtMs: nowMs,
+            telemetrySource: 'custom_probe',
+          }
+          return
+        }
+      } catch {
+        // Fall through cleanly
+      }
+    }
+
+    if (this.enableCliProbe && this.runner === 'agy') {
+      try {
+        const stdout = await this.execProbe(this.agyBin, ['usage', '--json'], this.probeTimeoutMs)
+        const parsed = parseAgyUsageOutput(stdout)
+        if (parsed) {
+          this.cachedCliUsage = { ...parsed, fetchedAtMs: nowMs, telemetrySource: 'agy_usage' }
+        }
+      } catch {
+        // Fail-open: `agy usage` may not exist or may time out; soft_5h/unknown fallback takes over
+      }
     }
   }
 
@@ -317,8 +469,22 @@ export class WorkerQuotaProbe {
         quotaHeadroomPct: 0,
         quota5hUsedPct: 100,
         quotaSource: 'rate_limit_429',
+        quotaTelemetrySource: 'rate_limit_429',
         quotaResetAt: new Date(this.cooldownUntilMs).toISOString(),
         cooldownUntil: new Date(this.cooldownUntilMs).toISOString(),
+      }
+    }
+
+    const envOverridePct = this.resolveEnvQuotaPctOverride()
+    if (envOverridePct !== null) {
+      return {
+        status: 'online',
+        quotaHeadroomPct: envOverridePct,
+        quota5hUsedPct: 100 - envOverridePct,
+        quotaSource: 'agy_usage',
+        quotaTelemetrySource: 'env_override',
+        quotaResetAt: null,
+        cooldownUntil: null,
       }
     }
 
@@ -331,6 +497,7 @@ export class WorkerQuotaProbe {
         quotaHeadroomPct: this.cachedCliUsage.quotaHeadroomPct,
         quota5hUsedPct: this.cachedCliUsage.quota5hUsedPct,
         quotaSource: 'agy_usage',
+        quotaTelemetrySource: this.cachedCliUsage.telemetrySource,
         quotaResetAt: this.cachedCliUsage.quotaResetAt,
         cooldownUntil: null,
       }
@@ -346,6 +513,7 @@ export class WorkerQuotaProbe {
         quotaHeadroomPct: Math.max(0, 100 - usedPct),
         quota5hUsedPct: usedPct,
         quotaSource: 'soft_5h',
+        quotaTelemetrySource: 'soft_5h',
         quotaResetAt: null,
         cooldownUntil: null,
       }
@@ -356,6 +524,7 @@ export class WorkerQuotaProbe {
       quotaHeadroomPct: 100,
       quota5hUsedPct: null,
       quotaSource: 'unknown',
+      quotaTelemetrySource: 'unknown',
       quotaResetAt: null,
       cooldownUntil: null,
     }

@@ -126,15 +126,19 @@ export async function runWatchPollOnce(
       continue
     }
 
-    const ownedByOther =
-      project.claimedBy !== null &&
-      (project.claimedBy !== ctx.client.agentId ||
-        (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== ctx.executorId)) &&
-      !isLeaseExpired(project.leaseExpiresAt, nowMs)
-    if (ownedByOther) {
+    const stealEval = ctx.leaseManager.canAttemptLeaseSteal(project, nowMs)
+    if (!stealEval.allowed) {
       stopSseSubscription(ctx, project.id)
       summary.skippedOtherAgent.push(project.id)
       continue
+    }
+    if (stealEval.isSteal) {
+      ctx.log('INFO', 'watch_lease_steal_candidate', {
+        projectId: project.id,
+        workerId: ctx.executorId,
+        previousHolder: stealEval.previousHolder ?? 'unknown',
+        previousLeaseExpiresAt: stealEval.previousLeaseExpiresAt ?? 'none',
+      })
     }
 
     // Concierge ignition guard: manual_release projects NEVER trigger unsolicited Frontdesk/Worker auto-replies

@@ -58,9 +58,12 @@ import {
   isWatchMode,
   isWatchRunnerKind,
   isWatchWorkspaceMode,
+  parseQuotaPctOverride,
   redactSecrets,
+  resolveSandboxdConfigFromEnv,
   sleep,
   writeDrainMarker,
+  type SandboxdNetworkMode,
   type WatchConfig,
   type WatchMode,
   type WatchRunnerKind,
@@ -233,10 +236,28 @@ Watch mode environment variables (or CLI flags):
                                        Passive standby promotion gate file for Blue/Green zero-downtime swap
   AR_WATCH_STANDBY_TIMEOUT_MS / --standby-timeout-ms <ms>
                                        Max wait for standby promotion gate before self-exit (default: 60000)
-  AR_WATCH_WORKER_ID / --worker-id <id>
+  AR_WATCH_WORKER_ID / AGENTROUTER_WORKER_ID / --worker-id <id>
                                        Stable multi-host Account Host worker ID (e.g. pc-1, pc-2; optional)
+  AR_WATCH_MACHINE_LABEL / AGENTROUTER_WORKER_LABEL / --machine-label <label>
+                                       Human-readable PC/host label reported to control plane
+  AR_WATCH_WORKER_TIER / AGENTROUTER_WORKER_TIER / --worker-tier <tier>
+                                       Optional worker quota tier metadata (e.g. primary, secondary, payg)
+  AGENTROUTER_WORKER_QUOTA_PCT / AR_WATCH_QUOTA_PCT / --quota-pct <0..100>
+                                       Optional explicit quota headroom percentage override for routing
+  AGENTROUTER_WORKER_QUOTA_PROBE_CMD / --quota-probe-cmd <cmd>
+                                       Optional local shell probe command returning JSON or headroom %
   AR_WATCH_AUTH_MODE <keyring|adc_payg|api_key>
                                        Account Host auth mode reported to control plane (default: keyring or adc_payg if AGY_ADC_AUTH=true)
+  AGENTROUTER_SANDBOXD_ENABLED=1 / --sandboxd
+                                       Opt-in: dispatch Watch executions through hardened sandboxd daemon
+  AGENTROUTER_SANDBOXD_STRICT=1 / --sandboxd-strict
+                                       Fail-closed: reject local fallback if sandboxd is unhealthy/unreachable
+  AGENTROUTER_SANDBOXD_ENDPOINT / --sandboxd-endpoint <url>
+                                       sandboxd HTTP endpoint (default: http://127.0.0.1:8090)
+  AGENTROUTER_SANDBOXD_SOCKET / --sandboxd-socket <path>
+                                       Optional sandboxd Unix domain socket or Windows named pipe path
+  AGENTROUTER_SANDBOXD_TOKEN_SECRET    Shared HMAC-SHA256 secret (>= 16 bytes) for sandboxd AR-SBX tokens
+  AGENTROUTER_SANDBOXD_NETWORK_MODE    Sandbox network policy: none (default) or egress_allowlist
   --no-sse                             Disable outbound SSE subscriptions (poll-only fallback)
 
 Optional Store Project Control Plane executor heartbeat (fail-open, active only when all 3 required vars are set):
@@ -532,7 +553,29 @@ export function parseCliArgs(
   let storeTelemetryToken = env.AR_STORE_TELEMETRY_TOKEN?.trim() || undefined
   let storeAppId = env.AR_STORE_APP_ID?.trim() || undefined
   let executorNodeId = env.AR_EXECUTOR_NODE_ID?.trim() || undefined
-  let workerId = env.AR_WATCH_WORKER_ID?.trim() || undefined
+  let workerId =
+    env.AR_WATCH_WORKER_ID?.trim() || env.AGENTROUTER_WORKER_ID?.trim() || undefined
+  let machineLabel =
+    env.AR_WATCH_MACHINE_LABEL?.trim() ||
+    env.AGENTROUTER_WORKER_LABEL?.trim() ||
+    undefined
+  let workerTier =
+    env.AR_WATCH_WORKER_TIER?.trim() ||
+    env.AGENTROUTER_WORKER_TIER?.trim() ||
+    undefined
+  let quotaPctOverride = parseQuotaPctOverride(
+    env.AGENTROUTER_WORKER_QUOTA_PCT ?? env.AR_WATCH_QUOTA_PCT,
+  )
+  let quotaProbeCmd =
+    env.AGENTROUTER_WORKER_QUOTA_PROBE_CMD?.trim() ||
+    env.AR_WATCH_QUOTA_PROBE_CMD?.trim() ||
+    undefined
+  const sandboxdBase = resolveSandboxdConfigFromEnv(env)
+  let sandboxdEnabled = sandboxdBase.enabled
+  let sandboxdStrict = sandboxdBase.strict
+  let sandboxdEndpoint = sandboxdBase.endpoint
+  let sandboxdSocketPath = sandboxdBase.socketPath
+  let sandboxdNetworkMode: SandboxdNetworkMode = sandboxdBase.networkMode
   const rawAuthMode = env.AR_WATCH_AUTH_MODE?.trim().toLowerCase()
   const authMode: 'keyring' | 'adc_payg' | 'api_key' =
     rawAuthMode === 'adc_payg' || rawAuthMode === 'api_key' || rawAuthMode === 'keyring'
@@ -762,6 +805,35 @@ export function parseCliArgs(
       executorNodeId = argv[++i]!.trim() || undefined
     } else if (arg === '--worker-id' && argv[i + 1]) {
       workerId = argv[++i]!.trim() || undefined
+    } else if (arg === '--machine-label' && argv[i + 1]) {
+      machineLabel = argv[++i]!.trim() || undefined
+    } else if (arg === '--worker-tier' && argv[i + 1]) {
+      workerTier = argv[++i]!.trim() || undefined
+    } else if (arg === '--quota-pct' && argv[i + 1]) {
+      const rawPct = argv[++i]!
+      const parsedPct = parseQuotaPctOverride(rawPct)
+      if (parsedPct === null) {
+        throw new Error(`Invalid numeric value for --quota-pct: ${rawPct}`)
+      }
+      quotaPctOverride = parsedPct
+    } else if (arg === '--quota-probe-cmd' && argv[i + 1]) {
+      quotaProbeCmd = argv[++i]!.trim() || undefined
+    } else if (arg === '--sandboxd') {
+      sandboxdEnabled = true
+    } else if (arg === '--sandboxd-strict') {
+      sandboxdStrict = true
+    } else if (arg === '--sandboxd-endpoint' && argv[i + 1]) {
+      sandboxdEndpoint = argv[++i]!.trim().replace(/\/+$/, '') || sandboxdBase.endpoint
+    } else if (arg === '--sandboxd-socket' && argv[i + 1]) {
+      sandboxdSocketPath = argv[++i]!.trim() || undefined
+    } else if (arg === '--sandboxd-network-mode' && argv[i + 1]) {
+      const rawNet = argv[++i]!.trim().toLowerCase()
+      if (rawNet !== 'none' && rawNet !== 'egress_allowlist') {
+        throw new Error(
+          `Unsupported --sandboxd-network-mode "${rawNet}". Expected none or egress_allowlist.`,
+        )
+      }
+      sandboxdNetworkMode = rawNet
     } else if (arg === '--executor-display-name' && argv[i + 1]) {
       executorDisplayName = argv[++i]!.trim() || undefined
     } else if (arg === '--store-heartbeat-interval-ms' && argv[i + 1]) {
@@ -1095,9 +1167,25 @@ export function parseCliArgs(
         executorNodeId,
         executorDisplayName,
         ...(workerId ? { workerId } : {}),
+        ...(machineLabel ? { machineLabel } : {}),
+        ...(workerTier ? { workerTier } : {}),
+        ...(quotaPctOverride !== null ? { quotaPctOverride } : {}),
+        ...(quotaProbeCmd ? { quotaProbeCmd } : {}),
         authMode,
         ...(workerHeartbeatIntervalMs !== undefined ? { workerHeartbeatIntervalMs } : {}),
         ...(quotaProbeIntervalMs !== undefined ? { quotaProbeIntervalMs } : {}),
+        ...(sandboxdEnabled || sandboxdStrict
+          ? {
+              sandboxd: {
+                ...sandboxdBase,
+                enabled: sandboxdEnabled,
+                strict: sandboxdStrict,
+                endpoint: sandboxdEndpoint,
+                ...(sandboxdSocketPath ? { socketPath: sandboxdSocketPath } : {}),
+                networkMode: sandboxdNetworkMode,
+              },
+            }
+          : {}),
         storeHeartbeatIntervalMs,
         ...(standbyGatePath ? { standbyGatePath } : {}),
         ...(standbyTimeoutMs !== undefined
@@ -1335,11 +1423,21 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
   }
 
   const { config } = parsed
+  const mcpWorkerId =
+    process.env.AR_WATCH_WORKER_ID?.trim() ||
+    process.env.AGENTROUTER_WORKER_ID?.trim() ||
+    undefined
   const client = new AgentBridgeClient({
     baseUrl: config.url,
     token: config.token,
     agentId: config.agentId,
+    ...(mcpWorkerId ? { workerId: mcpWorkerId, executorId: mcpWorkerId } : {}),
   })
+  const envProjectId = process.env.AR_PROJECT_ID?.trim()
+  const envLeaseEpochRaw = process.env.AR_LEASE_EPOCH?.trim()
+  if (envProjectId && envLeaseEpochRaw && /^\d+$/.test(envLeaseEpochRaw)) {
+    client.setProjectLeaseEpoch(envProjectId, Number(envLeaseEpochRaw))
+  }
   const heartbeats = new HeartbeatManager(client, {
     onError: (projectId, err) => {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err), [config.token])
@@ -1399,6 +1497,8 @@ if (isDirectMain) {
         process.env.AR_OPERATOR_TOKEN ?? '',
         process.env.AR_ADMIN_TOKEN ?? '',
         process.env.AR_STORE_TELEMETRY_TOKEN ?? '',
+        process.env.AGENTROUTER_SANDBOXD_TOKEN_SECRET ?? '',
+        process.env.SANDBOXD_TOKEN_SECRET ?? '',
         ...argvSecrets,
       ].filter(Boolean),
     )

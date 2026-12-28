@@ -15,9 +15,11 @@ import type { HeartbeatManager } from '../heartbeat.ts'
 import type { SandboxDirOptions } from '../sandbox.ts'
 import type { StoreExecutorHeartbeatReporter } from '../store-heartbeat.ts'
 import type { ImSenderContextTracker } from './im-context.ts'
+import type { WatchLeaseManager } from './lease-manager.ts'
 import type { PendingMeshInboxItem } from './mesh-inbox.ts'
 import type { PendingPlatformReplyItem } from './platform-reply-inbox.ts'
 import type { StreamJsonStepActivity } from './runner-command.ts'
+import type { SandboxdClient } from './sandboxd-client.ts'
 import type { SwarmBoardRelay } from './swarm-board-relay.ts'
 import type {
   ProjectWatchState,
@@ -133,6 +135,8 @@ export interface WatchDaemonContext {
   ) => Promise<Array<{ address: string; family: number }>>
   readonly warmFrontdeskPool: AgyWarmFrontdeskPool
   readonly quotaProbe: WorkerQuotaProbe
+  readonly leaseManager: WatchLeaseManager
+  readonly sandboxdClient: SandboxdClient | null
   readonly imContextTracker: ImSenderContextTracker
   readonly baseRetryMs: number
   readonly sseBaseReconnectMs: number

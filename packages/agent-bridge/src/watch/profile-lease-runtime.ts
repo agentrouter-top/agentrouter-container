@@ -133,7 +133,11 @@ export async function releaseIdleLeaseIfUnused(
   }
 
   ctx.heartbeats.stop(projectId)
-  const wasHeld = ctx.heldLeaseProjectIds.delete(projectId)
+  if (ctx.leaseManager.isLeaseFencedOut(projectId)) {
+    ctx.heldLeaseProjectIds.delete(projectId)
+    return
+  }
+  const wasHeld = ctx.heldLeaseProjectIds.has(projectId) || Boolean(ctx.leaseManager.getHeldLease(projectId))
   const known = ctx.knownProjects.get(projectId)
   const isOwnedByUs =
     wasHeld ||
@@ -141,19 +145,10 @@ export async function releaseIdleLeaseIfUnused(
       (!known.preferredExecutorId || known.preferredExecutorId === ctx.executorId))
   if (!isOwnedByUs || typeof ctx.client.releaseProject !== 'function') return
 
-  try {
-    const res = await ctx.client.releaseProject(projectId, undefined, {
-      clearAffinity: options.clearAffinity ?? false,
-      silent: true,
-    })
-    if (res?.project) {
-      ctx.knownProjects.set(projectId, res.project)
-    }
-  } catch (err) {
-    // Fail-open: older servers or already-released leases must never break turn completion
-    const msg = err instanceof Error ? err.message : String(err)
-    ctx.log('WARN', 'idle_lease_release_failed', { projectId, error: msg.slice(0, 200) })
-  }
+  await ctx.leaseManager.releaseProjectLease(projectId, {
+    clearAffinity: options.clearAffinity ?? false,
+    silent: true,
+  })
 }
 
 /**
@@ -379,18 +374,15 @@ export async function ensureOwnedLeaseFresh(
   if (existing) return
 
   try {
-    const res = await ctx.client.heartbeat(project.id, ctx.config.leaseTtlSeconds)
-    ctx.heartbeats.start(
-      project.id,
-      ctx.config.leaseTtlSeconds,
-      res.leaseExpiresAt,
-      res.leaseEpoch,
-    )
-    ctx.log('INFO', 'lease_refreshed', {
-      projectId: project.id,
-      leaseExpiresAt: res.leaseExpiresAt,
-      ...(res.leaseEpoch !== undefined ? { leaseEpoch: res.leaseEpoch } : {}),
-    })
+    await ctx.leaseManager.renewProjectLease(project.id, ctx.config.leaseTtlSeconds)
+    const renewed = ctx.leaseManager.getHeldLease(project.id)
+    if (renewed) {
+      ctx.log('INFO', 'lease_refreshed', {
+        projectId: project.id,
+        leaseExpiresAt: renewed.leaseExpiresAt,
+        leaseEpoch: renewed.leaseEpoch,
+      })
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     ctx.log('WARN', 'lease_refresh_failed', { projectId: project.id, error: msg })
