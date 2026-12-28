@@ -3,6 +3,11 @@
 // Antigravity, Claude Code, Codex, Cursor, and OpenClaw.
 import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
+import {
+  filterBridgeToolsByProfile,
+  resolveToolProfile,
+  type BridgeToolProfile,
+} from './tool-profiles.ts'
 import type { BridgeToolDefinition } from './tools.ts'
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26'
@@ -19,6 +24,7 @@ export interface McpStdioServerOptions {
   version?: string
   instructions?: string
   tools: BridgeToolDefinition[]
+  toolProfile?: BridgeToolProfile | string | null
   input?: Readable
   output?: Writable
   onClose?: () => void | Promise<void>
@@ -28,6 +34,7 @@ export class McpStdioServer {
   private readonly name: string
   private readonly version: string
   private readonly instructions: string
+  private readonly toolProfile: BridgeToolProfile
   private readonly toolsByName: Map<string, BridgeToolDefinition>
   private readonly input: Readable
   private readonly output: Writable
@@ -40,10 +47,22 @@ export class McpStdioServer {
     this.instructions =
       options.instructions ??
       'Connected to an AgentRouter Business Container (ABP v1). Use container_catalog to inspect primitives/pricing, container_list_projects + container_claim_project + container_sync_sandbox to work on projects, and card tools to interact with the customer.'
-    this.toolsByName = new Map(options.tools.map(t => [t.name, t]))
+    this.toolProfile =
+      options.toolProfile !== undefined && options.toolProfile !== null
+        ? resolveToolProfile(options.toolProfile)
+        : 'full'
+    const exposedTools =
+      options.toolProfile !== undefined && options.toolProfile !== null
+        ? filterBridgeToolsByProfile(options.tools, this.toolProfile)
+        : options.tools
+    this.toolsByName = new Map(exposedTools.map(t => [t.name, t]))
     this.input = options.input ?? process.stdin
     this.output = options.output ?? process.stdout
     this.onClose = options.onClose
+  }
+
+  getToolProfile(): BridgeToolProfile {
+    return this.toolProfile
   }
 
   /** Start reading NDJSON JSON-RPC 2.0 messages until stdin closes. */

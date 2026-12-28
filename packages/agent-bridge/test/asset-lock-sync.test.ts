@@ -249,7 +249,7 @@ describe('Watch Asset-Lock Sync Adapter, Warm-Pool Recycle & Observability', () 
     expect(travRes.changed).toBe(false)
     expect(travRes.source).toBe('local_fallback')
     expect(travRes.errorCode).toBe('invalid_slug')
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(56)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(59)
   })
 
   it('attaches metadata-only assetLockVersion & assetLockSha256 to signal and feedback payloads when lockfile exists', async () => {
