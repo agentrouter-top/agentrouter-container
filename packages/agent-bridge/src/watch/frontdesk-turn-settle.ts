@@ -483,7 +483,7 @@ export async function handleFrontdeskTurnException(
     return
   }
   if (isStaleLeaseEpochError(err)) {
-    ctx.abortProjectRuns(projectId, `frontdesk_exception:${err.message}`)
+    ctx.leaseManager.handleLeaseFenced(projectId, err, 'frontdesk_exception')
     ctx.log('WARN', 'stale_lease_epoch_aborted', {
       projectId,
       lane,

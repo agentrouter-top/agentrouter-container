@@ -107,10 +107,9 @@ export async function executeFrontdeskOrSingleTurn(
   let pendingHandoffSummary: PendingHandoffSummaryPayload | null = null
 
   try {
-    // 1. Claim project (or renew lease if already owned by this agent)
-    const claimed = await ctx.client.claimProject(project.id, ctx.config.leaseTtlSeconds)
+    // 1. Claim project (or steal expired dead-worker lease / renew existing lease)
+    const claimed = await ctx.leaseManager.claimProjectLease(project, ctx.config.leaseTtlSeconds)
     claimedLease = true
-    ctx.heldLeaseProjectIds.add(project.id)
     ctx.clearAffinityWakeup(project.id)
     ctx.knownProjects.set(project.id, claimed.project)
 
@@ -163,7 +162,7 @@ export async function executeFrontdeskOrSingleTurn(
         return
       }
     }
-    ctx.heartbeats.start(
+    ctx.leaseManager.startLeaseRenewal(
       project.id,
       claimed.leaseTtlSeconds,
       claimed.leaseExpiresAt,
@@ -384,6 +383,8 @@ export async function executeFrontdeskOrSingleTurn(
           assetLockSha256: prepared.assetLockSha256,
           cliStreamProfile: streamProfile,
           collaborationMode,
+          leaseEpoch: claimed.leaseEpoch ?? ctx.leaseManager.getLeaseEpoch(project.id),
+          workerId: ctx.executorId,
           newCustomerEvents,
           lastEventSeq: targetSeq,
         },
@@ -416,6 +417,19 @@ export async function executeFrontdeskOrSingleTurn(
 
     const nextConversationId = result.conversationId ?? currentConversationId
     attachTurnSwarmRelay(nextConversationId)
+
+    // If a 409 stale_lease_epoch fenced this worker out mid-turn, step down cleanly
+    // with ZERO duplicate bridge writes and ZERO retry-backoff crash loops!
+    if (ctx.leaseManager.isLeaseFencedOut(project.id)) {
+      ctx.log('WARN', 'frontdesk_turn_stepped_down_lease_fenced', {
+        projectId: project.id,
+        lane,
+        workerId: ctx.executorId,
+        durationMs: result.durationMs,
+      })
+      return
+    }
+
     const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
 
     // Durably register new conversationId in transcriptCursors (-1 if absent) BEFORE reporting
@@ -490,13 +504,17 @@ export async function executeFrontdeskOrSingleTurn(
     if (turnSwarmRelays.length > 0) {
       await detachSwarmBoardRelaysForTurn(ctx, turnSwarmRelays, turnBudget)
     }
-    if (claimedLease) {
+    if (claimedLease && !ctx.leaseManager.isLeaseFencedOut(project.id)) {
       await releaseIdleLeaseIfUnused(ctx, project.id, turnSandboxDir, {
         ignoreCurrentFrontdesk: true,
         clearAffinity: ctx.rt.stopping || ctx.rt.draining,
       })
     }
-    if (pendingHandoffSummary && typeof ctx.client.updateHandoffSummary === 'function') {
+    if (
+      pendingHandoffSummary &&
+      !ctx.leaseManager.isLeaseFencedOut(project.id) &&
+      typeof ctx.client.updateHandoffSummary === 'function'
+    ) {
       const summaryToPost = pendingHandoffSummary
       ctx.enqueueHandoffSummaryUpdate(async () => {
         await ctx.client.updateHandoffSummary(project.id, summaryToPost)

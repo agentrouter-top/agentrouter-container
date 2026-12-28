@@ -15,6 +15,7 @@ import type { AgentBridgeClient } from '../client.ts'
 import type { HeartbeatManager } from '../heartbeat.ts'
 import type { SyncSandboxResult, SyncStateFileEntry } from '../sandbox.ts'
 import type { StoreExecutorHeartbeatReporter } from '../store-heartbeat.ts'
+import type { SandboxdClient, SandboxdWatchConfig } from './sandboxd-client.ts'
 import type { WorkerQuotaProbe } from './worker-quota-probe.ts'
 
 export type WatchRunnerKind = 'agy' | 'claude' | 'codex' | 'custom'
@@ -311,11 +312,16 @@ export interface WatchConfig {
   executorNodeId?: string
   executorDisplayName?: string
   workerId?: string
+  machineLabel?: string
+  workerTier?: string
+  quotaPctOverride?: number
+  quotaProbeCmd?: string
   authMode?: WatchWorkerAuthMode
   workerHeartbeatIntervalMs?: number
   quotaProbeIntervalMs?: number
   cooldownDurationMs?: number
   soft5hTokenBudget?: number
+  sandboxd?: SandboxdWatchConfig
   storeHeartbeatIntervalMs?: number
   standbyGatePath?: string
   standbyTimeoutMs?: number
@@ -378,6 +384,8 @@ export interface RunnerTurnRequest {
   cliStreamProfile?: CliStreamProfile
   collaborationMode?: CollaborationMode
   dispatch?: StudioDispatchRequest | null
+  leaseEpoch?: number
+  workerId?: string
   newCustomerEvents: ProjectEvent[]
   lastEventSeq: number
   signal: AbortSignal
@@ -417,6 +425,7 @@ export interface AgentWatchDaemonOptions {
   heartbeats?: HeartbeatManager
   storeHeartbeatReporter?: StoreExecutorHeartbeatReporter
   quotaProbe?: WorkerQuotaProbe
+  sandboxdClient?: SandboxdClient | null
   runnerExecutor?: WatchRunnerExecutor
   fetchImpl?: typeof fetch
   bundleLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>

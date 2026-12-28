@@ -66,6 +66,7 @@ import {
   syncProjectSandbox,
   writeProjectCursor,
 } from './sandbox.ts'
+import { readLeaseContext } from './watch/lease-manager.ts'
 import { createArtifactTools } from './tools-artifacts.ts'
 import { createCanvasFeedbackTools } from './tools-canvas-feedback.ts'
 import { loadDocCiConfig, runSandboxDocCi, type ExternalCiTextTarget } from './doc-ci.ts'
@@ -433,6 +434,28 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
     jsonSchema: toToolJsonSchema(inputSchema),
     execute: async (rawArgs: unknown) => {
       const parsed = inputSchema.parse(rawArgs ?? {})
+      // Propagate fresh Watch daemon lease epoch to fenced MCP bridge writes (even in warm sessions)
+      if (
+        name !== 'container_claim_project' &&
+        name !== 'container_release_project' &&
+        parsed &&
+        typeof parsed === 'object' &&
+        'projectId' in parsed &&
+        typeof (parsed as { projectId?: unknown }).projectId === 'string' &&
+        typeof ctx.client.setProjectLeaseEpoch === 'function'
+      ) {
+        const pid = (parsed as { projectId: string }).projectId
+        try {
+          const leaseCtx = await readLeaseContext(
+            getProjectSandboxDir(ctx.workDir, pid, sandboxOpts),
+          )
+          if (leaseCtx && leaseCtx.projectId === pid) {
+            ctx.client.setProjectLeaseEpoch(pid, leaseCtx.leaseEpoch)
+          }
+        } catch {
+          // Best-effort lease context sync; never block MCP tool execution on invalid local path
+        }
+      }
       return handler(parsed)
     },
   })
@@ -479,6 +502,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
           args.projectId,
           claimed.leaseTtlSeconds,
           claimed.leaseExpiresAt,
+          claimed.leaseEpoch,
         )
         return {
           project: claimed.project,
