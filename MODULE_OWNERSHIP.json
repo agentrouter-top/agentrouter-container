@@ -473,6 +473,14 @@
           "testCmd": "node scripts/check-module-ownership.mjs --validate-registry && npx vitest run apps/container-runtime/test/web-css-manifest.test.ts"
         },
         {
+          "id": "sandbox-runner",
+          "title": "Standalone Hardened Linux/Docker Sandbox Execution Daemon (sandboxd)",
+          "paths": [
+            "apps/sandbox-runner/**"
+          ],
+          "testCmd": "npm run check --workspace apps/sandbox-runner"
+        },
+        {
           "id": "docs",
           "title": "Documentation & License",
           "paths": [
