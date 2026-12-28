@@ -233,7 +233,7 @@ export async function publishManifestLive({
   const baseUrl = String(bridgeUrl ?? '').trim().replace(/\/+$/, '')
   const token = String(bridgeToken ?? '').trim()
   if (!baseUrl) throw new Error('AR_BRIDGE_URL is required for --publish-live')
-  if (!dryRun && !token) throw new Error('AR_BRIDGE_TOKEN (or AR_ADMIN_TOKEN) is required for --publish-live')
+  if (!dryRun && !token) throw new Error('AR_OPERATOR_TOKEN (or AR_ADMIN_TOKEN) is required for --publish-live')
 
   const results = []
   for (const rel of [...check.releases].reverse()) {
@@ -338,8 +338,8 @@ async function main() {
     const env = opts.envFile ? loadEnvFileMap(opts.envFile) : {}
     const bridgeUrl = process.env.AR_BRIDGE_URL || env.AR_BRIDGE_URL || ''
     const bridgeToken =
-      process.env.AR_BRIDGE_TOKEN || process.env.BRIDGE_TOKEN || process.env.AR_ADMIN_TOKEN ||
-      env.AR_BRIDGE_TOKEN || env.BRIDGE_TOKEN || env.AR_ADMIN_TOKEN || ''
+      process.env.AR_OPERATOR_TOKEN || process.env.OPERATOR_TOKEN || process.env.AR_ADMIN_TOKEN || process.env.ADMIN_TOKEN ||
+      env.AR_OPERATOR_TOKEN || env.OPERATOR_TOKEN || env.AR_ADMIN_TOKEN || env.ADMIN_TOKEN || ''
     const results = await publishManifestLive({ manifestPath: opts.manifestPath, bridgeUrl, bridgeToken, dryRun: opts.dryRun })
     const created = results.filter((r) => r.created).length
     console.log(`[changelog-sync] ${opts.dryRun ? 'DRY-RUN' : 'PUBLISHED'}: ${results.length} releases (${created} created, ${results.length - created} upserted, linkedSignals=[]).`)

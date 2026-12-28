@@ -708,12 +708,14 @@ describe('Project Usage Quota, 80% Alert, Metered Overage, Flat Revision Fee Wai
       cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
 
       const bridgeToken = 'brg_quota_drain_secret'
+      const adminToken = 'adm_quota_drain_secret'
       const runtime = await startContainerRuntime({
         HOST: '127.0.0.1',
         PORT: '0',
         DATABASE_URL: db.databaseUrl,
         STORAGE_DIR: storageDir,
         BRIDGE_TOKEN: bridgeToken,
+        ADMIN_TOKEN: adminToken,
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'bid-delivery-v1',
         DUAL_POOL_RESERVE_ENABLED: 'false',
@@ -729,10 +731,10 @@ describe('Project Usage Quota, 80% Alert, Metered Overage, Flat Revision Fee Wai
       const subject = 'shared_wallet_user'
       const bridge = new AgentBridgeClient({ baseUrl, token: bridgeToken, agentId: 'agent-drain' })
 
-      // Wallet has 300 credits
+      // Wallet has 300 credits (strictly requires ADMIN_TOKEN/OPERATOR_TOKEN; BRIDGE_TOKEN rejected)
       await fetch(`${baseUrl}/api/container/v1/credits/grant`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
         body: JSON.stringify({ subject, amountCredits: 300 }),
       })
 
@@ -788,7 +790,7 @@ describe('Project Usage Quota, 80% Alert, Metered Overage, Flat Revision Fee Wai
       // Granting 200 credits reconciles BOTH blocked projects (neither has arrears; balance=200 >= 100)!
       await fetch(`${baseUrl}/api/container/v1/credits/grant`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
         body: JSON.stringify({ subject, amountCredits: 200 }),
       })
       const postAResumed = await fetch(`${baseUrl}/api/container/v1/projects/${prjA.id}/events`, {

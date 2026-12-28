@@ -48,7 +48,7 @@ export function isAuthorizedOperator(
   identity: CustomerIdentity | null,
   isGuest: boolean,
   operatorSubjects: readonly string[] = [],
-  options?: {
+  _options?: {
     workspaceAccess?: WorkspaceAccess
     authMode?: AuthMode
   },
@@ -56,13 +56,10 @@ export function isAuthorizedOperator(
   if (!identity || isGuest || identity.subject.startsWith('gst_')) {
     return false
   }
-  if (operatorSubjects.length > 0) {
-    return operatorSubjects.includes(identity.subject)
+  if (operatorSubjects.length === 0) {
+    return false
   }
-  if (options?.workspaceAccess === 'operator_shared') {
-    return options.authMode === 'oidc' || identity.source === 'oidc_bearer'
-  }
-  return true
+  return operatorSubjects.includes(identity.subject)
 }
 
 interface SessionPayload {
@@ -244,6 +241,41 @@ export class AuthService {
     }
   }
 
+  /**
+   * Returns true ONLY for explicit `OPERATOR_TOKEN` or `ADMIN_TOKEN` (via `Authorization: Bearer`,
+   * `X-Operator-Token`, or `X-Admin-Token`). NEVER returns true for `BRIDGE_TOKEN`.
+   */
+  isOperatorOrAdminRequest(req: IncomingMessage): boolean {
+    const evalRes = this.isExplicitOperatorTokenRequest(req)
+    return evalRes.matched && !evalRes.isBridgeToken
+  }
+
+  /**
+   * Strict privilege-separated auth gate for high-privilege mutations (credit minting, quota grants,
+   * top-ups, entitlement reconciliation, release management).
+   * - Accepts ONLY `OPERATOR_TOKEN` or `ADMIN_TOKEN` (`Authorization: Bearer`, `X-Operator-Token`, `X-Admin-Token`).
+   * - Explicitly REJECTS `BRIDGE_TOKEN` with `403 operator_forbidden`.
+   * - Rejects missing or invalid credentials with `401 unauthorized`.
+   */
+  requireOperatorAuth(req: IncomingMessage): void {
+    const evalRes = this.isExplicitOperatorTokenRequest(req)
+    if (evalRes.isBridgeToken) {
+      throw new HttpError(
+        403,
+        'operator_forbidden',
+        'Bridge tokens are forbidden on privileged operator/admin endpoints (OPERATOR_TOKEN or ADMIN_TOKEN required)',
+      )
+    }
+    if (!evalRes.matched) {
+      throw new HttpError(401, 'unauthorized', 'Operator or Admin token required')
+    }
+  }
+
+  /** Alias for strict operator/admin token gate (NEVER accepts `BRIDGE_TOKEN`). */
+  requireAdminAuth(req: IncomingMessage): void {
+    this.requireOperatorAuth(req)
+  }
+
   isExplicitOperatorTokenRequest(req: IncomingMessage): {
     matched: boolean
     isBridgeToken: boolean
@@ -343,11 +375,8 @@ export class AuthService {
     }
 
     const isGuest = await options.computeIsGuest(identity)
-    // CRITICAL: NEVER call `isAuthorizedOperator()`, which opens up when OPERATOR_SUBJECTS is empty!
-    const isExplicitOperator =
-      !isGuest &&
-      !identity.subject.startsWith('gst_') &&
-      options.operatorSubjects.includes(identity.subject)
+    // Fail-closed explicit operator allowlist check (OPERATOR_SUBJECTS must be non-empty and match)
+    const isExplicitOperator = isAuthorizedOperator(identity, isGuest, options.operatorSubjects)
 
     if (!isExplicitOperator) {
       throw new HttpError(

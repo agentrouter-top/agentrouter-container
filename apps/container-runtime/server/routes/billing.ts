@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { handleStoreBillingWebhook } from '../domains/billing/billing-debit-outbox.ts'
+import { handleStoreBillingWebhookWithDedupe } from '../domains/billing/store-billing-webhook-dedupe.ts'
 import {
   STORE_HEADER_APP_ID,
   STORE_HEADER_DELIVERY_ID,
@@ -82,7 +82,7 @@ export async function tryRoutePreAuthBilling(
     if (method === 'POST' && pathname === '/api/container/v1/billing/store-events') {
       const rawBytes = await readRawBody(req, 1024 * 1024)
       const rawBody = Buffer.from(rawBytes).toString('utf8')
-      const outcome = await handleStoreBillingWebhook({
+      const outcome = await handleStoreBillingWebhookWithDedupe({
         rawBody,
         eventIdHeader: headerStr(req, 'x-agentrouter-event-id'),
         timestampHeader: headerStr(req, 'x-agentrouter-timestamp'),
@@ -129,7 +129,7 @@ export async function tryRoutePreAuthBilling(
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/billing/store-entitlements/reconcile') {
-      auth.requireAdminOrBridgeAuth(req)
+      auth.requireOperatorAuth(req)
       const body = (await readJsonBody(req)) as Record<string, unknown>
       const orderId = typeof body?.orderId === 'string' ? body.orderId.trim() : ''
       if (!orderId) {
@@ -192,17 +192,17 @@ export async function tryRoutePreAuthBilling(
 
 
     if (method === 'POST' && pathname === '/api/container/v1/credits/grant') {
-      auth.requireAdminOrBridgeAuth(req)
+      auth.requireOperatorAuth(req)
       const body = GrantCreditsBodySchema.parse(await readJsonBody(req))
       const result = await store.grantCredits(body)
       sendJson(res, 201, result)
       return true
     }
 
-    // Admin / bridge project quota bonus grant endpoint (guarded by ADMIN_TOKEN or BRIDGE_TOKEN)
+    // Privileged operator/admin project quota bonus grant endpoint (guarded strictly by OPERATOR_TOKEN or ADMIN_TOKEN)
     const quotaGrantMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/quota-grant$/)
     if (method === 'POST' && quotaGrantMatch) {
-      auth.requireAdminOrBridgeAuth(req)
+      auth.requireOperatorAuth(req)
       const projectId = decodePathParam(quotaGrantMatch[1]!)
       const result = await store.grantProjectQuotaBonus(projectId, await readJsonBody(req))
       sendJson(res, 200, result)
@@ -211,9 +211,16 @@ export async function tryRoutePreAuthBilling(
 
 
     if (method === 'POST' && pathname === '/api/container/v1/credits/topup') {
+      if (auth.isExplicitOperatorTokenRequest(req).isBridgeToken) {
+        throw new HttpError(
+          403,
+          'operator_forbidden',
+          'Bridge tokens are forbidden on credit top-up endpoints (OPERATOR_TOKEN or ADMIN_TOKEN required)',
+        )
+      }
       const allowSelfTopup = auth.authMode === 'dev_header' && config.allowDevSelfTopup
       if (!allowSelfTopup) {
-        auth.requireAdminOrBridgeAuth(req)
+        auth.requireOperatorAuth(req)
         const rawBody = (await readJsonBody(req)) as Record<string, unknown>
         const bodySubject = typeof rawBody.subject === 'string' ? rawBody.subject.trim() : ''
         const fallbackIdentity = bodySubject ? null : await auth.resolveCustomerIdentity(req)
@@ -231,18 +238,28 @@ export async function tryRoutePreAuthBilling(
       return true
     }
 
-    // Unified organization wallet top-up: supports admin/bridge grant OR org owner/admin dev simulated top-up
+    // Unified organization wallet top-up: supports strict operator/admin grant OR org owner/admin dev simulated top-up
     const orgTopUpMatch = pathname.match(/^\/api\/container\/v1\/billing\/organizations\/([^/]+)\/topup$/)
     if (method === 'POST' && orgTopUpMatch) {
       const orgId = decodePathParam(orgTopUpMatch[1]!)
-      const isAdminOrBridge = auth.isAdminOrBridgeRequest(req)
-      const caller = isAdminOrBridge ? await auth.resolveCustomerIdentity(req) : await auth.requireCustomerIdentity(req)
+      const opEval = auth.isExplicitOperatorTokenRequest(req)
+      if (opEval.isBridgeToken) {
+        throw new HttpError(
+          403,
+          'operator_forbidden',
+          'Bridge tokens are forbidden on organization credit top-up endpoints (OPERATOR_TOKEN or ADMIN_TOKEN required)',
+        )
+      }
+      const isOperatorOrAdmin = opEval.matched
+      const caller = isOperatorOrAdmin
+        ? await auth.resolveCustomerIdentity(req)
+        : await auth.requireCustomerIdentity(req)
       const allowSimulated =
         config.allowDevSimulatedPayment ||
         (auth.authMode === 'dev_header' && config.allowDevSelfTopup)
       const result = await store.topUpOrganization(orgId, {
         callerSubject: caller?.subject ?? null,
-        isAdminOrBridge,
+        isAdminOrBridge: isOperatorOrAdmin,
         allowSimulated,
         rawBody: await readJsonBody(req),
       })
