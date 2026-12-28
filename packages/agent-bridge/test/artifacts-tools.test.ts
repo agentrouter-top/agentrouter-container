@@ -222,7 +222,7 @@ describe('Agent Bridge Artifact Substrate MCP Tools (31 tools)', () => {
       projectTitle: '测试项目',
     })
     for (const forbiddenTerm of [
-      'container_artifact_*',
+      'container_*',
       'art_...',
       'shr_...',
       'project_artifacts',

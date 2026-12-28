@@ -321,7 +321,7 @@ describe('Cloud-First Lightweight AGENTS.md Workspace & Selective Large-Catalog 
     expect(agentsContent).toContain('`supply-ops-v1`')
     expect(agentsContent).toContain(project.id)
     expect(agentsContent).not.toContain('Doc Studio')
-    for (const token of ['summaryOnly: true', 'container_space_list', 'container_space_read', 'container_space_fetch_local', 'fileIds', 'SHA-256', 'container_space_write', 'container_propose_vault', 'container_publish_deliverables']) {
+    for (const token of ['Cloud Space Is Authoritative', 'metadata summary', 'fetch binaries selectively', 'deliverables/README.md', 'versionless paths']) {
       expect(agentsContent).toContain(token)
     }
 

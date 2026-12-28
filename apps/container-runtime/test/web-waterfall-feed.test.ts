@@ -788,14 +788,14 @@ describe('Wave P4 — Reusable Borderless CLI Waterfall Stream Element', () => {
     }
   })
 
-  it('includes crisp multi-beat waterfall rhythm discipline in workspace AGENTS.md and watch/frontdesk prompts', () => {
+  it('includes crisp multi-beat waterfall rhythm discipline in plain-file workspace AGENTS.md while keeping per-turn prompts lean', () => {
     const agentsMd = renderCloudWorkspaceAgentsMd({
       projectId: 'prj_wf_prompt',
       projectTitle: 'Compliance Audit',
       container: BID_DELIVERY_RECIPE_V1,
     })
     expect(agentsMd).toContain('Multi-Beat Waterfall Rhythm')
-    expect(agentsMd).toContain('800-word wall of text')
+    expect(agentsMd).toContain('opaque wall of text')
 
     const mockProject = ProjectSchema.parse({
       id: 'prj_wf_prompt',
@@ -849,7 +849,9 @@ describe('Wave P4 — Reusable Borderless CLI Waterfall Stream Element', () => {
       workerRunningNow: false,
       customInstructions: null,
     })
-    expect(frontdeskPrompt).toContain('Multi-Beat Waterfall Updates')
+    expect(frontdeskPrompt).toContain('prj_wf_prompt')
+    expect(frontdeskPrompt).toContain('container_wait_reply')
+    expect(frontdeskPrompt).not.toContain('Multi-Beat Waterfall Updates')
 
     const watchPrompt = buildWatchPrompt({
       container: BID_DELIVERY_RECIPE_V1,
@@ -862,6 +864,8 @@ describe('Wave P4 — Reusable Borderless CLI Waterfall Stream Element', () => {
       priorHandledSeq: 0,
       customInstructions: null,
     })
-    expect(watchPrompt).toContain('Multi-Beat Waterfall Updates')
+    expect(watchPrompt).toContain('prj_wf_prompt')
+    expect(watchPrompt).toContain('container_wait_reply')
+    expect(watchPrompt).not.toContain('Multi-Beat Waterfall Updates')
   })
 })

@@ -226,7 +226,7 @@ describe('KV-Cache-Safe Tail <im_sender_context>, 12-Tag XML Stripping & 5-Stage
     expect(summaryCleaned).toContain('方案已更新')
   })
 
-  it('encodes Founder Locked 5-Stage Craft Principle (搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台) and Deliverable Style Lock statically with zero volatile bytes', () => {
+  it('keeps plain-file AGENTS.md & skills deterministic (zero volatile bytes) with Deliverable Style Lock and tail <im_sender_context> placement', () => {
     const agents1 = renderCloudWorkspaceAgentsMd({
       projectId: 'prj_im_ctx_1',
       projectTitle: 'Q1 Bid',
@@ -235,23 +235,19 @@ describe('KV-Cache-Safe Tail <im_sender_context>, 12-Tag XML Stripping & 5-Stage
       projectId: 'prj_im_ctx_1',
       projectTitle: 'Q1 Bid',
     })
-    // 100% deterministic byte-static AGENTS.md (92.9% KV cache untouched!)
+    // 100% deterministic byte-static AGENTS.md (KV cache untouched!)
     expect(agents1).toBe(agents2)
-    expect(agents1).toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
-    expect(agents1).toContain('点睛')
-    expect(agents1).toContain('never rigid hardcoded diagram scripts')
     expect(agents1).toContain('Deliverable Style Lock (HARD INVARIANT)')
-    expect(agents1).toContain('container_im_contact_upsert')
-    expect(agents1).toContain('container_im_send')
     expect(agents1).toContain('<im_sender_context>')
+    expect(agents1).toContain('purposeful visuals')
+    expect(agents1).toContain('independent evidence-backed verification')
 
     const designSkill = BUILT_IN_CLOUD_SKILLS.find((s) => s.name === 'design-before-drafting')!
     const skillMd = renderCloudWorkspaceSkillMd(designSkill)
-    expect(skillMd).toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
-    expect(skillMd).toContain('点睛 — Elevate Beyond Dry Text Walls')
-    expect(skillMd.split(/\r?\n/).length).toBeLessThanOrEqual(44)
+    expect(skillMd).toContain('elevate beyond dry text walls')
+    expect(skillMd.trimEnd().split(/\r?\n/).length).toBeLessThanOrEqual(44)
 
-    // Verify tail placement in buildFrontdeskPrompt & buildWatchPrompt
+    // Verify tail placement in buildFrontdeskPrompt & buildWatchPrompt (without re-stuffing static prose)
     const project = makeProject()
     const syncResult = {
       projectId: project.id,
@@ -305,8 +301,8 @@ describe('KV-Cache-Safe Tail <im_sender_context>, 12-Tag XML Stripping & 5-Stage
       customInstructions: null,
       imSenderContext: tailBlock,
     })
-    expect(frontdeskPrompt).toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
     expect(frontdeskPrompt).toContain('<im_sender_context')
+    expect(frontdeskPrompt).not.toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
     // Must appear in the tail half of the prompt (after "## New Project Intake"), never prefix!
     expect(frontdeskPrompt.indexOf('<im_sender_context')).toBeGreaterThan(
       frontdeskPrompt.indexOf('## New Project Intake'),
@@ -324,7 +320,7 @@ describe('KV-Cache-Safe Tail <im_sender_context>, 12-Tag XML Stripping & 5-Stage
       customInstructions: null,
       imSenderContext: tailBlock,
     })
-    expect(watchPrompt).toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
     expect(watchPrompt).toContain('<im_sender_context')
+    expect(watchPrompt).not.toContain('搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台')
   })
 })

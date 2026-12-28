@@ -196,9 +196,8 @@ describe('PR #96 Bridge: Clean Versionless Deliverable Paths, Hostile Path Rejec
       projectId: 'prj_pr96_mindset',
       projectTitle: 'Mindset Check',
     })
-    expect(agentsMd).toContain('In-Place Versionless Deliverables')
-    expect(agentsMd).toContain('never create `v1/`/`v2/`/`v3.x/` folders')
-    expect(agentsMd).toContain('speaker scripts')
+    expect(agentsMd).toContain('clean versionless paths')
+    expect(agentsMd).toContain('never `v1/`/`v2/` folders')
 
     const designSkill = BUILT_IN_CLOUD_SKILLS.find((s) => s.name === 'design-before-drafting')!
     const renderedSkill = renderCloudWorkspaceSkillMd(designSkill)
@@ -206,7 +205,7 @@ describe('PR #96 Bridge: Clean Versionless Deliverable Paths, Hostile Path Rejec
     expect(lineCount).toBeGreaterThanOrEqual(25)
     expect(lineCount).toBeLessThanOrEqual(44)
     expect(renderedSkill).toContain('clean versionless paths')
-    expect(renderedSkill).toContain('speaker notes')
+    expect(renderedSkill).toContain('speaker scripts')
     expect(await readFile(path.resolve(import.meta.dirname, '..', 'src', 'tools.ts'), 'utf8')).not.toContain(
       'const remotePath = `${safeVersion}/${filename}`',
     )

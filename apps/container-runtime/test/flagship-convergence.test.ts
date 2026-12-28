@@ -386,7 +386,7 @@ describe('Flagship 4-Part Convergence: Cloud-First MCP, Staged CLI, Access Gate 
       expect(sweepSubmitted.triggered).toEqual([project.id])
       expect(capturedPrompt).toContain(`StagedAnnotationIds (1): ["${annotation.id}"]`)
       expect(capturedPrompt).toContain(`StagedFileIds (2): ["${txtFile.id}","${binFile.id}"]`)
-      expect(capturedPrompt).toContain('Cloud Space Map (MCP Direct Access)')
+      expect(capturedPrompt).toContain('## Cloud Space Map')
 
       // Verify ZERO customer files written to persistent sandboxDir AND disposable turnTempDir was cleaned up!
       expect(capturedTurnTempDir).toBeTruthy()

@@ -432,15 +432,15 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
       updatedAt: NOW_ISO,
     }
 
-    // 1. AGENTS.md anti-sycophancy + zero-jargon + style-contract + Red-Blue review
+    // 1. Plain-file AGENTS.md anti-sycophancy + zero-jargon + Deliverable Style Lock
     const agentsMd = renderCloudWorkspaceAgentsMd({
       projectId: project.id,
       projectTitle: project.title,
       container: TEST_CONTAINER,
       agentProfile: { recipe: 'advisory-ops-v1', coordinatorLabel: '首席顾问' },
     })
-    expect(agentsMd).toContain('Peer-Level Anti-Sycophancy & Engineering Rigor Baseline')
-    expect(agentsMd).toContain('container_persona_*')
+    expect(agentsMd).toContain('Peer-Level Anti-Sycophancy')
+    expect(agentsMd).toContain('container_*')
     expect(agentsMd).toContain('persona_bindings')
     expect(agentsMd).toContain('audience-persona.md')
     expect(agentsMd).toContain('style-contract.md')
@@ -448,12 +448,10 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
     expect(agentsMd).toContain('`prv_...`')
     expect(agentsMd).toContain('`prp_...`')
     expect(agentsMd).toContain('`prb_...`')
-    expect(agentsMd).toContain('150-char')
-    expect(agentsMd).toContain('100% with User + AI')
     expect(agentsMd).not.toContain('introducing yourself warmly')
     expect(agentsMd).not.toContain('warm plain business language')
 
-    // 2. Skills invariants (exact 6 skills, 25..44 lines each, upgraded 2.5 & Stage-5 QA)
+    // 2. Skills invariants (exact 6 plain-file skills, 25..44 lines each)
     expect(BUILT_IN_CLOUD_SKILLS).toHaveLength(6)
     for (const skill of BUILT_IN_CLOUD_SKILLS) {
       const rendered = renderCloudWorkspaceSkillMd(skill)
@@ -464,7 +462,7 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
     const designSkill = renderCloudWorkspaceSkillMd(
       BUILT_IN_CLOUD_SKILLS.find((s) => s.name === 'design-before-drafting')!,
     )
-    expect(designSkill).toContain('2.5 Pre-Drafting Style & Audience Alignment')
+    expect(designSkill).toContain('Pre-Drafting Style & Audience Alignment')
     expect(designSkill).toContain('style-contract.md')
     expect(designSkill).toContain('150-char')
     expect(designSkill).toContain('100% with User + AI')
@@ -472,11 +470,10 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
     const qaSkill = renderCloudWorkspaceSkillMd(
       BUILT_IN_CLOUD_SKILLS.find((s) => s.name === 'doc-build-and-qa')!,
     )
-    expect(qaSkill).toContain('Mandatory Pre-Delivery Independent Persona-Grounded Red-Blue Review')
-    expect(qaSkill).toContain('5-Dimension Hard Audit')
+    expect(qaSkill).toContain('Independent Evidence-Backed Review')
     expect(qaSkill).toContain('container_persona_upsert')
 
-    // 3. Prompt builders stay 100% static (ZERO dynamic persona body_md injected, zero KV-cache churn)
+    // 3. Prompt builders stay 100% static (ZERO hardcoded 20-tool MCP lists, ZERO dynamic persona body_md)
     const watchPrompt = buildWatchPrompt({
       container: TEST_CONTAINER,
       project,
@@ -511,7 +508,7 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
         waveId: 'wave_qa_99',
         wavePhase: 'qa',
         specialistRole: 'reviewer',
-        summary: 'Run independent pre-delivery Red-Blue QA',
+        summary: 'Run independent pre-delivery QA',
         requestedAt: NOW_ISO,
       },
       studioNotes: '',
@@ -520,10 +517,7 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
     })
 
     for (const p of [watchPrompt, frontdeskPrompt]) {
-      expect(p).toContain('container_persona_list')
-      expect(p).toContain('container_persona_bind')
-      expect(p).toContain('audience-persona.md')
-      expect(p).toContain('style-contract.md')
+      expect(p).not.toContain('container_persona_list')
       expect(p).not.toContain('freely and warmly')
       expect(p).not.toContain('explain warmly in plain language')
       // ZERO dynamic persona card markdown injected
@@ -531,6 +525,9 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
       expect(p).not.toContain('gov-grid-bid-reviewer')
       expect(p).not.toContain('拆台审查清单（Red-Team Checklist）')
     }
+    expect(qaWorkerPrompt).toContain('Independent Pre-Delivery QA')
+    expect(qaWorkerPrompt).toContain('evidence-backed defects')
+    expect(qaWorkerPrompt).not.toContain('<!-- persona-snapshot:v1')
 
     // P2-4: sanitizeWatchCustomerSummary strips persona IDs & internal filenames
     const cleanSummary = sanitizeWatchCustomerSummary(
@@ -539,10 +536,7 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
     expect(cleanSummary).not.toMatch(/audience-persona|style-contract|per_000000000001|persona_bindings/)
     expect(cleanSummary).toContain('完成终审')
 
-    expect(qaWorkerPrompt).toContain('working/00-facts/audience-persona.md')
-    expect(qaWorkerPrompt).toContain('working/00-facts/style-contract.md')
-    expect(qaWorkerPrompt).toContain('5-dimension Persona-Grounded Red-Blue audit')
-    expect(qaWorkerPrompt).toContain('container_persona_upsert')
+    expect(qaWorkerPrompt).toContain('.ar-qa-verdict-wave_qa_99.json')
     expect(qaWorkerPrompt).not.toContain('<!-- persona-snapshot:v1')
     expect(qaWorkerPrompt).not.toContain('gov-grid-bid-reviewer')
   })

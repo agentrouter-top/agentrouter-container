@@ -251,13 +251,12 @@ describe('Agent Bridge MCP — container_space_organize & Direct Download Links'
     )
   })
 
-  it('includes proactive non-destructive file-space organization and direct download-link duty in managed AGENTS.md', () => {
+  it('includes proactive non-destructive file-space organization duty in plain-file AGENTS.md', () => {
     const rendered = renderCloudWorkspaceAgentsMd({
       projectId: 'prj_org_guide_1',
       projectTitle: '南网寻源项目',
     })
-    expect(rendered).toContain('container_space_organize')
-    expect(rendered).toContain('downloadLinks')
-    expect(rendered).toContain('without ever deleting originals')
+    expect(rendered).toContain('organize messy uploads non-destructively')
+    expect(rendered).toContain('never alter or delete original uploaded materials')
   })
 })

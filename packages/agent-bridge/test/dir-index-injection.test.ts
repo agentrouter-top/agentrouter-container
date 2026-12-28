@@ -146,7 +146,6 @@ describe('Directory Index Bridge Injection, Smart Gating, < 3 KB summaryOnly & R
     expect(p1).toContain('ExactDuplicates: 1 groups')
     expect(p1).toContain('VersionClusters: 1 chains')
     expect(p1).toContain('NonDocOrLarge(20MB+): 1 files')
-    expect(p1).toContain('`<directory_index>`')
     const blockMatch = p1.match(/<directory_index[\s\S]*?<\/directory_index>/)
     expect(blockMatch).not.toBeNull()
     expect(blockMatch![0]!.length).toBeLessThanOrEqual(DIR_INDEX_LIMITS.PROMPT_MAX_CHARS)

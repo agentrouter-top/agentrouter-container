@@ -367,6 +367,7 @@
           "title": "Agent Bridge Watch Daemon (Runners, Warm Pool, Waves, Voice)",
           "paths": [
             "packages/agent-bridge/src/watch/**",
+            "packages/agent-bridge/workspace-pack/**",
             "packages/agent-bridge/src/watch.ts",
             "packages/agent-bridge/src/tools.ts",
             "packages/agent-bridge/src/cli.ts",
