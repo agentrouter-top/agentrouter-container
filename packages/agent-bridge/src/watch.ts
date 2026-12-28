@@ -328,8 +328,11 @@ export class AgentWatchDaemon {
   private readonly stateMutexes = new Map<string, Promise<void>>()
   private readonly knownProjects = new Map<string, Project>()
   private readonly dirtyUsageProjects = new Map<string, DirtyUsageReportEntry[]>()
+  private readonly pendingUsageMutexes = new Map<string, Promise<void>>()
   private readonly usageCatchupPriorityProjects = new Set<string>()
+  private readonly usageCatchupActiveProjects = new Set<string>()
   private readonly loadedPendingUsageProjects = new Set<string>()
+  private readonly previouslyDrainingProjects = new Set<string>()
   private lastUsageCatchupSweepAt = 0
   private usageCatchupCursorIndex = 0
   private readonly activeTurnBudgets = new Map<string, TurnEdgeBudget>()
@@ -381,6 +384,7 @@ export class AgentWatchDaemon {
   private readonly executorId: string
   private readonly handledLowRatingIds = new Set<string>()
   private readonly pendingHandoffUpdates = new Set<Promise<void>>()
+  private readonly pendingSseWakeups = new Set<Promise<void>>()
   private readonly heldLeaseProjectIds = new Set<string>()
   private readonly affinityWakeupTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -742,15 +746,26 @@ export class AgentWatchDaemon {
     while (
       this.frontdeskRunPromises.size > 0 ||
       this.workerRunPromises.size > 0 ||
-      this.pendingHandoffUpdates.size > 0
+      this.pendingHandoffUpdates.size > 0 ||
+      this.pendingSseWakeups.size > 0
     ) {
       const batch = [
         ...this.frontdeskRunPromises.values(),
         ...this.workerRunPromises.values(),
         ...this.pendingHandoffUpdates.values(),
+        ...this.pendingSseWakeups.values(),
       ]
       await Promise.allSettled(batch)
     }
+  }
+
+  private scheduleDeferredSseWakeup(projectId: string): void {
+    const task = this.handleSseWakeup(projectId)
+      .catch(() => {})
+      .finally(() => {
+        this.pendingSseWakeups.delete(task)
+      })
+    this.pendingSseWakeups.add(task)
   }
 
   private enqueueHandoffSummaryUpdate(fn: () => Promise<void>): void {
@@ -1747,7 +1762,26 @@ export class AgentWatchDaemon {
     return baselineCursors[conversationId] ?? -1
   }
 
-  private async persistDirtyUsageQueue(
+  private async withPendingUsageLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.pendingUsageMutexes.get(projectId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const chained = prev.then(() => gate)
+    this.pendingUsageMutexes.set(projectId, chained)
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.pendingUsageMutexes.get(projectId) === chained) {
+        this.pendingUsageMutexes.delete(projectId)
+      }
+    }
+  }
+
+  private async persistDirtyUsageQueueUnlocked(
     projectId: string,
     entries: readonly DirtyUsageReportEntry[],
   ): Promise<void> {
@@ -1755,7 +1789,7 @@ export class AgentWatchDaemon {
     await writePendingUsageEntriesAtomic(sandboxDir, entries).catch(() => {})
   }
 
-  private enqueueDirtyUsageReport(
+  private enqueueDirtyUsageReportUnlocked(
     projectId: string,
     entry: DirtyUsageReportEntry,
   ): void {
@@ -1769,17 +1803,60 @@ export class AgentWatchDaemon {
     }
   }
 
-  private async hydratePersistedPendingUsage(projects: readonly Project[]): Promise<void> {
+  private async enqueueAndPersistDirtyUsageReports(
+    projectId: string,
+    entries: readonly DirtyUsageReportEntry[],
+  ): Promise<void> {
+    if (entries.length === 0) return
+    await this.withPendingUsageLock(projectId, async () => {
+      for (const entry of entries) {
+        this.enqueueDirtyUsageReportUnlocked(projectId, entry)
+      }
+      await this.persistDirtyUsageQueueUnlocked(
+        projectId,
+        this.dirtyUsageProjects.get(projectId) ?? [],
+      )
+    })
+  }
+
+  private async hydratePersistedPendingUsage(
+    projects: readonly Project[],
+    drainingOtherProjects: ReadonlySet<string> = new Set(),
+  ): Promise<void> {
+    // If a project was previously draining on a Blue peer and is now released, force a fresh disk
+    // hydration so Green never misses a `.ar-pending-usage.json` written right before Blue exited.
+    for (const prevPid of [...this.previouslyDrainingProjects]) {
+      if (!drainingOtherProjects.has(prevPid)) {
+        this.previouslyDrainingProjects.delete(prevPid)
+        this.loadedPendingUsageProjects.delete(prevPid)
+      }
+    }
+    for (const pid of drainingOtherProjects) {
+      this.previouslyDrainingProjects.add(pid)
+    }
+
     for (const project of projects) {
+      if (drainingOtherProjects.has(project.id)) continue
       if (this.loadedPendingUsageProjects.has(project.id)) continue
       this.loadedPendingUsageProjects.add(project.id)
       const sandboxDir = this.resolveProjectSandboxDir(project.id)
       const persisted = await readPendingUsageEntries(sandboxDir)
       if (persisted.length === 0) continue
-      for (const entry of persisted) {
-        this.enqueueDirtyUsageReport(project.id, entry)
-      }
+      await this.withPendingUsageLock(project.id, async () => {
+        for (const entry of persisted) {
+          this.enqueueDirtyUsageReportUnlocked(project.id, entry)
+        }
+      })
     }
+  }
+
+  private isProjectOwnedByOther(project: Project, nowMs: number): boolean {
+    return (
+      project.claimedBy !== null &&
+      (project.claimedBy !== this.client.agentId ||
+        (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== this.executorId)) &&
+      !isLeaseExpired(project.leaseExpiresAt, nowMs)
+    )
   }
 
   private async applyReportedUsageCursors(
@@ -1808,49 +1885,77 @@ export class AgentWatchDaemon {
     }
   }
 
-  private async flushDirtyUsageReports(): Promise<void> {
+  private async flushDirtyUsageReports(
+    drainingOtherProjects: ReadonlySet<string> = new Set(),
+  ): Promise<void> {
     if (this.dirtyUsageProjects.size === 0 || typeof this.client.reportUsage !== 'function') return
-    for (const [projectId, queue] of [...this.dirtyUsageProjects.entries()]) {
-      const remaining: DirtyUsageReportEntry[] = []
-      for (const item of queue) {
-        try {
-          const res = await this.client.reportUsage(projectId, item.payload)
-          this.knownProjects.set(projectId, res.project)
-          await this.applyReportedUsageCursors(projectId, item)
-          if (isProjectQuotaBlocked(res.project)) {
-            this.warmFrontdeskPool.closeProject(projectId)
-            this.heartbeats.stop(projectId)
+    for (const projectId of [...this.dirtyUsageProjects.keys()]) {
+      if (drainingOtherProjects.has(projectId)) continue
+      await this.withPendingUsageLock(projectId, async () => {
+        if (drainingOtherProjects.has(projectId)) return
+        const queue = [...(this.dirtyUsageProjects.get(projectId) ?? [])]
+        if (queue.length === 0) return
+
+        const remaining: DirtyUsageReportEntry[] = []
+        for (let i = 0; i < queue.length; i += 1) {
+          const item = queue[i]!
+          try {
+            const res = await this.client.reportUsage(projectId, item.payload)
+            this.knownProjects.set(projectId, res.project)
+            await this.applyReportedUsageCursors(projectId, item)
+            if (isProjectQuotaBlocked(res.project)) {
+              this.warmFrontdeskPool.closeProject(projectId)
+              this.heartbeats.stop(projectId)
+            }
+            this.log('INFO', 'usage_report_flushed', {
+              projectId,
+              idempotencyKey: item.payload.idempotencyKey,
+              deltaBillableTokens: res.deltaBillableTokens,
+              chargedCredits: res.chargedCredits,
+              quotaStatus: res.usageSummary?.quotaStatus ?? 'unknown',
+            })
+          } catch (err) {
+            if (err instanceof BridgeHttpError && err.status === 404) {
+              // Project no longer exists; drop entire stale queue for this project cleanly
+              remaining.length = 0
+              break
+            }
+            const msg = redactSecrets(
+              err instanceof Error ? err.message : String(err),
+              this.secretsToRedact,
+            )
+            if (err instanceof BridgeHttpError && (err.status === 400 || err.status === 422)) {
+              // Permanent schema/validation rejection (poison pill): log loud ERROR & drop so
+              // subsequent chunks and idle catch-up are NEVER permanently deadlocked!
+              this.log('ERROR', 'usage_report_dropped_permanent', {
+                projectId,
+                status: err.status,
+                code: err.code ?? 'validation_error',
+                idempotencyKey: item.payload.idempotencyKey,
+                error: msg.slice(0, 200),
+              })
+              continue
+            }
+            // Strict per-project FIFO: preserve current failed chunk + all subsequent chunks in
+            // order and STOP so a later chunk can NEVER advance the server watermark past a failed earlier chunk!
+            remaining.push(...queue.slice(i))
+            this.log('WARN', 'usage_report_flush_retry', {
+              projectId,
+              idempotencyKey: item.payload.idempotencyKey,
+              remainingChunks: queue.length - i,
+              error: msg.slice(0, 200),
+            })
+            break
           }
-          this.log('INFO', 'usage_report_flushed', {
-            projectId,
-            idempotencyKey: item.payload.idempotencyKey,
-            deltaBillableTokens: res.deltaBillableTokens,
-            chargedCredits: res.chargedCredits,
-            quotaStatus: res.usageSummary?.quotaStatus ?? 'unknown',
-          })
-        } catch (err) {
-          if (err instanceof BridgeHttpError && err.status === 404) {
-            // Project no longer exists; drop stale entry cleanly
-            continue
-          }
-          remaining.push(item)
-          const msg = redactSecrets(
-            err instanceof Error ? err.message : String(err),
-            this.secretsToRedact,
-          )
-          this.log('WARN', 'usage_report_flush_retry', {
-            projectId,
-            idempotencyKey: item.payload.idempotencyKey,
-            error: msg.slice(0, 200),
-          })
         }
-      }
-      if (remaining.length > 0) {
-        this.dirtyUsageProjects.set(projectId, remaining)
-      } else {
-        this.dirtyUsageProjects.delete(projectId)
-      }
-      await this.persistDirtyUsageQueue(projectId, remaining)
+
+        if (remaining.length > 0) {
+          this.dirtyUsageProjects.set(projectId, remaining)
+        } else {
+          this.dirtyUsageProjects.delete(projectId)
+        }
+        await this.persistDirtyUsageQueueUnlocked(projectId, remaining)
+      })
     }
   }
 
@@ -1902,10 +2007,18 @@ export class AgentWatchDaemon {
           err instanceof Error ? err.message : String(err),
           this.secretsToRedact,
         )
-        for (let j = i; j < entries.length; j += 1) {
-          this.enqueueDirtyUsageReport(projectId, entries[j]!)
+        if (err instanceof BridgeHttpError && (err.status === 400 || err.status === 422)) {
+          this.log('ERROR', 'usage_report_dropped_permanent', {
+            projectId,
+            lane,
+            status: err.status,
+            code: err.code ?? 'validation_error',
+            idempotencyKey: entry.payload.idempotencyKey,
+            error: msg.slice(0, 200),
+          })
+          continue
         }
-        await this.persistDirtyUsageQueue(projectId, this.dirtyUsageProjects.get(projectId) ?? [])
+        await this.enqueueAndPersistDirtyUsageReports(projectId, entries.slice(i))
         this.log('WARN', 'usage_report_deferred', {
           projectId,
           lane,
@@ -1937,6 +2050,22 @@ export class AgentWatchDaemon {
     }
 
     return latestProject
+  }
+
+  private isProjectBusyForUsageCatchup(
+    project: Project,
+    drainingOtherProjects: ReadonlySet<string>,
+    nowMs: number,
+  ): boolean {
+    return (
+      drainingOtherProjects.has(project.id) ||
+      this.isProjectOwnedByOther(project, nowMs) ||
+      this.frontdeskActiveRuns.has(project.id) ||
+      this.frontdeskEvaluating.has(project.id) ||
+      this.getProjectActiveWorkerCount(project.id) > 0 ||
+      this.dirtyUsageProjects.has(project.id) ||
+      this.usageCatchupActiveProjects.has(project.id)
+    )
   }
 
   private async sweepIdleUsageCatchup(
@@ -1996,89 +2125,105 @@ export class AgentWatchDaemon {
 
     for (const project of candidates) {
       if (this.stopping || this.draining) break
-      if (drainingOtherProjects.has(project.id)) continue
-      if (
-        this.frontdeskActiveRuns.has(project.id) ||
-        this.getProjectActiveWorkerCount(project.id) > 0 ||
-        this.dirtyUsageProjects.has(project.id)
-      ) {
+      if (this.isProjectBusyForUsageCatchup(project, drainingOtherProjects, nowMs)) {
         continue
       }
 
-      const state = await readWatchState(
-        this.config.workDir,
-        project.id,
-        this.getSandboxOptions(),
-      )
-      if (!state || Object.keys(state.transcriptCursors).length === 0) {
-        this.usageCatchupPriorityProjects.delete(project.id)
-        continue
-      }
-
-      const targets = collectTrackedAgyCatchupTargets(state, this.mode)
-      if (targets.length === 0) {
-        this.usageCatchupPriorityProjects.delete(project.id)
-        continue
-      }
-
-      const visitedInSweep = new Set<string>()
-      let anyRunningBillable = false
-
-      for (const target of targets) {
-        if (this.stopping || this.draining) break
-        if (visitedInSweep.has(target.conversationId)) continue
-        if (
-          this.frontdeskActiveRuns.has(project.id) ||
-          this.getProjectActiveWorkerCount(project.id) > 0 ||
-          this.dirtyUsageProjects.has(project.id)
-        ) {
-          break
-        }
-
-        const latestState = await readWatchState(
+      this.usageCatchupActiveProjects.add(project.id)
+      try {
+        const state = await readWatchState(
           this.config.workDir,
           project.id,
           this.getSandboxOptions(),
         )
-        const latestCursors = latestState?.transcriptCursors ?? state.transcriptCursors
-        const treeResult = await collectAgySubagentTreeUsage({
-          projectId: project.id,
-          rootConversationId: target.conversationId,
-          cursors: latestCursors,
-          retryDelaysMs: [0],
-          rootRole: target.role,
-        })
-        for (const node of treeResult.treeSnapshot.nodes) {
-          visitedInSweep.add(node.conversationId)
-        }
-        if (treeResult.hasRunningBillableStep) {
-          anyRunningBillable = true
-        }
-        if (!treeResult.foundRootFile || treeResult.conversationSteps.length === 0) {
+        if (!state || Object.keys(state.transcriptCursors).length === 0) {
+          this.usageCatchupPriorityProjects.delete(project.id)
           continue
         }
 
-        const chunks = buildChunkedAgyUsagePayloads({
-          projectId: project.id,
-          rootConversationId: target.conversationId,
-          lane: target.lane,
-          turnCount: 0,
-          metadata: { source: 'usage_catchup' },
-          treeResult,
-        })
-        if (chunks.length === 0) continue
+        const targets = collectTrackedAgyCatchupTargets(state, this.mode)
+        if (targets.length === 0) {
+          this.usageCatchupPriorityProjects.delete(project.id)
+          continue
+        }
 
-        await this.submitUsageEntries({
-          projectId: project.id,
-          lane: target.lane ?? 'single',
-          entries: chunks,
-          subagentRunsCount: treeResult.subagentRunsCount,
-          logEvent: 'usage_catchup_reported',
-        })
-      }
+        const visitedInSweep = new Set<string>()
+        let anyRunningBillable = false
 
-      if (!anyRunningBillable) {
-        this.usageCatchupPriorityProjects.delete(project.id)
+        for (const target of targets) {
+          if (this.stopping || this.draining) break
+          if (visitedInSweep.has(target.conversationId)) continue
+          if (
+            this.frontdeskActiveRuns.has(project.id) ||
+            this.frontdeskEvaluating.has(project.id) ||
+            this.getProjectActiveWorkerCount(project.id) > 0 ||
+            this.dirtyUsageProjects.has(project.id)
+          ) {
+            break
+          }
+
+          const latestState = await readWatchState(
+            this.config.workDir,
+            project.id,
+            this.getSandboxOptions(),
+          )
+          const latestCursors = latestState?.transcriptCursors ?? state.transcriptCursors
+          const treeResult = await collectAgySubagentTreeUsage({
+            projectId: project.id,
+            rootConversationId: target.conversationId,
+            cursors: latestCursors,
+            retryDelaysMs: [0],
+            rootRole: target.role,
+          })
+          for (const node of treeResult.treeSnapshot.nodes) {
+            visitedInSweep.add(node.conversationId)
+          }
+          if (treeResult.hasRunningBillableStep) {
+            anyRunningBillable = true
+          }
+          if (!treeResult.foundRootFile || treeResult.conversationSteps.length === 0) {
+            continue
+          }
+
+          const chunks = buildChunkedAgyUsagePayloads({
+            projectId: project.id,
+            rootConversationId: target.conversationId,
+            lane: target.lane,
+            turnCount: 0,
+            metadata: { source: 'usage_catchup' },
+            treeResult,
+          })
+          if (chunks.length === 0) continue
+
+          // Re-check live activity guards right before submitting catch-up chunks
+          if (
+            this.stopping ||
+            this.draining ||
+            this.frontdeskActiveRuns.has(project.id) ||
+            this.frontdeskEvaluating.has(project.id) ||
+            this.getProjectActiveWorkerCount(project.id) > 0 ||
+            this.dirtyUsageProjects.has(project.id)
+          ) {
+            break
+          }
+
+          await this.submitUsageEntries({
+            projectId: project.id,
+            lane: target.lane ?? 'single',
+            entries: chunks,
+            subagentRunsCount: treeResult.subagentRunsCount,
+            logEvent: 'usage_catchup_reported',
+          })
+        }
+
+        if (!anyRunningBillable) {
+          this.usageCatchupPriorityProjects.delete(project.id)
+        }
+      } finally {
+        this.usageCatchupActiveProjects.delete(project.id)
+        if (this.frontdeskPendingRecheck.delete(project.id) && !this.stopping && !this.draining) {
+          this.scheduleDeferredSseWakeup(project.id)
+        }
       }
     }
   }
@@ -2820,7 +2965,13 @@ export class AgentWatchDaemon {
 
     await this.ensureAgentProfileSynced()
     await this.ensureCatalogLoaded()
-    await this.flushDirtyUsageReports()
+    const preFlushDrainingProjects = await listActiveDrainingProjects(
+      this.config.workDir,
+      this.processPid,
+      this.isProcessAliveFn,
+      Date.now(),
+    )
+    await this.flushDirtyUsageReports(preFlushDrainingProjects)
     if (this.stopping || this.draining) {
       return summary
     }
@@ -2854,9 +3005,10 @@ export class AgentWatchDaemon {
     }
 
     // Hydrate any durably persisted deferred usage reports, flush pending retries, and run
-    // bounded startup/periodic idle transcript catch-up BEFORE evaluating new turns.
-    await this.hydratePersistedPendingUsage(projects)
-    await this.flushDirtyUsageReports()
+    // bounded startup/periodic idle transcript catch-up BEFORE evaluating new turns, strictly
+    // skipping any project currently draining on a Blue peer.
+    await this.hydratePersistedPendingUsage(projects, drainingOtherProjects)
+    await this.flushDirtyUsageReports(drainingOtherProjects)
     await this.sweepIdleUsageCatchup(projects, drainingOtherProjects, nowMs)
     if (this.stopping || this.draining) {
       return summary
@@ -3050,9 +3202,14 @@ export class AgentWatchDaemon {
       return { status: 'idle' }
     }
 
-    // Synchronous guard prevents concurrent SSE + poll sweeps from ever launching duplicate Lane 1 turns
-    if (this.frontdeskActiveRuns.has(project.id) || this.frontdeskEvaluating.has(project.id)) {
-      if (options.fromSse) {
+    // Synchronous guard prevents concurrent SSE + poll sweeps + idle usage catch-up from ever
+    // launching duplicate or racing Lane 1 turns on the same project
+    if (
+      this.frontdeskActiveRuns.has(project.id) ||
+      this.frontdeskEvaluating.has(project.id) ||
+      this.usageCatchupActiveProjects.has(project.id)
+    ) {
+      if (options.fromSse || this.usageCatchupActiveProjects.has(project.id)) {
         this.frontdeskPendingRecheck.add(project.id)
       }
       return { status: 'in_flight' }
@@ -7198,6 +7355,12 @@ export class AgentWatchDaemon {
       }
     }
 
+    // Flush any remaining dirty usage reports BEFORE clearing per-PID drain markers so a promoted
+    // Green peer waits for Blue's final `.ar-pending-usage.json` write/flush without racing!
+    if (!this.stopping) {
+      await this.flushDirtyUsageReports().catch(() => {})
+    }
+
     // Clear per-PID drain markers cleanly (both canonical JSON and dotfile alias; never deletes global `watch-drain.json`)
     if (this.activeDrainMarkerPath) {
       await clearDrainMarker(this.activeDrainMarkerPath)
@@ -7223,7 +7386,6 @@ export class AgentWatchDaemon {
       return
     }
 
-    await this.flushDirtyUsageReports().catch(() => {})
     if (this.pendingHandoffUpdates.size > 0) {
       await Promise.allSettled([...this.pendingHandoffUpdates])
     }

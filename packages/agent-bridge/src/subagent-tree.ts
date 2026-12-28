@@ -1,7 +1,7 @@
 // Recursive `agy` `transcript.jsonl` Subagent Tree Discovery, Cycle/Bounds Guard,
 // Windows Lock-Safe Reader, `RUNNING`-Step Clamp, and Deterministic Full-Tree Token Billing.
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { lstat, readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type {
@@ -20,8 +20,19 @@ export const DEFAULT_SUBAGENT_MAX_DEPTH = 6
 export const DEFAULT_SUBAGENT_MAX_NODES = 128
 export const DEFAULT_SUBAGENT_MAX_CONCURRENT_READS = 4
 export const DEFAULT_TRANSCRIPT_RETRY_DELAYS_MS: readonly number[] = [0, 50, 150, 300]
+export const MAX_SAFE_CONVERSATION_ID_LENGTH = 128
+export const MAX_USAGE_ROLE_LENGTH = 120
+export const MAX_USAGE_TYPE_NAME_LENGTH = 120
+export const MAX_USAGE_MODEL_LENGTH = 128
 
+const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9._-]+$/
 const RETRYABLE_FS_ERRORS = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOENT'])
+
+function clampOptionalField(val: string | undefined, maxLen: number): string | undefined {
+  if (typeof val !== 'string') return undefined
+  const trimmed = val.trim()
+  return trimmed.length > 0 ? trimmed.slice(0, maxLen) : undefined
+}
 
 export interface CreatedSubagentPayload {
   conversationId: string
@@ -129,14 +140,15 @@ export function resolveAgyAppDataDir(
 }
 
 /**
- * Validate that a `conversationId` is a safe single path segment (no `/`, `\`, `..`, or null bytes).
+ * Validate that a `conversationId` is a safe single path segment (strict safe charset, `<= 128` chars,
+ * no path separators, traversal sequences, whitespace, or null bytes).
  */
 export function isSafeConversationId(conversationId: string): boolean {
   const cleanId = conversationId.trim()
   return Boolean(
     cleanId &&
-      !/[/\\]/.test(cleanId) &&
-      !cleanId.includes('\0') &&
+      cleanId.length <= MAX_SAFE_CONVERSATION_ID_LENGTH &&
+      SAFE_CONVERSATION_ID_RE.test(cleanId) &&
       cleanId !== '.' &&
       cleanId !== '..' &&
       !cleanId.includes('..'),
@@ -296,6 +308,10 @@ async function readTranscriptWithRetry(
       await sleep(delay)
     }
     try {
+      const st = await lstat(transcriptPath)
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return { foundFile: false, raw: '' }
+      }
       const raw = await readFile(transcriptPath, 'utf8')
       return { foundFile: true, raw }
     } catch (err) {
@@ -633,15 +649,20 @@ function parseTranscriptContent(
       continue
     }
 
-    if (stepIndex > maxCompletedStepIndex) {
+    // Never advance the watermark onto a still-RUNNING step (protects trailing unknown/future
+    // step types that start at 0 tokens while still allowing later DONE steps to advance past
+    // permanent mid-transcript GENERIC:RUNNING background-task lines).
+    if (obj.status !== 'RUNNING' && stepIndex > maxCompletedStepIndex) {
       maxCompletedStepIndex = stepIndex
     }
 
     const inputTokens = parseNonNegInt(obj.input_tokens)
     const cacheReadTokens = parseNonNegInt(obj.cache_read_tokens)
     const outputTokens = parseNonNegInt(obj.output_tokens)
-    const model =
-      typeof obj.model === 'string' && obj.model.trim().length > 0 ? obj.model.trim() : undefined
+    const model = clampOptionalField(
+      typeof obj.model === 'string' ? obj.model : undefined,
+      MAX_USAGE_MODEL_LENGTH,
+    )
     if (model) {
       primaryModel = model
     }
@@ -821,6 +842,8 @@ async function readSwarmMemberChildren(
     'members.json',
   )
   try {
+    const st = await lstat(membersPath)
+    if (st.isSymbolicLink() || !st.isFile()) return []
     const raw = await readFile(membersPath, 'utf8')
     const parsed = JSON.parse(raw) as unknown
     if (!parsed || typeof parsed !== 'object') return []
@@ -984,14 +1007,23 @@ export async function collectAgySubagentTreeUsage(
 
       if (parsed && parsed.billedSteps.length > 0) {
         const isSubagent = item.depth > 0
+        const safeRole = clampOptionalField(item.role, MAX_USAGE_ROLE_LENGTH)
+        const safeTypeName = clampOptionalField(item.typeName, MAX_USAGE_TYPE_NAME_LENGTH)
+        const safeModel = clampOptionalField(effectiveModel, MAX_USAGE_MODEL_LENGTH)
+        const safeSteps = parsed.billedSteps.map((s) => {
+          const clampedModel = clampOptionalField(s.model, MAX_USAGE_MODEL_LENGTH)
+          return clampedModel !== s.model
+            ? { ...s, ...(clampedModel ? { model: clampedModel } : { model: undefined }) }
+            : s
+        })
         conversationSteps.push({
           conversationId: item.conversationId,
           ...(item.parentConversationId ? { parentConversationId: item.parentConversationId } : {}),
-          role: item.role,
-          ...(item.typeName ? { typeName: item.typeName } : {}),
-          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(safeRole ? { role: safeRole } : {}),
+          ...(safeTypeName ? { typeName: safeTypeName } : {}),
+          ...(safeModel ? { model: safeModel } : {}),
           isSubagent,
-          steps: parsed.billedSteps,
+          steps: safeSteps,
         })
 
         for (const step of parsed.billedSteps) {

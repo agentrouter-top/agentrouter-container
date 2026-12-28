@@ -702,7 +702,7 @@ rl.on('line', (line) => {
       { conversationId: 'conv_fd_new', lane: 'frontdesk', role: 'coordinator' },
       { conversationId: 'conv_wk_default', lane: 'worker', role: 'worker' },
       { conversationId: 'conv_spec_qa', lane: 'worker', role: 'compliance_qa' },
-      { conversationId: 'conv_fd_before_clear', lane: 'frontdesk', role: 'coordinator' },
+      { conversationId: 'conv_fd_before_clear', lane: 'worker', role: 'archived_worker' },
     ])
   })
 

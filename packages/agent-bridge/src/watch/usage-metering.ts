@@ -10,6 +10,9 @@ import {
   type ReportProjectUsageRequest,
 } from '@agentrouter-top/container-protocol'
 import {
+  MAX_USAGE_MODEL_LENGTH,
+  MAX_USAGE_ROLE_LENGTH,
+  MAX_USAGE_TYPE_NAME_LENGTH,
   buildAgyTreeUsageIdempotencyKey,
   type AgySubagentTreeUsageResult,
 } from '../subagent-tree.ts'
@@ -50,6 +53,12 @@ export interface TrackedAgyCatchupTarget {
   conversationId: string
   lane: 'frontdesk' | 'worker' | undefined
   role: string
+}
+
+function clampField(val: string | undefined, maxLen: number): string | undefined {
+  if (typeof val !== 'string') return undefined
+  const trimmed = val.trim()
+  return trimmed.length > 0 ? trimmed.slice(0, maxLen) : undefined
 }
 
 function summarizeChunkPayloads(
@@ -140,10 +149,28 @@ export function buildChunkedAgyUsagePayloads(
       }
       return a.conversationId.localeCompare(b.conversationId)
     })
-    .map((conv) => ({
-      ...conv,
-      steps: [...conv.steps].sort((a, b) => a.stepIndex - b.stepIndex),
-    }))
+    .map((conv) => {
+      const safeRole = clampField(conv.role, MAX_USAGE_ROLE_LENGTH)
+      const safeTypeName = clampField(conv.typeName, MAX_USAGE_TYPE_NAME_LENGTH)
+      const safeConvModel = clampField(conv.model, MAX_USAGE_MODEL_LENGTH)
+      return {
+        conversationId: conv.conversationId,
+        ...(conv.parentConversationId ? { parentConversationId: conv.parentConversationId } : {}),
+        ...(safeRole ? { role: safeRole } : {}),
+        ...(safeTypeName ? { typeName: safeTypeName } : {}),
+        ...(safeConvModel ? { model: safeConvModel } : {}),
+        ...(conv.isSubagent !== undefined ? { isSubagent: conv.isSubagent } : {}),
+        steps: [...conv.steps]
+          .sort((a, b) => a.stepIndex - b.stepIndex)
+          .map((step) => {
+            const safeStepModel = clampField(step.model, MAX_USAGE_MODEL_LENGTH)
+            return {
+              ...step,
+              ...(safeStepModel ? { model: safeStepModel } : {}),
+            }
+          }),
+      }
+    })
 
   if (orderedConvs.length === 0) {
     return []
@@ -240,11 +267,12 @@ export function buildChunkedAgyUsagePayloads(
           ? baseMetadata
           : undefined
 
+    const safeTopModel = clampField(model, MAX_USAGE_MODEL_LENGTH)
     const payload: ReportProjectUsageRequest = {
       idempotencyKey,
       ...(lane ? { lane } : {}),
       runner: 'agy',
-      ...(model ? { model } : {}),
+      ...(safeTopModel ? { model: safeTopModel } : {}),
       conversationId: rootConversationId,
       turnCount: i === 0 ? turnCount : 0,
       inputTokens: totals.inputTokens,
@@ -315,9 +343,11 @@ export function collectTrackedAgyCatchupTargets(
     push(cid, workerLane, roleKey || 'worker')
   }
 
-  // 3. Any remaining tracked conversation IDs (e.g., pre-`/clear`, pre-`/compact`, or detached subagents)
+  // 3. Any remaining tracked conversation IDs (e.g., archived specialists, pre-`/clear` roots, or
+  // detached subagents): fail-closed to gated `worker` lane in `dual` mode so archived/subagent
+  // catch-up can NEVER drain the customer's protected frontdesk floor!
   for (const cid of Object.keys(cursors).sort()) {
-    push(cid, frontdeskLane, 'coordinator')
+    push(cid, workerLane, mode === 'single' ? 'agent' : 'archived_worker')
   }
 
   return targets

@@ -895,7 +895,8 @@ describe('subagent-tree: recursive transcript discovery, cycle/bounds, EBUSY ret
       retryDelaysMs: [0],
     })
     expect(clamped.hasRunningBillableStep).toBe(true)
-    expect(clamped.nextCursors[rootId]).toBe(1)
+    // Step 1 is GENERIC:RUNNING and Step 2 is PLANNER_RESPONSE:RUNNING, so watermark stops at Step 0 (last DONE step)
+    expect(clamped.nextCursors[rootId]).toBe(0)
     expect(clamped.conversationSteps.find((c) => c.conversationId === rootId)?.steps.map((s) => s.stepIndex)).toEqual([0])
   })
 })
