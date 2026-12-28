@@ -131,8 +131,8 @@ describe('Agent Bridge WeChat Concierge Reply Tool (`container_reply_external_ch
     const heartbeats = new HeartbeatManager(client)
     const tools = createBridgeTools({ client, heartbeats, workDir: process.cwd() })
 
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(55)
-    expect(tools).toHaveLength(55)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(56)
+    expect(tools).toHaveLength(56)
 
     const replyTool = tools.find((t) => t.name === 'container_reply_external_channel')
     expect(replyTool).toBeDefined()

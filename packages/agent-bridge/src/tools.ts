@@ -367,7 +367,7 @@ async function resolveCustomerDownloadLinks(
   return { links, attachments }
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 55
+export const BRIDGE_MCP_TOOL_COUNT = 56
 
 export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[] {
   const rawStrict = process.env.AR_WATCH_STRICT_ISOLATION?.trim().toLowerCase()

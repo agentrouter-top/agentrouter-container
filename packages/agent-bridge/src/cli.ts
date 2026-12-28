@@ -13,6 +13,11 @@ import { fileURLToPath } from 'node:url'
 import { AgentBridgeClient } from './client.ts'
 import { runSandboxDocAssemble } from './doc-assembler.ts'
 import { runSandboxDocCi } from './doc-ci.ts'
+import {
+  DiagramPaletteNameSchema,
+  runSandboxDocDiagram,
+  type DiagramPaletteName,
+} from './doc-diagram.ts'
 import { DocCitationStyleSchema, type DocCitationStyle } from './doc-engineering-types.ts'
 import { HeartbeatManager } from './heartbeat.ts'
 import { McpStdioServer } from './mcp-server.ts'
@@ -115,6 +120,15 @@ export interface DocCiCliConfig {
   failOnWarn: boolean
 }
 
+export interface DocDiagramCliConfig {
+  sandboxDir: string
+  specPath: string
+  outputSvgPath?: string
+  outputMermaidPath?: string
+  writeMermaid: boolean
+  palette?: DiagramPaletteName
+}
+
 export type ParsedCliArgs =
   | { mode: 'run'; config: BridgeCliConfig }
   | { mode: 'watch'; config: WatchConfig }
@@ -125,6 +139,7 @@ export type ParsedCliArgs =
   | { mode: 'signal-reply'; config: SignalReplyConfig }
   | { mode: 'doc-assemble'; config: DocAssembleCliConfig }
   | { mode: 'doc-ci'; config: DocCiCliConfig }
+  | { mode: 'doc-diagram'; config: DocDiagramCliConfig }
   | ParsedOperatorCliCommand
   | { mode: 'help' }
   | { mode: 'version' }
@@ -142,6 +157,8 @@ Subcommands:
   signal-reply <signalId>              Reply to a platform signal & deliver <platform_ops_reply> to Project Frontdesk
   doc-assemble [--sandbox <dir>]       Deterministically assemble modular docs + resolve ref://vault/* citations + manifest
   doc-ci [--sandbox <dir>]             Run declarative project Document CI (.docci.json / .doc-ci.json) with exit code 0/1
+  doc-diagram --spec <file> [--sandbox <dir>]
+                                       Render declarative JSON diagram spec (flowchart/gantt/matrix/org_roadmap) to SVG + Mermaid
   op-pulse <subject>                   Operator v1: single-call tenant pulse (AR_OPERATOR_TOKEN required)
   op-fleet                             Operator v1: single-call live fleet health, executors & errors
   op-audit                             Operator v1: reverse-chronological immutable audit ledger
@@ -402,6 +419,50 @@ export function parseCliArgs(
         ...(configPath ? { configPath } : {}),
         ...(paths.length > 0 ? { paths } : {}),
         failOnWarn,
+      },
+    }
+  }
+
+  if (argv[0] === 'doc-diagram') {
+    const rest = argv.slice(1)
+    if (rest.includes('--help') || rest.includes('-h')) return { mode: 'help' }
+    if (rest.includes('--version') || rest.includes('-v')) return { mode: 'version' }
+    let sandboxDir = process.cwd()
+    let specPath = ''
+    let outputSvgPath: string | undefined
+    let outputMermaidPath: string | undefined
+    let writeMermaid = true
+    let palette: DiagramPaletteName | undefined
+
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]!
+      const next = () => {
+        const val = rest[i + 1]
+        if (!val || val.startsWith('--')) throw new Error(`Missing value for ${arg}`)
+        i += 1
+        return val
+      }
+      if (arg === '--sandbox') sandboxDir = path.resolve(next())
+      else if (arg === '--spec') specPath = next()
+      else if (arg === '--output' || arg === '--svg') outputSvgPath = next()
+      else if (arg === '--mermaid-output' || arg === '--mmd') outputMermaidPath = next()
+      else if (arg === '--no-mermaid') writeMermaid = false
+      else if (arg === '--palette') palette = DiagramPaletteNameSchema.parse(next())
+      else if (!arg.startsWith('--') && !specPath) specPath = arg
+      else throw new Error(`Unknown flag for doc-diagram: ${arg}`)
+    }
+    if (!specPath) {
+      throw new Error('doc-diagram requires --spec <relative-path-to-spec.diagram.json>')
+    }
+    return {
+      mode: 'doc-diagram',
+      config: {
+        sandboxDir,
+        specPath,
+        ...(outputSvgPath ? { outputSvgPath } : {}),
+        ...(outputMermaidPath ? { outputMermaidPath } : {}),
+        writeMermaid,
+        ...(palette ? { palette } : {}),
       },
     }
   }
@@ -1297,6 +1358,12 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
     const result = await runSandboxDocCi(parsed.config)
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     if (!result.ok) process.exitCode = 1
+    return
+  }
+
+  if (parsed.mode === 'doc-diagram') {
+    const result = await runSandboxDocDiagram(parsed.config)
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
   }
 

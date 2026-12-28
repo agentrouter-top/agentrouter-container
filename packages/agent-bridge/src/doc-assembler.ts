@@ -13,6 +13,7 @@ import {
   VAULT_LINKS_FILENAME,
   VaultLinksFileSchema,
   type AudiencePersonaCard,
+  type DocAssembleDiagramRecord,
   type DocAssembleManifest,
   type DocAssembleResult,
   type DocAssembleSourceLineage,
@@ -23,10 +24,18 @@ import {
   type VaultLinkEntry,
   type VaultLinksFile,
 } from './doc-engineering-types.ts'
+import {
+  DiagramSpecSchema,
+  deriveDiagramOutputPaths,
+  isRenderedSvgFresh,
+  parseSvgHeaderMeta,
+  runSandboxDocDiagram,
+} from './doc-diagram.ts'
 import { assertPathSafelyInsideRoot, isPathSafelyInsideRoot } from './path-safety.ts'
 
 const FENCE_RE = /^\s*(```|~~~)/
 const FACT_TOKEN_RE = /\{\{\s*fact\.([A-Za-z0-9_.-]+)\s*\}\}/g
+export const DIAGRAM_EMBED_TOKEN_RE = /\{\{\s*diagram\s*:\s*([^}\s][^}]*?)\s*\}\}/g
 export const VAULT_REF_URI_RE = /ref:\/\/vault\/([A-Za-z0-9._-]+)(?:#([A-Za-z0-9._\-\u4e00-\u9fff/]+))?/g
 
 function assertCleanRelativePath(raw: string): string {
@@ -216,6 +225,136 @@ export interface DocAssembleOptions {
   failOnMissingVaultRef?: boolean
   failOnDraftVaultRef?: boolean
   failOnUnresolvedFact?: boolean
+  failOnMissingDiagram?: boolean
+}
+
+function escapeMarkdownAlt(text: string): string {
+  return text.replace(/[\r\n]+/g, ' ').replace(/([[\]])/g, '\\$1').trim()
+}
+
+function computeRelativePosixLink(fromFileRel: string, targetFileRel: string): string {
+  const fromDir = path.posix.dirname(fromFileRel.replace(/\\/g, '/'))
+  const rel = path.posix.relative(fromDir === '.' ? '' : fromDir, targetFileRel.replace(/\\/g, '/'))
+  return rel || path.posix.basename(targetFileRel)
+}
+
+async function resolveOrRenderDiagramEmbed(opts: {
+  sandboxRoot: string
+  specRelPath: string
+  citedInFile: string
+  resolvedOutputRel: string
+  diagramCache: Map<string, DocAssembleDiagramRecord>
+}): Promise<{ markdown: string; record: DocAssembleDiagramRecord }> {
+  const { cleanRel: specRel, absPath: specAbs } = await resolveSafeSandboxFile(
+    opts.sandboxRoot,
+    opts.specRelPath,
+  )
+  const existing = opts.diagramCache.get(specRel)
+  if (existing) {
+    if (!existing.citedIn.includes(opts.citedInFile)) {
+      existing.citedIn.push(opts.citedInFile)
+    }
+    const relLink = computeRelativePosixLink(opts.resolvedOutputRel, existing.svgPath)
+    return {
+      markdown: `![${escapeMarkdownAlt(existing.title)}](${relLink})`,
+      record: existing,
+    }
+  }
+
+  let st
+  try {
+    st = await lstat(specAbs)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new Error(`Diagram spec not found: ${specRel}`)
+    }
+    throw err
+  }
+  if (st.isSymbolicLink() || !(await isPathSafelyInsideRoot(opts.sandboxRoot, specAbs))) {
+    throw new Error(`Refusing unsafe symlink diagram spec: ${specRel}`)
+  }
+
+  const rawBuf = await readFile(specAbs)
+  const specSha256 = sha256Hex(rawBuf)
+  const parsedSpec = DiagramSpecSchema.parse(JSON.parse(rawBuf.toString('utf8')) as unknown)
+  const derived = deriveDiagramOutputPaths({
+    specPath: specRel,
+    title: parsedSpec.title,
+    writeMermaid: true,
+  })
+  const { cleanRel: svgRel, absPath: svgAbs } = await resolveSafeSandboxFile(
+    opts.sandboxRoot,
+    derived.svgPath,
+  )
+  const mermaidResolved = derived.mermaidPath
+    ? await resolveSafeSandboxFile(opts.sandboxRoot, derived.mermaidPath)
+    : null
+
+  // Check staleness: reuse existing SVG + companion .mmd when embedded specSha256 matches
+  let record: DocAssembleDiagramRecord | null = null
+  try {
+    const svgSt = await lstat(svgAbs)
+    if (!svgSt.isSymbolicLink() && (await isPathSafelyInsideRoot(opts.sandboxRoot, svgAbs))) {
+      const existingSvg = await readFile(svgAbs, 'utf8')
+      const mermaidExists = mermaidResolved
+        ? await lstat(mermaidResolved.absPath)
+            .then((ms) => !ms.isSymbolicLink())
+            .catch(() => false)
+        : true
+      if (mermaidExists && isRenderedSvgFresh(existingSvg, specSha256)) {
+        const meta = parseSvgHeaderMeta(existingSvg)
+        if (meta) {
+          record = {
+            specPath: specRel,
+            svgPath: svgRel,
+            mermaidPath: mermaidResolved?.cleanRel ?? null,
+            type: parsedSpec.type,
+            title: parsedSpec.title,
+            specSha256,
+            svgSha256: sha256Hex(existingSvg),
+            width: meta.width,
+            height: meta.height,
+            rendered: false,
+            cacheHit: true,
+            citedIn: [opts.citedInFile],
+          }
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable SVG -> fall through to deterministic re-render
+  }
+
+  if (!record) {
+    const rendered = await runSandboxDocDiagram({
+      sandboxDir: opts.sandboxRoot,
+      specPath: specRel,
+      outputSvgPath: svgRel,
+      outputMermaidPath: mermaidResolved?.cleanRel,
+      writeMermaid: true,
+    })
+    record = {
+      specPath: specRel,
+      svgPath: rendered.outputPaths.svg,
+      mermaidPath: rendered.outputPaths.mermaid,
+      type: rendered.type,
+      title: rendered.title,
+      specSha256: rendered.specSha256,
+      svgSha256: rendered.sha256,
+      width: rendered.width,
+      height: rendered.height,
+      rendered: true,
+      cacheHit: false,
+      citedIn: [opts.citedInFile],
+    }
+  }
+
+  opts.diagramCache.set(specRel, record)
+  const relLink = computeRelativePosixLink(opts.resolvedOutputRel, record.svgPath)
+  return {
+    markdown: `![${escapeMarkdownAlt(record.title)}](${relLink})`,
+    record,
+  }
 }
 
 export async function runSandboxDocAssemble(options: DocAssembleOptions): Promise<DocAssembleResult> {
@@ -271,7 +410,9 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
   const missingVaultRefs: Array<{ uri: string; id: string; file: string; line: number }> = []
   const draftAuthorityWarnings: Array<{ uri: string; id: string; title: string; file: string; line: number }> = []
   const unresolvedFacts: Array<{ key: string; file: string; line: number }> = []
+  const missingDiagrams: Array<{ token: string; path: string; file: string; line: number; error: string }> = []
   const resolvedVaultMap = new Map<string, DocAssembleVaultRefRecord>()
+  const resolvedDiagramMap = new Map<string, DocAssembleDiagramRecord>()
 
   const chunks: string[] = []
   let currentLine = 1
@@ -308,70 +449,131 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
 
     const rawBuf = await readFile(absPath)
     const sourceSha = sha256Hex(rawBuf)
-    const body = stripYamlFrontmatter(rawBuf.toString('utf8')).trimEnd()
-    const rawLines = body.split('\n')
-
-    let inFence = false
     const processedLines: string[] = []
-    for (let i = 0; i < rawLines.length; i += 1) {
-      const srcLineNo = i + 1
-      const line = rawLines[i]!
-      if (FENCE_RE.test(line)) {
-        inFence = !inFence
-        processedLines.push(line)
-        continue
+
+    // Direct `.diagram.json` modular source support (`kind: 'diagram'`)
+    if (src.kind === 'diagram' && cleanRel.toLowerCase().endsWith('.json')) {
+      try {
+        const embedded = await resolveOrRenderDiagramEmbed({
+          sandboxRoot,
+          specRelPath: cleanRel,
+          citedInFile: cleanRel,
+          resolvedOutputRel,
+          diagramCache: resolvedDiagramMap,
+        })
+        processedLines.push(embedded.markdown)
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        missingDiagrams.push({
+          token: `source:${cleanRel}`,
+          path: cleanRel,
+          file: cleanRel,
+          line: 1,
+          error: errMsg,
+        })
+        processedLines.push(`<!-- failed diagram source: ${cleanRel} -->`)
       }
-      if (inFence) {
-        processedLines.push(line)
-        continue
+    } else {
+      const body = stripYamlFrontmatter(rawBuf.toString('utf8')).trimEnd()
+      const rawLines = body.split('\n')
+
+      let inFence = false
+      for (let i = 0; i < rawLines.length; i += 1) {
+        const srcLineNo = i + 1
+        const line = rawLines[i]!
+        if (FENCE_RE.test(line)) {
+          inFence = !inFence
+          processedLines.push(line)
+          continue
+        }
+        if (inFence) {
+          processedLines.push(line)
+          continue
+        }
+
+        // 1. Interpolate {{fact.<key>}}
+        let nextLine = line.replace(FACT_TOKEN_RE, (full, key: string) => {
+          if (facts.has(key)) {
+            return facts.get(key)!
+          }
+          unresolvedFacts.push({ key, file: cleanRel, line: srcLineNo })
+          return full
+        })
+
+        // 2. Resolve {{diagram:<path/to/spec.diagram.json>}} (auto-renders SVG if stale/missing)
+        const diagramMatches = [...nextLine.matchAll(DIAGRAM_EMBED_TOKEN_RE)]
+        if (diagramMatches.length > 0) {
+          let rebuilt = ''
+          let lastIndex = 0
+          for (const match of diagramMatches) {
+            const fullToken = match[0]!
+            const targetPath = match[1]!.trim()
+            const startIdx = match.index ?? 0
+            rebuilt += nextLine.slice(lastIndex, startIdx)
+            try {
+              const embedded = await resolveOrRenderDiagramEmbed({
+                sandboxRoot,
+                specRelPath: targetPath,
+                citedInFile: cleanRel,
+                resolvedOutputRel,
+                diagramCache: resolvedDiagramMap,
+              })
+              rebuilt += embedded.markdown
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : String(err)
+              missingDiagrams.push({
+                token: fullToken,
+                path: targetPath,
+                file: cleanRel,
+                line: srcLineNo,
+                error: errMsg,
+              })
+              rebuilt += fullToken
+            }
+            lastIndex = startIdx + fullToken.length
+          }
+          rebuilt += nextLine.slice(lastIndex)
+          nextLine = rebuilt
+        }
+
+        // 3. Resolve ref://vault/<id>[#anchor]
+        nextLine = nextLine.replace(VAULT_REF_URI_RE, (uri, id: string, anchor: string | undefined) => {
+          const entry = vaultById.get(id)
+          if (!entry) {
+            missingVaultRefs.push({ uri, id, file: cleanRel, line: srcLineNo })
+            return uri
+          }
+          const existingRec = resolvedVaultMap.get(id)
+          if (existingRec) {
+            if (!existingRec.citedIn.includes(cleanRel)) existingRec.citedIn.push(cleanRel)
+          } else {
+            resolvedVaultMap.set(id, {
+              uri: anchor ? `ref://vault/${id}#${anchor}` : `ref://vault/${id}`,
+              id: entry.id,
+              ...(anchor ? { anchor } : {}),
+              title: entry.title,
+              vaultScope: entry.vaultScope,
+              ...(entry.vaultFileId ? { vaultFileId: entry.vaultFileId } : {}),
+              ...(entry.version ? { version: entry.version } : {}),
+              authority: entry.authority,
+              ...(entry.sha256 ? { sha256: entry.sha256 } : {}),
+              citedIn: [cleanRel],
+            })
+          }
+          if (entry.authority === 'internal_draft') {
+            draftAuthorityWarnings.push({
+              uri,
+              id: entry.id,
+              title: entry.title,
+              file: cleanRel,
+              line: srcLineNo,
+            })
+          }
+          return formatVaultCitation(entry, anchor, citationStyle)
+        })
+
+        processedLines.push(nextLine)
       }
-
-      // 1. Interpolate {{fact.<key>}}
-      let nextLine = line.replace(FACT_TOKEN_RE, (full, key: string) => {
-        if (facts.has(key)) {
-          return facts.get(key)!
-        }
-        unresolvedFacts.push({ key, file: cleanRel, line: srcLineNo })
-        return full
-      })
-
-      // 2. Resolve ref://vault/<id>[#anchor]
-      nextLine = nextLine.replace(VAULT_REF_URI_RE, (uri, id: string, anchor: string | undefined) => {
-        const entry = vaultById.get(id)
-        if (!entry) {
-          missingVaultRefs.push({ uri, id, file: cleanRel, line: srcLineNo })
-          return uri
-        }
-        const existingRec = resolvedVaultMap.get(id)
-        if (existingRec) {
-          if (!existingRec.citedIn.includes(cleanRel)) existingRec.citedIn.push(cleanRel)
-        } else {
-          resolvedVaultMap.set(id, {
-            uri: anchor ? `ref://vault/${id}#${anchor}` : `ref://vault/${id}`,
-            id: entry.id,
-            ...(anchor ? { anchor } : {}),
-            title: entry.title,
-            vaultScope: entry.vaultScope,
-            ...(entry.vaultFileId ? { vaultFileId: entry.vaultFileId } : {}),
-            ...(entry.version ? { version: entry.version } : {}),
-            authority: entry.authority,
-            ...(entry.sha256 ? { sha256: entry.sha256 } : {}),
-            citedIn: [cleanRel],
-          })
-        }
-        if (entry.authority === 'internal_draft') {
-          draftAuthorityWarnings.push({
-            uri,
-            id: entry.id,
-            title: entry.title,
-            file: cleanRel,
-            line: srcLineNo,
-          })
-        }
-        return formatVaultCitation(entry, anchor, citationStyle)
-      })
-
-      processedLines.push(nextLine)
     }
 
     const sectionLines: string[] = []
@@ -440,12 +642,18 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
     if (options.failOnUnresolvedFact) errors.push(msg)
     else warnings.push(msg)
   }
+  for (const md of missingDiagrams) {
+    const msg = `Failed to render diagram embed '${md.token}' at ${md.file}:${md.line}: ${md.error}`
+    if (options.failOnMissingDiagram !== false) errors.push(msg)
+    else warnings.push(msg)
+  }
 
   await writeAtomicUtf8(absOutputPath, finalText)
 
   const personaSummary: DocAssembleManifest['audiencePersona'] = projectConfig?.audiencePersona
     ? summarizePersona(projectConfig.audiencePersona)
     : undefined
+  const resolvedDiagrams = [...resolvedDiagramMap.values()]
 
   const manifest: DocAssembleManifest = {
     version: 1,
@@ -464,6 +672,8 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
       missing: missingVaultRefs,
       draftAuthorityWarnings,
     },
+    ...(resolvedDiagrams.length > 0 ? { diagrams: resolvedDiagrams } : {}),
+    ...(missingDiagrams.length > 0 ? { missingDiagrams } : {}),
     unresolvedFacts,
     ...(personaSummary ? { audiencePersona: personaSummary } : {}),
   }

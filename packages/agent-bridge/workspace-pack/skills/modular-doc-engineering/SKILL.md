@@ -21,7 +21,8 @@ description: >-
 - Split parallel authoring along natural unit seams (~100–400 lines) with `expectedSha256` optimistic locks so concurrent edits stay collision-free.
 
 ## 3. Native Build & Transform Tooling (Layer 3 — Zero Throwaway Scripts)
-- **Deterministic Assembly (`container_doc_assemble`)**: Stitch modular sources from `doc-project.json` (or explicit `sources[]`), interpolate `{{fact.*}}`, resolve `ref://vault/<id>` citations, and emit a build manifest with SHA-256 lineage and line source maps.
+- **Deterministic Assembly (`container_doc_assemble`)**: Stitch modular sources from `doc-project.json` (or explicit `sources[]`), interpolate `{{fact.*}}`, resolve `ref://vault/<id>` citations, auto-render stale/missing `{{diagram:path/to/spec.diagram.json}}` visuals, and emit a build manifest with SHA-256 lineage and line source maps.
+- **Visual Distillation & Auto-Diagramming (`container_doc_diagram`)**: Render declarative JSON specs (`flowchart`, `gantt`, `matrix`, `org_roadmap`) into CJK-safe standalone `.svg` + editable `.mmd` Mermaid companions with color-blind-safe executive palettes (`executive_blue`, `slate_editorial`, `emerald_ops`, `warm_proposal`)—zero external scripts or Chinese text clipping.
 - **Untouched Excel Sheet Fidelity (`container_xlsx_preserve_sheets`)**: Whenever editing a multi-sheet `.xlsx` template, run `mode: "restore"` (`verifyAfterRestore: true`) or `mode: "verify"` specifying `preserveSheets` or `modifiedSheets` so untouched sheets keep 100% lossless OOXML styles, merges, `<dataValidations>`, and `<sheetProtection>`.
 
 ## 4. Declarative Project Document CI & Pre-Publish Gate (Layer 4)

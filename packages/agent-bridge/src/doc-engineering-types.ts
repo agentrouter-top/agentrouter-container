@@ -122,6 +122,21 @@ export interface DocAssembleVaultRefRecord {
   citedIn: string[]
 }
 
+export interface DocAssembleDiagramRecord {
+  specPath: string
+  svgPath: string
+  mermaidPath: string | null
+  type: 'flowchart' | 'gantt' | 'matrix' | 'org_roadmap'
+  title: string
+  specSha256: string
+  svgSha256: string
+  width: number
+  height: number
+  rendered: boolean
+  cacheHit: boolean
+  citedIn: string[]
+}
+
 export interface DocAssembleManifest {
   version: 1
   assembledAt: string
@@ -139,6 +154,8 @@ export interface DocAssembleManifest {
     missing: Array<{ uri: string; id: string; file: string; line: number }>
     draftAuthorityWarnings: Array<{ uri: string; id: string; title: string; file: string; line: number }>
   }
+  diagrams?: DocAssembleDiagramRecord[]
+  missingDiagrams?: Array<{ token: string; path: string; file: string; line: number; error: string }>
   unresolvedFacts: Array<{ key: string; file: string; line: number }>
   audiencePersona?: {
     name?: string
