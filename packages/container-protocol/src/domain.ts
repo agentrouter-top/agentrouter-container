@@ -19,6 +19,12 @@ import {
   WorkerQuotaStateSchema,
 } from './lane-quota.ts'
 import {
+  DEFAULT_MODEL_TIER_WEIGHT_BPS,
+  classifyModelBillingTier,
+  resolveModelTierWeightBps,
+  type ModelBillingTier,
+} from './model-tiers.ts'
+import {
   PlanKindSchema,
   PlanScopeSchema,
   PlanSnapshotSchema,
@@ -295,33 +301,58 @@ export type ProjectUsageSummary = z.infer<typeof ProjectUsageSummarySchema>
 /**
  * Pure deterministic integer math for weighted billable tokens (zero float drift).
  * Basis points (bps): 10_000 = 1.0x, 1_000 = 0.1x.
+ * Unconfigured model-tier weights stay neutral `10_000` bps (`1.0x`).
  */
 export function computeBillableTokens(
   tokens: {
     inputTokens: number
     cacheReadTokens?: number
     outputTokens: number
+    model?: string | null
+    modelTier?: ModelBillingTier
   },
   weights?: {
     cacheReadWeightBps?: number
     outputWeightBps?: number
+    modelTierWeightBps?: number
+    modelTierWeightsBps?: Partial<Record<ModelBillingTier, number>>
+    modelTierOverrides?: Record<string, ModelBillingTier>
   },
 ): number {
-  const inputTok = Math.max(0, Math.floor(Number.isFinite(tokens.inputTokens) ? tokens.inputTokens : 0))
-  const cacheTok = Math.max(
-    0,
-    Math.floor(Number.isFinite(tokens.cacheReadTokens ?? 0) ? (tokens.cacheReadTokens ?? 0) : 0),
-  )
-  const outputTok = Math.max(
-    0,
-    Math.floor(Number.isFinite(tokens.outputTokens) ? tokens.outputTokens : 0),
-  )
-  const cacheBps = Math.max(0, Math.floor(weights?.cacheReadWeightBps ?? 1000))
-  const outputBps = Math.max(0, Math.floor(weights?.outputWeightBps ?? 10_000))
+  const safeNonNegInt = (v: number | undefined | null): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0
+  const inputTok = safeNonNegInt(tokens.inputTokens)
+  const cacheTok = safeNonNegInt(tokens.cacheReadTokens)
+  const outputTok = safeNonNegInt(tokens.outputTokens)
+  const rawCacheBps = weights?.cacheReadWeightBps
+  const cacheBps =
+    typeof rawCacheBps === 'number' && Number.isFinite(rawCacheBps)
+      ? Math.max(0, Math.floor(rawCacheBps))
+      : 1000
+  const rawOutputBps = weights?.outputWeightBps
+  const outputBps =
+    typeof rawOutputBps === 'number' && Number.isFinite(rawOutputBps)
+      ? Math.max(0, Math.floor(rawOutputBps))
+      : 10_000
 
-  const weightedCache = Number((BigInt(cacheTok) * BigInt(cacheBps) + 5000n) / 10000n)
-  const weightedOutput = Number((BigInt(outputTok) * BigInt(outputBps) + 5000n) / 10000n)
-  return inputTok + weightedCache + weightedOutput
+  const weightedCacheBig = (BigInt(cacheTok) * BigInt(cacheBps) + 5000n) / 10000n
+  const weightedOutputBig = (BigInt(outputTok) * BigInt(outputBps) + 5000n) / 10000n
+  const baseBillableBig = BigInt(inputTok) + weightedCacheBig + weightedOutputBig
+  if (baseBillableBig === 0n) return 0
+
+  let tierWeightBps: number = DEFAULT_MODEL_TIER_WEIGHT_BPS
+  if (weights?.modelTierWeightBps !== undefined) {
+    tierWeightBps = resolveModelTierWeightBps('pro', { pro: weights.modelTierWeightBps })
+  } else if (weights?.modelTierWeightsBps) {
+    const tier =
+      tokens.modelTier ?? classifyModelBillingTier(tokens.model, weights.modelTierOverrides)
+    tierWeightBps = resolveModelTierWeightBps(tier, weights.modelTierWeightsBps)
+  }
+
+  if (tierWeightBps === DEFAULT_MODEL_TIER_WEIGHT_BPS) {
+    return Number(baseBillableBig)
+  }
+  return Number((baseBillableBig * BigInt(tierWeightBps) + 5000n) / 10000n)
 }
 
 export interface EvaluateUsageQuotaInput {

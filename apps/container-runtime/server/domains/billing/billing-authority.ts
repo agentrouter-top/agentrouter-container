@@ -47,6 +47,7 @@ import {
 } from './billing-debit-outbox.ts'
 import type { EntitlementsService, ResolvedAccountEntitlementsSnapshot } from './entitlements-service.ts'
 import { resolveEffectiveLaneQuotaPolicy, type LaneQuotaPolicyOverride } from './lane-quota-policy.ts'
+import { parseStoreTierMetersEnabledEnv } from './model-tier-metering.ts'
 import { parseBillingAuthorityMode } from './plan-catalog-repo.ts'
 import {
   PlatformStoreClient,
@@ -82,6 +83,7 @@ export type RemoteSnapshotWithFreshness = { snapshot: BillingSnapshot; freshness
 export interface BillingAuthority {
   readonly mode: BillingAuthorityMode
   readonly appId: string
+  readonly storeTierMetersEnabled: boolean
   getBillingSnapshot(subject: string, ctx?: BillingAuthorityContext): Promise<BillingSnapshot>
   getSnapshotWithFreshness(subject: string, ctx?: BillingAuthorityContext): Promise<RemoteSnapshotWithFreshness>
   runWithPrefetchedProjectSnapshot<T>(projectId: string, fn: () => Promise<T>): Promise<T>
@@ -152,11 +154,13 @@ export interface StandaloneBillingAuthorityOptions {
   storeClient?: PlatformStoreClient | null
   debitOutbox?: BillingDebitOutboxService | null
   autoLinkOidcSubjects?: boolean
+  storeTierMetersEnabled?: boolean
 }
 
 export class StandaloneBillingAuthority implements BillingAuthority {
   readonly mode: BillingAuthorityMode
   readonly appId: string
+  readonly storeTierMetersEnabled: boolean
   protected readonly pool: Pool
   protected readonly entitlementsService: EntitlementsService
   protected readonly planCatalog: readonly PlanCatalogEntry[]
@@ -170,6 +174,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     this.pool = options.pool
     this.appId = options.appId.trim() || 'default'
     this.mode = options.mode ?? 'standalone'
+    this.storeTierMetersEnabled = options.storeTierMetersEnabled ?? parseStoreTierMetersEnabledEnv(options.env)
     this.entitlementsService = options.entitlementsService
     this.planCatalog = [...(options.planCatalog ?? [])]
     this.catalogById = new Map(this.planCatalog.map((e) => [e.planId, e]))
@@ -312,7 +317,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
   }
 
   async prepareRemoteUsageDebitTx(_client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult> {
-    return emptyRemoteDebitResult(this.mode, false, buildObjectiveMetersFromUsage(input))
+    return emptyRemoteDebitResult(this.mode, false, buildObjectiveMetersFromUsage({ ...input, emitTierMeters: this.storeTierMetersEnabled }))
   }
 
   async applyStandalonePointsUsageTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult> {
@@ -340,7 +345,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
       if (res.unsettledWorkerArrears > 0 && leg.isGatedLane) localWorkerArrearsDelta += res.unsettledWorkerArrears
     }
     return {
-      handled: true, authorityMode: 'standalone', objectiveMeters: buildObjectiveMetersFromUsage(input), outboxId: null, outboxIds: [],
+      handled: true, authorityMode: 'standalone', objectiveMeters: buildObjectiveMetersFromUsage({ ...input, emitTierMeters: this.storeTierMetersEnabled }), outboxId: null, outboxIds: [],
       storeQueuedCredits: 0, localPointsPoolDebited, localWalletCharged, localProtectedCharged, localGatedCharged,
       localWorkerArrearsDelta, localWalletBalanceAfter: localBal, localLedgerEntryId,
     }
@@ -573,7 +578,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
   override async prepareRemoteUsageDebitTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult> {
     const effectiveIsGuest = await this.resolveEffectiveIsGuest(client, input.subject)
     const storeAccountId = this.resolveStoreAccountId(input.subject, input.billingAccount.storeAccountId, effectiveIsGuest)
-    if (!storeAccountId) return emptyRemoteDebitResult('platform_shared', true, buildObjectiveMetersFromUsage(input))
+    if (!storeAccountId) return emptyRemoteDebitResult('platform_shared', true, buildObjectiveMetersFromUsage({ ...input, emitTierMeters: this.storeTierMetersEnabled }))
     const allMeters: ObjectiveMeterObservation[] = []
     const outboxIds: string[] = []
     let storeQueuedCredits = 0
@@ -582,7 +587,8 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     for (const leg of buildSplitUsageLegs(input)) {
       const meters = buildObjectiveMetersFromUsage({
         lane: leg.lane, deltaInput: leg.deltaInput, deltaCacheRead: leg.deltaCacheRead, deltaOutput: leg.deltaOutput,
-        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel, metadata: input.metadata,
+        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel,
+        byTier: leg.byTier, modelTierOverrides: input.modelTierOverrides, emitTierMeters: this.storeTierMetersEnabled, metadata: input.metadata,
       })
       if (meters.length === 0) continue
       allMeters.push(...meters)
@@ -740,7 +746,8 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     for (const leg of buildSplitUsageLegs(input)) {
       const legMeters = buildObjectiveMetersFromUsage({
         lane: leg.lane, deltaInput: leg.deltaInput, deltaCacheRead: leg.deltaCacheRead, deltaOutput: leg.deltaOutput,
-        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel, metadata: input.metadata,
+        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel,
+        byTier: leg.byTier, modelTierOverrides: input.modelTierOverrides, emitTierMeters: this.storeTierMetersEnabled, metadata: input.metadata,
       })
       allMeters.push(...legMeters)
       const res = await applyLocalPointsLegTx(client, {

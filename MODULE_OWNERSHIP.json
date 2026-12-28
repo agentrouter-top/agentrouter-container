@@ -244,6 +244,7 @@
             "apps/container-runtime/test/entitlements-module.test.ts",
             "apps/container-runtime/test/plan-entitlements*.test.ts",
             "apps/container-runtime/test/billing-authority*.test.ts",
+            "apps/container-runtime/test/model-tier-metering.test.ts",
             "apps/container-runtime/test/unified-billing.test.ts",
             "apps/container-runtime/test/usage-quota.test.ts",
             "apps/container-runtime/test/traffic-tree-billing.test.ts"
@@ -442,6 +443,7 @@
             "packages/container-protocol/src/entitlements.ts",
             "packages/container-protocol/src/lane-quota.ts",
             "packages/container-protocol/src/meetings.ts",
+            "packages/container-protocol/src/model-tiers.ts",
             "packages/container-protocol/src/signals-bus.ts",
             "packages/container-protocol/tsconfig.json",
             "packages/container-protocol/test/**"

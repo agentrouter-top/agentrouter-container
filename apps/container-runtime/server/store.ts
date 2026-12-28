@@ -355,6 +355,7 @@ export class ContainerStore {
       usageQuotaPolicy: () => this.getUsageQuotaPolicy(), laneQuotaEnvOverride: this.laneQuotaEnvOverride,
       fingerprintSalt: options.trialFingerprintSalt, env: options.env, storeClient: this.platformStoreClient,
       debitOutbox: this.billingDebitOutbox, autoLinkOidcSubjects: options.authMode === 'oidc',
+      storeTierMetersEnabled: sb?.tierMetersEnabled,
     })
     ;(ctx as { billingAuthority?: BillingAuthority }).billingAuthority = this.billingAuthority
     ;(ctx as { entitlementsService?: EntitlementsService }).entitlementsService = this.entitlementsService
