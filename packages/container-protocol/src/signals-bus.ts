@@ -15,6 +15,8 @@ export const CANONICAL_PLATFORM_SIGNAL_TOPICS = [
   'agent.custom',
   'coordinator.solo_drift',
   'frontdesk.solo_drift',
+  'persona.insight_proposed',
+  'persona.version_promoted',
 ] as const
 export const CanonicalPlatformSignalTopicSchema = z.enum(CANONICAL_PLATFORM_SIGNAL_TOPICS)
 export type CanonicalPlatformSignalTopic = z.infer<typeof CanonicalPlatformSignalTopicSchema>

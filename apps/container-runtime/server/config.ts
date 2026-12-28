@@ -194,6 +194,17 @@ export interface StoreBillingConfig {
   tierMetersEnabled?: boolean
 }
 
+export type PersonaStoreMode = 'auto' | 'local' | 'remote'
+
+export interface PersonaStoreConfig {
+  baseUrl: string | null
+  token: string | null
+  mode: PersonaStoreMode
+  timeoutMs: number
+  pathPrefix: string | null
+  isPrivateControlUrl: boolean
+}
+
 export interface RuntimeConfig {
   port: number
   host: string
@@ -259,6 +270,7 @@ export interface RuntimeConfig {
   entitlements: RuntimeEntitlementsConfig
   billingAuthorityMode: BillingAuthorityMode
   storeBilling: StoreBillingConfig
+  personaStore: PersonaStoreConfig
   swarmEntitlementDowngradeMode: SwarmEntitlementDowngradeMode
   trialFingerprintSalt: string
   laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
@@ -1191,6 +1203,60 @@ export function loadRuntimeConfig(
     checkoutOrigin: rawStoreCheckoutOrigin,
     tierMetersEnabled: parseOptionalEnvBoolean(env, 'STORE_BILLING_TIER_METERS_ENABLED') ?? false,
   }
+
+  const rawPersonaMode = env.STORE_PERSONAS_MODE?.trim() || 'auto'
+  if (rawPersonaMode !== 'auto' && rawPersonaMode !== 'local' && rawPersonaMode !== 'remote') {
+    throw new Error(
+      `Invalid STORE_PERSONAS_MODE "${rawPersonaMode}": expected "auto", "local", or "remote"`,
+    )
+  }
+  const personaStoreMode: PersonaStoreMode = rawPersonaMode
+
+  const explicitPersonaUrl = env.STORE_PERSONAS_BASE_URL?.trim().replace(/\/+$/, '') || null
+  const fallbackControlUrl = env.STORE_CONTROL_URL?.trim().replace(/\/+$/, '') || null
+  const rawPersonaBaseUrl = explicitPersonaUrl ?? fallbackControlUrl ?? rawStoreBillingBaseUrl ?? null
+  if (rawPersonaBaseUrl) {
+    let parsedPersonaUrl: URL
+    try {
+      parsedPersonaUrl = new URL(rawPersonaBaseUrl)
+    } catch {
+      throw new Error(`Invalid STORE_PERSONAS_BASE_URL: "${rawPersonaBaseUrl}"`)
+    }
+    if (parsedPersonaUrl.protocol !== 'http:' && parsedPersonaUrl.protocol !== 'https:') {
+      throw new Error(
+        `Invalid STORE_PERSONAS_BASE_URL protocol "${parsedPersonaUrl.protocol}" (expected http: or https:)`,
+      )
+    }
+  }
+
+  const explicitPersonaToken = env.STORE_PERSONAS_TOKEN?.trim() || null
+  if (explicitPersonaToken && /^art_/i.test(explicitPersonaToken)) {
+    throw new Error(
+      'SECURITY VIOLATION: STORE_PERSONAS_TOKEN must never use an art_* telemetry token',
+    )
+  }
+  const fallbackPersonaToken =
+    env.STORE_CONTROL_KEY?.trim() || env.STORE_OPERATOR_API_TOKEN?.trim() || null
+  const safeFallbackPersonaToken =
+    fallbackPersonaToken && !/^art_/i.test(fallbackPersonaToken) ? fallbackPersonaToken : null
+  const personaStoreToken = explicitPersonaToken ?? safeFallbackPersonaToken
+
+  const rawPersonaTimeoutMs = parseOptionalEnvInt(env, 'STORE_PERSONAS_TIMEOUT_MS')
+  const personaStoreTimeoutMs = rawPersonaTimeoutMs ?? 3_000
+  if (personaStoreTimeoutMs < 100 || personaStoreTimeoutMs > 30_000) {
+    throw new Error(
+      `Invalid STORE_PERSONAS_TIMEOUT_MS="${personaStoreTimeoutMs}" (expected integer 100..30000)`,
+    )
+  }
+
+  const personaStore: PersonaStoreConfig = {
+    baseUrl: rawPersonaBaseUrl,
+    token: personaStoreToken,
+    mode: personaStoreMode,
+    timeoutMs: personaStoreTimeoutMs,
+    pathPrefix: env.STORE_PERSONAS_PATH_PREFIX?.trim() || null,
+    isPrivateControlUrl: Boolean(!explicitPersonaUrl && fallbackControlUrl),
+  }
   const swarmEntitlementDowngradeMode = parseSwarmEntitlementDowngradeMode(env)
   const trialFingerprintSalt = resolveTrialFingerprintSalt(env, sessionSecret)
 
@@ -1557,6 +1623,7 @@ export function loadRuntimeConfig(
     entitlements,
     billingAuthorityMode,
     storeBilling,
+    personaStore,
     swarmEntitlementDowngradeMode,
     trialFingerprintSalt,
     laneQuotaEnvOverride,

@@ -628,7 +628,7 @@ export function buildWatchPrompt(input: {
   lines.push('')
   lines.push('## Native CLI Workspace Discipline')
   lines.push(
-    '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, `container_get_events`, `container_read_platform_thread`, `container_reply_platform_thread`, `container_im_send`, `container_im_contact_upsert`, and `container_reply_external_channel` (when replying to customer WeChat messages within `<external_ingest_hint>`).',
+    '- **MCP Tools**: Use `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch` (and `container_space_fetch_local` only for large binary files), `container_list_annotations`, `container_resolve_annotations`, `container_post_message`, `container_post_card`, `container_publish_deliverables`, `container_propose_vault`, `container_get_events`, `container_read_platform_thread`, `container_reply_platform_thread`, `container_im_send`, `container_im_contact_upsert`, `container_persona_list`, `container_persona_get`, `container_persona_upsert`, `container_persona_bind`, `container_persona_bindings`, and `container_reply_external_channel` (when replying to customer WeChat messages within `<external_ingest_hint>`).',
   )
   lines.push(
     '- **3 Core Boundaries**: (1) Speak in a natural, direct business-partner tone (no sales clichés, no false free-trial claims; keep formal deliverables strictly professional regardless of chat persona); (2) Never expose local file paths, internal directory prefixes (`inputs/`, `working/`, `deliverables/`), raw `prj_`/`fil_`/`ann_` or `moduleId` identifiers, internal tool/architecture terms (`cloud_mcp`, `MCP`, `未下载本地`, `<workspace_hint>`, `<directory_index>`, `<im_sender_context>`), or internal role slugs in customer-facing outputs; (3) Publish deliverables via MCP (`container_space_write` + `container_publish_deliverables`) and resolve handled annotations via `container_resolve_annotations`.',
@@ -670,7 +670,7 @@ export function appendDualPoolNoticeSection(lines: string[], project: Project): 
   lines.push('Worker Spendable Pool: ¥0.00')
   lines.push('Guidance:')
   lines.push(
-    '- Your Frontdesk dialogue remains 100% open and funded. Answer customer questions, inspect existing workspace files, explain progress, clarify scope, and refine plans freely and warmly.',
+    '- Your Frontdesk dialogue remains 100% open and funded. Answer customer questions, inspect existing workspace files, explain progress, clarify scope, and refine plans directly, candidly, and clearly.',
   )
   lines.push(
     '- Background specialist execution (`container_dispatch_specialist`) is paused until replenishment. Do NOT retry dispatching specialists in a loop.',
@@ -678,7 +678,7 @@ export function appendDualPoolNoticeSection(lines: string[], project: Project): 
   lines.push(`- Anti-Bypass Boundary: ${antiBypassNote}`)
   lines.push(`- Consultative Advisor Guidance: ${upgradeAdvisorNote}`)
   lines.push(
-    `- When the customer requests full drafting or batch generation, explain warmly in plain language: "${workerReserveProtectedMessage}"`,
+    `- When the customer requests full drafting or batch generation, explain plainly and directly: "${workerReserveProtectedMessage}"`,
   )
   lines.push(
     '- Never mention `<dual_pool_notice>` tags or internal billing mechanics to the customer.',
@@ -687,7 +687,7 @@ export function appendDualPoolNoticeSection(lines: string[], project: Project): 
 }
 
 /**
- * Lane 1 Prompt: Fast, attentive Frontdesk Coordinator.
+ * Lane 1 Prompt: Fast, candid Frontdesk Coordinator.
  * Replies in seconds, relays live background studio status, dispatches heavy tasks to
  * `.ar-studio-dispatch.json` (or relays mid-flight tweaks to `.ar-studio-notes.md`), and exits immediately.
  */
@@ -944,8 +944,8 @@ export function buildFrontdeskPrompt(input: {
   lines.push('## Native CLI Workspace & MCP Discipline')
   lines.push(
     isCloudMode
-      ? `- **Cloud-First MCP Tools**: Inspect customer/project files directly via \`container_space_list\` and \`container_space_read\` (use \`container_space_fetch_local\` ONLY for large binary or media files); edit drafts via \`container_space_write\` / \`container_space_patch\`; inspect/resolve staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`; inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`; use \`container_im_send\` / \`container_im_contact_upsert\` (or \`container_reply_external_channel\` on \`<external_ingest_hint>\`) for QQ contacts and cross-channel messaging.`
-      : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`, inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`, and use \`container_im_send\` / \`container_im_contact_upsert\` (or \`container_reply_external_channel\` on \`<external_ingest_hint>\`) for QQ contacts and cross-channel messaging.`,
+      ? `- **Cloud-First MCP Tools**: Inspect customer/project files directly via \`container_space_list\` and \`container_space_read\` (use \`container_space_fetch_local\` ONLY for large binary or media files); edit drafts via \`container_space_write\` / \`container_space_patch\`; inspect/resolve staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`; manage audience/reviewer personas via \`container_persona_list\` / \`container_persona_get\` / \`container_persona_upsert\` / \`container_persona_bind\` / \`container_persona_bindings\`; inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`; use \`container_im_send\` / \`container_im_contact_upsert\` (or \`container_reply_external_channel\` on \`<external_ingest_hint>\`) for QQ contacts and cross-channel messaging.`
+      : `- **Workspace & MCP Tools**: Inspect files via \`container_space_list\` / \`container_space_read\` (or local sandbox \`read_file\`), edit via \`container_space_write\` / \`container_space_patch\`, handle staged annotations via \`container_list_annotations\` / \`container_resolve_annotations\`, manage audience/reviewer personas via \`container_persona_list\` / \`container_persona_get\` / \`container_persona_upsert\` / \`container_persona_bind\` / \`container_persona_bindings\`, inspect or reply on internal platform support threads via \`container_read_platform_thread\` / \`container_reply_platform_thread\`, and use \`container_im_send\` / \`container_im_contact_upsert\` (or \`container_reply_external_channel\` on \`<external_ingest_hint>\`) for QQ contacts and cross-channel messaging.`,
   )
   lines.push(
     `- **Autonomous Execution Choice**: Reply promptly via \`container_post_message\` (\`projectId: "${input.project.id}"\`), using clickable \`container_post_card\` options for key decisions and real repository files (living \`README.md\`, lightweight skeleton drafts under \`working/design/\` when trade-offs are meaningful, or visual summaries/master-docs) over plain text walls. Choose the natural gear by judgment: handle quick unambiguous edits directly (zero ceremony); on complex open-ended tasks, follow 「搭骨 → 填肉 → 画皮 → 点睛 → 换位拆台」 (iterate repo-native skeleton drafts first, spawn background specialists for substantive drafting via \`container_dispatch_specialist\`, polish/package and apply purposeful visual 点睛 where helpful, and run independent evidence-backed 换位拆台 strictly at the final pre-delivery gate—never prematurely during exploration or mid-drafting; fallback \`${dispatchPath}\`, relay mid-flight tweaks to \`${notesPath}\` while studio is running).${isConsultPrePayment ? ` (Consult upload is locked: clarify scope and post \`approval_gate\` \`${defaultApproveLabel}\` when ready; do not dispatch heavy work until unlocked.)` : ''}`,
@@ -1102,7 +1102,7 @@ export function buildWorkerPrompt(input: {
     const waveId = input.dispatch.waveId ? sanitizeSegment(input.dispatch.waveId) : 'wave'
     const verdictPath = path.join(input.sandboxDir, `${QA_VERDICT_FILE_PREFIX}${waveId}.json`)
     lines.push(
-      `- **Independent Pre-Delivery QA (「换位拆台」)**: Review the drafted specialist outputs independently from a demanding client/evaluator perspective strictly for **evidence-backed defects** (cross-section contradictions, missed red-lines/requirements, unsupported or off-target claims)—zero nitpick loops or style-preference churn. Report via \`container_post_team_event\` (\`kind: "agent_challenge"\`): if genuine evidence-backed blocking defects exist, dispatch a crisp targeted rewrite or write \`${verdictPath}\` with \`{"outcome": "rejected", "targetRole": "...", "issueSummary": "...", "rewriteInstruction": "..."}\` (bounded to 1–2 crisp fix rounds); otherwise emit \`verified\`.`,
+      `- **Independent Pre-Delivery QA (「换位拆台」)**: Load pinned \`working/00-facts/audience-persona.md\` + \`working/00-facts/style-contract.md\` + raw \`working/00-facts/\` evidence + the candidate draft via \`container_space_read\`, and run a 5-dimension Persona-Grounded Red-Blue audit strictly for **evidence-backed defects** ((1) Factual Rigor & Traceability to raw \`00-facts/\`; (2) Audience & Style-Contract Fit preserving dense tables/formal layouts when expected; (3) Anti-Sycophancy & Zero-AI-Slop; (4) Red-Line & Cross-Chapter Logic Attack; (5) Delivery Readiness with zero placeholders or internal jargon)—zero nitpick loops or style-preference churn. Report via \`container_post_team_event\` (\`kind: "agent_challenge"\`): if genuine \`BLOCKER\`/\`MAJOR\` evidence-backed defects exist, dispatch a crisp targeted rewrite or write \`${verdictPath}\` with \`{"outcome": "rejected", "targetRole": "...", "issueSummary": "...", "rewriteInstruction": "..."}\` (bounded to 1–2 crisp fix rounds max); otherwise emit \`verified\`. When review uncovers a repeatable non-PII domain blind spot, submit \`container_persona_upsert({ projectId: "${input.project.id}", mode: "propose", ... })\` with safe \`provenance\`.`,
     )
   } else if (input.dispatch.targetScope) {
     lines.push(

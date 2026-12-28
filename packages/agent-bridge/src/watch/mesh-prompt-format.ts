@@ -186,7 +186,7 @@ export function formatMeshInboxPromptSection(
       '### Peer Mesh Etiquette & Loop Prevention',
       `1. If \`expectReply="true"\` AND \`hopCount < maxHops\`, reply concisely via \`container_mesh_send({ projectId: "${sanitizeXmlAttr(projectId)}", toUri: "<from>", traceId: "<traceId>", replyToSignalId: "<signalId>", expectReply: false, ... })\`.`,
       '2. If `expectReply="false"` OR `hopCount >= maxHops`, **DO NOT** send an automatic mesh reply.',
-      '3. Translate any customer-relevant takeaway into warm, plain business language with zero internal URIs, IDs, or XML tags.',
+      '3. Translate any customer-relevant takeaway into clear, plain business language with zero internal URIs, IDs, or XML tags.',
     )
   }
 
