@@ -407,10 +407,19 @@ export function createCommsModalController({
       const b = evt.block
       if (b?.type === 'design_comparison') {
         const picked = (b.options || []).find((o) => o?.id === evt.selectedOptionId)
+        const replyBody =
+          typeof evt.messageText === 'string' && evt.messageText.trim()
+            ? evt.messageText.trim()
+            : `已确认选定方案：${picked?.label || evt.selectedOptionId}`
         await sendThreadReply(thread, {
-          body: `已确认选定方案：${picked?.label || evt.selectedOptionId}`,
+          body: replyBody,
           richBlocks: [{ type: 'design_comparison', id: b.id, title: b.title, options: b.options, selectedOptionId: evt.selectedOptionId }],
-          mutateLocalBlock: () => { b.selectedOptionId = evt.selectedOptionId; b.settled = true },
+          mutateLocalBlock: () => {
+            b.selectedOptionId = evt.selectedOptionId
+            if (Array.isArray(evt.selectedIds)) b.selectedOptionIds = evt.selectedIds
+            if (typeof evt.mixNote === 'string' && evt.mixNote.trim()) b.mixNote = evt.mixNote.trim()
+            b.settled = true
+          },
         })
       } else {
         const ids = Array.isArray(evt.selectedIds) ? evt.selectedIds : []

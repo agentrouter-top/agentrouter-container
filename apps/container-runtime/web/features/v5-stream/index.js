@@ -441,6 +441,8 @@ export function createV5StreamDock({
   onLowRatingSubmitted = null,
   onCanvasFocus = null,
   onReloadForUpdate = null,
+  onShowToast = null,
+  fetchImpl = null,
   getIsSending = () => false,
   getFailedMessages = () => [],
   nowFn = () => Date.now(),
@@ -756,6 +758,9 @@ export function createV5StreamDock({
     ? createS2dStream({
         mountEl: streamMount,
         doc: d,
+        win,
+        fetchImpl,
+        onShowToast,
         nowFn,
         sanitizeAgentText: (raw) =>
           sanitizeCustomerText(raw, {
@@ -1456,6 +1461,12 @@ export function mountV5StreamDock(ctx, opts = {}) {
         : [],
     onSendMessage: (body, sendOpts = {}) => ctx.handleSendTextMessage?.(body, sendOpts),
     onRespondCard: (cardId, payload) => ctx.handleRespondCard?.(cardId, payload),
+    onShowToast:
+      typeof opts.onShowToast === 'function'
+        ? opts.onShowToast
+        : typeof ctx.showToast === 'function'
+          ? (msg, tone, ms) => ctx.showToast(msg, tone, ms)
+          : null,
     onSteerQueued: (item) =>
       ctx.steerQueuedMessage
         ? ctx.steerQueuedMessage(item)

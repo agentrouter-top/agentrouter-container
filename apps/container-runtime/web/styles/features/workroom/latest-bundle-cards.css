@@ -1,0 +1,98 @@
+/* ==========================================================================
+   Workroom Studio Cards — Latest Official Deliverable Badge (「最新定稿」),
+   Superseded History Dimming, and 1-Click Latest Bundle Download Action.
+   Solid Porcelain Atelier · ZERO blur / neon / glassmorphism.
+   ========================================================================== */
+
+.deliverable-version-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.deliverable-latest-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: #EFF8F4;
+  border: 1px solid rgba(31, 122, 90, 0.28);
+  color: #165D44;
+  font-size: 11px;
+  font-weight: 660;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.deliverable-latest-pill.is-compact {
+  height: 18px;
+  padding: 0 6.5px;
+  margin-left: 7px;
+  font-size: 10px;
+  vertical-align: middle;
+}
+
+.deliverable-superseded-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: #F2F1F7;
+  border: 1px solid #E2E0EC;
+  color: #77738B;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.studio-card.is-superseded-deliverable-bundle {
+  opacity: 0.72;
+  border-color: #E4E1EF;
+}
+
+.studio-card.is-superseded-deliverable-bundle .deliverable-summary-strip {
+  background: #F6F5FA;
+}
+
+.deliverable-pack-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.deliverable-latest-bundle-btn {
+  background: #1F7A5A;
+  border-color: #1F7A5A;
+  color: #FFFFFF;
+}
+
+.deliverable-latest-bundle-btn:hover:not(:disabled) {
+  background: #165D44;
+  border-color: #165D44;
+}
+
+.deliverable-pack-feedback {
+  font-size: 12.5px;
+  color: #165D44;
+}
+
+.deliverable-pack-feedback.is-error {
+  color: #9C2F3E;
+}
+
+.studio-card.card-type-design_comparison::before {
+  content: "Options · 多方向对比";
+  color: var(--color-indigo);
+}
+
+.studio-card-iga-host {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}

@@ -4,6 +4,16 @@
 
 import { buildFileDownloadUrl, buildFileExportUrl } from './api.js'
 import {
+  downloadLatestDeliverablesBundle,
+  isArchivedOrSupersededDeliverablePath,
+  isLatestDeliverableBundleEvent,
+} from '../features/v5-shell/latest-bundle-helper.js'
+import {
+  createInitialIgaState,
+  normalizeDesignComparisonSpec,
+  renderIgaComparisonCard,
+} from '../features/v5-stream/iga-comparison-card.js'
+import {
   computeNextRevisionInfo,
   formatBytes,
   formatCredits,
@@ -279,6 +289,11 @@ export function renderInteractiveCard({
       onOpenCredits,
       onUploadFile,
       onOpenFileInCanvas,
+    })
+  } else if (card.type === 'design_comparison') {
+    renderDesignComparisonCard(box, cardId, card, locked, {
+      definition,
+      onRespondCard,
     })
   } else if (card.type === 'vault_proposal') {
     renderVaultProposal(box, cardId, card, locked, { onRespondCard })
@@ -940,13 +955,39 @@ function renderDeliverableBundle(
         return false
       }))
 
+  const isLatestBundle = isLatestDeliverableBundleEvent(events, cardId, eventSeq)
+  if (isLatestBundle) {
+    box.classList.add('is-latest-deliverable-bundle')
+    box.dataset.latestBundle = 'true'
+  } else {
+    box.classList.add('is-superseded-deliverable-bundle')
+    box.dataset.supersededBundle = 'true'
+  }
+
   const summaryBar = document.createElement('div')
   summaryBar.className = 'deliverable-summary-strip'
+
+  const verGroup = document.createElement('div')
+  verGroup.className = 'deliverable-version-group'
 
   const ver = document.createElement('span')
   ver.className = 'deliverable-version'
   ver.textContent = `版本 ${card.version}`
-  summaryBar.appendChild(ver)
+  verGroup.appendChild(ver)
+
+  if (isLatestBundle) {
+    const latestPill = document.createElement('span')
+    latestPill.className = 'deliverable-latest-pill'
+    latestPill.dataset.latestOfficial = 'true'
+    latestPill.textContent = '最新定稿'
+    verGroup.appendChild(latestPill)
+  } else {
+    const oldPill = document.createElement('span')
+    oldPill.className = 'deliverable-superseded-pill'
+    oldPill.textContent = '历史版本 · 已有更新定稿'
+    verGroup.appendChild(oldPill)
+  }
+  summaryBar.appendChild(verGroup)
 
   const revHint = document.createElement('span')
   revHint.className = 'muted small'
@@ -962,6 +1003,43 @@ function renderDeliverableBundle(
         : `下轮修改费 ${formatYuanShort(revInfo.nextFeeCredits, revInfo.creditsPerYuan)}`
   summaryBar.appendChild(revHint)
   box.appendChild(summaryBar)
+
+  if (project?.id && isLatestBundle) {
+    const packRow = document.createElement('div')
+    packRow.className = 'deliverable-pack-row'
+    const packFeedback = document.createElement('span')
+    packFeedback.className = 'deliverable-pack-feedback hidden'
+    const packBtn = document.createElement('button')
+    packBtn.type = 'button'
+    packBtn.className = 'btn btn-primary btn-touch deliverable-latest-bundle-btn'
+    packBtn.dataset.action = 'download-latest-bundle'
+    packBtn.textContent = '一键打包下载最新送审包'
+    let packing = false
+    packBtn.addEventListener('click', () => {
+      if (packing) return
+      packing = true
+      packBtn.disabled = true
+      packBtn.textContent = '正在打包最新送审包…'
+      packFeedback.classList.add('hidden')
+      packFeedback.classList.remove('is-error')
+      void downloadLatestDeliverablesBundle(project.id, {
+        fallbackFilename: `${project.title || '项目交付'}-最新正式送审包.zip`,
+        onShowToast: (msg, tone) => {
+          packFeedback.textContent = msg
+          packFeedback.classList.toggle('is-error', tone === 'warn')
+          packFeedback.classList.remove('hidden')
+        },
+      })
+        .catch(() => {})
+        .finally(() => {
+          packing = false
+          packBtn.disabled = false
+          packBtn.textContent = '一键打包下载最新送审包'
+        })
+    })
+    packRow.append(packBtn, packFeedback)
+    box.appendChild(packRow)
+  }
 
   const cardPlaceholderCount = resolveDeliverablePlaceholderCount(card)
   if (cardPlaceholderCount > 0) {
@@ -1014,7 +1092,16 @@ function renderDeliverableBundle(
 
       const name = document.createElement('div')
       name.className = 'deliverable-file-name'
-      name.textContent = sanitizeCardCopy(f.filename, { stripMdExt: true, definition }) || f.filename
+      const fileTitleSpan = document.createElement('span')
+      fileTitleSpan.textContent = sanitizeCardCopy(f.filename, { stripMdExt: true, definition }) || f.filename
+      name.appendChild(fileTitleSpan)
+      const isFileArchived = isArchivedOrSupersededDeliverablePath(f.path || '', f.filename || '')
+      if (isLatestBundle && !isFileArchived) {
+        const fileLatestBadge = document.createElement('span')
+        fileLatestBadge.className = 'deliverable-latest-pill is-compact'
+        fileLatestBadge.textContent = '最新定稿'
+        name.appendChild(fileLatestBadge)
+      }
       const sub = document.createElement('div')
       sub.className = 'deliverable-file-sub'
       sub.textContent = [
@@ -1278,6 +1365,39 @@ function renderDeliverableBundle(
 
   actions.append(reviseToggleBtn)
   box.append(actions, errEl, revPanel)
+}
+
+function renderDesignComparisonCard(box, cardId, card, locked, { definition = null, onRespondCard }) {
+  const spec = normalizeDesignComparisonSpec(card, {
+    source: 'card',
+    cardId,
+    status: locked ? 'responded' : 'open',
+    sanitize: (raw) => sanitizeCardCopy(raw, { definition }),
+  })
+  if (!spec) return
+  const cardState = createInitialIgaState(spec)
+  const host = document.createElement('div')
+  host.className = 'studio-card-iga-host'
+  let renderedEl = null
+
+  const rerender = () => {
+    renderedEl = renderIgaComparisonCard({
+      doc: document,
+      existingEl: renderedEl,
+      spec,
+      cardState,
+      isResponded: locked || cardState.settled,
+      onSubmitSelection: async (selection) => {
+        await onRespondCard?.(cardId, selection.cardPayload)
+      },
+      onRerender: rerender,
+    })
+    if (renderedEl && renderedEl.parentNode !== host) {
+      host.replaceChildren(renderedEl)
+    }
+  }
+  rerender()
+  box.appendChild(host)
 }
 
 function renderVaultProposal(box, cardId, card, locked, { onRespondCard }) {

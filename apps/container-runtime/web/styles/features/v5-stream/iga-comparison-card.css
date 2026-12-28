@@ -1,0 +1,775 @@
+/* ==========================================================================
+   XuZhang V5 — S2-D Deliverable Latest Spotlight + Multi-Direction Comparison
+   Card (Desktop side-by-side 2/3-col porcelain cards; Mobile 390x844 segmented
+   pill tabs with guaranteed 0px horizontal overflow).
+   Museum-Grade Solid Porcelain Atelier · ZERO blur / neon / glassmorphism.
+   ========================================================================== */
+
+/* ---- S2-D Deliverable Bundle Spotlight & 1-Click Latest Bundle Download ---- */
+.v5-dec-title-grp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.v5-deliv-latest-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: #EFF8F4;
+  border: 1px solid rgba(31, 122, 90, 0.28);
+  color: #165D44;
+  font-size: 10px;
+  font-weight: 660;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.v5-deliv-latest-pill.is-compact {
+  height: 16px;
+  padding: 0 5.5px;
+  font-size: 9.4px;
+}
+
+.v5-deliv-superseded-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: #F2F1F7;
+  border: 1px solid #E2E0EC;
+  color: #77738B;
+  font-size: 10px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.v5-decision-strip.is-superseded-deliverable-bundle {
+  opacity: 0.66;
+}
+
+.v5-deliv-bundle-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: #FAF9FC;
+  border: 1px solid #E6E3F1;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.v5-decision-strip.is-latest-deliverable-bundle .v5-deliv-bundle-box {
+  background: #FCFEFD;
+  border-color: rgba(31, 122, 90, 0.24);
+}
+
+.v5-deliv-bundle-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.v5-deliv-bundle-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.8px;
+  color: #211C35;
+}
+
+.v5-deliv-bundle-file.is-superseded-history {
+  opacity: 0.56;
+}
+
+.v5-deliv-bundle-fname {
+  min-width: 0;
+  flex: 1 1 0%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+}
+
+.v5-deliv-bundle-pack-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.v5-deliv-zip-btn {
+  appearance: none;
+  height: 29px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid #1F7A5A;
+  background: #1F7A5A;
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 11.6px;
+  font-weight: 620;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 130ms ease, border-color 130ms ease;
+}
+
+.v5-deliv-zip-btn:hover:not(:disabled) {
+  background: #165D44;
+  border-color: #165D44;
+}
+
+.v5-deliv-zip-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.v5-deliv-pack-status {
+  font-size: 11px;
+  color: #165D44;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.v5-deliv-pack-status.is-error {
+  color: #9C2F3E;
+}
+
+/* ---- Interactive Multi-Direction Comparison Card (Solid Porcelain) ---- */
+.v5-iga-card {
+  margin-top: 6px;
+  padding: 13px 14px;
+  border-radius: 11px;
+  border: 1px solid #E4E0F0;
+  background: #FAF9FC;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-x: clip;
+}
+
+.v5-iga-card.is-comms {
+  margin-top: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.v5-iga-card.is-submitting {
+  opacity: 0.68;
+  pointer-events: none;
+}
+
+.v5-iga-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.v5-iga-head-l {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.v5-iga-kicker {
+  flex-shrink: 0;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: #EFEBF8;
+  border: 1px solid rgba(74, 66, 154, 0.22);
+  color: #3D3682;
+  font-size: 10.2px;
+  font-weight: 660;
+  display: inline-flex;
+  align-items: center;
+}
+
+.v5-iga-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: #181725;
+  line-height: 1.38;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.v5-iga-hint {
+  font-size: 10.6px;
+  color: #7D7891;
+  white-space: nowrap;
+}
+
+.v5-iga-desc {
+  margin: -3px 0 0;
+  font-size: 11.8px;
+  line-height: 1.54;
+  color: #56506E;
+  overflow-wrap: anywhere;
+}
+
+/* Mobile Segmented Pill Tabs (`方向 A | 方向 B | 方向 C`) */
+.v5-iga-mobile-tabs {
+  display: none;
+  width: 100%;
+  max-width: 100%;
+  padding: 3px;
+  border-radius: 9px;
+  background: #ECEAF4;
+  border: 1px solid #DFDCEB;
+  box-sizing: border-box;
+  gap: 3px;
+}
+
+.v5-iga-tab-btn {
+  appearance: none;
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #56506E;
+  font-family: inherit;
+  font-size: 11.6px;
+  font-weight: 580;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+
+.v5-iga-tab-btn.is-active {
+  background: #FFFFFF;
+  color: #3D3682;
+  font-weight: 660;
+  box-shadow: 0 1px 2px rgba(24, 23, 37, 0.08);
+}
+
+.v5-iga-tab-btn.is-mix-checked {
+  color: #165D44;
+}
+
+/* Desktop Side-by-Side 2/3-Column Porcelain Cards with Aligned Footers */
+.v5-iga-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  align-items: stretch;
+  box-sizing: border-box;
+}
+
+.v5-iga-grid.is-cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.v5-iga-grid.is-cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.v5-iga-opt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  height: 100%;
+  padding: 11px 11px 10px;
+  border-radius: 9px;
+  background: #FFFFFF;
+  border: 1px solid #E5E2F0;
+  box-sizing: border-box;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.v5-iga-opt-card:hover {
+  border-color: rgba(74, 66, 154, 0.42);
+}
+
+.v5-iga-opt-card.is-mix-selected {
+  border-color: #4A429A;
+  background: #F7F5FD;
+}
+
+.v5-iga-opt-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.v5-iga-code-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6.5px;
+  border-radius: 5px;
+  background: #F4F2FA;
+  border: 1px solid rgba(74, 66, 154, 0.18);
+  color: #3D3682;
+  font-size: 10.2px;
+  font-weight: 660;
+  white-space: nowrap;
+}
+
+.v5-iga-stance-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 19px;
+  padding: 1px 6.5px;
+  border-radius: 999px;
+  background: #FCF8F0;
+  border: 1px solid #E8D5AE;
+  color: #7F4D0F;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.25;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.v5-iga-mix-ind {
+  margin-left: auto;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1.5px solid #C6C1DA;
+  background: #FFFFFF;
+  color: #FFFFFF;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.v5-iga-mix-ind.is-on {
+  background: #4A429A;
+  border-color: #4A429A;
+}
+
+.v5-iga-opt-title {
+  margin: 0;
+  font-size: 12.8px;
+  font-weight: 660;
+  line-height: 1.4;
+  color: #181725;
+  overflow-wrap: anywhere;
+}
+
+.v5-iga-opt-summary {
+  margin: 0;
+  font-size: 11.4px;
+  line-height: 1.54;
+  color: #56506E;
+  overflow-wrap: anywhere;
+}
+
+.v5-iga-opt-thumb {
+  width: 100%;
+  max-height: 110px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid #ECEAF4;
+  display: block;
+}
+
+/* Scannable 300-500 char Sample Excerpt Preview */
+.v5-iga-excerpt {
+  padding: 8px 9px;
+  border-radius: 7px;
+  background: #FAF9FC;
+  border: 1px solid #ECEAF4;
+  border-left: 2.5px solid #5B4D96;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.v5-iga-excerpt-kicker {
+  font-size: 9.8px;
+  font-weight: 640;
+  color: #6B5EA8;
+  letter-spacing: 0.02em;
+}
+
+.v5-iga-excerpt-body {
+  margin: 0;
+  font-size: 11.4px;
+  line-height: 1.6;
+  color: #2A253D;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.v5-iga-excerpt-body.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.v5-iga-excerpt-toggle {
+  appearance: none;
+  align-self: flex-start;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-family: inherit;
+  font-size: 10.6px;
+  font-weight: 620;
+  color: #4A429A;
+  cursor: pointer;
+}
+
+.v5-iga-excerpt-toggle:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Compact Pros & Tradeoffs */
+.v5-iga-traits {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.v5-iga-trait {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.46;
+  min-width: 0;
+}
+
+.v5-iga-trait.is-pro {
+  color: #1C644B;
+}
+
+.v5-iga-trait.is-tradeoff {
+  color: #7A5420;
+}
+
+.v5-iga-trait-mark {
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.v5-iga-trait-txt {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Aligned Action Footer */
+.v5-iga-opt-foot {
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.v5-iga-pick-btn {
+  appearance: none;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid #1A1728;
+  background: #1A1728;
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 11.6px;
+  font-weight: 620;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+
+.v5-iga-pick-btn:hover:not(:disabled) {
+  background: #4A429A;
+  border-color: #4A429A;
+}
+
+.v5-iga-pick-btn.is-mix-toggle {
+  background: #FFFFFF;
+  border-color: #D5D0E6;
+  color: #3D3682;
+}
+
+.v5-iga-pick-btn.is-mix-toggle.is-checked {
+  background: #4A429A;
+  border-color: #4A429A;
+  color: #FFFFFF;
+}
+
+.v5-iga-pick-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Hybrid Mix Toggle & Inline Drawer (「混搭多个方向的优点」) */
+.v5-iga-mix-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+  border-top: 1px solid #ECEAF4;
+  min-width: 0;
+}
+
+.v5-iga-mix-trigger {
+  appearance: none;
+  align-self: flex-start;
+  border: 1px solid #DFDCEB;
+  background: #FFFFFF;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  color: #4A429A;
+  font-family: inherit;
+  font-size: 11.4px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  max-width: 100%;
+  transition: border-color 130ms ease, background-color 130ms ease;
+}
+
+.v5-iga-mix-trigger:hover:not(:disabled),
+.v5-iga-mix-trigger.is-open {
+  border-color: #4A429A;
+  background: #F4F2FA;
+}
+
+.v5-iga-mix-ico {
+  font-weight: 700;
+  line-height: 1;
+}
+
+.v5-iga-mix-panel {
+  padding: 10px 11px;
+  border-radius: 9px;
+  background: #FFFFFF;
+  border: 1px solid rgba(74, 66, 154, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.v5-iga-mix-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.v5-iga-mix-pill {
+  appearance: none;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid #DCD8EA;
+  background: #FAF9FC;
+  color: #4E4A64;
+  font-family: inherit;
+  font-size: 11.2px;
+  font-weight: 560;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.v5-iga-mix-pill.is-checked {
+  background: #EFEBF8;
+  border-color: #4A429A;
+  color: #3D3682;
+  font-weight: 640;
+}
+
+.v5-iga-mix-note-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.v5-iga-mix-input {
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid #DFDCEB;
+  background: #FAF9FC;
+  color: #181725;
+  font-family: inherit;
+  font-size: 12px;
+  outline: 0;
+  box-sizing: border-box;
+}
+
+.v5-iga-mix-input:focus {
+  background: #FFFFFF;
+  border-color: #4A429A;
+  box-shadow: 0 0 0 2.5px rgba(74, 66, 154, 0.10);
+}
+
+.v5-iga-mix-submit {
+  appearance: none;
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid #4A429A;
+  background: #4A429A;
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 11.6px;
+  font-weight: 620;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.v5-iga-mix-submit:hover:not(:disabled) {
+  background: #3D3682;
+  border-color: #3D3682;
+}
+
+.v5-iga-mix-submit:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.v5-iga-mix-hint {
+  font-size: 10.8px;
+  color: #7D7891;
+  line-height: 1.4;
+}
+
+.v5-iga-error {
+  font-size: 11.4px;
+  font-weight: 560;
+  color: #9C2F3E;
+}
+
+/* Settled Selection Receipt */
+.v5-iga-settled {
+  margin-top: 4px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: #EFF8F4;
+  border: 1px solid rgba(31, 122, 90, 0.26);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: #165D44;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.v5-iga-settled.is-archived {
+  background: #F5F4F9;
+  border-color: #E2E0EC;
+  color: #56506E;
+}
+
+.v5-iga-settled-mark {
+  font-weight: 700;
+  font-size: 12.4px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.v5-iga-settled-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
+  min-width: 0;
+}
+
+.v5-iga-settled-kicker {
+  font-size: 10.2px;
+  font-weight: 660;
+  opacity: 0.85;
+}
+
+.v5-iga-settled-text {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.48;
+  overflow-wrap: anywhere;
+}
+
+/* ---- Mobile (390x844 and <= 767px): Segmented Pill Tabs + Guaranteed 0px Overflow ---- */
+@media (max-width: 767px) {
+  .v5-iga-card {
+    padding: 11px 10px;
+  }
+
+  .v5-iga-mobile-tabs {
+    display: flex;
+  }
+
+  .v5-iga-grid,
+  .v5-iga-grid.is-cols-2,
+  .v5-iga-grid.is-cols-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .v5-iga-opt-card {
+    display: none;
+  }
+
+  .v5-iga-opt-card.is-mobile-active {
+    display: flex;
+  }
+
+  .v5-iga-mix-note-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .v5-iga-mix-submit {
+    width: 100%;
+  }
+}
