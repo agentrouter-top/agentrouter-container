@@ -598,4 +598,116 @@ describe('M3 Traffic Byte Metering, Subagent Tree Billing & cliStreamProfile Con
       await runtime.close()
     },
   )
+
+  it(
+    'P1-2: preserves persisted project_usage_conversations.is_subagent on standalone catch-up so subagent tokens never breach protected frontdesk lane',
+    { timeout: 30_000 },
+    async () => {
+      const db = await startTempPg()
+      cleanups.push(() => db.close())
+      const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-p1-2-sub-'))
+      cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+      const runtime = await startContainerRuntime({
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATABASE_URL: db.databaseUrl,
+        STORAGE_DIR: storageDir,
+        BRIDGE_TOKEN: 'brg_p1_2',
+        ADMIN_TOKEN: 'adm_p1_2',
+        AUTH_MODE: 'dev_header',
+        CONTAINER_RECIPE: 'bid-delivery-v1',
+        OPERATOR_SUBJECTS: 'op_p1_2',
+        SSE_POLL_INTERVAL_MS: '60000',
+        TELEMETRY_FLUSH_INTERVAL_MS: '0',
+        BUSINESS_SYNC_INTERVAL_MS: '0',
+      })
+      cleanups.push(() => runtime.close())
+
+      const createRes = await fetch(`${runtime.baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'op_p1_2' },
+        body: JSON.stringify({ title: 'P1-2 Protected Floor Subagent Preservation', workflowMode: 'direct' }),
+      })
+      expect(createRes.status).toBe(201)
+      const { project } = (await createRes.json()) as { project: { id: string } }
+
+      // Turn 1: Root frontdesk spawns subagent `conv_sub_gated` (recorded with is_subagent = TRUE)
+      const r1 = await fetch(`${runtime.baseUrl}/api/bridge/v1/projects/${project.id}/usage`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer brg_p1_2', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idempotencyKey: 'p1-2-turn-1',
+          lane: 'frontdesk',
+          runner: 'agy',
+          turnCount: 1,
+          conversationSteps: [
+            {
+              conversationId: 'conv_root_fd',
+              isSubagent: false,
+              steps: [{ stepIndex: 0, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 200 }],
+            },
+            {
+              conversationId: 'conv_sub_gated',
+              parentConversationId: 'conv_root_fd',
+              isSubagent: true,
+              steps: [{ stepIndex: 0, inputTokens: 3000, cacheReadTokens: 0, outputTokens: 500 }],
+            },
+          ],
+        }),
+      })
+      expect(r1.status).toBe(201)
+
+      // Turn 2: Standalone catch-up for `conv_sub_gated` omits parentConversationId and passes isSubagent=false + lane='frontdesk'
+      const r2 = await fetch(`${runtime.baseUrl}/api/bridge/v1/projects/${project.id}/usage`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer brg_p1_2', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idempotencyKey: 'p1-2-standalone-catchup',
+          lane: 'frontdesk',
+          runner: 'agy',
+          turnCount: 0,
+          conversationSteps: [
+            {
+              conversationId: 'conv_sub_gated',
+              isSubagent: false,
+              steps: [{ stepIndex: 1, inputTokens: 4000, cacheReadTokens: 0, outputTokens: 1000 }],
+            },
+          ],
+        }),
+      })
+      expect(r2.status).toBe(201)
+
+      // Turn 3: Single-steps standalone payload for `conv_sub_gated` under lane='frontdesk' also preserves is_subagent=TRUE!
+      const r3 = await fetch(`${runtime.baseUrl}/api/bridge/v1/projects/${project.id}/usage`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer brg_p1_2', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idempotencyKey: 'p1-2-single-steps-catchup',
+          lane: 'frontdesk',
+          runner: 'agy',
+          conversationId: 'conv_sub_gated',
+          turnCount: 0,
+          steps: [{ stepIndex: 2, inputTokens: 2000, cacheReadTokens: 0, outputTokens: 500 }],
+        }),
+      })
+      expect(r3.status).toBe(201)
+
+      const projRow = await runtime.store.pool.query(
+        `SELECT usage_frontdesk_billable_tokens, usage_worker_billable_tokens FROM projects WHERE id = $1`,
+        [project.id],
+      )
+      // Frontdesk protected lane ONLY billed root's step 0 (1000 + 200 = 1200);
+      // ALL 3 subagent steps (3500 + 5000 + 2500 = 11000) attributed to gated worker lane!
+      expect(Number(projRow.rows[0]!.usage_frontdesk_billable_tokens)).toBe(1200)
+      expect(Number(projRow.rows[0]!.usage_worker_billable_tokens)).toBe(11_000)
+
+      const convRow = await runtime.store.pool.query(
+        `SELECT is_subagent, last_step_index FROM project_usage_conversations WHERE project_id = $1 AND conversation_id = $2`,
+        [project.id, 'conv_sub_gated'],
+      )
+      expect(convRow.rows[0]!.is_subagent).toBe(true)
+      expect(Number(convRow.rows[0]!.last_step_index)).toBe(2)
+    },
+  )
 })

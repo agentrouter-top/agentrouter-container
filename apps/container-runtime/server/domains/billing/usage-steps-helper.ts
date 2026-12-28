@@ -169,12 +169,14 @@ export async function computeAndAdvanceUsageStepDeltasTx(
       }
 
       const convRes = await client.query(
-        `SELECT last_step_index FROM project_usage_conversations
+        `SELECT last_step_index, is_subagent, lane FROM project_usage_conversations
          WHERE project_id = $1 AND conversation_id = $2
          FOR UPDATE`,
         [projectId, conv.conversationId],
       )
       const watermark = Number(convRes.rows[0]?.last_step_index ?? -1)
+      const persistedIsSubagent = Boolean(convRes.rows[0]?.is_subagent)
+      const effectiveIsSubagent = isSubagent || persistedIsSubagent
       const sortedSteps = [...conv.stepsByIndex.values()].sort(
         (a, b) => a.stepIndex - b.stepIndex,
       )
@@ -184,7 +186,7 @@ export async function computeAndAdvanceUsageStepDeltasTx(
         deltaInput += s.inputTokens
         deltaCacheRead += s.cacheReadTokens
         deltaOutput += s.outputTokens
-        if (isSubagent) {
+        if (effectiveIsSubagent) {
           subInput += s.inputTokens
           subCacheRead += s.cacheReadTokens
           subOutput += s.outputTokens
@@ -208,7 +210,7 @@ export async function computeAndAdvanceUsageStepDeltasTx(
         await client.query(
           `UPDATE project_usage_conversations
            SET last_step_index = $3,
-               lane = COALESCE($4, lane),
+               lane = COALESCE(lane, $4),
                is_subagent = project_usage_conversations.is_subagent OR $5,
                parent_conversation_id = COALESCE($6, project_usage_conversations.parent_conversation_id),
                role = COALESCE($7, project_usage_conversations.role),
@@ -220,7 +222,7 @@ export async function computeAndAdvanceUsageStepDeltasTx(
             conv.conversationId,
             convLast,
             input.lane ?? null,
-            isSubagent,
+            effectiveIsSubagent,
             conv.parentConversationId ?? null,
             conv.role ?? null,
             conv.typeName ?? null,
@@ -236,6 +238,7 @@ export async function computeAndAdvanceUsageStepDeltasTx(
     const sortedSteps = [...dedupedByStep.values()].sort((a, b) => a.stepIndex - b.stepIndex)
 
     let watermark = -1
+    let persistedIsSubagent = false
     if (input.conversationId) {
       await client.query(
         `INSERT INTO project_usage_conversations (
@@ -245,12 +248,13 @@ export async function computeAndAdvanceUsageStepDeltasTx(
         [projectId, input.conversationId, input.lane ?? null],
       )
       const convRes = await client.query(
-        `SELECT last_step_index FROM project_usage_conversations
+        `SELECT last_step_index, is_subagent, lane FROM project_usage_conversations
          WHERE project_id = $1 AND conversation_id = $2
          FOR UPDATE`,
         [projectId, input.conversationId],
       )
       watermark = Number(convRes.rows[0]?.last_step_index ?? -1)
+      persistedIsSubagent = Boolean(convRes.rows[0]?.is_subagent)
     }
 
     const freshSteps = sortedSteps.filter((s) => s.stepIndex > watermark)
@@ -258,9 +262,15 @@ export async function computeAndAdvanceUsageStepDeltasTx(
       deltaInput += s.inputTokens
       deltaCacheRead += s.cacheReadTokens
       deltaOutput += s.outputTokens
-      rootInput += s.inputTokens
-      rootCacheRead += s.cacheReadTokens
-      rootOutput += s.outputTokens
+      if (persistedIsSubagent) {
+        subInput += s.inputTokens
+        subCacheRead += s.cacheReadTokens
+        subOutput += s.outputTokens
+      } else {
+        rootInput += s.inputTokens
+        rootCacheRead += s.cacheReadTokens
+        rootOutput += s.outputTokens
+      }
       appliedSteps += 1
       if (s.model) effectiveModel = s.model
       addStepToByModel(s.model ?? input.model ?? null, s)
@@ -271,7 +281,7 @@ export async function computeAndAdvanceUsageStepDeltasTx(
       if (input.conversationId) {
         await client.query(
           `UPDATE project_usage_conversations
-           SET last_step_index = $3, lane = COALESCE($4, lane), updated_at = NOW()
+           SET last_step_index = $3, lane = COALESCE(lane, $4), updated_at = NOW()
            WHERE project_id = $1 AND conversation_id = $2`,
           [projectId, input.conversationId, stepTo, input.lane ?? null],
         )
