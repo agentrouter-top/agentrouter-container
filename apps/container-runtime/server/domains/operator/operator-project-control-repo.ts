@@ -182,6 +182,23 @@ export class OperatorProjectControlDomain {
           } catch {
             releasedWorkerLeasesCount = 0
           }
+
+          try {
+            await client.query(
+              `UPDATE project_watch_leases
+               SET worker_id = NULL,
+                   holder_worker_id = NULL,
+                   holder_agent_id = NULL,
+                   status = 'released',
+                   expires_at = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = NOW()
+               WHERE project_id = $1`,
+              [projectId],
+            )
+          } catch {
+            // Backward-compatible if table not yet bootstrapped in isolated unit mocks
+          }
         }
 
         const updatedRes = await client.query(

@@ -22,6 +22,13 @@ export async function invokeRunnerWithTimeout(
   idleStallMs = 0,
 ): Promise<RunnerTurnResult> {
   const turnController = new AbortController()
+  const projectId = reqWithoutSignal.project.id
+  let controllerSet = ctx.activeTurnControllers.get(projectId)
+  if (!controllerSet) {
+    controllerSet = new Set()
+    ctx.activeTurnControllers.set(projectId, controllerSet)
+  }
+  controllerSet.add(turnController)
   const parentSignal = ctx.rt.stopController?.signal
   const combinedSignal = parentSignal
     ? AbortSignal.any([parentSignal, turnController.signal])
@@ -84,6 +91,13 @@ export async function invokeRunnerWithTimeout(
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle)
     if (idleStallHandle) clearTimeout(idleStallHandle)
+    const set = ctx.activeTurnControllers.get(projectId)
+    if (set) {
+      set.delete(turnController)
+      if (set.size === 0) {
+        ctx.activeTurnControllers.delete(projectId)
+      }
+    }
   }
 
   if (didIdleStall) {

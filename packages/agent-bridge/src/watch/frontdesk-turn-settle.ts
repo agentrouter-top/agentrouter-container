@@ -15,7 +15,11 @@ import {
   buildClientRollingHandoffSummary,
   computeAffinityRetryDelayMs,
   isAffinityGraceConflict,
+  isStaleLeaseEpochError,
+  isWorkerDrainingError,
+  isWorkerLowHeadroomError,
 } from './handoff.ts'
+import { detectRateLimit429InText } from './worker-quota-probe.ts'
 import type { ImSenderContextTracker } from './im-context.ts'
 import type { PendingMeshInboxItem } from './mesh-inbox.ts'
 import { settleTurnMeshItemsFailure, settleTurnMeshItemsSuccess } from './mesh-runtime.ts'
@@ -392,6 +396,12 @@ export async function settleFrontdeskTurnFailure(
     result.errorMessage || result.stderrSummary || `Runner exited with code ${result.exitCode}`,
     ctx.secretsToRedact,
   )
+  const rateLimitHit = detectRateLimit429InText(
+    `${result.errorMessage ?? ''}\n${result.stderrSummary ?? ''}`,
+  )
+  if (rateLimitHit.is429) {
+    await ctx.reportUpstreamRateLimit429(rateLimitHit.retryAfterMs, `frontdesk:${project.id}`)
+  }
   await updateWatchStateAtomic(
     ctx,
     project.id,
@@ -453,6 +463,34 @@ export async function handleFrontdeskTurnException(
     })
     return
   }
+  if (isWorkerLowHeadroomError(err) || isWorkerDrainingError(err)) {
+    const retryAfterMs = computeAffinityRetryDelayMs(err)
+    ctx.frontdeskRetryState.set(projectId, {
+      failures: 0,
+      nextRetryAt: Date.now() + retryAfterMs,
+    })
+    if (isWorkerLowHeadroomError(err)) {
+      ctx.scheduleAffinityWakeup(projectId, retryAfterMs)
+    }
+    ctx.log('INFO', 'worker_quota_routing_deferred', {
+      projectId,
+      lane,
+      code: err.code,
+      preferredWorkerId: String(err.details?.preferredWorkerId ?? ''),
+      retryAfterMs,
+      durationMs,
+    })
+    return
+  }
+  if (isStaleLeaseEpochError(err)) {
+    ctx.abortProjectRuns(projectId, `frontdesk_exception:${err.message}`)
+    ctx.log('WARN', 'stale_lease_epoch_aborted', {
+      projectId,
+      lane,
+      durationMs,
+    })
+    return
+  }
   if (err instanceof BridgeHttpError && err.status === 409) {
     ctx.log('WARN', 'claim_conflict', {
       projectId,
@@ -461,6 +499,10 @@ export async function handleFrontdeskTurnException(
       durationMs,
     })
     return
+  }
+  const rateLimitExc = detectRateLimit429InText(err instanceof Error ? err.message : String(err))
+  if (rateLimitExc.is429) {
+    await ctx.reportUpstreamRateLimit429(rateLimitExc.retryAfterMs, `frontdesk_exc:${projectId}`)
   }
   const msg = redactSecrets(
     err instanceof Error ? err.message : String(err),

@@ -206,6 +206,10 @@ Watch mode environment variables (or CLI flags):
                                        Passive standby promotion gate file for Blue/Green zero-downtime swap
   AR_WATCH_STANDBY_TIMEOUT_MS / --standby-timeout-ms <ms>
                                        Max wait for standby promotion gate before self-exit (default: 60000)
+  AR_WATCH_WORKER_ID / --worker-id <id>
+                                       Stable multi-host Account Host worker ID (e.g. pc-1, pc-2; optional)
+  AR_WATCH_AUTH_MODE <keyring|adc_payg|api_key>
+                                       Account Host auth mode reported to control plane (default: keyring or adc_payg if AGY_ADC_AUTH=true)
   --no-sse                             Disable outbound SSE subscriptions (poll-only fallback)
 
 Optional Store Project Control Plane executor heartbeat (fail-open, active only when all 3 required vars are set):
@@ -413,6 +417,20 @@ export function parseCliArgs(
   let storeTelemetryToken = env.AR_STORE_TELEMETRY_TOKEN?.trim() || undefined
   let storeAppId = env.AR_STORE_APP_ID?.trim() || undefined
   let executorNodeId = env.AR_EXECUTOR_NODE_ID?.trim() || undefined
+  let workerId = env.AR_WATCH_WORKER_ID?.trim() || undefined
+  const rawAuthMode = env.AR_WATCH_AUTH_MODE?.trim().toLowerCase()
+  const authMode: 'keyring' | 'adc_payg' | 'api_key' =
+    rawAuthMode === 'adc_payg' || rawAuthMode === 'api_key' || rawAuthMode === 'keyring'
+      ? rawAuthMode
+      : parseBoolEnv(env.AGY_ADC_AUTH, false)
+        ? 'adc_payg'
+        : 'keyring'
+  const workerHeartbeatIntervalMs = env.AR_WATCH_WORKER_HEARTBEAT_MS
+    ? parseIntArg(env.AR_WATCH_WORKER_HEARTBEAT_MS, 15_000, 'AR_WATCH_WORKER_HEARTBEAT_MS')
+    : undefined
+  const quotaProbeIntervalMs = env.AR_WATCH_QUOTA_PROBE_MS
+    ? parseIntArg(env.AR_WATCH_QUOTA_PROBE_MS, 60_000, 'AR_WATCH_QUOTA_PROBE_MS')
+    : undefined
   let executorDisplayName = env.AR_EXECUTOR_DISPLAY_NAME?.trim() || undefined
   let storeHeartbeatIntervalMs = env.AR_STORE_HEARTBEAT_INTERVAL_MS
     ? parseIntArg(
@@ -627,6 +645,8 @@ export function parseCliArgs(
       storeAppId = argv[++i]!.trim() || undefined
     } else if (arg === '--executor-node-id' && argv[i + 1]) {
       executorNodeId = argv[++i]!.trim() || undefined
+    } else if (arg === '--worker-id' && argv[i + 1]) {
+      workerId = argv[++i]!.trim() || undefined
     } else if (arg === '--executor-display-name' && argv[i + 1]) {
       executorDisplayName = argv[++i]!.trim() || undefined
     } else if (arg === '--store-heartbeat-interval-ms' && argv[i + 1]) {
@@ -959,6 +979,10 @@ export function parseCliArgs(
         storeAppId,
         executorNodeId,
         executorDisplayName,
+        ...(workerId ? { workerId } : {}),
+        authMode,
+        ...(workerHeartbeatIntervalMs !== undefined ? { workerHeartbeatIntervalMs } : {}),
+        ...(quotaProbeIntervalMs !== undefined ? { quotaProbeIntervalMs } : {}),
         storeHeartbeatIntervalMs,
         ...(standbyGatePath ? { standbyGatePath } : {}),
         ...(standbyTimeoutMs !== undefined

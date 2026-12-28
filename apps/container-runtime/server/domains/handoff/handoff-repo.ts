@@ -241,6 +241,43 @@ export class HandoffDomain {
       ],
     )
     const row = rows[0]!
+    if (this.ctx.watchLeases) {
+      await withTransaction(this.ctx.pool, async (client) => {
+        const mappedStatus =
+          body.draining === true
+            ? 'draining'
+            : body.cooldownUntil && Date.parse(body.cooldownUntil) > Date.now()
+              ? 'cooldown'
+              : body.status
+        await this.ctx.watchLeases!.upsertWorkerPresenceTx(client, {
+          workerId: body.executorId,
+          agentId: body.executorId,
+          status: mappedStatus,
+          draining: body.draining ?? body.status === 'draining',
+          activeRuns: body.activeRuns,
+          maxConcurrent: body.maxConcurrent,
+          quotaHeadroomPct: body.quotaHeadroomPct,
+          quota5hUsedPct: body.quota5hUsedPct,
+          quotaSource: body.quotaSource,
+          cooldownUntil: body.cooldownUntil,
+          authMode: body.authMode,
+          hostOs: body.hostOs,
+          capabilities: {
+            ...(body.runner ? { runner: body.runner } : {}),
+            ...(body.bridgeVersion ? { bridgeVersion: body.bridgeVersion } : {}),
+            ...(body.pid ? { pid: body.pid } : {}),
+          },
+        })
+        if (mappedStatus === 'draining') {
+          await client.query(
+            `UPDATE project_watch_leases
+             SET status = 'draining', updated_at = NOW()
+             WHERE holder_worker_id = $1 AND status = 'active'`,
+            [body.executorId],
+          )
+        }
+      }).catch(() => {})
+    }
     return {
       executorId: String(row.executor_id),
       status: row.status as BridgeExecutorHeartbeatResponse['status'],
@@ -336,7 +373,21 @@ export class HandoffDomain {
       return { allowed: true, preferredExecutorId: preferred }
     }
 
-    // 1. Check preferred executor liveness & capacity using DB clock (immune to host skew)
+    // 1. Check preferred executor liveness, capacity & quota headroom using DB clock
+    if (this.ctx.watchLeases) {
+      const workerCheck = await this.ctx.watchLeases.isPreferredWorkerHealthyForAffinityTx(
+        client,
+        preferred,
+      )
+      if (workerCheck.exists && !workerCheck.healthy) {
+        return {
+          allowed: true,
+          preferredExecutorId: preferred,
+          reason: workerCheck.reason ?? 'preferred_unhealthy',
+        }
+      }
+    }
+
     const execRes = await client.query(
       `SELECT status, active_runs, max_concurrent,
               EXTRACT(EPOCH FROM (NOW() - last_seen_at)) * 1000 AS age_ms

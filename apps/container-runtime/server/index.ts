@@ -167,6 +167,11 @@ export async function startContainerRuntime(
       operatorSubjects: config.operatorSubjects,
       executorAffinityGraceMs: config.executorAffinityGraceMs,
       executorOnlineTtlMs: config.executorOnlineTtlMs,
+      strictLeaseFencing: config.strictLeaseFencing,
+      minClaimHeadroomPct: config.minClaimHeadroomPct,
+      quotaYieldDeltaPct: config.quotaYieldDeltaPct,
+      affinityMinHeadroomPct: config.affinityMinHeadroomPct,
+      watchWorkerRoutingTtlMs: config.watchWorkerRoutingTtlMs,
     })
 
     const accessGate = new AiAccessGateService(

@@ -21,6 +21,7 @@ import {
   decodeHeaderValue,
   decodePathParam,
   extractExecutorHeaders,
+  extractLeaseEpochHeader,
   headerStr,
   openSseStream,
   parseAnnotationQuery,
@@ -72,6 +73,27 @@ export async function routeBridge(
     if (method === 'POST' && pathname === '/api/bridge/v1/executors/heartbeat') {
       const result = await store.recordExecutorHeartbeat(await readJsonBody(req))
       sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/bridge/v1/workers/heartbeat') {
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const result = await store.recordWorkerHeartbeat(await readJsonBody(req), agentId)
+      sendJson(res, 200, result)
+      return
+    }
+
+    if (method === 'GET' && pathname === '/api/bridge/v1/workers') {
+      const includeAll = url.searchParams.get('all') === '1' || url.searchParams.get('all') === 'true'
+      const workers = await store.listWatchWorkers({ includeCoolingOrDraining: includeAll })
+      const preferredWorker = workers.find(
+        (w) =>
+          w.status === 'online' &&
+          !w.draining &&
+          w.activeRuns < w.maxConcurrent &&
+          (!w.cooldownUntil || Date.parse(w.cooldownUntil) <= Date.now()),
+      ) ?? null
+      sendJson(res, 200, { workers, preferredWorker })
       return
     }
 
@@ -157,6 +179,7 @@ export async function routeBridge(
     }
     const projectId = decodePathParam(match[1]!)
     const rest = match[2] ?? ''
+    const headerLeaseEpoch = extractLeaseEpochHeader(req)
 
     if (method === 'POST' && rest === '/claim') {
       const rawBody = (await readJsonBody(req)) as Record<string, unknown>
@@ -164,6 +187,7 @@ export async function routeBridge(
       const payload =
         rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
           ? {
+              ...(execMeta.workerId && !('workerId' in rawBody) ? { workerId: execMeta.workerId } : {}),
               ...(execMeta.executorId && !('executorId' in rawBody) ? { executorId: execMeta.executorId } : {}),
               ...(execMeta.activeRuns !== undefined && !('activeRuns' in rawBody) ? { activeRuns: execMeta.activeRuns } : {}),
               ...(execMeta.maxConcurrent !== undefined && !('maxConcurrent' in rawBody) ? { maxConcurrent: execMeta.maxConcurrent } : {}),
@@ -181,7 +205,9 @@ export async function routeBridge(
       const payload =
         rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
           ? {
+              ...(execMeta.workerId && !('workerId' in rawBody) ? { workerId: execMeta.workerId } : {}),
               ...(execMeta.executorId && !('executorId' in rawBody) ? { executorId: execMeta.executorId } : {}),
+              ...(headerLeaseEpoch !== undefined && !('leaseEpoch' in rawBody) ? { leaseEpoch: headerLeaseEpoch } : {}),
               ...(execMeta.activeRuns !== undefined && !('activeRuns' in rawBody) ? { activeRuns: execMeta.activeRuns } : {}),
               ...(execMeta.maxConcurrent !== undefined && !('maxConcurrent' in rawBody) ? { maxConcurrent: execMeta.maxConcurrent } : {}),
               ...rawBody,
@@ -201,6 +227,7 @@ export async function routeBridge(
     }
 
     if (method === 'POST' && rest === '/handoff-summary') {
+      await store.assertLeaseEpochForMutation(projectId, headerLeaseEpoch)
       const execMeta = extractExecutorHeaders(req)
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
       const result = await store.updateHandoffSummary(projectId, execMeta.executorId, rawBody)
@@ -217,8 +244,12 @@ export async function routeBridge(
         rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
           ? {
               ...(agentIdHeader && !('agentId' in rawBody) ? { agentId: agentIdHeader } : {}),
+              ...(execMeta.workerId && !('workerId' in rawBody) ? { workerId: execMeta.workerId } : {}),
               ...(execMeta.executorId && !('executorId' in rawBody)
                 ? { executorId: execMeta.executorId }
+                : {}),
+              ...(headerLeaseEpoch !== undefined && !('leaseEpoch' in rawBody)
+                ? { leaseEpoch: headerLeaseEpoch }
                 : {}),
               ...rawBody,
             }
@@ -226,6 +257,20 @@ export async function routeBridge(
       const result = await store.releaseProject(projectId, payload)
       sendJson(res, 200, result)
       return
+    }
+
+    // Mutating project bridge endpoints enforce monotonic X-Lease-Epoch fencing (409 stale_lease_epoch).
+    // Backwards-compatible when X-Lease-Epoch is omitted and AR_STRICT_LEASE_FENCING=false (default).
+    // Accounting (`/usage`) and worker-lease release are exempt from strict-missing header rejections
+    // so handover never drops already-consumed usage telemetry, while still rejecting explicitly stale epochs.
+    if (method !== 'GET' && method !== 'HEAD') {
+      const isAccountingOrCleanup =
+        rest === '/usage' || rest.startsWith('/worker-leases/')
+      await store.assertLeaseEpochForMutation(
+        projectId,
+        headerLeaseEpoch,
+        isAccountingOrCleanup ? { strictOverride: false } : undefined,
+      )
     }
 
     if (method === 'GET' && rest === '/sandbox') {

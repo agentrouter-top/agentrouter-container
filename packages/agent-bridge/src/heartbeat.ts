@@ -1,11 +1,12 @@
 // Background project lease heartbeat manager.
 // Keeps claimed projects alive while the local Agent works; uses unref'd timers so Node exits cleanly.
-import type { AgentBridgeClient } from './client.ts'
+import { BridgeHttpError, type AgentBridgeClient } from './client.ts'
 
 export interface ActiveLease {
   projectId: string
   leaseTtlSeconds: number
   leaseExpiresAt: string
+  leaseEpoch?: number
   intervalMs: number
   consecutiveFailures: number
 }
@@ -18,16 +19,26 @@ export class HeartbeatManager {
   private readonly leases = new Map<string, InternalLease>()
   private readonly client: AgentBridgeClient
   private readonly onError?: (projectId: string, error: unknown) => void
+  private readonly onLeaseLost?: (projectId: string, error: unknown) => void
 
   constructor(
     client: AgentBridgeClient,
-    options: { onError?: (projectId: string, error: unknown) => void } = {},
+    options: {
+      onError?: (projectId: string, error: unknown) => void
+      onLeaseLost?: (projectId: string, error: unknown) => void
+    } = {},
   ) {
     this.client = client
     this.onError = options.onError
+    this.onLeaseLost = options.onLeaseLost
   }
 
-  start(projectId: string, leaseTtlSeconds: number, leaseExpiresAt: string): ActiveLease {
+  start(
+    projectId: string,
+    leaseTtlSeconds: number,
+    leaseExpiresAt: string,
+    leaseEpoch?: number,
+  ): ActiveLease {
     this.stop(projectId)
     // Renew at 50% of TTL (clamped between 5s and 120s).
     const intervalMs = Math.max(5_000, Math.min(120_000, Math.floor((leaseTtlSeconds * 1000) / 2)))
@@ -35,6 +46,7 @@ export class HeartbeatManager {
       projectId,
       leaseTtlSeconds,
       leaseExpiresAt,
+      ...(leaseEpoch !== undefined ? { leaseEpoch } : {}),
       intervalMs,
       consecutiveFailures: 0,
       timer: setInterval(() => {
@@ -50,11 +62,22 @@ export class HeartbeatManager {
     const entry = this.leases.get(projectId)
     if (!entry) return
     try {
-      const res = await this.client.heartbeat(projectId, entry.leaseTtlSeconds)
+      const res = await this.client.heartbeat(
+        projectId,
+        entry.leaseTtlSeconds,
+        entry.leaseEpoch !== undefined ? { leaseEpoch: entry.leaseEpoch } : undefined,
+      )
       entry.leaseExpiresAt = res.leaseExpiresAt
+      if (res.leaseEpoch !== undefined) {
+        entry.leaseEpoch = res.leaseEpoch
+      }
       entry.consecutiveFailures = 0
     } catch (err) {
       entry.consecutiveFailures += 1
+      if (err instanceof BridgeHttpError && err.status === 409) {
+        this.stop(projectId)
+        this.onLeaseLost?.(projectId, err)
+      }
       this.onError?.(projectId, err)
     }
   }
@@ -82,6 +105,7 @@ export class HeartbeatManager {
       projectId: e.projectId,
       leaseTtlSeconds: e.leaseTtlSeconds,
       leaseExpiresAt: e.leaseExpiresAt,
+      ...(e.leaseEpoch !== undefined ? { leaseEpoch: e.leaseEpoch } : {}),
       intervalMs: e.intervalMs,
       consecutiveFailures: e.consecutiveFailures,
     }

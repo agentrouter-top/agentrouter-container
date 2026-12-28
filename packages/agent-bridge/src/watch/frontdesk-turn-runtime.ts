@@ -163,7 +163,12 @@ export async function executeFrontdeskOrSingleTurn(
         return
       }
     }
-    ctx.heartbeats.start(project.id, claimed.leaseTtlSeconds, claimed.leaseExpiresAt)
+    ctx.heartbeats.start(
+      project.id,
+      claimed.leaseTtlSeconds,
+      claimed.leaseExpiresAt,
+      claimed.leaseEpoch,
+    )
 
     const controlOutcome = await handleFrontdeskSlashAndRatingControls(ctx, {
       params,

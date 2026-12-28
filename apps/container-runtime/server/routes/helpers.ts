@@ -228,13 +228,18 @@ export function resolveWechatVaultConfigured(ctx: RouteContext): boolean {
 }
 
 export function extractExecutorHeaders(req: IncomingMessage): {
+  workerId?: string
   executorId?: string
   activeRuns?: number
   maxConcurrent?: number
   pid?: number
 } {
+  const workerId = headerStr(req, 'x-worker-id')?.trim() || undefined
   const executorId =
-    headerStr(req, 'x-executor-id')?.trim() || headerStr(req, 'x-agent-id')?.trim() || undefined
+    workerId ||
+    headerStr(req, 'x-executor-id')?.trim() ||
+    headerStr(req, 'x-agent-id')?.trim() ||
+    undefined
   const activeRaw = headerStr(req, 'x-executor-active-runs')?.trim()
   const maxRaw = headerStr(req, 'x-executor-max-concurrent')?.trim()
   const pidRaw = headerStr(req, 'x-executor-pid')?.trim()
@@ -242,11 +247,33 @@ export function extractExecutorHeaders(req: IncomingMessage): {
   const maxNum = maxRaw !== undefined && maxRaw !== '' ? Number(maxRaw) : NaN
   const pidNum = pidRaw !== undefined && pidRaw !== '' ? Number(pidRaw) : NaN
   return {
+    ...(workerId ? { workerId } : {}),
     ...(executorId ? { executorId } : {}),
     ...(Number.isInteger(activeNum) && activeNum >= 0 ? { activeRuns: activeNum } : {}),
     ...(Number.isInteger(maxNum) && maxNum > 0 ? { maxConcurrent: maxNum } : {}),
     ...(Number.isInteger(pidNum) && pidNum > 0 && pidNum <= 4_194_304 ? { pid: pidNum } : {}),
   }
+}
+
+export function extractLeaseEpochHeader(req: IncomingMessage): number | undefined {
+  const raw = headerStr(req, 'x-lease-epoch')?.trim()
+  if (raw === undefined || raw === '') return undefined
+  if (!/^\d+$/.test(raw)) {
+    throw new HttpError(
+      400,
+      'invalid_lease_epoch',
+      `Invalid X-Lease-Epoch header "${raw}" (expected non-negative integer)`,
+    )
+  }
+  const num = Number(raw)
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw new HttpError(
+      400,
+      'invalid_lease_epoch',
+      `Invalid X-Lease-Epoch header "${raw}" (expected safe non-negative integer)`,
+    )
+  }
+  return num
 }
 
 export function headerStr(req: IncomingMessage, name: string): string | undefined {

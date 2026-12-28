@@ -85,6 +85,7 @@ import {
   flushDirtyUsageReports as flushDirtyUsage,
 } from './watch/usage-queue-runtime.ts'
 import { AgyWarmFrontdeskPool } from './watch/warm-pool.ts'
+import { WorkerQuotaProbe } from './watch/worker-quota-probe.ts'
 import { maybeLaunchPendingWorker } from './watch/worker-launch-runtime.ts'
 
 export {
@@ -116,6 +117,7 @@ export * from './watch/upload-soft-hint.ts'
 export * from './watch/meeting-handoff-hint.ts'
 export * from './watch/im-context.ts'
 export * from './watch/usage-metering.ts'
+export * from './watch/worker-quota-probe.ts'
 
 export class AgentWatchDaemon {
   private readonly config: WatchConfig
@@ -133,6 +135,7 @@ export class AgentWatchDaemon {
     hostname: string,
   ) => Promise<Array<{ address: string; family: number }>>
   private readonly warmFrontdeskPool: AgyWarmFrontdeskPool
+  private readonly quotaProbe: WorkerQuotaProbe
   private readonly imContextTracker = new ImSenderContextTracker()
   private readonly logToStdout: boolean
   private readonly baseRetryMs: number
@@ -153,6 +156,7 @@ export class AgentWatchDaemon {
   private readonly teamRuntimeStates = new Map<string, ProjectTeamRuntimeState>()
 
   private readonly activeChildren = new Map<string, ChildProcess>()
+  private readonly activeTurnControllers = new Map<string, Set<AbortController>>()
   private readonly activeSwarmRelays = new Map<string, SwarmBoardRelay>()
   private readonly teamworkMilestoneKeys = new Map<string, Set<string>>()
   private readonly frontdeskRetryState = new Map<string, { failures: number; nextRetryAt: number }>()
@@ -219,6 +223,7 @@ export class AgentWatchDaemon {
       drainPromise: null,
       shutdownCleanupPromise: null,
       drainPollTimer: null,
+      workerHeartbeatTimer: null,
       drainCheckInFlight: false,
       activeDrainMarkerPath: null,
       startedAtMs: Date.now(),
@@ -237,6 +242,20 @@ export class AgentWatchDaemon {
       workerLaunchQueue: Promise.resolve(),
     }
 
+    this.quotaProbe =
+      options.quotaProbe ??
+      new WorkerQuotaProbe({
+        runner: options.config.runner,
+        agyBin: options.config.agyBin,
+        enableCliProbe:
+          options.config.runner === 'agy' &&
+          !options.runnerExecutor &&
+          (process.env.VITEST !== 'true' || options.config.quotaProbeIntervalMs !== undefined),
+        probeIntervalMs: options.config.quotaProbeIntervalMs,
+        defaultCooldownMs: options.config.cooldownDurationMs,
+        soft5hTokenBudget: options.config.soft5hTokenBudget,
+      })
+
     this.fetchImpl = options.fetchImpl
     this.bundleLookupFn = options.bundleLookupFn
     this.client =
@@ -246,28 +265,49 @@ export class AgentWatchDaemon {
         token: options.config.token,
         agentId: options.config.agentId,
         executorId: this.executorId,
+        workerId: this.executorId,
       })
     if (typeof this.client.setExecutorLoadProvider === 'function') {
       this.client.setExecutorLoadProvider(
-        () => ({
-          executorId: this.executorId,
-          // In dual mode, customer turns enter through Frontdesk slots: report Frontdesk intake
-          // capacity so Frontdesk saturation triggers instant 0ms peer failover instead of stalling.
-          activeRuns:
-            this.mode === 'dual'
-              ? this.frontdeskActiveRuns.size
-              : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs(),
-          maxConcurrent:
-            this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
-          status: this.rt.stopping ? 'offline' : this.rt.draining ? 'draining' : 'online',
-        }),
+        () => {
+          const qSnap = this.quotaProbe.getSnapshot()
+          return {
+            executorId: this.executorId,
+            workerId: this.executorId,
+            // In dual mode, customer turns enter through Frontdesk slots: report Frontdesk intake
+            // capacity so Frontdesk saturation triggers instant 0ms peer failover instead of stalling.
+            activeRuns:
+              this.mode === 'dual'
+                ? this.frontdeskActiveRuns.size
+                : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs(),
+            maxConcurrent:
+              this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns,
+            status: this.rt.stopping
+              ? 'offline'
+              : this.rt.draining
+                ? 'draining'
+                : qSnap.status,
+            quotaHeadroomPct: qSnap.quotaHeadroomPct,
+            draining: this.rt.draining,
+            cooldownUntil: qSnap.cooldownUntil,
+          }
+        },
         this.executorId,
       )
+    }
+    if (typeof this.client.setOnStaleLeaseEpoch === 'function') {
+      this.client.setOnStaleLeaseEpoch((projectId, err) => {
+        this.abortProjectRuns(projectId, `stale_lease_epoch: ${err.message}`)
+      })
     }
     this.ownsHeartbeats = !options.heartbeats
     this.heartbeats =
       options.heartbeats ??
       new HeartbeatManager(this.client, {
+        onLeaseLost: (projectId, err) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          this.abortProjectRuns(projectId, `heartbeat_lease_lost: ${msg}`)
+        },
         onError: (projectId, err) => {
           const msg = err instanceof Error ? err.message : String(err)
           this.log('WARN', 'heartbeat_error', { projectId, error: msg })
@@ -341,6 +381,7 @@ export class AgentWatchDaemon {
       fetchImpl: this.fetchImpl,
       bundleLookupFn: this.bundleLookupFn,
       warmFrontdeskPool: this.warmFrontdeskPool,
+      quotaProbe: this.quotaProbe,
       imContextTracker: this.imContextTracker,
       baseRetryMs: this.baseRetryMs,
       sseBaseReconnectMs: this.sseBaseReconnectMs,
@@ -359,6 +400,7 @@ export class AgentWatchDaemon {
       activeWaveAnnotations: this.activeWaveAnnotations,
       teamRuntimeStates: this.teamRuntimeStates,
       activeChildren: this.activeChildren,
+      activeTurnControllers: this.activeTurnControllers,
       activeSwarmRelays: this.activeSwarmRelays,
       teamworkMilestoneKeys: this.teamworkMilestoneKeys,
       frontdeskRetryState: this.frontdeskRetryState,
@@ -402,6 +444,10 @@ export class AgentWatchDaemon {
       clearAffinityWakeup: (projectId) => this.clearAffinityWakeup(projectId),
       clearAllAffinityWakeups: () => this.clearAllAffinityWakeups(),
       triggerSseWakeup: (projectId) => this.handleSseWakeup(projectId),
+      abortProjectRuns: (projectId, reason) => this.abortProjectRuns(projectId, reason),
+      sendWorkerHeartbeatNow: (statusOverride) => this.sendWorkerHeartbeatNow(statusOverride),
+      reportUpstreamRateLimit429: (retryAfterMs, source) =>
+        this.reportUpstreamRateLimit429(retryAfterMs, source),
     }
   }
 
@@ -549,6 +595,141 @@ export class AgentWatchDaemon {
 
   isDraining(): boolean {
     return this.rt.draining
+  }
+
+  getWorkerId(): string {
+    return this.executorId
+  }
+
+  getQuotaProbe(): WorkerQuotaProbe {
+    return this.quotaProbe
+  }
+
+  abortProjectRuns(projectId: string, reason: string): void {
+    this.heartbeats.stop(projectId)
+    this.heldLeaseProjectIds.delete(projectId)
+    if (typeof this.client.clearProjectLeaseEpoch === 'function') {
+      this.client.clearProjectLeaseEpoch(projectId)
+    }
+    this.warmFrontdeskPool.closeProject(projectId)
+
+    const controllers = this.activeTurnControllers.get(projectId)
+    let abortedControllers = 0
+    if (controllers) {
+      for (const ctrl of [...controllers]) {
+        if (!ctrl.signal.aborted) {
+          ctrl.abort(new Error(`Aborted zombie run for ${projectId}: ${reason}`))
+          abortedControllers += 1
+        }
+      }
+    }
+
+    let killedChildren = 0
+    for (const [key, child] of [...this.activeChildren.entries()]) {
+      if (key.includes(`:${projectId}:`)) {
+        try {
+          child.kill('SIGTERM')
+          killedChildren += 1
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    this.log('WARN', 'zombie_run_aborted_stale_lease', {
+      projectId,
+      workerId: this.executorId,
+      reason: reason.slice(0, 200),
+      abortedControllers,
+      killedChildren,
+    })
+  }
+
+  async sendWorkerHeartbeatNow(
+    statusOverride?: 'online' | 'draining' | 'cooldown' | 'offline',
+  ): Promise<void> {
+    if (typeof this.client.sendWorkerHeartbeat !== 'function') return
+    const skipCliProbe =
+      statusOverride === 'offline' ||
+      statusOverride === 'draining' ||
+      statusOverride === 'cooldown' ||
+      this.rt.stopping ||
+      this.rt.draining
+    const qSnap = skipCliProbe
+      ? this.quotaProbe.getSnapshot()
+      : await this.quotaProbe.refreshIfStale(false)
+    const status =
+      statusOverride ??
+      (this.rt.stopping ? 'offline' : this.rt.draining ? 'draining' : qSnap.status)
+    const activeRuns =
+      this.mode === 'dual'
+        ? this.frontdeskActiveRuns.size
+        : this.frontdeskActiveRuns.size + this.getTotalActiveWorkerJobs()
+    const maxConcurrent =
+      this.mode === 'dual' ? this.maxConcurrentFrontdesk : this.config.maxConcurrentRuns
+    const hostOs =
+      process.platform === 'win32'
+        ? 'windows'
+        : process.platform === 'darwin'
+          ? 'darwin'
+          : process.platform === 'linux'
+            ? 'linux'
+            : 'unknown'
+    await this.client
+      .sendWorkerHeartbeat({
+        workerId: this.executorId,
+        agentId: this.config.agentId,
+        hostOs,
+        authMode: this.config.authMode ?? 'keyring',
+        status,
+        draining: status === 'draining',
+        activeRuns,
+        activeProjects: this.getActiveRuns().length,
+        maxConcurrent,
+        maxConcurrency: maxConcurrent,
+        quotaHeadroomPct: status === 'cooldown' ? 0 : qSnap.quotaHeadroomPct,
+        quota5hUsedPct: qSnap.quota5hUsedPct,
+        quotaSource: qSnap.quotaSource,
+        quotaResetAt: qSnap.quotaResetAt,
+        cooldownUntil: qSnap.cooldownUntil,
+        capabilities: {
+          runner: this.config.runner,
+          workspaceMode: this.workspaceMode,
+          bridgeVersion: '0.1.0',
+        },
+        pid: this.processPid,
+        runner: this.config.runner,
+        bridgeVersion: '0.1.0',
+      })
+      .catch(() => {})
+  }
+
+  async reportUpstreamRateLimit429(retryAfterMs?: number, source?: string): Promise<void> {
+    const cooldownUntil = this.quotaProbe.recordRateLimit429(retryAfterMs)
+    this.log('WARN', 'worker_rate_limit_cooldown', {
+      workerId: this.executorId,
+      cooldownUntil,
+      source: source ?? 'runner',
+    })
+    await this.sendWorkerHeartbeatNow('cooldown')
+  }
+
+  private startWorkerHeartbeatTimer(): void {
+    this.stopWorkerHeartbeatTimer()
+    const intervalMs = Math.max(1_000, this.config.workerHeartbeatIntervalMs ?? 15_000)
+    void this.sendWorkerHeartbeatNow()
+    this.rt.workerHeartbeatTimer = setInterval(() => {
+      if (this.rt.stopping || this.rt.draining) return
+      void this.sendWorkerHeartbeatNow()
+    }, intervalMs)
+    this.rt.workerHeartbeatTimer.unref?.()
+  }
+
+  private stopWorkerHeartbeatTimer(): void {
+    if (this.rt.workerHeartbeatTimer) {
+      clearInterval(this.rt.workerHeartbeatTimer)
+      this.rt.workerHeartbeatTimer = null
+    }
   }
 
   async waitForIdle(): Promise<void> {
@@ -939,6 +1120,7 @@ export class AgentWatchDaemon {
     }
 
     this.storeHeartbeat?.start()
+    this.startWorkerHeartbeatTimer()
     startDrainMarkerPoller(this.ctx, (drainOpts) => this.drain(drainOpts))
     if (this.rt.sseEnabled) {
       await ensurePlatformReplyCursorLoaded(this.ctx)
@@ -974,6 +1156,7 @@ export class AgentWatchDaemon {
     }
 
     stopDrainMarkerPoller(this.ctx)
+    this.stopWorkerHeartbeatTimer()
     if (this.rt.drainPromise) {
       await this.rt.drainPromise
     }
@@ -996,6 +1179,7 @@ export class AgentWatchDaemon {
     this.rt.stopping = true
     this.rt.sseEnabled = false
     stopDrainMarkerPoller(this.ctx)
+    this.stopWorkerHeartbeatTimer()
     this.storeHeartbeat?.stop()
     this.log('INFO', 'watch_stopping', {
       pid: this.processPid,

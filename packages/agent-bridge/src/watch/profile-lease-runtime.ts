@@ -380,10 +380,16 @@ export async function ensureOwnedLeaseFresh(
 
   try {
     const res = await ctx.client.heartbeat(project.id, ctx.config.leaseTtlSeconds)
-    ctx.heartbeats.start(project.id, ctx.config.leaseTtlSeconds, res.leaseExpiresAt)
+    ctx.heartbeats.start(
+      project.id,
+      ctx.config.leaseTtlSeconds,
+      res.leaseExpiresAt,
+      res.leaseEpoch,
+    )
     ctx.log('INFO', 'lease_refreshed', {
       projectId: project.id,
       leaseExpiresAt: res.leaseExpiresAt,
+      ...(res.leaseEpoch !== undefined ? { leaseEpoch: res.leaseEpoch } : {}),
     })
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)

@@ -282,6 +282,11 @@ export interface RuntimeConfig {
   accessGateEventCoalesceMs: number
   executorAffinityGraceMs: number
   executorOnlineTtlMs: number
+  strictLeaseFencing: boolean
+  minClaimHeadroomPct: number
+  quotaYieldDeltaPct: number
+  affinityMinHeadroomPct: number
+  watchWorkerRoutingTtlMs: number
   meshSameTenantPolicy: MeshSameTenantPolicy
   meshRateLimitPairPerMin: number
   wechatAllowFundedPilotGuests: boolean
@@ -1387,6 +1392,23 @@ export function loadRuntimeConfig(
     1_000,
     parseNonNegCap('AR_EXECUTOR_ONLINE_TTL_MS', 90_000),
   )
+  const strictLeaseFencing = parseOptionalEnvBoolean(env, 'AR_STRICT_LEASE_FENCING') ?? false
+  const minClaimHeadroomPct = Math.max(
+    0,
+    Math.min(100, parseOptionalEnvInt(env, 'AR_MIN_CLAIM_HEADROOM_PCT') ?? 10),
+  )
+  const quotaYieldDeltaPct = Math.max(
+    1,
+    Math.min(100, parseOptionalEnvInt(env, 'AR_QUOTA_YIELD_DELTA_PCT') ?? 15),
+  )
+  const affinityMinHeadroomPct = Math.max(
+    0,
+    Math.min(100, parseOptionalEnvInt(env, 'AR_AFFINITY_MIN_HEADROOM_PCT') ?? 15),
+  )
+  const watchWorkerRoutingTtlMs = Math.max(
+    1_000,
+    parseNonNegCap('AR_WATCH_WORKER_ROUTING_TTL_MS', 45_000),
+  )
 
   const defaultShutdownPrestopDelayMs = env.NODE_ENV === 'production' ? 5_000 : 0
   const shutdownPrestopDelayMs = parseNonNegCap(
@@ -1635,6 +1657,11 @@ export function loadRuntimeConfig(
     accessGateEventCoalesceMs,
     executorAffinityGraceMs,
     executorOnlineTtlMs,
+    strictLeaseFencing,
+    minClaimHeadroomPct,
+    quotaYieldDeltaPct,
+    affinityMinHeadroomPct,
+    watchWorkerRoutingTtlMs,
     meshSameTenantPolicy,
     meshRateLimitPairPerMin,
     wechatAllowFundedPilotGuests,

@@ -47,6 +47,7 @@ function computeAdvisoryLockKeys(namespace: string, value: string): [number, num
 export class ProjectsDomain {
   private readonly ctx: StoreDomainContext
   private readonly entitlementsService: EntitlementsService
+  private readonly claimMutexes = new Map<string, Promise<void>>()
 
   constructor(ctx: StoreDomainContext) {
     this.ctx = ctx
@@ -748,10 +749,24 @@ export class ProjectsDomain {
     project: Project
     leaseTtlSeconds: number
     leaseExpiresAt: string
+    leaseEpoch: number
+    workerId: string
   }> {
     const body = ClaimProjectRequestSchema.parse(rawBody)
 
-    return withTransaction(this.ctx.pool, async (client) => {
+    // Serialize concurrent claims for the same project within this runtime instance
+    // (avoids single-worker PGlite overlapping-BEGIN collisions while PG `FOR UPDATE` enforces cross-pod atomicity).
+    const prev = this.claimMutexes.get(projectId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const chained = prev.then(() => gate)
+    this.claimMutexes.set(projectId, chained)
+    await prev
+
+    try {
+      return await withTransaction(this.ctx.pool, async (client) => {
       const { rows } = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
         projectId,
       ])
@@ -760,21 +775,74 @@ export class ProjectsDomain {
       }
       const project = this.ctx.mapProjectRow(rows[0])
       const now = Date.now()
-      const claimingExecutorId = body.executorId?.trim() || body.agentId
+      const claimingExecutorId = body.workerId?.trim() || body.executorId?.trim() || body.agentId
+      const existingLease = this.ctx.watchLeases
+        ? await this.ctx.watchLeases.getProjectLeaseTx(client, projectId, true)
+        : null
+      const leaseRowActive = Boolean(
+        existingLease &&
+          (existingLease.status === 'active' || existingLease.status === 'draining') &&
+          existingLease.leaseExpiresAt &&
+          Date.parse(existingLease.leaseExpiresAt) > now,
+      )
+
       const isSameOwner =
         project.claimedBy === body.agentId &&
-        (!project.preferredExecutorId || project.preferredExecutorId === claimingExecutorId)
+        (!project.preferredExecutorId || project.preferredExecutorId === claimingExecutorId) &&
+        (!leaseRowActive ||
+          !existingLease?.holderWorkerId ||
+          existingLease.holderWorkerId === claimingExecutorId)
+
       if (
-        project.claimedBy &&
-        !isSameOwner &&
-        project.leaseExpiresAt &&
-        Date.parse(project.leaseExpiresAt) > now
+        (project.claimedBy &&
+          !isSameOwner &&
+          project.leaseExpiresAt &&
+          Date.parse(project.leaseExpiresAt) > now) ||
+        (leaseRowActive &&
+          existingLease?.holderWorkerId &&
+          existingLease.holderWorkerId !== claimingExecutorId)
       ) {
         throw new HttpError(
           409,
           'already_claimed',
-          `Project ${projectId} is currently leased by ${project.claimedBy}`,
+          `Project ${projectId} is currently leased by ${existingLease?.holderWorkerId ?? project.claimedBy}`,
         )
+      }
+
+      const isSelfRenewal =
+        isSameOwner &&
+        ((Boolean(project.leaseExpiresAt) && Date.parse(project.leaseExpiresAt!) > now) ||
+          leaseRowActive)
+
+      if (!isSelfRenewal && this.ctx.watchLeases) {
+        const quotaGate = await this.ctx.watchLeases.evaluateQuotaRoutingGateTx(
+          client,
+          claimingExecutorId,
+          {
+            quotaHeadroomPct: body.quotaHeadroomPct,
+            draining: body.draining,
+            cooldownUntil: body.cooldownUntil,
+          },
+        )
+        if (!quotaGate.allowed) {
+          const retryAfterMs = quotaGate.retryAfterMs ?? 3_000
+          const code = quotaGate.reason === 'worker_draining' ? 'worker_draining' : 'worker_low_headroom'
+          throw new HttpError(
+            409,
+            code,
+            code === 'worker_draining'
+              ? `Worker ${claimingExecutorId} is draining and cannot claim new project ${projectId}`
+              : `Worker ${claimingExecutorId} has low quota headroom (${quotaGate.callerHeadroomPct}%); yielding to healthier peer ${quotaGate.preferredWorkerId ?? 'unknown'}`,
+            {
+              workerId: claimingExecutorId,
+              preferredWorkerId: quotaGate.preferredWorkerId ?? null,
+              callerHeadroomPct: quotaGate.callerHeadroomPct,
+              betterWorkerHeadroomPct: quotaGate.betterWorkerHeadroomPct ?? null,
+              retryAfterMs,
+              retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)),
+            },
+          )
+        }
       }
 
       await this.ctx.recordExecutorPresenceTx(client, {
@@ -783,11 +851,18 @@ export class ProjectsDomain {
         maxConcurrent: body.maxConcurrent,
         status: 'online',
       })
+      if (this.ctx.watchLeases) {
+        await this.ctx.watchLeases.upsertWorkerPresenceTx(client, {
+          workerId: claimingExecutorId,
+          agentId: body.agentId,
+          activeRuns: body.activeRuns,
+          maxConcurrent: body.maxConcurrent,
+          quotaHeadroomPct: body.quotaHeadroomPct,
+          draining: body.draining,
+          cooldownUntil: body.cooldownUntil,
+        })
+      }
 
-      const isSelfRenewal =
-        isSameOwner &&
-        Boolean(project.leaseExpiresAt) &&
-        Date.parse(project.leaseExpiresAt!) > now
       if (!isSelfRenewal) {
         const affinity = await this.ctx.evaluateSoftAffinityTx(client, project, claimingExecutorId)
         if (!affinity.allowed) {
@@ -811,6 +886,18 @@ export class ProjectsDomain {
       const isExecutorFailover =
         Boolean(project.preferredExecutorId) && project.preferredExecutorId !== claimingExecutorId
 
+      const leaseRow = this.ctx.watchLeases
+        ? await this.ctx.watchLeases.acquireOrRenewLeaseTx(client, {
+            projectId,
+            workerId: claimingExecutorId,
+            agentId: body.agentId,
+            leaseTtlSeconds: body.leaseTtlSeconds,
+            leaseExpiresAt,
+            isSelfRenewal,
+            existingLease,
+          })
+        : null
+
       const updated = await client.query(
         `UPDATE projects
          SET claimed_by = $2,
@@ -829,14 +916,24 @@ export class ProjectsDomain {
         project: enrichedProject ?? this.ctx.mapProjectRow(updated.rows[0]!),
         leaseTtlSeconds: body.leaseTtlSeconds,
         leaseExpiresAt,
+        leaseEpoch: leaseRow?.leaseEpoch ?? 1,
+        workerId: claimingExecutorId,
       }
-    })
+      })
+    } finally {
+      release()
+      if (this.claimMutexes.get(projectId) === chained) {
+        this.claimMutexes.delete(projectId)
+      }
+    }
   }
 
   async heartbeatProject(projectId: string, rawBody: unknown): Promise<{
     projectId: string
     agentId: string
     leaseExpiresAt: string
+    leaseEpoch: number
+    workerId: string
   }> {
     const body = HeartbeatRequestSchema.parse(rawBody)
 
@@ -848,11 +945,22 @@ export class ProjectsDomain {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
       const project = this.ctx.mapProjectRow(rows[0])
-      const executorId = body.executorId?.trim() || body.agentId
+      const executorId = body.workerId?.trim() || body.executorId?.trim() || body.agentId
       const isSameOwner =
         project.claimedBy === body.agentId &&
         (!project.preferredExecutorId || project.preferredExecutorId === executorId)
       if (project.claimedBy && !isSameOwner) {
+        if (body.leaseEpoch !== undefined) {
+          throw new HttpError(
+            409,
+            'stale_lease_epoch',
+            `Project ${projectId} lease is owned by ${project.claimedBy}; epoch ${body.leaseEpoch} is stale`,
+            {
+              providedLeaseEpoch: body.leaseEpoch,
+              holderWorkerId: project.preferredExecutorId ?? project.claimedBy,
+            },
+          )
+        }
         throw new HttpError(409, 'lease_owned_by_other', `Project leased by ${project.claimedBy}`)
       }
 
@@ -860,9 +968,30 @@ export class ProjectsDomain {
         executorId,
         activeRuns: body.activeRuns,
         maxConcurrent: body.maxConcurrent,
-        status: 'online',
+        status: body.draining ? 'draining' : 'online',
       })
+      if (this.ctx.watchLeases) {
+        await this.ctx.watchLeases.upsertWorkerPresenceTx(client, {
+          workerId: executorId,
+          agentId: body.agentId,
+          activeRuns: body.activeRuns,
+          maxConcurrent: body.maxConcurrent,
+          quotaHeadroomPct: body.quotaHeadroomPct,
+          draining: body.draining,
+          cooldownUntil: body.cooldownUntil,
+        })
+      }
       const leaseExpiresAt = new Date(Date.now() + body.leaseTtlSeconds * 1000).toISOString()
+      const renewedLease = this.ctx.watchLeases
+        ? await this.ctx.watchLeases.renewLeaseHeartbeatTx(client, {
+            projectId,
+            workerId: executorId,
+            agentId: body.agentId,
+            leaseTtlSeconds: body.leaseTtlSeconds,
+            leaseExpiresAt,
+            providedLeaseEpoch: body.leaseEpoch,
+          })
+        : null
       await client.query(
         `UPDATE projects
          SET claimed_by = $2,
@@ -873,13 +1002,20 @@ export class ProjectsDomain {
          WHERE id = $1`,
         [projectId, body.agentId, leaseExpiresAt, executorId],
       )
-      return { projectId: project.id, agentId: body.agentId, leaseExpiresAt }
+      return {
+        projectId: project.id,
+        agentId: body.agentId,
+        leaseExpiresAt,
+        leaseEpoch: renewedLease?.leaseEpoch ?? body.leaseEpoch ?? 1,
+        workerId: executorId,
+      }
     })
   }
 
   async releaseProject(projectId: string, rawBody: unknown): Promise<{
     project: Project
     releasedBy: string
+    leaseEpoch: number
   }> {
     const body = ReleaseProjectRequestSchema.parse(rawBody)
 
@@ -891,7 +1027,24 @@ export class ProjectsDomain {
         throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       }
       const project = this.ctx.mapProjectRow(rows[0])
-      const releasingExecutorId = body.executorId?.trim() || body.agentId
+      const releasingExecutorId = body.workerId?.trim() || body.executorId?.trim() || body.agentId
+
+      if (body.leaseEpoch !== undefined && this.ctx.watchLeases) {
+        const existingLease = await this.ctx.watchLeases.getProjectLeaseTx(client, projectId, true)
+        if (existingLease && body.leaseEpoch < existingLease.leaseEpoch) {
+          throw new HttpError(
+            409,
+            'stale_lease_epoch',
+            `Stale lease epoch ${body.leaseEpoch} (current: ${existingLease.leaseEpoch}) for project ${projectId}`,
+            {
+              currentLeaseEpoch: existingLease.leaseEpoch,
+              providedLeaseEpoch: body.leaseEpoch,
+              holderWorkerId: existingLease.holderWorkerId,
+            },
+          )
+        }
+      }
+
       const isSameOwner =
         project.claimedBy === body.agentId &&
         (!project.preferredExecutorId || project.preferredExecutorId === releasingExecutorId)
@@ -904,6 +1057,14 @@ export class ProjectsDomain {
             : `Project ${projectId} is not currently claimed by ${body.agentId}`,
         )
       }
+
+      const leaseEpoch = this.ctx.watchLeases
+        ? await this.ctx.watchLeases.releaseLeaseTx(client, {
+            projectId,
+            providedLeaseEpoch: body.leaseEpoch,
+            handoverTargetWorkerId: body.handoverTargetWorkerId ?? null,
+          })
+        : 0
 
       const isSilentRelease = body.silent || !body.clearAffinity
       const nextStatus: ProjectStatus =
@@ -942,6 +1103,7 @@ export class ProjectsDomain {
       return {
         project: this.ctx.mapProjectRow(updated.rows[0]!),
         releasedBy: body.agentId,
+        leaseEpoch,
         event: appended?.event ?? null,
       }
     })
@@ -952,6 +1114,7 @@ export class ProjectsDomain {
     return {
       project: result.project,
       releasedBy: result.releasedBy,
+      leaseEpoch: result.leaseEpoch,
     }
   }
 

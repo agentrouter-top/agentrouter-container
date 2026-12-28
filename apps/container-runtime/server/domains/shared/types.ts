@@ -52,6 +52,7 @@ import type { BillingAuthority } from '../billing/billing-authority.ts'
 import type { EntitlementsService } from '../billing/entitlements-service.ts'
 import type { WalletActiveLeaseTotals } from '../billing/lane-quota-engine.ts'
 import type { LaneQuotaPolicyOverride } from '../billing/lane-quota-policy.ts'
+import type { WatchLeasesDomain } from '../handoff/watch-leases-repo.ts'
 
 export interface CreditStatusResult {
   account: CreditAccount
@@ -185,6 +186,12 @@ export interface StoreDomainContext {
   readonly operatorSubjects: readonly string[]
   readonly executorAffinityGraceMs: number
   readonly executorOnlineTtlMs: number
+  readonly strictLeaseFencing?: boolean
+  readonly minClaimHeadroomPct?: number
+  readonly quotaYieldDeltaPct?: number
+  readonly affinityMinHeadroomPct?: number
+  readonly watchWorkerRoutingTtlMs?: number
+  readonly watchLeases?: WatchLeasesDomain
   readonly eventsBus: EventEmitter
 
   emitBusinessMutation(): void
