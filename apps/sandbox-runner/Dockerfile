@@ -1,13 +1,13 @@
 # Standalone hardened Linux/Docker sandbox execution daemon (sandboxd).
-# Designed for Linux k3s / Hetzner execution nodes.
+# Designed for Linux k3s / Hetzner execution nodes (Node 24.22.0 Alpine, digest-pinned).
 # Build from repository root:
 #   docker build -f apps/sandbox-runner/Dockerfile -t agentrouter-sandboxd:latest .
-FROM node:24-alpine AS runtime
+FROM node:24.22.0-alpine@sha256:44fce696f38ba8c987c4db89954051000bbd05ffd8d8659ba15ed4a8602e937f AS runtime
 WORKDIR /app
 
-# Install only the minimal Docker CLI client (talks to host/sidecar Docker socket; no daemon)
-# and wget for container healthchecks.
-RUN apk add --no-cache docker-cli ca-certificates
+# Install only the minimal Docker CLI client (talks to host/sidecar Docker socket; no daemon),
+# CA certificates, and tini for PID 1 signal forwarding & zombie process reaping.
+RUN apk add --no-cache docker-cli ca-certificates tini
 
 ENV NODE_ENV=production \
     SANDBOXD_HOST=0.0.0.0 \
@@ -36,4 +36,5 @@ EXPOSE 8090
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:8090/healthz >/dev/null || exit 1
 
+ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["node", "apps/sandbox-runner/src/cli.ts"]

@@ -1,0 +1,69 @@
+# Root Docker build context exclusions for AgentRouter Container images
+# (`apps/container-runtime/Dockerfile` and `apps/sandbox-runner/Dockerfile`).
+# Keeps build contexts lean and prevents VCS metadata, host dependencies,
+# local data, secrets, docs, and test suites from entering container builds.
+
+# Version control, CI workflows & local agent worktrees
+.git
+.gitignore
+.gitattributes
+.github
+.worktrees
+**/.worktrees
+
+# Host dependencies & package manager caches
+node_modules
+**/node_modules
+.npm
+.cache
+
+# Local runtime state, build artifacts, coverage & logs
+.data
+ar-work
+dist
+**/dist
+apps/container-runtime/web/.dist
+coverage
+**/coverage
+*.log
+**/*.log
+
+# Environment files & local secrets
+.env
+.env.*
+
+# OS & editor metadata
+.DS_Store
+**/.DS_Store
+Thumbs.db
+.vscode
+.idea
+
+# Documentation & repository governance metadata
+docs
+LICENSE
+MODULE_OWNERSHIP.json
+**/*.md
+
+# Root maintenance scripts & unused local audit/vendor-build scripts
+scripts
+apps/container-runtime/scripts/*-audit.mjs
+apps/container-runtime/scripts/build-web-vendors.mjs
+
+# Test suites, fixtures & TS/Vitest configs (Node 24 strips types natively at runtime)
+**/test
+**/tests
+**/__tests__
+**/*.test.ts
+**/*.test.js
+**/*.test.mjs
+**/*.spec.ts
+**/*.spec.js
+**/vitest.config.*
+**/tsconfig.json
+
+# Workspace packages not required by runtime Docker images
+# (Keep packages/agent-bridge/package.json so workspace `npm ci` resolves lockfile cleanly.)
+packages/agent-bridge/src
+packages/agent-bridge/workspace-pack
+packages/agentrouter-signals-plugin

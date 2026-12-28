@@ -1,6 +1,7 @@
 // Sandbox execution backends:
 //   1. DockerSandboxExecutor — hardened container runner (`--read-only`, `--cap-drop=ALL`,
-//      `--security-opt no-new-privileges`, `--network none`, PID/memory/CPU limits, minimal env).
+//      `--security-opt=no-new-privileges:true`, optional `--runtime=<runtime>` e.g. `runsc`,
+//      `--network none`, PID/memory/CPU limits, minimal env).
 //   2. LocalProcessExecutor — confined local subprocess runner for unit/dev testing with strict
 //      environment scrubbing, bounded output truncation, and hard timeout + tree kill.
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -27,6 +28,7 @@ export const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024
 export const DEFAULT_TIMEOUT_MS = 120_000
 
 const SAFE_IMAGE_REF_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/
+const SAFE_RUNTIME_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
 const SAFE_LIMIT_RE = /^[0-9]+(?:\.[0-9]+)?[kmgKMG]?$/
 const SAFE_USER_RE = /^[a-zA-Z0-9_.-]+(?::[a-zA-Z0-9_.-]+)?$/
 const SAFE_NETWORK_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
@@ -89,6 +91,8 @@ export class BoundedOutputBuffer {
 export interface DockerSandboxExecutorOptions {
   dockerBin?: string
   image?: string
+  /** Optional OCI container runtime (e.g. `runsc` for gVisor). Omitted when unset/empty. */
+  runtime?: string
   memoryLimit?: string
   cpuLimit?: string
   pidsLimit?: number
@@ -122,6 +126,15 @@ export function buildDockerRunArgs(
   const image = (options?.image ?? DEFAULT_DOCKER_IMAGE).trim()
   if (!SAFE_IMAGE_REF_RE.test(image)) {
     throw new SandboxError('INVALID_DOCKER_IMAGE', `Invalid Docker image reference: ${JSON.stringify(image)}`, 500)
+  }
+
+  const runtime = options?.runtime?.trim() ?? ''
+  if (runtime && !SAFE_RUNTIME_NAME_RE.test(runtime)) {
+    throw new SandboxError(
+      'INVALID_DOCKER_RUNTIME',
+      `Invalid Docker runtime name: ${JSON.stringify(runtime)}`,
+      500,
+    )
   }
 
   const memoryLimit = (options?.memoryLimit ?? DEFAULT_MEMORY_LIMIT).trim()
@@ -182,12 +195,12 @@ export function buildDockerRunArgs(
     'run',
     '--rm',
     '--init',
+    ...(runtime ? [`--runtime=${runtime}`] : []),
     '--name',
     containerName,
     '--read-only',
     '--cap-drop=ALL',
-    '--security-opt',
-    'no-new-privileges',
+    '--security-opt=no-new-privileges:true',
     '--user',
     user,
     '--pids-limit',

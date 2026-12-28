@@ -5,7 +5,7 @@
 //   POST /v1/exec/:execId/cancel
 import crypto from 'node:crypto'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
-import { ScopedTokenVerifier, type ReplayCache } from './auth.ts'
+import { isRequireAllowlistEnabled, ScopedTokenVerifier, type ReplayCache } from './auth.ts'
 import {
   assertNotSensitiveHostPath,
   resolveExecutionCwd,
@@ -51,6 +51,8 @@ export interface SandboxServerOptions {
   heartbeatIntervalMs?: number
   /** Optional shared ReplayCache instance. */
   replayCache?: ReplayCache
+  /** Fail closed on tokens missing `allowedCommands`. Defaults to `SANDBOXD_REQUIRE_ALLOWLIST=1`. */
+  requireAllowlist?: boolean
   /** Optional clock provider for deterministic tests. */
   now?: () => number
 }
@@ -199,9 +201,11 @@ function parseExecBody(raw: Record<string, unknown>): ExecBodyInput {
  */
 export function createSandboxServer(options: SandboxServerOptions): SandboxServerHandle {
   // Fail-closed startup checks
+  const requireAllowlist = options.requireAllowlist ?? isRequireAllowlistEnabled()
   const verifier = new ScopedTokenVerifier({
     secret: options.tokenSecret,
     replayCache: options.replayCache,
+    requireAllowlist,
     now: options.now,
   })
   assertNotSensitiveHostPath(options.sandboxRoot, 'sandboxRoot')
@@ -361,9 +365,9 @@ export function createSandboxServer(options: SandboxServerOptions): SandboxServe
     execId: string,
   ): Promise<void> {
     const rawToken = extractBearerToken(req)
-    // Verify valid, non-expired token without requiring replay consumption (cancel may reuse
-    // a short-lived project-scoped token or a dedicated cancel token).
-    const claims = verifier.verify(rawToken, { consume: false })
+    // Verify valid, non-expired token without requiring replay consumption or command allowlist
+    // (cancel does not execute a command and may use a short-lived project-scoped cancel token).
+    const claims = verifier.verify(rawToken, { consume: false, requireAllowlist: false })
 
     const active = activeExecs.get(execId)
     if (!active) {
@@ -395,6 +399,7 @@ export function createSandboxServer(options: SandboxServerOptions): SandboxServe
             ok: true,
             service: 'sandboxd',
             backend: options.executor.backend,
+            requireAllowlist,
             activeExecs: activeExecs.size,
             maxConcurrentExecs,
             uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),

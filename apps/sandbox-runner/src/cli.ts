@@ -2,6 +2,12 @@
 // Standalone CLI daemon entrypoint for `sandboxd`.
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
+import {
+  DEFAULT_REPLAY_CACHE_MAX_ENTRIES,
+  DEFAULT_REPLAY_CACHE_MAX_TTL_MS,
+  ReplayCache,
+  isRequireAllowlistEnabled,
+} from './auth.ts'
 import { DockerSandboxExecutor, LocalProcessExecutor } from './executor.ts'
 import { createSandboxServer } from './server.ts'
 import type { ExecutorBackend } from './types.ts'
@@ -27,6 +33,21 @@ export async function startSandboxDaemon(): Promise<void> {
   const defaultTimeoutMs = parseIntEnv('SANDBOXD_DEFAULT_TIMEOUT_SEC', 120) * 1000
   const maxTimeoutMs = parseIntEnv('SANDBOXD_MAX_TIMEOUT_SEC', 600) * 1000
   const autoCreateWorkspace = process.env.SANDBOXD_AUTO_CREATE_WORKSPACE === 'true'
+  const requireAllowlist = isRequireAllowlistEnabled()
+  const dockerRuntime = process.env.SANDBOXD_DOCKER_RUNTIME?.trim() || undefined
+  const replayCacheMaxEntries = parseIntEnv(
+    'SANDBOXD_REPLAY_CACHE_MAX_ENTRIES',
+    DEFAULT_REPLAY_CACHE_MAX_ENTRIES,
+  )
+  const replayCacheMaxTtlMs =
+    parseIntEnv(
+      'SANDBOXD_REPLAY_CACHE_MAX_TTL_SEC',
+      Math.floor(DEFAULT_REPLAY_CACHE_MAX_TTL_MS / 1000),
+    ) * 1000
+  const replayCache = new ReplayCache({
+    maxEntries: replayCacheMaxEntries,
+    maxTtlMs: replayCacheMaxTtlMs,
+  })
 
   await mkdir(sandboxRoot, { recursive: true })
 
@@ -36,6 +57,7 @@ export async function startSandboxDaemon(): Promise<void> {
       : new DockerSandboxExecutor({
           dockerBin: process.env.SANDBOXD_DOCKER_BIN || 'docker',
           image: process.env.SANDBOXD_DOCKER_IMAGE || 'agentrouter-sandbox-base:latest',
+          runtime: dockerRuntime,
           memoryLimit: process.env.SANDBOXD_MEMORY_LIMIT || '2g',
           cpuLimit: process.env.SANDBOXD_CPU_LIMIT || '2',
           pidsLimit: parseIntEnv('SANDBOXD_PIDS_LIMIT', 128),
@@ -52,11 +74,13 @@ export async function startSandboxDaemon(): Promise<void> {
     maxConcurrentExecs,
     defaultTimeoutMs,
     maxTimeoutMs,
+    replayCache,
+    requireAllowlist,
   })
 
   const bound = await handle.listen(port, host)
   console.log(
-    `[sandboxd] listening on ${bound.host}:${bound.port} (backend=${backend}, root=${sandboxRoot}, maxConcurrent=${maxConcurrentExecs})`,
+    `[sandboxd] listening on ${bound.host}:${bound.port} (backend=${backend}, runtime=${dockerRuntime ?? 'default'}, requireAllowlist=${requireAllowlist}, root=${sandboxRoot}, maxConcurrent=${maxConcurrentExecs})`,
   )
 
   let shuttingDown = false

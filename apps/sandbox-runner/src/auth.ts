@@ -9,7 +9,20 @@ export const MIN_TOKEN_SECRET_BYTES = 16
 export const DEFAULT_TOKEN_TTL_SEC = 180
 export const DEFAULT_MAX_TOKEN_TTL_SEC = 3600
 export const DEFAULT_CLOCK_SKEW_SEC = 10
+export const DEFAULT_REPLAY_CACHE_MAX_ENTRIES = 50_000
+export const DEFAULT_REPLAY_CACHE_MAX_TTL_MS = (DEFAULT_MAX_TOKEN_TTL_SEC + DEFAULT_CLOCK_SKEW_SEC) * 1000
+export const DEFAULT_REPLAY_CACHE_PRUNE_INTERVAL_MS = 60_000
 const MAX_TOKEN_LENGTH = 8192
+
+/**
+ * Returns true when `SANDBOXD_REQUIRE_ALLOWLIST` is enabled (`1` or `true`, case-insensitive).
+ */
+export function isRequireAllowlistEnabled(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const raw = env.SANDBOXD_REQUIRE_ALLOWLIST?.trim().toLowerCase()
+  return raw === '1' || raw === 'true'
+}
 
 const PROJECT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
 const SHELL_CHAIN_METACHAR_RE = /[;&|`\r\n]|\$\(|\$\{|<\(|>\(/
@@ -45,6 +58,11 @@ export interface VerifyExecTokenOptions {
   expectedProjectId?: string
   /** Enforce that command is permitted by token.allowedCommands (if present). */
   command?: string
+  /**
+   * Fail closed if token omits `allowedCommands` or specifies an empty/blank allowlist.
+   * Defaults to `isRequireAllowlistEnabled()` (`SANDBOXD_REQUIRE_ALLOWLIST=1`).
+   */
+  requireAllowlist?: boolean
   /** Enforce that requested networkMode does not escalate beyond token.networkMode. */
   requestedNetworkMode?: NetworkMode
 }
@@ -84,23 +102,61 @@ function computeHmac(signingInput: string, keyBuf: Buffer): Buffer {
   return crypto.createHmac('sha256', keyBuf).update(signingInput, 'utf8').digest()
 }
 
+export interface ReplayCacheOptions {
+  /** Maximum entries retained simultaneously (FIFO eviction after TTL sweep). Default: 50_000. */
+  maxEntries?: number
+  /** Upper bound on per-entry retention TTL in milliseconds. Default: 3_610_000 (1h + 10s skew). */
+  maxTtlMs?: number
+  /** Minimum interval between automatic opportunistic TTL sweeps on `consume()`. Default: 60_000. */
+  pruneIntervalMs?: number
+}
+
 /**
- * Bounded in-memory replay cache keyed by token `jti` until token expiration + skew.
+ * Bounded in-memory replay cache keyed by token `jti` with strict per-entry TTL cap,
+ * opportunistic expired-entry pruning, and FIFO max-entries eviction to prevent unbounded
+ * memory growth under token replay floods.
  */
 export class ReplayCache {
   private readonly seen = new Map<string, number>()
-  private readonly maxEntries: number
+  readonly maxEntries: number
+  readonly maxTtlMs: number
+  private readonly pruneIntervalMs: number
+  private lastPruneMs: number | null = null
+  private _evictedCount = 0
 
-  constructor(maxEntries = 50_000) {
-    this.maxEntries = Math.max(100, maxEntries)
+  constructor(optionsOrMaxEntries: number | ReplayCacheOptions = DEFAULT_REPLAY_CACHE_MAX_ENTRIES) {
+    const opts: ReplayCacheOptions =
+      typeof optionsOrMaxEntries === 'number'
+        ? { maxEntries: optionsOrMaxEntries }
+        : optionsOrMaxEntries
+    const rawMaxEntries = opts.maxEntries ?? DEFAULT_REPLAY_CACHE_MAX_ENTRIES
+    const rawMaxTtlMs = opts.maxTtlMs ?? DEFAULT_REPLAY_CACHE_MAX_TTL_MS
+    const rawPruneIntervalMs = opts.pruneIntervalMs ?? DEFAULT_REPLAY_CACHE_PRUNE_INTERVAL_MS
+
+    this.maxEntries =
+      Number.isFinite(rawMaxEntries) && rawMaxEntries >= 1
+        ? Math.floor(rawMaxEntries)
+        : DEFAULT_REPLAY_CACHE_MAX_ENTRIES
+    this.maxTtlMs =
+      Number.isFinite(rawMaxTtlMs) && rawMaxTtlMs >= 1
+        ? Math.floor(rawMaxTtlMs)
+        : DEFAULT_REPLAY_CACHE_MAX_TTL_MS
+    this.pruneIntervalMs =
+      Number.isFinite(rawPruneIntervalMs) && rawPruneIntervalMs >= 0
+        ? Math.floor(rawPruneIntervalMs)
+        : DEFAULT_REPLAY_CACHE_PRUNE_INTERVAL_MS
   }
 
-  prune(nowMs = Date.now()): void {
+  prune(nowMs = Date.now()): number {
+    let removed = 0
     for (const [jti, expMs] of this.seen) {
       if (expMs <= nowMs) {
         this.seen.delete(jti)
+        removed += 1
       }
     }
+    this.lastPruneMs = nowMs
+    return removed
   }
 
   has(jti: string, nowMs = Date.now()): boolean {
@@ -115,26 +171,53 @@ export class ReplayCache {
 
   /**
    * Atomically records `jti` if not yet seen. Returns `false` if this `jti` was already used.
+   * Always checks existing unexpired entries BEFORE evicting so replay floods cannot evict
+   * an active `jti` to bypass single-use protection.
    */
   consume(jti: string, expiresAtMs: number, nowMs = Date.now()): boolean {
+    const existing = this.seen.get(jti)
+    if (existing !== undefined) {
+      if (existing > nowMs) {
+        return false
+      }
+      this.seen.delete(jti)
+    }
+
+    // Clamp retention TTL to configured upper bound to prevent immortal entries.
+    const rawExpMs = Number.isFinite(expiresAtMs) ? expiresAtMs : nowMs + this.maxTtlMs
+    const boundedExpMs = Math.min(rawExpMs, nowMs + this.maxTtlMs)
+    if (boundedExpMs <= nowMs) {
+      return true
+    }
+
+    // Opportunistic periodic TTL sweep prevents stale entries from accumulating below maxEntries.
+    if (
+      this.seen.size > 0 &&
+      (this.lastPruneMs === null || nowMs - this.lastPruneMs >= this.pruneIntervalMs)
+    ) {
+      this.prune(nowMs)
+    }
+
     if (this.seen.size >= this.maxEntries) {
       this.prune(nowMs)
       while (this.seen.size >= this.maxEntries) {
         const oldestKey = this.seen.keys().next().value
         if (oldestKey === undefined) break
         this.seen.delete(oldestKey)
+        this._evictedCount += 1
       }
     }
-    const existing = this.seen.get(jti)
-    if (existing !== undefined && existing > nowMs) {
-      return false
-    }
-    this.seen.set(jti, expiresAtMs)
+
+    this.seen.set(jti, boundedExpMs)
     return true
   }
 
   get size(): number {
     return this.seen.size
+  }
+
+  get evictedCount(): number {
+    return this._evictedCount
   }
 }
 
@@ -358,6 +441,21 @@ export function verifyExecToken(
     )
   }
 
+  const requireAllowlist = options?.requireAllowlist ?? isRequireAllowlistEnabled()
+  if (requireAllowlist) {
+    if (
+      allowedCommands === undefined ||
+      allowedCommands.length === 0 ||
+      allowedCommands.every((rule) => !rule.trim())
+    ) {
+      throw new SandboxError(
+        'TOKEN_ALLOWLIST_REQUIRED',
+        'Execution token must specify a non-empty allowedCommands allowlist (fail closed).',
+        403,
+      )
+    }
+  }
+
   if (options?.command !== undefined && allowedCommands !== undefined) {
     assertCommandAllowed(options.command, allowedCommands)
   }
@@ -391,6 +489,8 @@ export interface ScopedTokenVerifierOptions {
   clockSkewSec?: number
   maxTtlSec?: number
   replayCache?: ReplayCache
+  /** Fail closed when token omits or empties `allowedCommands`. Defaults to `SANDBOXD_REQUIRE_ALLOWLIST`. */
+  requireAllowlist?: boolean
   now?: () => number
 }
 
@@ -402,6 +502,7 @@ export class ScopedTokenVerifier {
   readonly replayCache: ReplayCache
   private readonly clockSkewSec: number
   private readonly maxTtlSec: number
+  private readonly requireAllowlist?: boolean
   private readonly now: () => number
 
   constructor(options: ScopedTokenVerifierOptions) {
@@ -410,6 +511,7 @@ export class ScopedTokenVerifier {
     this.replayCache = options.replayCache ?? new ReplayCache()
     this.clockSkewSec = options.clockSkewSec ?? DEFAULT_CLOCK_SKEW_SEC
     this.maxTtlSec = options.maxTtlSec ?? DEFAULT_MAX_TOKEN_TTL_SEC
+    this.requireAllowlist = options.requireAllowlist
     this.now = options.now ?? (() => Date.now())
   }
 
@@ -425,6 +527,7 @@ export class ScopedTokenVerifier {
       consume: overrides?.consume,
       expectedProjectId: overrides?.expectedProjectId,
       command: overrides?.command,
+      requireAllowlist: overrides?.requireAllowlist ?? this.requireAllowlist,
       requestedNetworkMode: overrides?.requestedNetworkMode,
     })
   }
