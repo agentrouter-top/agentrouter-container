@@ -254,7 +254,42 @@ export async function transcribeAudioWithProvider(
   }
 
   const obj = parsed as Record<string, unknown>
-  const text = typeof obj.text === 'string' ? obj.text.trim() : ''
+  let segments: AsrDiarizedSegment[] | undefined
+  if (input.diarize || Array.isArray(obj.segments)) {
+    const rawSegs = Array.isArray(obj.segments) ? obj.segments : []
+    segments = []
+    for (let i = 0; i < rawSegs.length; i += 1) {
+      const item = rawSegs[i]
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const segText = typeof rec.text === 'string' ? rec.text.trim() : ''
+      if (!segText) continue
+      const rawStart = typeof rec.start === 'number' && Number.isFinite(rec.start) ? rec.start : 0
+      const rawEnd = typeof rec.end === 'number' && Number.isFinite(rec.end) ? rec.end : rawStart
+      const start = Math.max(0, Math.round(rawStart * 100) / 100)
+      const end = Math.max(start, Math.round(rawEnd * 100) / 100)
+      const rawSpeaker =
+        typeof rec.speaker === 'string' && rec.speaker.trim().length > 0
+          ? rec.speaker.trim()
+          : 'S01'
+      const rawId =
+        typeof rec.id === 'string' && rec.id.trim().length > 0
+          ? rec.id.trim()
+          : `seg_${String(i + 1).padStart(3, '0')}`
+      segments.push({
+        id: rawId,
+        start,
+        end,
+        text: segText,
+        speaker: rawSpeaker,
+      })
+    }
+  }
+
+  const rawTopText = typeof obj.text === 'string' ? obj.text.trim() : ''
+  const text =
+    rawTopText ||
+    (segments && segments.length > 0 ? segments.map((s) => s.text).join(' ').trim() : '')
   const usageObj =
     obj.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)
       ? (obj.usage as Record<string, unknown>)
@@ -299,38 +334,6 @@ export async function transcribeAudioWithProvider(
 
   const resolvedModel =
     typeof obj.model === 'string' && obj.model.trim().length > 0 ? obj.model.trim() : model
-
-  let segments: AsrDiarizedSegment[] | undefined
-  if (input.diarize || Array.isArray(obj.segments)) {
-    const rawSegs = Array.isArray(obj.segments) ? obj.segments : []
-    segments = []
-    for (let i = 0; i < rawSegs.length; i += 1) {
-      const item = rawSegs[i]
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-      const rec = item as Record<string, unknown>
-      const segText = typeof rec.text === 'string' ? rec.text.trim() : ''
-      if (!segText) continue
-      const rawStart = typeof rec.start === 'number' && Number.isFinite(rec.start) ? rec.start : 0
-      const rawEnd = typeof rec.end === 'number' && Number.isFinite(rec.end) ? rec.end : rawStart
-      const start = Math.max(0, Math.round(rawStart * 100) / 100)
-      const end = Math.max(start, Math.round(rawEnd * 100) / 100)
-      const rawSpeaker =
-        typeof rec.speaker === 'string' && rec.speaker.trim().length > 0
-          ? rec.speaker.trim()
-          : 'S01'
-      const rawId =
-        typeof rec.id === 'string' && rec.id.trim().length > 0
-          ? rec.id.trim()
-          : `seg_${String(i + 1).padStart(3, '0')}`
-      segments.push({
-        id: rawId,
-        start,
-        end,
-        text: segText,
-        speaker: rawSpeaker,
-      })
-    }
-  }
 
   return {
     text,

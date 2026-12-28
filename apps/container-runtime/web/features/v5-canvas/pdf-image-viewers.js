@@ -21,9 +21,9 @@ import {
   el,
   flashFocusPulse,
   formatFileSize,
-  getExt,
   normalizeTextForMatch,
 } from './dom-utils.js'
+export { mountV5ImageViewer } from './image-viewer.js'
 
 export {
   PDF_LANDSCAPE_MAX_WIDTH_PX,
@@ -32,9 +32,34 @@ export {
   computeLogicalPageDimensions,
 }
 
-const SUPPORTED_IMAGE_MIMES = new Set([
-  'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff',
-])
+export const PDF_MAX_CONCURRENT_RENDERS = 2
+
+export function buildPdfDocumentOptions(buffer) {
+  return {
+    data: new Uint8Array(buffer),
+    cMapUrl: '/vendor/pdfjs/cmaps/',
+    cMapPacked: true,
+    standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+    wasmUrl: '/vendor/pdfjs/wasm/',
+    iccUrl: '/vendor/pdfjs/iccs/',
+    useSystemFonts: true,
+    stopAtErrors: false,
+  }
+}
+
+export function isPdfRenderCancelledError(err) {
+  if (!err || typeof err !== 'object') return false
+  const name = String(err.name || '')
+  return name === 'RenderingCancelledException' || name === 'AbortException' || name === 'AbortError'
+}
+
+export function describePdfRenderError(err) {
+  const raw = String(err?.message || '').trim()
+  if (/timeout|timed out/i.test(raw)) return '页面渲染超时，可点击重新渲染或直接下载原文件查看'
+  if (/memory|oom|canvas|alloc|size/i.test(raw)) return '页面图像分辨率较高导致渲染受限，可重新渲染或下载原件'
+  if (/font|cmap|glyph|wasm|jpx|jbig2/i.test(raw)) return '页面包含特殊字体或图像编码，可重新渲染或下载原件查看'
+  return '该页包含复杂版式或图形元素，可重新渲染该页或直接下载原文件查看'
+}
 
 let pdfJsPromise = null
 function defaultLoadPdfJs() {
@@ -92,7 +117,11 @@ export async function mountV5PdfViewer(
   const evictRadius = Math.max(1, Number(virtualWindowRadius) || PDF_VIRTUAL_WINDOW_RADIUS)
   const renderedPages = new Set()
   const renderingPages = new Set()
+  const queuedPages = new Set()
+  const renderQueue = []
+  const activeRenderTasks = new Map()
   const probingPages = new Set()
+  let activeRenderCount = 0
 
   const shell = el('div', { className: 'v5-viewer-shell', dataset: { v5Viewer: 'pdf' } })
   const indEl = el('span', { className: 'v5-vb-ind', text: loadingLabel })
@@ -273,6 +302,20 @@ export async function mountV5PdfViewer(
     const radius = Number.isInteger(Number(radiusOverride)) && Number(radiusOverride) >= 1
       ? Number(radiusOverride)
       : evictRadius
+    // Drop queued or in-flight renders outside the active window so scrolling 24+ page decks never thrashes
+    for (let i = renderQueue.length - 1; i >= 0; i -= 1) {
+      const qEntry = renderQueue[i]
+      if (Math.abs(qEntry.pageNum - centerPageNum) > radius) {
+        renderQueue.splice(i, 1)
+        queuedPages.delete(qEntry.pageNum)
+      }
+    }
+    for (const [pageNum, task] of [...activeRenderTasks.entries()]) {
+      if (Math.abs(pageNum - centerPageNum) > radius) {
+        activeRenderTasks.delete(pageNum)
+        try { task?.cancel?.() } catch { /* ignore */ }
+      }
+    }
     for (const pageNum of [...renderedPages]) {
       if (Math.abs(pageNum - centerPageNum) <= radius || renderingPages.has(pageNum)) continue
       const entry = pageEntries[pageNum - 1]
@@ -336,9 +379,36 @@ export async function mountV5PdfViewer(
     }
   }
 
-  async function renderPdfPage(entry) {
+  async function renderCanvasAttempt(page, dims, logicalVp, dpr, pageNum) {
+    const canvas = el('canvas', { className: 'v5-pdf-canvas' })
+    canvas.width = Math.max(1, Math.round(dims.logicalWidth * dpr))
+    canvas.height = Math.max(1, Math.round(dims.logicalHeight * dpr))
+    canvas.style.width = `${dims.logicalWidth}px`
+    canvas.style.height = `${dims.logicalHeight}px`
+
+    const ctx2d = canvas.getContext?.('2d')
+    if (ctx2d) {
+      const renderTask = page.render({
+        canvasContext: ctx2d,
+        viewport: logicalVp,
+        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+      })
+      activeRenderTasks.set(pageNum, renderTask)
+      try {
+        await renderTask.promise
+      } finally {
+        if (activeRenderTasks.get(pageNum) === renderTask) {
+          activeRenderTasks.delete(pageNum)
+        }
+      }
+    }
+    return canvas
+  }
+
+  async function renderPdfPageNow(entry) {
     if (destroyed || !pdfDoc || renderedPages.has(entry.pageNum) || renderingPages.has(entry.pageNum)) return
     renderingPages.add(entry.pageNum)
+    activeRenderCount += 1
     try {
       const page = await pdfDoc.getPage(entry.pageNum)
       if (destroyed) return
@@ -347,21 +417,20 @@ export async function mountV5PdfViewer(
       entry.dimsProbed = true
       applyEntryDimsPreservingScroll(entry, dims.logicalWidth, dims.logicalHeight)
 
-      const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2)
-      const canvas = el('canvas', { className: 'v5-pdf-canvas' })
-      canvas.width = Math.round(dims.logicalWidth * dpr)
-      canvas.height = Math.round(dims.logicalHeight * dpr)
-      canvas.style.width = `${dims.logicalWidth}px`
-      canvas.style.height = `${dims.logicalHeight}px`
-
-      const ctx2d = canvas.getContext?.('2d')
-      if (ctx2d) {
-        await page.render({
-          canvasContext: ctx2d,
-          viewport: logicalVp,
-          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
-        }).promise
+      const rawDpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2)
+      let canvas = null
+      try {
+        canvas = await renderCanvasAttempt(page, dims, logicalVp, rawDpr, entry.pageNum)
+      } catch (firstErr) {
+        if (destroyed || isPdfRenderCancelledError(firstErr)) throw firstErr
+        // Automatically downgrade HiDPI canvas (dpr > 1 -> 1) once to recover from GPU/memory pressure on large decks
+        if (rawDpr > 1) {
+          canvas = await renderCanvasAttempt(page, dims, logicalVp, 1, entry.pageNum)
+        } else {
+          throw firstErr
+        }
       }
+      if (destroyed) return
       const textLayer = await buildSelectablePdfTextLayer(page, logicalVp, pdfJsRef)
       if (destroyed) return
       if (textLayer) entry.pageText = String(textLayer.textContent || '').trim()
@@ -369,24 +438,56 @@ export async function mountV5PdfViewer(
       renderedPages.add(entry.pageNum)
       applyScale({ force: true })
     } catch (err) {
+      if (destroyed || isPdfRenderCancelledError(err)) return
       console.warn('[v5-pdf] page render failed', entry.pageNum, err)
       if (!destroyed) {
         const retryBtn = el('button', {
-          type: 'button', className: 'v5-z-btn', text: '重试本页',
+          type: 'button', className: 'v5-z-btn v5-pdf-fallback-retry', text: '重新渲染该页',
           dataset: { pdfRetryPage: String(entry.pageNum) },
-          on: { click: () => { renderedPages.delete(entry.pageNum); void renderPdfPage(entry) } },
+          on: { click: () => {
+            renderedPages.delete(entry.pageNum)
+            entry.pageEl.replaceChildren(el('div', { className: 'v5-pdf-page-placeholder', text: `第 ${entry.pageNum} 页 · 正在重新渲染…` }))
+            enqueuePdfPageRender(entry, { front: true })
+          } },
         })
         const dlLink = downloadUrl && downloadUrl !== '#'
-          ? el('a', { className: 'v5-z-btn', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer', download: '', text: '下载原文件' })
+          ? el('a', { className: 'v5-z-btn v5-pdf-fallback-dl', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer', download: '', text: '直接下载原文件' })
           : null
-        entry.pageEl.replaceChildren(
-          el('div', { className: 'v5-pdf-page-fallback' }, el('span', { text: `第 ${entry.pageNum} 页渲染失败` }), retryBtn, dlLink),
-        )
+        entry.pageEl.replaceChildren(el('div', { className: 'v5-pdf-page-fallback', role: 'alert' },
+          el('span', { className: 'v5-pdf-fallback-title', text: `第 ${entry.pageNum} 页渲染失败` }),
+          el('span', { className: 'v5-pdf-fallback-hint', text: describePdfRenderError(err) }),
+          el('div', { className: 'v5-pdf-fallback-actions' }, retryBtn, dlLink),
+        ))
         applyScale({ force: true })
       }
     } finally {
+      activeRenderTasks.delete(entry.pageNum)
       renderingPages.delete(entry.pageNum)
+      activeRenderCount = Math.max(0, activeRenderCount - 1)
+      drainRenderQueue()
     }
+  }
+
+  function drainRenderQueue() {
+    if (destroyed || !pdfDoc) return
+    while (activeRenderCount < PDF_MAX_CONCURRENT_RENDERS && renderQueue.length > 0) {
+      renderQueue.sort(
+        (a, b) => Math.abs(a.pageNum - currentPageNum) - Math.abs(b.pageNum - currentPageNum),
+      )
+      const next = renderQueue.shift()
+      if (!next) break
+      queuedPages.delete(next.pageNum)
+      if (renderedPages.has(next.pageNum) || renderingPages.has(next.pageNum)) continue
+      void renderPdfPageNow(next)
+    }
+  }
+
+  function enqueuePdfPageRender(entry, { front = false } = {}) {
+    if (destroyed || !pdfDoc || !entry || renderedPages.has(entry.pageNum) || renderingPages.has(entry.pageNum) || queuedPages.has(entry.pageNum)) return
+    queuedPages.add(entry.pageNum)
+    if (front) renderQueue.unshift(entry)
+    else renderQueue.push(entry)
+    drainRenderQueue()
   }
 
   function renderNearbyPages(centerPageNum) {
@@ -395,9 +496,14 @@ export async function mountV5PdfViewer(
     probeNearbyViewports(centerPageNum)
     const start = Math.max(1, centerPageNum - 1)
     const end = Math.min(pageEntries.length, centerPageNum + 2)
+    // Enqueue current page first so user sees active slide immediately on 24-page decks
+    const ordered = [centerPageNum]
     for (let p = start; p <= end; p += 1) {
+      if (p !== centerPageNum) ordered.push(p)
+    }
+    for (const p of ordered) {
       const entry = pageEntries[p - 1]
-      if (entry) void renderPdfPage(entry)
+      if (entry) enqueuePdfPageRender(entry)
     }
   }
 
@@ -483,86 +589,107 @@ export async function mountV5PdfViewer(
     : null
   ro?.observe(desk)
 
-  try {
-    const [pdfjsLib, buffer] = await Promise.all([
-      loadPdfJs(),
-      typeof fetchBuffer === 'function' ? fetchBuffer() : null,
-    ])
-    if (destroyed) return { destroy() {} }
-    if (!pdfjsLib || typeof pdfjsLib.getDocument !== 'function' || !buffer) {
-      throw new Error('PDF 渲染引擎暂不可用')
-    }
-    pdfJsRef = pdfjsLib
-    loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) })
-    pdfDoc = await loadingTask.promise
-    if (destroyed) {
-      void (loadingTask?.destroy?.() ?? pdfDoc?.loadingTask?.destroy?.() ?? pdfDoc?.destroy?.())
-      return { destroy() {} }
-    }
-
-    const numPages = Math.max(1, Number(pdfDoc.numPages) || 1)
-    let defaultDims = { logicalWidth: A4_WIDTH_PX, logicalHeight: A4_HEIGHT_PX }
+  async function loadPdfDocumentIntoViewer() {
+    fallbackActive = false
+    pageEntries.length = 0
+    renderedPages.clear()
+    renderingPages.clear()
+    queuedPages.clear()
+    renderQueue.length = 0
+    probingPages.clear()
+    indEl.textContent = loadingLabel
     try {
-      const firstPage = await pdfDoc.getPage(1)
-      if (!destroyed && firstPage && typeof firstPage.getViewport === 'function') {
-        defaultDims = computeLogicalPageDimensions(firstPage.getViewport({ scale: 1 }))
+      const [pdfjsLib, buffer] = await Promise.all([
+        loadPdfJs(),
+        typeof fetchBuffer === 'function' ? fetchBuffer() : null,
+      ])
+      if (destroyed) return
+      if (!pdfjsLib || typeof pdfjsLib.getDocument !== 'function' || !buffer) {
+        throw new Error('PDF 渲染引擎暂不可用')
       }
-    } catch {
-      // keep default portrait A4 dimensions
-    }
-    if (destroyed) {
-      void (loadingTask?.destroy?.() ?? pdfDoc?.loadingTask?.destroy?.() ?? pdfDoc?.destroy?.())
-      return { destroy() {} }
-    }
+      pdfJsRef = pdfjsLib
+      loadingTask = pdfjsLib.getDocument(buildPdfDocumentOptions(buffer))
+      pdfDoc = await loadingTask.promise
+      if (destroyed) {
+        void (loadingTask?.destroy?.() ?? pdfDoc?.loadingTask?.destroy?.() ?? pdfDoc?.destroy?.())
+        return
+      }
 
-    stack.replaceChildren()
-    const clampedInit = Math.min(Math.max(1, initialPage), numPages)
-    for (let p = 1; p <= numPages; p += 1) {
-      const gutterEl = el('div', { className: `v5-pdf-pg-gutter${p === clampedInit ? ' is-cur' : ''}`, text: `P.${p}` })
-      const pageEl = el(
-        'article',
-        { className: 'v5-pdf-page', dataset: { pdfPage: String(p), pageNumber: String(p) } },
-        el('div', { className: 'v5-pdf-page-placeholder', text: `第 ${p} 页 · 正在载入…` }),
-      )
-      const scaleBox = el('div', { className: 'v5-pdf-scale-box' }, pageEl)
-      const wrapEl = el('div', { className: 'v5-pdf-page-wrap', dataset: { pdfPage: String(p) } }, gutterEl, scaleBox)
-      pageEntries.push({
-        pageNum: p,
-        logicalWidth: defaultDims.logicalWidth,
-        logicalHeight: defaultDims.logicalHeight,
-        dimsProbed: p === 1,
-        pageText: '',
-        gutterEl,
-        scaleBox,
-        pageEl,
-        wrapEl,
-        marginCol: null,
-      })
-      stack.appendChild(wrapEl)
-    }
+      const numPages = Math.max(1, Number(pdfDoc.numPages) || 1)
+      let defaultDims = { logicalWidth: A4_WIDTH_PX, logicalHeight: A4_HEIGHT_PX }
+      try {
+        const firstPage = await pdfDoc.getPage(1)
+        if (!destroyed && firstPage && typeof firstPage.getViewport === 'function') {
+          defaultDims = computeLogicalPageDimensions(firstPage.getViewport({ scale: 1 }))
+        }
+      } catch {
+        // keep default portrait A4 dimensions
+      }
+      if (destroyed) {
+        void (loadingTask?.destroy?.() ?? pdfDoc?.loadingTask?.destroy?.() ?? pdfDoc?.destroy?.())
+        return
+      }
 
-    syncMarginNotesDom()
-    indEl.textContent = `第 ${clampedInit} / ${numPages} 页`
-    applyScale({ force: true })
-    renderNearbyPages(clampedInit)
-  } catch (err) {
-    if (destroyed || err?.name === 'AbortError' || err?.code === 20) {
-      return { destroy() {} }
-    }
-    fallbackActive = true
-    if (!destroyed) {
-      indEl.textContent = '原件下载回退'
-      stack.replaceChildren(
-        el(
-          'div',
-          { className: 'v5-fallback-porcelain' },
+      stack.replaceChildren()
+      const clampedInit = Math.min(Math.max(1, initialPage), numPages)
+      for (let p = 1; p <= numPages; p += 1) {
+        const gutterEl = el('div', { className: `v5-pdf-pg-gutter${p === clampedInit ? ' is-cur' : ''}`, text: `P.${p}` })
+        const pageEl = el(
+          'article',
+          { className: 'v5-pdf-page', dataset: { pdfPage: String(p), pageNumber: String(p) } },
+          el('div', { className: 'v5-pdf-page-placeholder', text: `第 ${p} 页 · 正在载入…` }),
+        )
+        const scaleBox = el('div', { className: 'v5-pdf-scale-box' }, pageEl)
+        const wrapEl = el('div', { className: 'v5-pdf-page-wrap', dataset: { pdfPage: String(p) } }, gutterEl, scaleBox)
+        pageEntries.push({
+          pageNum: p,
+          logicalWidth: defaultDims.logicalWidth,
+          logicalHeight: defaultDims.logicalHeight,
+          dimsProbed: p === 1,
+          pageText: '',
+          gutterEl,
+          scaleBox,
+          pageEl,
+          wrapEl,
+          marginCol: null,
+        })
+        stack.appendChild(wrapEl)
+      }
+
+      syncMarginNotesDom()
+      indEl.textContent = `第 ${clampedInit} / ${numPages} 页`
+      applyScale({ force: true })
+      renderNearbyPages(clampedInit)
+    } catch (err) {
+      if (destroyed || err?.name === 'AbortError' || err?.code === 20) {
+        return
+      }
+      fallbackActive = true
+      if (!destroyed) {
+        indEl.textContent = '原件下载回退'
+        const reloadDocBtn = typeof fetchBuffer === 'function'
+          ? el('button', {
+              type: 'button', className: 'v5-hairline-btn', dataset: { pdfReloadDoc: '1' }, text: '重新加载预览',
+              on: { click: () => {
+                stack.replaceChildren(el('div', { className: 'v5-skel-page-card', role: 'status', dataset: { v5PdfLoading: '1' } }, el('div', { className: 'v5-skel-title' }), el('div', { className: 'v5-skel-line is-w92' }), el('div', { className: 'v5-skel-line is-w84' })))
+                void loadPdfDocumentIntoViewer()
+              } },
+            })
+          : null
+        const dlBtn = downloadUrl && downloadUrl !== '#'
+          ? el('a', { className: 'v5-hairline-btn', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer', download: '', text: '直接下载原文件' })
+          : null
+        stack.replaceChildren(el('div', { className: 'v5-fallback-porcelain' },
           el('h3', { className: 'v5-fallback-title', text: file?.filename || 'PDF 文档' }),
-          el('p', { className: 'v5-fallback-sub', text: err?.message || fallbackHint || '当前环境无法直接解析此文档，可下载原件查看。' }),
-          el('a', { className: 'v5-hairline-btn', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer', download: '', text: '下载原文件' }),
-        ),
-      )
+          el('p', { className: 'v5-fallback-sub', text: err?.message || fallbackHint || '当前环境无法直接解析此文档，可重试或直接下载原件查看。' }),
+          el('div', { className: 'v5-pdf-fallback-actions' }, reloadDocBtn, dlBtn),
+        ))
+      }
     }
   }
+
+  await loadPdfDocumentIntoViewer()
+  if (destroyed) return { destroy() {} }
 
   async function getFullTextAsync() {
     if (destroyed || pageEntries.length === 0) return ''
@@ -623,6 +750,12 @@ export async function mountV5PdfViewer(
     setAnnotations(nextList) { activeAnnotations = Array.isArray(nextList) ? [...nextList] : []; syncMarginNotesDom(); applyScale({ force: true }) },
     destroy() {
       destroyed = true
+      renderQueue.length = 0
+      queuedPages.clear()
+      for (const task of activeRenderTasks.values()) {
+        try { task?.cancel?.() } catch { /* ignore */ }
+      }
+      activeRenderTasks.clear()
       if (focusTimer) clearTimeout(focusTimer)
       if (railTimer) clearTimeout(railTimer)
       if (resizeRafId !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(resizeRafId); resizeRafId = null }
@@ -630,122 +763,6 @@ export async function mountV5PdfViewer(
       desk.removeEventListener?.('scroll', updateCurrentPageOnScroll)
       desk.removeEventListener?.('wheel', onPdfWheel)
       try { void (loadingTask?.destroy?.() ?? pdfDoc?.loadingTask?.destroy?.() ?? pdfDoc?.destroy?.()) } catch { /* ignore */ }
-    },
-  }
-}
-
-export async function mountV5ImageViewer(
-  container,
-  { file, fetchBuffer, srcUrl = null, ocrText = null, spaceLabel = '' } = {},
-) {
-  const ext = getExt(file?.filename || file?.path)
-  const rawMime = String(file?.mimeType || '').toLowerCase()
-  if (ext === '.svg' || rawMime === 'image/svg+xml') {
-    const errCard = el(
-      'div',
-      { className: 'v5-img-desk' },
-      el('div', { className: 'v5-fallback-porcelain' }, el('p', { className: 'v5-fallback-title', text: '不支持内联预览 SVG 图像' })),
-    )
-    container.replaceChildren(errCard)
-    return { el: errCard, destroy() {} }
-  }
-
-  let objectUrl = null
-  let resolvedSrc = srcUrl || ''
-  if (!resolvedSrc && typeof fetchBuffer === 'function') {
-    const buf = await fetchBuffer()
-    const mime = SUPPORTED_IMAGE_MIMES.has(rawMime)
-      ? rawMime
-      : `image/${ext.replace('.', '').replace('jpg', 'jpeg') || 'png'}`
-    objectUrl = URL.createObjectURL(new Blob([buf], { type: mime }))
-    resolvedSrc = objectUrl
-  }
-
-  let destroyed = false
-  let scale = 1.0
-  let rotationDeg = 0
-  let showOcr = false
-
-  const shell = el('div', { className: 'v5-viewer-shell', dataset: { v5Viewer: 'image' } })
-  const metaParts = [spaceLabel, file?.bytes ? formatFileSize(file.bytes) : ''].filter(Boolean)
-  const metaEl = el('span', { className: 'v5-vb-meta', text: metaParts.length > 0 ? `· ${metaParts.join(' · ')}` : '' })
-  const pctEl = el('span', { className: 'v5-z-pct', text: '100%' })
-  const btnMinus = el('button', { type: 'button', className: 'v5-z-btn', text: '−', title: '缩小', dataset: { imgAction: 'minus' } })
-  const btnPlus = el('button', { type: 'button', className: 'v5-z-btn', text: '+', title: '放大', dataset: { imgAction: 'plus' } })
-  const btnFit = el('button', { type: 'button', className: 'v5-z-btn is-active', text: '适配', dataset: { imgAction: 'fit' } })
-  const btnRot = el('button', { type: 'button', className: 'v5-z-btn', text: '↻ 旋转', title: '顺时针旋转 90°', dataset: { imgAction: 'rotate' } })
-
-  const bar = el(
-    'div',
-    { className: 'v5-viewer-bar' },
-    el('div', { className: 'v5-vb-left' }, el('span', { className: 'v5-vb-file', text: file?.filename || '图像原件' }), metaEl),
-    el(
-      'div',
-      { className: 'v5-vb-right' },
-      el('div', { className: 'v5-zoom-ctrl', role: 'group', 'aria-label': '图片查看控制' }, btnMinus, pctEl, btnPlus, el('span', { className: 'v5-z-sep', 'aria-hidden': 'true' }), btnFit, btnRot),
-    ),
-  )
-
-  const imgEl = el('img', { className: 'v5-img-element', src: resolvedSrc, alt: file?.filename || '图片预览' })
-  imgEl.addEventListener('load', () => {
-    if (destroyed || !imgEl.naturalWidth || !imgEl.naturalHeight) return
-    const parts = [spaceLabel, `${imgEl.naturalWidth} × ${imgEl.naturalHeight}`, file?.bytes ? formatFileSize(file.bytes) : ''].filter(Boolean)
-    metaEl.textContent = parts.length > 0 ? `· ${parts.join(' · ')}` : ''
-  })
-
-  const frameEl = el('div', { className: 'v5-img-porcelain-frame' }, imgEl)
-  const deskEl = el('div', { className: 'v5-img-desk', tabindex: '-1' }, el('div', { className: 'v5-img-stage' }, frameEl))
-
-  const resolvedOcr = String(ocrText || file?.ocrText || '').trim()
-  if (resolvedOcr) {
-    const ocrDrawer = el(
-      'div',
-      { className: 'v5-img-ocr-drawer is-hidden' },
-      el('div', { className: 'v5-img-ocr-k', text: 'OCR 文本摘录' }),
-      el('div', { className: 'v5-img-ocr-body', text: resolvedOcr }),
-    )
-    const ocrToggle = el('button', {
-      type: 'button', className: 'v5-img-ocr-toggle', text: '查看识图文本',
-      on: { click: () => { showOcr = !showOcr; ocrDrawer.classList.toggle('is-hidden', !showOcr); ocrToggle.textContent = showOcr ? '收起识图文本' : '查看识图文本' } },
-    })
-    deskEl.append(
-      el('div', { className: 'v5-img-whisper-caption' }, el('span', { className: 'v5-img-cap-l' }, el('span', { className: 'v5-img-cap-dot' }), el('span', { text: '已完成 OCR 文本索引' })), ocrToggle),
-      ocrDrawer,
-    )
-  }
-
-  function applyTransform() {
-    frameEl.style.transform = `scale(${scale}) rotate(${rotationDeg}deg)`
-    pctEl.textContent = `${Math.round(scale * 100)}%`
-    btnFit.classList.toggle('is-active', Math.abs(scale - 1.0) < 0.005 && rotationDeg === 0)
-  }
-
-  function onImgWheel(e) {
-    if (destroyed || !e || !(e.ctrlKey || e.metaKey)) return
-    e.preventDefault?.()
-    const delta = Number(e.deltaY) < 0 ? 0.15 : -0.15
-    scale = Math.min(2.0, Math.max(0.45, Math.round((scale + delta) * 100) / 100))
-    applyTransform()
-  }
-
-  btnMinus.addEventListener('click', () => { scale = Math.max(0.45, Math.round((scale - 0.15) * 100) / 100); applyTransform() })
-  btnPlus.addEventListener('click', () => { scale = Math.min(2.0, Math.round((scale + 0.15) * 100) / 100); applyTransform() })
-  btnFit.addEventListener('click', () => { scale = 1.0; rotationDeg = 0; applyTransform() })
-  btnRot.addEventListener('click', () => { rotationDeg = (rotationDeg + 90) % 360; applyTransform() })
-  deskEl.addEventListener('wheel', onImgWheel, { passive: false })
-
-  shell.append(bar, deskEl)
-  container.replaceChildren(shell)
-  applyTransform()
-
-  return {
-    el: shell,
-    getState: () => ({ scale, rotationDeg }),
-    focusTarget() { flashFocusPulse(frameEl, 1500); return true },
-    destroy() {
-      destroyed = true
-      deskEl.removeEventListener?.('wheel', onImgWheel)
-      if (objectUrl) { try { URL.revokeObjectURL(objectUrl) } catch { /* ignore */ } }
     },
   }
 }

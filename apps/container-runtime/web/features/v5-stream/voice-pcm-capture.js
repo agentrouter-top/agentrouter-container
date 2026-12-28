@@ -3,13 +3,31 @@
 // Safari, and Firefox, while providing honest real-time mic metering & calibrated silence detection.
 
 export const PCM_TARGET_SAMPLE_RATE = 16_000
-// Calibrated in the 15x logarithmic gap between -60 dB muted-mic noise floor (~0.00016)
-// and -40 dB quiet speech (~0.00236) so quiet human speech passes while muted mics are caught.
-export const SILENT_MIC_PEAK_RMS = 0.0012
-const QUIET_NORM_MIN_PEAK_ABS = 0.003
+// Calibrated between -60 dB muted-mic noise floor (~0.00016-0.0004) and soft -45 dB
+// laptop speech (~0.0009+) so quiet normal speech passes while genuinely muted mics are caught.
+export const SILENT_MIC_PEAK_RMS = 0.00075
+const QUIET_NORM_MIN_PEAK_ABS = 0.0015
 const QUIET_NORM_MAX_PEAK_ABS = 0.25
 const QUIET_NORM_TARGET_PEAK = 0.5
 const QUIET_NORM_MAX_GAIN = 6
+export const SILENT_MIC_TOAST =
+  '未检测到麦克风声音，请检查电脑麦克风是否静音或浏览器麦克风权限'
+export const MIC_TRACK_MUTED_TOAST =
+  '麦克风当前处于系统静音状态，请在系统声音设置中取消静音后重试'
+export const MIC_TRACK_ENDED_TOAST = '麦克风连接已断开，请检查设备连接后重试'
+export const EMPTY_ASR_TOAST = '未识别到清晰人声，请靠近麦克风重试'
+
+export function classifyVoiceCapturePrecheck(wav, { minPeakRms = SILENT_MIC_PEAK_RMS } = {}) {
+  if (!wav || typeof wav !== 'object') return { ok: true, reason: null, toast: null }
+  if (wav.trackEnded) return { ok: false, reason: 'mic_disconnected', toast: MIC_TRACK_ENDED_TOAST }
+  if (wav.trackMuted && wav.peakRms < minPeakRms) {
+    return { ok: false, reason: 'mic_muted', toast: MIC_TRACK_MUTED_TOAST }
+  }
+  if (wav.trustedMeter && wav.peakRms < minPeakRms) {
+    return { ok: false, reason: 'mic_silent', toast: SILENT_MIC_TOAST }
+  }
+  return { ok: true, reason: null, toast: null }
+}
 const METER_BAR_WEIGHTS = [0.58, 1.0, 0.84, 0.46]
 
 const MIME_TO_EXT = {
@@ -366,7 +384,8 @@ export function createVoiceAudioMonitorAndCapture({
     closeAudioContextSafely(audioContext)
     return null
   }
-  const ctx = audioContext || prewarmAudioContext(win)
+  const ctx =
+    audioContext && audioContext.state !== 'closed' ? audioContext : prewarmAudioContext(win)
   if (!ctx || typeof ctx.createMediaStreamSource !== 'function') {
     closeAudioContextSafely(ctx)
     return null
@@ -385,6 +404,7 @@ export function createVoiceAudioMonitorAndCapture({
   let floatAnalyserPeakRms = 0
   let peakAbs = 0
   let pcmSampleCount = 0
+  let nonZeroSampleCount = 0
   let pcmChunks = []
 
   const sampleRate = Number(ctx.sampleRate) > 0 ? Number(ctx.sampleRate) : 48_000
@@ -419,6 +439,7 @@ export function createVoiceAudioMonitorAndCapture({
         latestPcmRms = rms
         if (rms > pcmPeakRms) pcmPeakRms = rms
         if (framePeak > peakAbs) peakAbs = framePeak
+        if (framePeak > 0) nonZeroSampleCount += 1
         if (pcmSampleCount < maxStoredSamples) {
           const remaining = maxStoredSamples - pcmSampleCount
           const copyLen = Math.min(ch.length, remaining)
@@ -559,21 +580,51 @@ export function createVoiceAudioMonitorAndCapture({
 
     const chunks = pcmChunks
     pcmChunks = []
+    const trackMuted = Boolean(audioTrack?.muted)
+    const trackEnded = Boolean(audioTrack && audioTrack.readyState === 'ended')
 
     if (pcmSampleCount > 0) {
+      // Exact bit-for-bit 0.0 across every sample on an unmuted live track signals a broken
+      // Web Audio pull graph (common with Chromium/Windows virtual devices or mismatched sinks),
+      // NOT a silent user: fall back to MediaRecorder rather than uploading an all-zero WAV or
+      // falsely rejecting valid speech with "未检测到麦克风声音".
+      const allZeroPcm = nonZeroSampleCount === 0 && floatAnalyserPeakRms === 0
+      if (allZeroPcm && !trackMuted && !trackEnded) {
+        return {
+          blob: null,
+          bytes: new Uint8Array(0),
+          mimeType: '',
+          durationMs: 0,
+          byteLength: 0,
+          sampleCount: 0,
+          peakRms: 0,
+          peakAbs: 0,
+          appliedGain: 1,
+          trustedMeter: false,
+          allZeroPcm: true,
+          pcmSampleCount,
+          trackMuted,
+          trackEnded,
+        }
+      }
       const encoded = encodePcmWav16kMono(chunks, sampleRate)
       return {
         ...encoded,
         peakRms: Math.max(pcmPeakRms, encoded.peakRms),
         peakAbs: Math.max(peakAbs, encoded.peakAbs),
         trustedMeter: Boolean(wasRunning),
+        allZeroPcm,
         pcmSampleCount,
-        trackMuted: Boolean(audioTrack?.muted),
+        trackMuted,
+        trackEnded,
       }
     }
 
     const trustedFloatAnalyser = Boolean(
-      wasRunning && floatTimeDomainData && analyserFrameCount >= 5,
+      wasRunning &&
+        floatTimeDomainData &&
+        analyserFrameCount >= 5 &&
+        (floatAnalyserPeakRms > 0 || trackMuted || trackEnded),
     )
     return {
       blob: null,
@@ -586,8 +637,10 @@ export function createVoiceAudioMonitorAndCapture({
       peakAbs,
       appliedGain: 1,
       trustedMeter: trustedFloatAnalyser,
+      allZeroPcm: false,
       pcmSampleCount: 0,
-      trackMuted: Boolean(audioTrack?.muted),
+      trackMuted,
+      trackEnded,
     }
   }
 

@@ -32,6 +32,7 @@ import {
   collectBannerText,
   computeAutoFitColumnWidth,
   computeInitialColumnWidths,
+  computeSheetFitZoom,
   createCellDetailBar,
   createSheetToolbarControls,
   fmtCount,
@@ -69,19 +70,12 @@ export async function mountV5SpreadsheetViewer(
   let selectedGridRow = null
   let parseError = ''
   let wrapMode = 'wrap' // 'wrap' (default) | 'compact'
-  let sheetZoom = 1.0
-  let freezeCol1 = false
-  let visibleBodyLimit = SHEET_ROW_CHUNK_SIZE
-  let showAllCols = false
-  let currentTableEl = null
-  let currentColgroup = null
-  let currentColWidths = []
+  let sheetZoom = 1.0, sheetZoomMode = 'manual', freezeCol1 = false
+  let visibleBodyLimit = SHEET_ROW_CHUNK_SIZE, showAllCols = false
+  let currentTableEl = null, currentColgroup = null, currentColWidths = []
   let currentStats = { totalRows: 0, totalCols: 0, visibleRows: 0, visibleCols: 0 }
-  const colWidthsBySheet = new Map()
-  const rowHeightsBySheet = new Map()
-  const activeInteractionCleanups = []
-  let syncStickyHeadersFn = null
-  let activeSelectionCtrl = null
+  const colWidthsBySheet = new Map(), rowHeightsBySheet = new Map(), activeInteractionCleanups = []
+  let syncStickyHeadersFn = null, activeSelectionCtrl = null
 
   function clearInteractionCleanups() {
     while (activeInteractionCleanups.length > 0) {
@@ -132,22 +126,15 @@ export async function mountV5SpreadsheetViewer(
   function setWrapMode(nextMode) {
     wrapMode = nextMode === 'compact' ? 'compact' : 'wrap'
     toolbarCtrls.syncWrapMode(wrapMode)
-    if (currentTableEl) {
-      currentTableEl.classList.toggle('is-compact', wrapMode === 'compact')
-      syncStickyHeadersFn?.()
-    }
+    if (currentTableEl) { currentTableEl.classList.toggle('is-compact', wrapMode === 'compact'); syncStickyHeadersFn?.() }
   }
-
-  function applySheetZoom(nextZoom) {
+  function applySheetZoom(nextZoom, mode = 'manual') {
+    sheetZoomMode = mode === 'fit' ? 'fit' : 'manual'
     sheetZoom = Math.round(clampNumber(nextZoom, SHEET_ZOOM_MIN, SHEET_ZOOM_MAX) * 100) / 100
-    toolbarCtrls.syncZoom(sheetZoom)
-    if (currentTableEl) {
-      setSafeCssVar(currentTableEl, '--v5-sheet-zoom', sheetZoom)
-      currentColgroup?.applyWidths(currentTableEl, sheetZoom)
-      syncStickyHeadersFn?.()
-    }
+    toolbarCtrls.syncZoom(sheetZoom, sheetZoomMode)
+    if (currentTableEl) { setSafeCssVar(currentTableEl, '--v5-sheet-zoom', sheetZoom); currentColgroup?.applyWidths(currentTableEl, sheetZoom); syncStickyHeadersFn?.() }
   }
-
+  const fitSheetToViewport = () => applySheetZoom(computeSheetFitZoom(scrollWrap.clientWidth || 720, currentColWidths), 'fit')
   function applyFreezeCol1(nextFreeze) {
     freezeCol1 = Boolean(nextFreeze)
     toolbarCtrls.syncFreeze(freezeCol1)
@@ -155,12 +142,9 @@ export async function mountV5SpreadsheetViewer(
   }
 
   const toolbarCtrls = createSheetToolbarControls({
-    initialZoom: sheetZoom,
-    initialFreeze: freezeCol1,
-    initialWrapMode: wrapMode,
-    onZoomChange: applySheetZoom,
-    onToggleFreeze: applyFreezeCol1,
-    onWrapModeChange: setWrapMode,
+    initialZoom: sheetZoom, initialZoomMode: sheetZoomMode, initialFreeze: freezeCol1, initialWrapMode: wrapMode,
+    onZoomChange: (z) => applySheetZoom(z, 'manual'), onZoomFit: fitSheetToViewport,
+    onToggleFreeze: applyFreezeCol1, onWrapModeChange: setWrapMode,
   })
   const detailBar = createCellDetailBar({
     onShowToast,
@@ -179,12 +163,8 @@ export async function mountV5SpreadsheetViewer(
       : null,
   })
 
-  const bar = el(
-    'div',
-    { className: 'v5-viewer-bar v5-sheet-viewer-bar' },
-    el(
-      'div',
-      { className: 'v5-vb-left' },
+  const bar = el('div', { className: 'v5-viewer-bar v5-sheet-viewer-bar' },
+    el('div', { className: 'v5-vb-left' },
       el('span', { className: 'v5-vb-file', text: file?.filename || '电子表格' }),
       el('span', { className: 'v5-vb-meta', text: `· ${Math.max(1, sheets.length)} 张工作表 · 只读预览` }),
     ),
@@ -194,12 +174,20 @@ export async function mountV5SpreadsheetViewer(
   const truncBannerHost = el('div', { className: 'v5-sheet-trunc-host' })
   const scrollWrap = el('div', { className: 'v5-sheet-scroll', tabindex: '0', 'aria-label': '电子表格网格区域' })
   const onSheetWheel = (e) => {
-    if (!e || !(e.ctrlKey || e.metaKey)) return
-    e.preventDefault?.()
-    const delta = Number(e.deltaY) < 0 ? 0.1 : -0.1
-    applySheetZoom(sheetZoom + delta)
+    if (!e) return
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault?.()
+      applySheetZoom(sheetZoom + (Number(e.deltaY) < 0 ? 0.1 : -0.1), 'manual')
+    } else if (e.shiftKey && Math.abs(Number(e.deltaY) || 0) > Math.abs(Number(e.deltaX) || 0)) {
+      e.preventDefault?.()
+      scrollWrap.scrollLeft = Math.max(0, Number(scrollWrap.scrollLeft || 0) + Number(e.deltaY || 0))
+    }
   }
   scrollWrap.addEventListener('wheel', onSheetWheel, { passive: false })
+  const sheetRo = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => { if (!destroyed && sheetZoomMode === 'fit') fitSheetToViewport() })
+    : null
+  sheetRo?.observe(scrollWrap)
   const tabsLeft = el('div', { className: 'v5-sheet-tabs-l', role: 'tablist', 'aria-label': '工作表标签' })
   const tabsRight = el('div', { className: 'v5-sheet-tabs-r' })
   const card = el('div', { className: 'v5-sheet-card' }, truncBannerHost, scrollWrap, el('div', { className: 'v5-sheet-foot-tabs' }, tabsLeft, tabsRight))
@@ -304,6 +292,10 @@ export async function mountV5SpreadsheetViewer(
     const table = el('table', { className: tableCls.join(' ') })
     currentTableEl = table
 
+    if (sheetZoomMode === 'fit') {
+      sheetZoom = computeSheetFitZoom(scrollWrap.clientWidth || 720, currentColWidths)
+      toolbarCtrls.syncZoom(sheetZoom, 'fit')
+    }
     const colgroup = buildSheetColgroup({ visibleCols, colWidths: currentColWidths, zoom: sheetZoom })
     currentColgroup = colgroup
     colgroup.applyWidths(table, sheetZoom)
@@ -576,7 +568,10 @@ export async function mountV5SpreadsheetViewer(
     copySelection: () => activeSelectionCtrl?.copySelection?.(),
     getWrapMode: () => wrapMode,
     getZoom: () => sheetZoom,
-    setZoom: (z) => applySheetZoom(z),
+    getZoomMode: () => sheetZoomMode,
+    setZoom: (z) => applySheetZoom(z, 'manual'),
+    fitToWidth: fitSheetToViewport,
+    applyScale: () => { if (sheetZoomMode === 'fit') fitSheetToViewport() },
     isFreezeCol1: () => freezeCol1,
     setFreezeCol1: (next) => applyFreezeCol1(next),
     getColumnWidth: (colIdx) => currentColWidths[colIdx] ?? null,
@@ -613,6 +608,7 @@ export async function mountV5SpreadsheetViewer(
     },
     destroy() {
       destroyed = true
+      sheetRo?.disconnect()
       scrollWrap.removeEventListener?.('wheel', onSheetWheel)
       clearInteractionCleanups()
       detailBar.destroy()

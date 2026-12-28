@@ -125,6 +125,16 @@ export function computeInitialColumnWidths(visibleCols, rawRows, struct, savedCo
   return widths
 }
 
+export function computeSheetFitZoom(viewportWidth, colWidths, rowNumWidth = SHEET_ROW_NUM_WIDTH_PX) {
+  const availW = Math.max(240, Number(viewportWidth) || 0)
+  const widths = Array.isArray(colWidths) ? colWidths : []
+  if (widths.length === 0) return 1.0
+  let totalBaseW = Number(rowNumWidth) || SHEET_ROW_NUM_WIDTH_PX
+  for (const w of widths) totalBaseW += clampNumber(w || 110, SHEET_COL_MIN_PX, SHEET_COL_MAX_PX)
+  if (totalBaseW <= availW) return 1.0
+  return Math.round(clampNumber((availW - 4) / totalBaseW, SHEET_ZOOM_MIN, 1.0) * 100) / 100
+}
+
 export function buildSheetColgroup({ visibleCols, colWidths, zoom = 1 }) {
   const colgroupEl = el('colgroup')
   colgroupEl.appendChild(el('col', { className: 'v5-sheet-col-rownum', style: { width: `${SHEET_ROW_NUM_WIDTH_PX}px` } }))
@@ -256,13 +266,16 @@ export function attachRowResizeHandle({ rowNumTd, tr, rowIdx, excelRow, getRowHe
 
 export function createSheetToolbarControls({
   initialZoom = 1.0,
+  initialZoomMode = 'manual',
   initialFreeze = false,
   initialWrapMode = 'wrap',
   onZoomChange = null,
+  onZoomFit = null,
   onToggleFreeze = null,
   onWrapModeChange = null,
 } = {}) {
   let currentZoom = clampNumber(initialZoom, SHEET_ZOOM_MIN, SHEET_ZOOM_MAX)
+  let currentZoomMode = initialZoomMode === 'fit' ? 'fit' : 'manual'
   let currentFreeze = Boolean(initialFreeze)
   let currentWrap = initialWrapMode === 'compact' ? 'compact' : 'wrap'
 
@@ -301,26 +314,38 @@ export function createSheetToolbarControls({
     const pct = Math.round(z * 100)
     return el('button', {
       type: 'button',
-      className: `v5-z-btn v5-sheet-zoom-preset${Math.abs(currentZoom - z) < 0.01 ? ' is-active' : ''}`,
+      className: `v5-z-btn v5-sheet-zoom-preset${currentZoomMode !== 'fit' && Math.abs(currentZoom - z) < 0.01 ? ' is-active' : ''}`,
       text: `${pct}%`,
       dataset: { sheetZoomPreset: String(pct) },
       on: { click: () => onZoomChange?.(z) },
     })
   })
+  const fitBtn = el('button', {
+    type: 'button',
+    className: `v5-z-btn v5-sheet-zoom-fit${currentZoomMode === 'fit' ? ' is-active' : ''}`,
+    text: '自适应',
+    title: '自动缩放以适配当前可视宽度',
+    'aria-pressed': currentZoomMode === 'fit' ? 'true' : 'false',
+    dataset: { sheetZoomFit: '1' },
+    on: { click: () => onZoomFit?.() },
+  })
   const zoomCtrl = el(
     'div',
     { className: 'v5-zoom-ctrl v5-sheet-zoom-ctrl', role: 'group', 'aria-label': '表格缩放比例' },
-    btnMinus, pctEl, btnPlus, el('span', { className: 'v5-z-sep', 'aria-hidden': 'true' }), ...presetBtns,
+    btnMinus, pctEl, btnPlus, el('span', { className: 'v5-z-sep', 'aria-hidden': 'true' }), ...presetBtns, fitBtn,
   )
 
   return {
     freezeBtn,
     zoomCtrl,
     wrapToggle,
-    syncZoom(nextZoom) {
+    syncZoom(nextZoom, nextMode = 'manual') {
       currentZoom = clampNumber(nextZoom, SHEET_ZOOM_MIN, SHEET_ZOOM_MAX)
+      currentZoomMode = nextMode === 'fit' ? 'fit' : 'manual'
       pctEl.textContent = `${Math.round(currentZoom * 100)}%`
-      presetBtns.forEach((btn, idx) => btn.classList.toggle('is-active', Math.abs(currentZoom - SHEET_ZOOM_PRESETS[idx]) < 0.01))
+      presetBtns.forEach((btn, idx) => btn.classList.toggle('is-active', currentZoomMode !== 'fit' && Math.abs(currentZoom - SHEET_ZOOM_PRESETS[idx]) < 0.01))
+      fitBtn.classList.toggle('is-active', currentZoomMode === 'fit')
+      fitBtn.setAttribute('aria-pressed', currentZoomMode === 'fit' ? 'true' : 'false')
     },
     syncFreeze(nextFreeze) {
       currentFreeze = Boolean(nextFreeze)
