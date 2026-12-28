@@ -218,6 +218,9 @@ export {
 export {
   ILINK_UPLOAD_MEDIA_TYPE,
   WECHAT_OUTBOUND_CDN_MAX_RETRIES,
+  WECHAT_OUTBOUND_LARGE_FILE_MAX_RETRIES,
+  WECHAT_OUTBOUND_LARGE_FILE_THRESHOLD_BYTES,
+  WECHAT_OUTBOUND_LARGE_FILE_TIMEOUT_MS,
   WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS,
   aesEcbPaddedSize,
   buildWechatCdnUploadUrl,
@@ -263,6 +266,9 @@ export interface ExternalIngestConfig {
   urlIngestAllowedPorts: Set<number>
   wechatOutboundFileMaxBytes?: number
   wechatOutboundMaxAttachments?: number
+  wechatOutboundUploadTimeoutMs?: number
+  wechatOutboundLargeFileThresholdBytes?: number
+  wechatOutboundLargeFileTimeoutMs?: number
   wechatOutboundTotalUploadBudgetMs?: number
   isProduction: boolean
   authMode?: AuthMode
@@ -346,6 +352,27 @@ export function loadExternalIngestConfig(
       1,
       EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_HARD_MAX_ATTACHMENTS,
     ),
+    wechatOutboundUploadTimeoutMs: parseBoundedIntEnv(
+      env,
+      'WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS',
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS,
+      500,
+      60_000,
+    ),
+    wechatOutboundLargeFileThresholdBytes: parseBoundedIntEnv(
+      env,
+      'WECHAT_OUTBOUND_LARGE_FILE_THRESHOLD_BYTES',
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_LARGE_FILE_THRESHOLD_BYTES,
+      1_024,
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_FILE_HARD_MAX_BYTES,
+    ),
+    wechatOutboundLargeFileTimeoutMs: parseBoundedIntEnv(
+      env,
+      'WECHAT_OUTBOUND_LARGE_FILE_TIMEOUT_MS',
+      EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_LARGE_FILE_TIMEOUT_MS,
+      500,
+      45_000,
+    ),
     wechatOutboundTotalUploadBudgetMs: parseBoundedIntEnv(
       env,
       'WECHAT_OUTBOUND_TOTAL_UPLOAD_BUDGET_MS',
@@ -367,6 +394,8 @@ export interface WechatIlinkRuntimeOptions {
   outboundFileMaxBytes?: number
   outboundMaxAttachments?: number
   outboundUploadTimeoutMs?: number
+  outboundLargeFileThresholdBytes?: number
+  outboundLargeFileTimeoutMs?: number
   outboundTotalUploadBudgetMs?: number
   decodeSilkToWav?: (silkBytes: Uint8Array) => Promise<Uint8Array>
   getUpdatesTimeoutMs?: number
@@ -549,7 +578,13 @@ export class ExternalIngestDomain {
       outboundFileMaxBytes: wxOpts.outboundFileMaxBytes ?? resolvedConfig.wechatOutboundFileMaxBytes,
       outboundMaxAttachments:
         wxOpts.outboundMaxAttachments ?? resolvedConfig.wechatOutboundMaxAttachments,
-      outboundUploadTimeoutMs: wxOpts.outboundUploadTimeoutMs,
+      outboundUploadTimeoutMs:
+        wxOpts.outboundUploadTimeoutMs ?? resolvedConfig.wechatOutboundUploadTimeoutMs,
+      outboundLargeFileThresholdBytes:
+        wxOpts.outboundLargeFileThresholdBytes ??
+        resolvedConfig.wechatOutboundLargeFileThresholdBytes,
+      outboundLargeFileTimeoutMs:
+        wxOpts.outboundLargeFileTimeoutMs ?? resolvedConfig.wechatOutboundLargeFileTimeoutMs,
       outboundTotalUploadBudgetMs:
         wxOpts.outboundTotalUploadBudgetMs ?? resolvedConfig.wechatOutboundTotalUploadBudgetMs,
       cdnBaseUrl: wxOpts.cdnBaseUrl,

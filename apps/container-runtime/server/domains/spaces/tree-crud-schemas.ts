@@ -407,7 +407,53 @@ export function normalizeFolderPath(raw: string, allowEmpty = true): string {
   return parsed.data
 }
 
-export function normalizeSafeUploadRelativePath(raw: string): string {
+// Matches standard ASCII file extensions (e.g. `.txt`, `.md`, `.json`, `.7z`, `.3gp`),
+// while avoiding mistaking numeric version folders (`v1.4`) or CJK numbered folders (`01.正式件`)
+// for filenames with extensions.
+const LIKELY_FILE_EXT_RE = /^\.(?:[a-z][a-z0-9]{0,11}|7z|3gp)$/i
+
+export function hasLikelyFileExtension(segment: string): boolean {
+  const ext = path.posix.extname(String(segment ?? '').trim())
+  return Boolean(ext && LIKELY_FILE_EXT_RE.test(ext))
+}
+
+/**
+ * Pure bare-directory guard for internal `store.uploadFile` / `uploadFileStream` callers:
+ * if `relativePath` ends with `/` or `\` or its final segment has no file extension while
+ * `filename` has a real file extension (and differs from the final segment), auto-joins
+ * `path.posix.join(cleanDir, filename)` so distinct files never collide onto a bare directory
+ * `fileId`. Does not block internal `.ar-*` paths used by system/test fixtures (HTTP routes
+ * enforce full `normalizeSafeUploadRelativePath` rejection).
+ */
+export function resolveBareDirectoryUploadPath(
+  rawRelativePath: string,
+  rawFilename?: string,
+): string {
+  const trimmed = String(rawRelativePath ?? '').trim()
+  const filename = String(rawFilename ?? '').trim()
+  if (!trimmed || !filename || filename.includes('/') || filename.includes('\\')) {
+    return rawRelativePath
+  }
+  const trailingSlash = trimmed.endsWith('/') || trimmed.endsWith('\\')
+  const clean = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
+  const segments = clean.split('/').filter(Boolean)
+  if (segments.length === 0) return rawRelativePath
+  const lastSeg = segments[segments.length - 1]!
+  if (
+    trailingSlash ||
+    (!hasLikelyFileExtension(lastSeg) &&
+      hasLikelyFileExtension(filename) &&
+      lastSeg.toLowerCase() !== filename.toLowerCase())
+  ) {
+    return path.posix.join(...segments, filename)
+  }
+  return rawRelativePath
+}
+
+export function normalizeSafeUploadRelativePath(
+  raw: string,
+  fallbackFilename?: string,
+): string {
   const trimmed = String(raw ?? '').trim()
   if (
     !trimmed ||
@@ -420,6 +466,7 @@ export function normalizeSafeUploadRelativePath(raw: string): string {
   ) {
     throw new HttpError(400, 'invalid_path', `Unsafe upload path "${raw}"`)
   }
+  const trailingSlash = trimmed.endsWith('/') || trimmed.endsWith('\\')
   const clean = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
   const segments = clean.split('/')
   for (const seg of segments) {
@@ -427,7 +474,24 @@ export function normalizeSafeUploadRelativePath(raw: string): string {
       throw new HttpError(400, 'invalid_path', `Invalid or reserved path segment "${seg}"`)
     }
   }
-  const parsed = SafeRelativePathSchema.safeParse(clean)
+  const trimmedFallback = fallbackFilename !== undefined ? String(fallbackFilename).trim() : ''
+  if (trimmedFallback) {
+    const safeFallback = validateSafeNodeName(trimmedFallback, 260)
+    if (/^\.ar-/i.test(safeFallback)) {
+      throw new HttpError(400, 'invalid_path', `Invalid or reserved path segment "${safeFallback}"`)
+    }
+    const lastSeg = segments[segments.length - 1]!
+    if (
+      trailingSlash ||
+      (!hasLikelyFileExtension(lastSeg) &&
+        hasLikelyFileExtension(safeFallback) &&
+        lastSeg.toLowerCase() !== safeFallback.toLowerCase())
+    ) {
+      segments.push(safeFallback)
+    }
+  }
+  const normalized = path.posix.join(...segments)
+  const parsed = SafeRelativePathSchema.safeParse(normalized)
   if (!parsed.success) {
     throw new HttpError(400, 'invalid_path', `Invalid upload path "${raw}"`)
   }

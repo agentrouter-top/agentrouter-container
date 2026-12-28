@@ -1736,6 +1736,12 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
               item.filename !== undefined
                 ? sanitizeDeliverableFilename(item.filename)
                 : sanitized.filename
+            const normalizedInput = explicitPath.trim().replace(/\\/g, '/')
+            if (remotePath !== normalizedInput) {
+              process.stderr.write(
+                `[agent-bridge:publish] normalized relativePath ${JSON.stringify(explicitPath)} -> ${JSON.stringify(remotePath)}\n`,
+              )
+            }
           } else {
             filename = sanitizeDeliverableFilename(rawDefaultName)
             remotePath = SafeRelativePathSchema.parse(filename)

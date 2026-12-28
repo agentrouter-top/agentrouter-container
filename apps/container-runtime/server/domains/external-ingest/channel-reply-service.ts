@@ -92,6 +92,8 @@ export interface ChannelReplyServiceOptions {
   outboundFileMaxBytes?: number
   outboundMaxAttachments?: number
   outboundUploadTimeoutMs?: number
+  outboundLargeFileThresholdBytes?: number
+  outboundLargeFileTimeoutMs?: number
   outboundTotalUploadBudgetMs?: number
   cdnBaseUrl?: string
   cdnUploadOptions?: WechatCdnUploadSecurityOptions
@@ -119,6 +121,8 @@ export class ChannelReplyService {
   private readonly outboundFileMaxBytes: number
   private readonly outboundMaxAttachments: number
   private readonly outboundUploadTimeoutMs: number
+  private readonly outboundLargeFileThresholdBytes: number
+  private readonly outboundLargeFileTimeoutMs: number
   private readonly outboundTotalUploadBudgetMs: number
   private readonly defaultCdnBaseUrl: string
   private readonly cdnUploadOptions?: WechatCdnUploadSecurityOptions
@@ -159,6 +163,20 @@ export class ChannelReplyService {
       500,
       Math.floor(
         options.outboundUploadTimeoutMs ?? EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS,
+      ),
+    )
+    this.outboundLargeFileThresholdBytes = Math.max(
+      1,
+      Math.floor(
+        options.outboundLargeFileThresholdBytes ??
+          EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_LARGE_FILE_THRESHOLD_BYTES,
+      ),
+    )
+    this.outboundLargeFileTimeoutMs = Math.max(
+      500,
+      Math.floor(
+        options.outboundLargeFileTimeoutMs ??
+          EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_LARGE_FILE_TIMEOUT_MS,
       ),
     )
     this.outboundTotalUploadBudgetMs = Math.max(
@@ -658,6 +676,8 @@ export class ChannelReplyService {
           defaultCdnBaseUrl: this.defaultCdnBaseUrl,
           outboundFileMaxBytes: this.outboundFileMaxBytes,
           outboundUploadTimeoutMs: this.outboundUploadTimeoutMs,
+          outboundLargeFileThresholdBytes: this.outboundLargeFileThresholdBytes,
+          outboundLargeFileTimeoutMs: this.outboundLargeFileTimeoutMs,
           outboundTotalUploadBudgetMs: this.outboundTotalUploadBudgetMs,
           storage: this.storage,
           store: this.store,

@@ -97,6 +97,17 @@ export function sanitizeRelativeSegments(rawPath: string): string[] {
 
 const MAX_DELIVERABLE_REL_PATH_LEN = 256
 
+// Matches standard ASCII file extensions (e.g. `.txt`, `.md`, `.json`, `.7z`, `.3gp`),
+// while avoiding mistaking numeric version folders (`v1.4`) or numbered folders (`01.archive`)
+// for filenames with extensions.
+const LIKELY_FILE_EXT_RE = /^\.(?:[a-z][a-z0-9]{0,11}|7z|3gp)$/i
+
+/** Returns true when a path segment appears to end with a real file extension. */
+export function hasLikelyFileExtension(segment: string): boolean {
+  const ext = path.posix.extname(String(segment ?? '').trim())
+  return Boolean(ext && LIKELY_FILE_EXT_RE.test(ext))
+}
+
 /**
  * Validate and sanitize a single deliverable filename (no path separators, traversal,
  * null bytes, control chars, drive letters, or reserved `.ar-*` prefix).
@@ -133,6 +144,11 @@ export function sanitizeDeliverableFilename(
  * Sanitize an optional clean relative path for deliverables (e.g. `reports/summary.txt`).
  * Rejects path traversal (`.` / `..`), reserved `.ar-*` segments, null bytes, control characters,
  * leading slashes, Windows drive letters, and paths exceeding 256 characters.
+ *
+ * When `rawPath` is a directory path (ends with `/` or `\`, or has no file extension while
+ * `fallbackFilename` has a file extension and differs from the last segment), auto-joins
+ * `path.posix.join(cleanDir, safeFallback)` to prevent distinct files from colliding onto the
+ * same bare-directory `fileId`.
  */
 export function sanitizeDeliverableRelativePath(
   rawPath: string,
@@ -169,8 +185,21 @@ export function sanitizeDeliverableRelativePath(
       throw new Error(`Trailing-slash deliverable path requires a filename: ${JSON.stringify(rawPath)}`)
     }
     safeSegments.push(sanitizeDeliverableFilename(fallbackFilename, { allowPinnedReadmeName: true }))
+  } else if (fallbackFilename) {
+    const lastSegment = safeSegments[safeSegments.length - 1]!
+    if (!hasLikelyFileExtension(lastSegment)) {
+      const safeFallback = sanitizeDeliverableFilename(fallbackFilename, {
+        allowPinnedReadmeName: true,
+      })
+      if (
+        hasLikelyFileExtension(safeFallback) &&
+        lastSegment.toLowerCase() !== safeFallback.toLowerCase()
+      ) {
+        safeSegments.push(safeFallback)
+      }
+    }
   }
-  const remotePath = safeSegments.join('/')
+  const remotePath = path.posix.join(...safeSegments)
   if (remotePath.length > MAX_DELIVERABLE_REL_PATH_LEN) {
     throw new Error(
       `Deliverable relativePath exceeds ${MAX_DELIVERABLE_REL_PATH_LEN} characters: ${remotePath.length}`,
