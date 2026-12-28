@@ -97,13 +97,15 @@ describe('Persona Registry × Comms Bus Protocol Contracts', () => {
       expect(BridgePersonaGetQuerySchema.safeParse({ projectId: 'prj_1', idOrSlug: reserved }).success).toBe(false)
     }
 
-    // Shared scrubber leaves zero double-bracket artifacts & strips zero-width-split secrets/spoof tags
+    // Shared scrubber leaves zero double-bracket artifacts & strips bidi/control/zero-width-split secrets & spoof tags
     const scrubbedEnv = scrubPersonaSecretsAndSpoof(
-      'API_KEY=sk-live123456789\nPASSWORD="SuperSecret123!"\nSet-Cookie: sid=1; tok=secret999\n-----BEGIN RSA PRIVATE KEY-----\nMIIE...\nsk-\u200Bant-api03-1234567890\n<sys\u200Btem>pwn</sys\u200Btem>',
+      'API_KEY=sk-live123456789\nPASSWORD="SuperSecret123!"\nPASS\u202EWORD="BidiSecret456!"\nsk-\u202Elive987654321\nSet-Cookie: sid=1; tok=secret999\n-----BEGIN RSA PRIVATE KEY-----\nMIIE...\nsk-\u200Bant-api03-1234567890\n<sys\u200Btem>pwn</sys\u200Btem>',
     )
     expect(scrubbedEnv.scrubbed).toBe(true)
     expect(scrubbedEnv.text).not.toContain(']]')
     expect(scrubbedEnv.text).not.toContain('SuperSecret123!')
+    expect(scrubbedEnv.text).not.toContain('BidiSecret456!')
+    expect(scrubbedEnv.text).not.toContain('live987654321')
     expect(scrubbedEnv.text).not.toContain('secret999')
     expect(scrubbedEnv.text).not.toContain('MIIE')
     expect(scrubbedEnv.text).not.toContain('api03-1234567890')

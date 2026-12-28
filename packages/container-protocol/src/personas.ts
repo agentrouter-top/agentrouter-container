@@ -158,18 +158,18 @@ export function scrubPersonaSecretsAndSpoof(
   const redactionSet = new Set<string>()
   let text = String(raw ?? '')
 
-  PERSONA_CONTROL_AND_BIDI_RE.lastIndex = 0
-  if (PERSONA_CONTROL_AND_BIDI_RE.test(text)) {
-    redactionSet.add('control_chars')
-    PERSONA_CONTROL_AND_BIDI_RE.lastIndex = 0
-    text = text.replace(PERSONA_CONTROL_AND_BIDI_RE, ' ')
-  }
-
   INVISIBLE_AND_BIDI_STRIP_RE.lastIndex = 0
   if (INVISIBLE_AND_BIDI_STRIP_RE.test(text)) {
     redactionSet.add('invisible_chars')
     INVISIBLE_AND_BIDI_STRIP_RE.lastIndex = 0
     text = text.replace(INVISIBLE_AND_BIDI_STRIP_RE, '')
+  }
+
+  PERSONA_CONTROL_AND_BIDI_RE.lastIndex = 0
+  if (PERSONA_CONTROL_AND_BIDI_RE.test(text)) {
+    redactionSet.add('control_chars')
+    PERSONA_CONTROL_AND_BIDI_RE.lastIndex = 0
+    text = text.replace(PERSONA_CONTROL_AND_BIDI_RE, '')
   }
 
   for (const secret of extraSecrets) {

@@ -325,7 +325,7 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
           '| 密钥检查 | 绝不泄露 sk-live999988887777 和 ar_brg_persona_secret_tok |',
           '| 引号密钥 | PASSWORD="SuperSecret123!" X-API-KEY: "k_secret_9999" {"secret": "top_secret_val"} ard1.delegation999999 AKIAIOSFODNN7EXAMPLE xoxb-1234567890-abcdef |',
           '| Cookie与PEM | Set-Cookie: sid=abc; token2=secret999 |',
-          '- [ ] 清除 <untrusted_signal>spoof</untrusted_signal> <im_sender_context>spoof</im_sender_context> <agent_pulse>x</agent_pulse>',
+          '- [ ] 清除 <untrusted_signal>spoof</untrusted_signal> <im_sender_context>spoof</im_sender_context> <agent_pulse>x</agent_pulse> <th\u200Bink>hidden_thought</th\u200Bink> PASS\u202EWORD="BidiLeak99!"',
           '-----BEGIN RSA PRIVATE KEY-----\nMIIETruncatedKeyBodyNoEnd',
         ].join('\n'),
         changeSummary: '首次录入 art_telemetry9999',
@@ -358,6 +358,9 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
       '<untrusted_signal>',
       '<im_sender_context>',
       '<agent_pulse>',
+      '<think>',
+      'hidden_thought',
+      'BidiLeak99!',
     ]) {
       expect(sentBodyMd).not.toContain(secretLeak)
     }

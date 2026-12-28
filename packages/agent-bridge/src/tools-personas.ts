@@ -63,7 +63,8 @@ export function scrubPersonaMarkdownForTransport(
   raw: string,
   secrets: readonly string[],
 ): string {
-  const xmlClean = stripInternalXmlTags(raw)
+  const firstPass = scrubPersonaSecretsAndSpoof(raw, secrets).text
+  const xmlClean = stripInternalXmlTags(firstPass)
   const canonicalClean = scrubPersonaSecretsAndSpoof(xmlClean, secrets).text
   const scrubbed = scrubSignalText(canonicalClean, secrets).replace(/\r\n?/g, '\n').trim()
   return scrubbed.slice(0, PERSONA_BODY_MAX_CHARS) || '[REDACTED]'
@@ -74,7 +75,8 @@ function scrubPersonaShortForTransport(
   maxChars: number,
   secrets: readonly string[],
 ): string {
-  const xmlClean = stripInternalXmlTags(raw)
+  const firstPass = scrubPersonaSecretsAndSpoof(raw, secrets).text
+  const xmlClean = stripInternalXmlTags(firstPass)
   const canonicalClean = scrubPersonaSecretsAndSpoof(xmlClean, secrets).text
   return (
     scrubSignalText(canonicalClean, secrets)
