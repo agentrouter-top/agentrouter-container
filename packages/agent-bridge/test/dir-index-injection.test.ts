@@ -150,12 +150,12 @@ describe('Directory Index Bridge Injection, Smart Gating, < 3 KB summaryOnly & R
     expect(blockMatch).not.toBeNull()
     expect(blockMatch![0]!.length).toBeLessThanOrEqual(DIR_INDEX_LIMITS.PROMPT_MAX_CHARS)
 
-    // Verify AGENTS.md Section 1 also lists `<directory_index>` in forbidden vocabulary
+    // Verify AGENTS.md Section 1 also lists `directory_index` in forbidden vocabulary
     const agentsMd = await readFile(
       path.join(captured[0]!.sandboxDir, CLOUD_WORKSPACE_AGENTS_MD_FILENAME),
       'utf8',
     )
-    expect(agentsMd).toContain('`<directory_index>`')
+    expect(agentsMd).toContain('`directory_index`')
 
     const stateAfterT1 = await readWatchState(workDir, project.id)
     expect(stateAfterT1?.lastIndexedFilesSignature).toMatch(/^[a-f0-9]{24}$/)

@@ -238,7 +238,7 @@ describe('KV-Cache-Safe Tail <im_sender_context>, 12-Tag XML Stripping & 5-Stage
     // 100% deterministic byte-static AGENTS.md (KV cache untouched!)
     expect(agents1).toBe(agents2)
     expect(agents1).toContain('Deliverable Style Lock (HARD INVARIANT)')
-    expect(agents1).toContain('<im_sender_context>')
+    expect(agents1).toContain('im_sender_context')
     expect(agents1).toContain('purposeful visuals')
     expect(agents1).toContain('independent evidence-backed verification')
 
