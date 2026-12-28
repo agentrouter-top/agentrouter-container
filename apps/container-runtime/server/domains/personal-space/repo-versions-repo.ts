@@ -187,12 +187,16 @@ function synthesizeLegacyVersions(
   projectId: string,
   visibleFiles: SandboxFile[],
 ): RepoVersionItem[] {
+  const byLatest = (a: SandboxFile, b: SandboxFile): number =>
+    (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt) ||
+    b.createdAt.localeCompare(a.createdAt)
+
   const prioritized = [...visibleFiles]
     .filter((f) => f.area === 'deliverables' || f.path.toLowerCase() === 'readme.md' || Boolean(f.version))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .sort(byLatest)
     .slice(0, 20)
 
-  const list = prioritized.length > 0 ? prioritized : [...visibleFiles].slice(-5).reverse()
+  const list = prioritized.length > 0 ? prioritized : [...visibleFiles].sort(byLatest).slice(0, 5)
   return list.map((file, idx) => ({
     id: `syn_${file.id}`,
     projectId,
@@ -205,7 +209,7 @@ function synthesizeLegacyVersions(
     path: file.path,
     sha256: file.sha256,
     createdBy: file.uploadedBy === 'customer' ? 'customer' : 'agent',
-    createdAt: file.createdAt,
+    createdAt: file.updatedAt ?? file.createdAt,
     hasContentSnapshot: isTextDiffableFile(file.filename, file.mimeType),
     synthetic: true,
   }))

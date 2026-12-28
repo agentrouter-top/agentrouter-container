@@ -94,6 +94,39 @@ export function normalizeMetadata(raw: unknown): Record<string, unknown> {
   return {}
 }
 
+export function compareArtifactViews(a: ProjectArtifactView, b: ProjectArtifactView): number {
+  return (
+    a.displayOrder - b.displayOrder ||
+    Date.parse(b.updatedAt) - Date.parse(a.updatedAt) ||
+    Date.parse(a.createdAt) - Date.parse(b.createdAt)
+  )
+}
+
+export function shouldUpdateExistingPublishedArtifact(input: {
+  existing: Record<string, unknown>
+  fileRow: Record<string, unknown>
+  nextKind: string
+  nextTitle: string
+  nextSummary: string
+  nextIncludeInPack: boolean
+  nextTitleCustom: boolean
+}): boolean {
+  const { existing, fileRow } = input
+  const prevMeta = normalizeMetadata(existing.metadata_json)
+  const metaChanged =
+    input.nextKind !== String(existing.kind) ||
+    input.nextTitle !== String(existing.title) ||
+    input.nextSummary !== String(existing.summary ?? '') ||
+    input.nextIncludeInPack !== Boolean(existing.include_in_pack) ||
+    input.nextTitleCustom !== Boolean(prevMeta.titleCustom)
+  if (metaChanged) return true
+  const toMs = (v: unknown): number =>
+    v instanceof Date ? v.getTime() : new Date(String(v ?? '')).getTime()
+  const fileTs = toMs(fileRow.updated_at ?? fileRow.created_at)
+  const artTs = toMs(existing.updated_at ?? existing.created_at)
+  return Number.isFinite(fileTs) && Number.isFinite(artTs) && fileTs > artTs
+}
+
 export function buildArtifactViewFromJoinedRow(
   row: Record<string, unknown>,
   hideWorking: boolean,
