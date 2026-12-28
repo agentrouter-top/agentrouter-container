@@ -35,6 +35,7 @@ import {
   bucketToDefaultArea,
   generateUniqueSiblingName,
   joinRelativePath,
+  resolveBareDirectoryUploadPath,
   splitParentAndName,
   type LifecycleBucket,
 } from './tree-crud-schemas.ts'
@@ -456,16 +457,21 @@ export class SandboxFilesDomain {
     allowLockedConsultUpload?: boolean
     maxProjectStorageBytes?: number
   }): Promise<UploadedSandboxFileResult> {
+    const effectiveRelativePath =
+      input.area === 'deliverables'
+        ? resolveBareDirectoryUploadPath(input.relativePath, input.filename)
+        : input.relativePath
+
     const canInPlaceDeliverable = isDeliverableInPlaceCandidate({
       uploadedBy: input.uploadedBy,
       area: input.area,
       filename: input.filename,
-      relativePath: input.relativePath,
+      relativePath: effectiveRelativePath,
     })
     const isAgentDeliverableReadme =
       input.uploadedBy === 'agent' &&
       input.area === 'deliverables' &&
-      isPinnedReadmeFile({ filename: input.filename, path: input.relativePath })
+      isPinnedReadmeFile({ filename: input.filename, path: effectiveRelativePath })
 
     const { project } = await this.runUploadPreCheck({
       projectId: input.projectId,
@@ -474,7 +480,7 @@ export class SandboxFilesDomain {
       allowLockedConsultUpload: input.allowLockedConsultUpload,
       maxProjectStorageBytes: input.maxProjectStorageBytes,
       incomingBytes: input.data.byteLength,
-      replaceableDeliverablePath: canInPlaceDeliverable ? input.relativePath : undefined,
+      replaceableDeliverablePath: canInPlaceDeliverable ? effectiveRelativePath : undefined,
     })
 
     const fileId = `fil_${randomUUID().slice(0, 12)}`
@@ -483,7 +489,7 @@ export class SandboxFilesDomain {
       projectId: project.id,
       area: input.area,
       fileId,
-      relativePath: input.relativePath,
+      relativePath: effectiveRelativePath,
       data: input.data,
       expectedSha256: input.expectedSha256,
     })
@@ -498,7 +504,7 @@ export class SandboxFilesDomain {
             project,
             fileId,
             area: input.area,
-            relativePath: input.relativePath,
+            relativePath: effectiveRelativePath,
             filename: input.filename,
             mimeType: input.mimeType,
             version: input.version,
@@ -541,7 +547,7 @@ export class SandboxFilesDomain {
           project.subject,
           input.area,
           input.lifecycleBucket ?? null,
-          input.relativePath,
+          effectiveRelativePath,
           input.filename,
           input.mimeType,
           stored.bytes,
@@ -584,16 +590,21 @@ export class SandboxFilesDomain {
       )
     }
 
+    const effectiveRelativePath =
+      input.area === 'deliverables'
+        ? resolveBareDirectoryUploadPath(input.relativePath, input.filename)
+        : input.relativePath
+
     const canInPlaceDeliverable = isDeliverableInPlaceCandidate({
       uploadedBy: input.uploadedBy,
       area: input.area,
       filename: input.filename,
-      relativePath: input.relativePath,
+      relativePath: effectiveRelativePath,
     })
     const isAgentDeliverableReadme =
       input.uploadedBy === 'agent' &&
       input.area === 'deliverables' &&
-      isPinnedReadmeFile({ filename: input.filename, path: input.relativePath })
+      isPinnedReadmeFile({ filename: input.filename, path: effectiveRelativePath })
 
     const maxStorage = Number(input.maxProjectStorageBytes ?? 0)
     const enforceStorageQuota = Number.isFinite(maxStorage) && maxStorage > 0
@@ -605,7 +616,7 @@ export class SandboxFilesDomain {
       allowLockedConsultUpload: input.allowLockedConsultUpload,
       maxProjectStorageBytes: enforceStorageQuota ? maxStorage : 0,
       incomingBytes: input.declaredBytes,
-      replaceableDeliverablePath: canInPlaceDeliverable ? input.relativePath : undefined,
+      replaceableDeliverablePath: canInPlaceDeliverable ? effectiveRelativePath : undefined,
     })
 
     const fileId = `fil_${randomUUID().slice(0, 12)}`
@@ -616,7 +627,7 @@ export class SandboxFilesDomain {
       projectId: project.id,
       area: input.area,
       fileId,
-      relativePath: input.relativePath,
+      relativePath: effectiveRelativePath,
       stream: input.stream,
       maxBytes: input.maxFileBytes,
       maxRemainingProjectBytes: remainingBytes,
@@ -633,7 +644,7 @@ export class SandboxFilesDomain {
             project,
             fileId,
             area: input.area,
-            relativePath: input.relativePath,
+            relativePath: effectiveRelativePath,
             filename: input.filename,
             mimeType: input.mimeType,
             version: input.version,
@@ -676,7 +687,7 @@ export class SandboxFilesDomain {
           project.subject,
           input.area,
           input.lifecycleBucket ?? null,
-          input.relativePath,
+          effectiveRelativePath,
           input.filename,
           input.mimeType,
           stored.bytes,

@@ -361,14 +361,14 @@ export async function routeBridge(
     if (method === 'POST' && (rest === '/sandbox/files' || rest === '/files')) {
       const bytes = await readRawBody(req, config.maxUploadBytes)
       const area = SandboxAreaSchema.parse(headerStr(req, 'x-sandbox-area') ?? 'deliverables')
-      const relPath = normalizeSafeUploadRelativePath(
-        decodeHeaderValue(headerStr(req, 'x-sandbox-path') ?? ''),
-      )
-      const rawFilename =
-        decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '') ||
-        relPath.split('/').pop() ||
-        'file'
-      const filename = validateSafeNodeName(rawFilename, 256)
+      const rawPathHeader = decodeHeaderValue(headerStr(req, 'x-sandbox-path') ?? '')
+      const rawFilenameHeader = decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '').trim()
+      const validatedFilenameHeader = rawFilenameHeader
+        ? validateSafeNodeName(rawFilenameHeader, 256)
+        : undefined
+      const relPath = normalizeSafeUploadRelativePath(rawPathHeader, validatedFilenameHeader)
+      const filename =
+        validatedFilenameHeader ?? validateSafeNodeName(relPath.split('/').pop() || 'file', 256)
       const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
       const versionHeader = headerStr(req, 'x-sandbox-version')
       const expectedSha256 = headerStr(req, 'x-sandbox-sha256')

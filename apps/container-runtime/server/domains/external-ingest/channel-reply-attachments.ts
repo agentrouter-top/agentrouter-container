@@ -392,6 +392,8 @@ export async function prepareAndUploadReplyAttachments(input: {
   defaultCdnBaseUrl: string
   outboundFileMaxBytes: number
   outboundUploadTimeoutMs: number
+  outboundLargeFileThresholdBytes?: number
+  outboundLargeFileTimeoutMs?: number
   outboundTotalUploadBudgetMs?: number
   storage?: SandboxStorage
   store: ContainerStore
@@ -504,6 +506,8 @@ export async function prepareAndUploadReplyAttachments(input: {
         cdnBaseUrl: input.creds.cdn_baseurl || input.defaultCdnBaseUrl,
         maxBytes: input.outboundFileMaxBytes,
         timeoutMs: Math.min(input.outboundUploadTimeoutMs, remainingTotalMs),
+        largeFileThresholdBytes: input.outboundLargeFileThresholdBytes,
+        largeFileTimeoutMs: input.outboundLargeFileTimeoutMs,
         cdnUploadOptions: input.cdnUploadOptions,
       })
       readyToSendFiles.push({ index: i, target, cleanFilename, mediaKind, uploaded })

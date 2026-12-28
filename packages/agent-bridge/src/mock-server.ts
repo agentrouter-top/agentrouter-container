@@ -8,6 +8,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import path from 'node:path'
+import { hasLikelyFileExtension } from './path-safety.ts'
 import {
   ABP_PROTOCOL_VERSION,
   ArchiveProjectArtifactInputSchema,
@@ -1449,10 +1451,26 @@ export class InMemoryContainerServer {
     if (method === 'POST' && rest === '/sandbox/files') {
       const bytes = await readRawBody(req)
       const area = SandboxAreaSchema.parse(headerStr(req, 'x-sandbox-area') ?? 'deliverables')
+      const rawRelPath = decodeURIComponent(headerStr(req, 'x-sandbox-path') ?? '').trim()
+      const rawFilenameHeader = decodeURIComponent(headerStr(req, 'x-sandbox-filename') ?? '').trim()
+      const trailingSlash = rawRelPath.endsWith('/') || rawRelPath.endsWith('\\')
+      const cleanRelPath = rawRelPath.replace(/\\/g, '/').replace(/\/+$/, '')
+      const segments = cleanRelPath.split('/').filter(Boolean)
+      if (rawFilenameHeader && segments.length > 0) {
+        const lastSeg = segments[segments.length - 1]!
+        if (
+          trailingSlash ||
+          (!hasLikelyFileExtension(lastSeg) &&
+            hasLikelyFileExtension(rawFilenameHeader) &&
+            lastSeg.toLowerCase() !== rawFilenameHeader.toLowerCase())
+        ) {
+          segments.push(rawFilenameHeader)
+        }
+      }
       const relPath = SafeRelativePathSchema.parse(
-        decodeURIComponent(headerStr(req, 'x-sandbox-path') ?? ''),
+        segments.length > 0 ? path.posix.join(...segments) : cleanRelPath,
       )
-      const filename = decodeURIComponent(headerStr(req, 'x-sandbox-filename') ?? relPath.split('/').pop() ?? 'file')
+      const filename = rawFilenameHeader || relPath.split('/').pop() || 'file'
       const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
       const versionHeader = headerStr(req, 'x-sandbox-version')
       const expectedSha = headerStr(req, 'x-sandbox-sha256')

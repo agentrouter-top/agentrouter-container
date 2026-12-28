@@ -68,6 +68,158 @@ describe('PR #96 Bridge: Clean Versionless Deliverable Paths, Hostile Path Rejec
       filename: 'README.md',
     })
     expect(() => sanitizeDeliverableRelativePath('deliverables/', 'README.md')).toThrow()
+    expect(() => sanitizeDeliverableRelativePath('deliverables', 'README.md')).toThrow()
+  })
+
+  it('sanitizeDeliverableRelativePath auto-joins bare directory paths with fallback filename while preserving explicit file paths and extensionless names', () => {
+    expect(sanitizeDeliverableRelativePath('deliverables', '需求说明_V1.4.pptx')).toEqual({
+      remotePath: 'deliverables/需求说明_V1.4.pptx',
+      filename: '需求说明_V1.4.pptx',
+    })
+    expect(sanitizeDeliverableRelativePath('deliverables/', 'a.docx')).toEqual({
+      remotePath: 'deliverables/a.docx',
+      filename: 'a.docx',
+    })
+    expect(sanitizeDeliverableRelativePath('deliverables\\', 'b.pptx')).toEqual({
+      remotePath: 'deliverables/b.pptx',
+      filename: 'b.pptx',
+    })
+    expect(sanitizeDeliverableRelativePath('正式件', 'a.docx')).toEqual({
+      remotePath: '正式件/a.docx',
+      filename: 'a.docx',
+    })
+    expect(sanitizeDeliverableRelativePath('01.正式件', 'b.pptx')).toEqual({
+      remotePath: '01.正式件/b.pptx',
+      filename: 'b.pptx',
+    })
+    // Explicit full file path preserved untouched
+    expect(sanitizeDeliverableRelativePath('deliverables/custom.docx', 'a.docx')).toEqual({
+      remotePath: 'deliverables/custom.docx',
+      filename: 'custom.docx',
+    })
+    // Extensionless intentional names preserved cleanly
+    expect(sanitizeDeliverableRelativePath('LICENSE', 'LICENSE')).toEqual({
+      remotePath: 'LICENSE',
+      filename: 'LICENSE',
+    })
+    expect(sanitizeDeliverableRelativePath('docs/Makefile', 'Makefile')).toEqual({
+      remotePath: 'docs/Makefile',
+      filename: 'Makefile',
+    })
+    expect(sanitizeDeliverableRelativePath('docs/', 'Makefile')).toEqual({
+      remotePath: 'docs/Makefile',
+      filename: 'Makefile',
+    })
+  })
+
+  it('container_publish_deliverables prevents fileId collision when relativePath is a bare directory across distinct files', async () => {
+    const server = new InMemoryContainerServer({ bridgeToken: 'brg_dir_collision' })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-dir-collision-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    const { project } = (await (
+      await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'sub_dir_collision' },
+        body: JSON.stringify({ title: 'Bare Dir Collision Guard' }),
+      })
+    ).json()) as { project: { id: string } }
+
+    const client = new AgentBridgeClient({
+      baseUrl,
+      token: 'brg_dir_collision',
+      agentId: 'agent-dir-collision',
+    })
+    const tools = createBridgeTools({
+      client,
+      heartbeats: new HeartbeatManager(client),
+      workDir,
+    })
+    const publishTool = tools.find((t) => t.name === 'container_publish_deliverables')!
+
+    const fileA = path.join(workDir, 'a.docx')
+    const fileB = path.join(workDir, 'b.pptx')
+    const fileLicense = path.join(workDir, 'LICENSE')
+    await writeFile(fileA, 'DOCX-CONTENT-ALPHA', 'utf8')
+    await writeFile(fileB, 'PPTX-CONTENT-BETA', 'utf8')
+    await writeFile(fileLicense, 'MIT-LICENSE-TEXT', 'utf8')
+
+    // Case 1: bare "deliverables" + "deliverables/" + "正式件" + explicit full path + extensionless name
+    const res = (await publishTool.execute({
+      projectId: project.id,
+      version: 'v1.4',
+      title: '正式件汇总 v1.4',
+      summary: '防止目录路径覆盖',
+      files: [
+        { localPath: fileA, relativePath: 'deliverables' },
+        { localPath: fileB, relativePath: 'deliverables' },
+        { localPath: fileA, relativePath: 'deliverables/' },
+        { localPath: fileB, relativePath: '正式件' },
+        { localPath: fileA, relativePath: '正式件' },
+        { localPath: fileA, relativePath: 'deliverables/custom.docx' },
+        { localPath: fileLicense, relativePath: 'LICENSE' },
+      ],
+    })) as { deliverables: Array<{ fileId: string; filename: string; path: string }> }
+
+    expect(res.deliverables.map((d) => d.path)).toEqual([
+      'deliverables/a.docx',
+      'deliverables/b.pptx',
+      'deliverables/a.docx',
+      '正式件/b.pptx',
+      '正式件/a.docx',
+      'deliverables/custom.docx',
+      'LICENSE',
+    ])
+    // deliverables/a.docx & deliverables/b.pptx MUST have distinct fileIds (zero overwrite!)
+    expect(res.deliverables[0]!.fileId).not.toBe(res.deliverables[1]!.fileId)
+    // deliverables/ + a.docx resolves to same normalized path as deliverables + a.docx
+    expect(res.deliverables[2]!.fileId).toBe(res.deliverables[0]!.fileId)
+    // 正式件/b.pptx & 正式件/a.docx MUST have distinct fileIds
+    expect(res.deliverables[3]!.fileId).not.toBe(res.deliverables[4]!.fileId)
+    // explicit full path preserved untouched with its own fileId
+    expect(res.deliverables[5]!.path).toBe('deliverables/custom.docx')
+    expect(res.deliverables[5]!.fileId).not.toBe(res.deliverables[0]!.fileId)
+    // extensionless LICENSE preserved cleanly
+    expect(res.deliverables[6]!.path).toBe('LICENSE')
+    expect(res.deliverables[6]!.filename).toBe('LICENSE')
+
+    // Verify stored bytes of BOTH deliverables/a.docx and deliverables/b.pptx are intact (zero overwrite)
+    const dlA = await client.downloadFile(project.id, res.deliverables[0]!.fileId)
+    const dlB = await client.downloadFile(project.id, res.deliverables[1]!.fileId)
+    expect(Buffer.from(dlA.bytes).toString('utf8')).toBe('DOCX-CONTENT-ALPHA')
+    expect(Buffer.from(dlB.bytes).toString('utf8')).toBe('PPTX-CONTENT-BETA')
+
+    // Direct non-bridge HTTP upload to mock-server with bare directory path also normalizes cleanly
+    const rawUp1 = await fetch(`${baseUrl}/api/bridge/v1/projects/${project.id}/sandbox/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer brg_dir_collision',
+        'X-Sandbox-Area': 'deliverables',
+        'X-Sandbox-Path': 'raw-dir',
+        'X-Sandbox-Filename': 'one.docx',
+      },
+      body: Buffer.from('RAW-ONE', 'utf8'),
+    })
+    const rawUp2 = await fetch(`${baseUrl}/api/bridge/v1/projects/${project.id}/sandbox/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer brg_dir_collision',
+        'X-Sandbox-Area': 'deliverables',
+        'X-Sandbox-Path': 'raw-dir',
+        'X-Sandbox-Filename': 'two.pptx',
+      },
+      body: Buffer.from('RAW-TWO', 'utf8'),
+    })
+    expect(rawUp1.status).toBe(201)
+    expect(rawUp2.status).toBe(201)
+    const rawJson1 = (await rawUp1.json()) as { file: { id: string; path: string } }
+    const rawJson2 = (await rawUp2.json()) as { file: { id: string; path: string } }
+    expect(rawJson1.file.path).toBe('raw-dir/one.docx')
+    expect(rawJson2.file.path).toBe('raw-dir/two.pptx')
+    expect(rawJson1.file.id).not.toBe(rawJson2.file.id)
   })
 
   it('container_publish_deliverables publishes at clean versionless root/subfolder paths, iterates in place in mock-server, and preserves fileId backward compatibility', async () => {

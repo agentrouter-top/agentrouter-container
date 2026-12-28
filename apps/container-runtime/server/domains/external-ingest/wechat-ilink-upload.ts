@@ -50,7 +50,12 @@ export const ILINK_UPLOAD_MEDIA_TYPE = Object.freeze({
 
 export const WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS =
   EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS
+export const WECHAT_OUTBOUND_LARGE_FILE_THRESHOLD_BYTES =
+  EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_LARGE_FILE_THRESHOLD_BYTES
+export const WECHAT_OUTBOUND_LARGE_FILE_TIMEOUT_MS =
+  EXTERNAL_INGEST_DEFAULTS.WECHAT_OUTBOUND_LARGE_FILE_TIMEOUT_MS
 export const WECHAT_OUTBOUND_CDN_MAX_RETRIES = 3
+export const WECHAT_OUTBOUND_LARGE_FILE_MAX_RETRIES = 1
 
 const ALLOWED_HTTPS_PORTS = new Set([443])
 const HEX_32_RE = /^[a-f0-9]{32}$/i
@@ -145,6 +150,10 @@ export interface UploadWechatIlinkFileInput {
   cdnBaseUrl?: string | null
   maxBytes?: number
   timeoutMs?: number
+  /** Byte threshold at or above which fast-fallback timeout & single-attempt retry budget applies (default 1 MiB). */
+  largeFileThresholdBytes?: number
+  /** Total upload deadline (ms) for attachments >= `largeFileThresholdBytes` (default 12_000ms). */
+  largeFileTimeoutMs?: number
   signal?: AbortSignal
   cdnUploadOptions?: WechatCdnUploadSecurityOptions
 }
@@ -455,7 +464,22 @@ export async function uploadWechatIlinkFile(
   }
 
   const mediaType = input.mediaType ?? ILINK_UPLOAD_MEDIA_TYPE.FILE
-  const timeoutMs = Math.max(500, Math.floor(input.timeoutMs ?? WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS))
+  const largeFileThresholdBytes = Math.max(
+    1,
+    Math.floor(input.largeFileThresholdBytes ?? WECHAT_OUTBOUND_LARGE_FILE_THRESHOLD_BYTES),
+  )
+  const largeFileTimeoutMs = Math.max(
+    500,
+    Math.floor(input.largeFileTimeoutMs ?? WECHAT_OUTBOUND_LARGE_FILE_TIMEOUT_MS),
+  )
+  const isLargeFile = rawSize >= largeFileThresholdBytes
+  const requestedTimeoutMs = Math.max(
+    500,
+    Math.floor(input.timeoutMs ?? WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS),
+  )
+  const timeoutMs = isLargeFile
+    ? Math.min(requestedTimeoutMs, largeFileTimeoutMs)
+    : requestedTimeoutMs
   const uploadDeadlineMs = Date.now() + timeoutMs
   const rawFileMd5 = createHash('md5').update(input.plaintext).digest('hex')
   const filekey = randomBytes(16).toString('hex')
@@ -540,9 +564,12 @@ export async function uploadWechatIlinkFile(
     ciphertext.byteLength,
   )
   const injectedCdnFetch = input.cdnUploadOptions?.fetchImpl
+  const defaultMaxRetries = isLargeFile
+    ? WECHAT_OUTBOUND_LARGE_FILE_MAX_RETRIES
+    : WECHAT_OUTBOUND_CDN_MAX_RETRIES
   const maxRetries = Math.max(
     1,
-    Math.min(5, Math.floor(input.cdnUploadOptions?.maxRetries ?? WECHAT_OUTBOUND_CDN_MAX_RETRIES)),
+    Math.min(5, Math.floor(input.cdnUploadOptions?.maxRetries ?? defaultMaxRetries)),
   )
   const retryDelayMs = Math.max(0, Math.floor(input.cdnUploadOptions?.retryDelayMs ?? 150))
 
@@ -632,12 +659,14 @@ export async function uploadWechatIlinkFile(
       break
     } catch (err) {
       lastError = err
-      // Security blocks, 4xx client errors, and caller aborts NEVER retry.
+      // Security blocks, 4xx client errors, caller aborts, and CDN timeouts NEVER retry
+      // (retrying after a timeout multiplies stall latency when CDN is unresponsive).
       if (
         err instanceof HttpError &&
         (err.code === 'wechat_cdn_ssrf_blocked' ||
           err.code === 'wechat_cdn_upload_client_error' ||
-          err.code === 'wechat_cdn_upload_aborted')
+          err.code === 'wechat_cdn_upload_aborted' ||
+          err.code === 'wechat_cdn_upload_timeout')
       ) {
         throw err
       }

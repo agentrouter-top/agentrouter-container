@@ -103,7 +103,9 @@ export const EXTERNAL_INGEST_DEFAULTS = Object.freeze({
   WECHAT_OUTBOUND_FILE_HARD_MAX_BYTES: 50 * 1024 * 1024, // 50 MiB hard ceiling
   WECHAT_OUTBOUND_MAX_ATTACHMENTS: 3, // default max attachments per reply
   WECHAT_OUTBOUND_HARD_MAX_ATTACHMENTS: 5, // hard max attachments per reply
-  WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS: 45_000, // 45s per-file upload deadline (cross-border >1MB safe)
+  WECHAT_OUTBOUND_UPLOAD_TIMEOUT_MS: 45_000, // 45s per-file upload deadline (<1 MiB native delivery)
+  WECHAT_OUTBOUND_LARGE_FILE_THRESHOLD_BYTES: 1024 * 1024, // 1 MiB threshold for fast-fallback budget
+  WECHAT_OUTBOUND_LARGE_FILE_TIMEOUT_MS: 12_000, // 12s fast-fallback deadline for >=1 MiB uploads
   WECHAT_OUTBOUND_TOTAL_UPLOAD_BUDGET_MS: 60_000, // 60s total multi-file upload budget (< 90s Bridge timeout)
 })
 
