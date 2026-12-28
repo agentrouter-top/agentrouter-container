@@ -407,7 +407,7 @@ export function normalizeFolderPath(raw: string, allowEmpty = true): string {
   return parsed.data
 }
 
-// Matches standard ASCII file extensions (e.g. `.docx`, `.pptx`, `.xlsx`, `.md`, `.7z`, `.3gp`),
+// Matches standard ASCII file extensions (e.g. `.txt`, `.md`, `.json`, `.7z`, `.3gp`),
 // while avoiding mistaking numeric version folders (`v1.4`) or CJK numbered folders (`01.正式件`)
 // for filenames with extensions.
 const LIKELY_FILE_EXT_RE = /^\.(?:[a-z][a-z0-9]{0,11}|7z|3gp)$/i
