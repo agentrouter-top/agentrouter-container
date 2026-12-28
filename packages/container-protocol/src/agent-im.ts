@@ -356,6 +356,8 @@ export const ImVoiceDeliverySummarySchema = z.object({
   fileId: z.string().max(128).optional(),
   shareUrl: z.string().max(2048).optional(),
   skippedReason: z.string().max(64).optional(),
+  fallbackReason: z.string().max(64).optional(),
+  errorDetail: z.string().max(240).optional(),
 })
 export type ImVoiceDeliverySummary = z.infer<typeof ImVoiceDeliverySummarySchema>
 

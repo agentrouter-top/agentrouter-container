@@ -6,6 +6,11 @@ import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.
 import { mergeAutoReleaseSubjectsFromOverrides } from '../domains/operator/operator-overrides-query.ts'
 import { isLiveTeamBoardSseEvent } from '../domains/projects/event-hydration.ts'
 import {
+  getSseProjectHub,
+  notifyProjectEvent,
+  type SseProjectSubscriber,
+} from '../domains/projects/sse-project-hub.ts'
+import {
   buildExportDocxFilename,
   extractMarkdownTitle,
   isDocxFile,
@@ -31,7 +36,10 @@ export function contentDispositionInline(filename: string): string {
   return `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
 }
 
-export { isLiveTeamBoardSseEvent }
+export { getSseProjectHub, isLiveTeamBoardSseEvent, notifyProjectEvent }
+
+// Drop stalled SSE subscribers whose socket write buffer exceeds 2 MiB to prevent unbounded RAM growth.
+const MAX_SSE_BACKPRESSURE_BYTES = 2 * 1024 * 1024
 
 export function openSseStream(
   ctx: RouteContext,
@@ -54,14 +62,11 @@ export function openSseStream(
   const buildHash = typeof ctx.getBuildHash === 'function' ? ctx.getBuildHash() : ''
   res.write(`event: server_hello\ndata: ${JSON.stringify({ projectId, buildHash })}\n\n`)
 
-  let lastSentSeq = Math.max(0, initialAfterSeq)
-  let initialSynced = false
   let closed = false
-  let draining = false
-  let drainRequested = false
   let pendingSseBytesOut = 0
   let sseTrafficTimer: ReturnType<typeof setTimeout> | null = null
   let unregisterDeferredFlush: (() => void) | null = null
+  let unsubscribeFromHub: (() => void) | null = null
 
   const flushSseTraffic = () => {
     if (sseTrafficTimer) {
@@ -89,6 +94,15 @@ export function openSseStream(
   }
 
   const writeSseFrame = (frame: string) => {
+    if (closed) return
+    if (res.writableEnded || res.destroyed) {
+      cleanup(false)
+      return
+    }
+    if (typeof res.writableLength === 'number' && res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+      cleanup(false)
+      return
+    }
     res.write(frame)
     pendingSseBytesOut += Buffer.byteLength(frame, 'utf8')
     if (!closed) {
@@ -118,49 +132,29 @@ export function openSseStream(
     }
   }
 
-  const drain = async () => {
-    if (closed) return
-    if (draining) {
-      drainRequested = true
-      return
-    }
-    draining = true
-    try {
-      while (!closed) {
-        drainRequested = false
-        const page = await ctx.store.getEvents(projectId, {
-          afterSeq: lastSentSeq,
-          limit: 100,
-          expectedSubject: access,
-        })
-        for (const evt of page.events) {
-          if (closed) break
-          if (evt.seq > lastSentSeq) {
-            lastSentSeq = evt.seq
-            if (isCustomerNonOperator && !liveTeamBoardEntitled && isLiveTeamBoardSseEvent(evt)) {
-              continue
-            }
-            writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
-          }
-        }
-        if (page.lastSeq > lastSentSeq) {
-          lastSentSeq = page.lastSeq
-        }
-        if (!page.hasMore && !drainRequested) {
-          if (!initialSynced && !closed) {
-            initialSynced = true
-            writeSseFrame(
-              `event: sse_synced\ndata: ${JSON.stringify({ projectId, lastSeq: lastSentSeq })}\n\n`,
-            )
-          }
-          break
-        }
+  const hubSubscriber: SseProjectSubscriber = {
+    lastSentSeq: Math.max(0, initialAfterSeq),
+    initialSynced: false,
+    isCustomerNonOperator,
+    liveTeamBoardEntitled,
+    isManualReleaseActive: () => manualReleaseActive,
+    isClosed: () => closed,
+    deliverEvent: (evt) => {
+      try {
+        writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
+      } catch {
+        cleanup(false)
       }
-    } catch {
-      // Transient DB errors will retry on the next poll tick unless closed.
-    } finally {
-      draining = false
-    }
+    },
+    deliverSynced: (lastSeq) => {
+      try {
+        writeSseFrame(
+          `event: sse_synced\ndata: ${JSON.stringify({ projectId, lastSeq })}\n\n`,
+        )
+      } catch {
+        cleanup(false)
+      }
+    },
   }
 
   let lastStoredReleaseMode: string = initialDeliveryReleaseMode ?? 'auto'
@@ -203,9 +197,6 @@ export function openSseStream(
           'manual_release'
       })
       .catch(() => {})
-  }
-  const onNudge = () => {
-    void drain()
   }
   const onStudioStatus = (studioStatus: unknown) => {
     if (closed) return
@@ -339,7 +330,6 @@ export function openSseStream(
       cleanup()
     }
   }
-  const eventChannel = `project:${projectId}`
   const studioChannel = `studio_status:${projectId}`
   const usageChannel = `usage_status:${projectId}`
   const annotationChannel = `annotation:${projectId}`
@@ -353,7 +343,6 @@ export function openSseStream(
   const autoReleaseOverrideChannel = projectOwnerSubject
     ? `auto_release_override:${projectOwnerSubject}`
     : null
-  ctx.store.eventsBus.on(eventChannel, onNudge)
   ctx.store.eventsBus.on(studioChannel, onStudioStatus)
   ctx.store.eventsBus.on(usageChannel, onUsageStatus)
   ctx.store.eventsBus.on(annotationChannel, onAnnotationEvent)
@@ -367,11 +356,6 @@ export function openSseStream(
   if (autoReleaseOverrideChannel) {
     ctx.store.eventsBus.on(autoReleaseOverrideChannel, onAutoReleaseOverride)
   }
-
-  const pollTimer = setInterval(() => {
-    void drain()
-  }, ctx.config.ssePollIntervalMs)
-  pollTimer.unref?.()
 
   const keepaliveTimer = setInterval(() => {
     if (closed) return
@@ -406,7 +390,10 @@ export function openSseStream(
       }
     }
     closed = true
-    clearInterval(pollTimer)
+    if (unsubscribeFromHub) {
+      unsubscribeFromHub()
+      unsubscribeFromHub = null
+    }
     clearInterval(keepaliveTimer)
     if (immediate) {
       flushSseTraffic()
@@ -418,7 +405,6 @@ export function openSseStream(
       unregisterDeferredFlush = ctx.store.registerDeferredTrafficFlush(flushSseTraffic)
       scheduleSseTrafficFlush(1000)
     }
-    ctx.store.eventsBus.off(eventChannel, onNudge)
     ctx.store.eventsBus.off(studioChannel, onStudioStatus)
     ctx.store.eventsBus.off(usageChannel, onUsageStatus)
     ctx.store.eventsBus.off(annotationChannel, onAnnotationEvent)
@@ -442,9 +428,13 @@ export function openSseStream(
 
   ctx.activeSseCleanups.add(cleanup)
   req.on('close', () => cleanup(false))
+  req.on('aborted', () => cleanup(false))
   res.on('close', () => cleanup(false))
 
-  void drain()
+  const hub = getSseProjectHub(ctx.store)
+  unsubscribeFromHub = hub.subscribe(projectId, hubSubscriber, {
+    pollIntervalMs: ctx.config.ssePollIntervalMs,
+  })
 }
 
 export async function serveDocxExportResponse(

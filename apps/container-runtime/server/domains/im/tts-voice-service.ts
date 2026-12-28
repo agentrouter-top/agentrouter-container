@@ -555,6 +555,23 @@ export async function dispatchWechatVoiceMp3Bubble(input: {
     )
   }
 
+  const wechatSecrets: string[] = [
+    creds.bot_token,
+    creds.context_token ?? '',
+    creds.baseurl ?? '',
+    creds.cdn_baseurl ?? '',
+    transportOpts.defaultCdnBaseUrl ?? '',
+  ]
+  const scrubWechatVoiceError = (raw: string): string => {
+    const cleaned = scrubTtsErrorText(raw, wechatSecrets)
+      .replace(/(encrypted_query_param|bot_token|context_token|aes_key|token|secret)=([^&\s,;]+)/gi, '$1=[REDACTED]')
+      .slice(0, 240)
+    return cleaned || 'unknown_error'
+  }
+
+  let primaryFallbackReason: string | undefined
+  let primaryErrorDetail: string | undefined
+
   // Strictly upload with `media_type: 3` (`FILE`) and send with `type: 4` (`FILE`) — NEVER `type: 3` `voice_item`!
   try {
     const uploaded = await uploadWechatIlinkFile({
@@ -612,6 +629,18 @@ export async function dispatchWechatVoiceMp3Bubble(input: {
         },
       }
     }
+
+    primaryFallbackReason = 'wechat_ilink_send_rejected'
+    primaryErrorDetail = scrubWechatVoiceError(
+      `sendmessage rejected: ret=${sendRes.ret}${sendRes.errcode !== undefined ? ` errcode=${sendRes.errcode}` : ''}${sendRes.errmsg ? ` errmsg=${sendRes.errmsg}` : ''}`,
+    )
+    console.warn('[im-tts] wechat_voice_mp3_delivery_failed', {
+      projectId: input.projectId,
+      endpointId: input.endpointId,
+      stage: 'send_file',
+      fallbackReason: primaryFallbackReason,
+      errorDetail: primaryErrorDetail,
+    })
   } catch (err) {
     if (err instanceof HttpError && err.code === 'external_channel_reauth_required') {
       throw err
@@ -626,8 +655,21 @@ export async function dispatchWechatVoiceMp3Bubble(input: {
         'WeChat channel session has expired and requires re-authorization',
       )
     }
+    primaryFallbackReason =
+      err instanceof HttpError && err.code ? err.code.slice(0, 64) : 'wechat_cdn_upload_failed'
+    primaryErrorDetail = scrubWechatVoiceError(err instanceof Error ? err.message : String(err))
+    console.warn('[im-tts] wechat_voice_mp3_delivery_failed', {
+      projectId: input.projectId,
+      endpointId: input.endpointId,
+      stage: 'upload_or_send',
+      fallbackReason: primaryFallbackReason,
+      errorDetail: primaryErrorDetail,
+    })
     // Fall through to PR #98 `/share/:token` fallback when CDN upload/send fails
   }
+
+  let shareFallbackReason: string | undefined
+  let shareFallbackErrorDetail: string | undefined
 
   // Automatic PR #98 `/share/:token` fallback if WeChat CDN upload or send fails!
   if (input.fallbackToShareLink) {
@@ -705,13 +747,49 @@ export async function dispatchWechatVoiceMp3Bubble(input: {
             ...(input.prepared.ttsSeconds !== undefined ? { ttsSeconds: input.prepared.ttsSeconds } : {}),
             fileId,
             shareUrl,
+            ...(primaryFallbackReason ? { fallbackReason: primaryFallbackReason } : {}),
+            ...(primaryErrorDetail ? { errorDetail: primaryErrorDetail } : {}),
           },
         }
       }
-    } catch {
-      // Fall through to graceful skipped status
+      shareFallbackReason = 'share_policy_disabled'
+      console.warn('[im-tts] wechat_voice_share_fallback_unavailable', {
+        projectId: input.projectId,
+        endpointId: input.endpointId,
+        primaryFallbackReason,
+        fallbackReason: shareFallbackReason,
+      })
+    } catch (fallbackErr) {
+      shareFallbackReason =
+        fallbackErr instanceof HttpError && fallbackErr.code
+          ? fallbackErr.code.slice(0, 64)
+          : 'share_fallback_failed'
+      shareFallbackErrorDetail = scrubWechatVoiceError(
+        fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+      )
+      console.warn('[im-tts] wechat_voice_share_fallback_failed', {
+        projectId: input.projectId,
+        endpointId: input.endpointId,
+        primaryFallbackReason,
+        fallbackReason: shareFallbackReason,
+        errorDetail: shareFallbackErrorDetail,
+      })
+      // Fall through to graceful skipped status with scrubbed diagnostic attribution
     }
+  } else {
+    shareFallbackReason = 'share_fallback_disabled'
   }
+
+  const combinedFallbackReason = (
+    shareFallbackReason && primaryFallbackReason
+      ? `${primaryFallbackReason}:${shareFallbackReason}`
+      : shareFallbackReason ?? primaryFallbackReason ?? 'wechat_cdn_failed'
+  ).slice(0, 64)
+  const combinedErrorDetail = (
+    primaryErrorDetail && shareFallbackErrorDetail
+      ? `primary=${primaryErrorDetail}; fallback=${shareFallbackErrorDetail}`
+      : shareFallbackErrorDetail ?? primaryErrorDetail
+  )?.slice(0, 240)
 
   return {
     imAttachment: {
@@ -730,6 +808,8 @@ export async function dispatchWechatVoiceMp3Bubble(input: {
       bytes: bytes.byteLength,
       durationMs,
       skippedReason: 'wechat_cdn_failed',
+      fallbackReason: combinedFallbackReason,
+      ...(combinedErrorDetail ? { errorDetail: combinedErrorDetail } : {}),
     },
   }
 }
