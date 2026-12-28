@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
 import {
   ContainerAgentPulseMetadataSchema,
+  isForbiddenAgentPulseFactKey,
   type AgentPulseCalendarEntry,
   type AgentPulseCueRule,
   type AgentPulseFacts,
@@ -63,6 +64,29 @@ export const PLATFORM_CORE_PACK_V1: AgentPulsePresetPack = {
       delayMinutes: 0,
       onQuotaGate: 'downgrade_passive',
       factAllowlist: ['windowHours', 'nextResetAt', 'softSpillActive', 'remainingPoints'],
+      targetSelector: 'event_project',
+      skipIfProjectTerminal: true,
+    },
+    {
+      ruleId: 'quota_pace_5h_advisory',
+      enabled: true,
+      matchTopic: 'quota.pace_5h_advisory',
+      cueKind: 'quota.pace_5h_advisory',
+      note: 'Soft 5h pace advisory (non-blocking): ~{{burnPercentOfWeeklyPool}}% of weekly pool used in the last {{windowHours}}h ({{rolling5hPointsBurned}}/{{weeklyPoolTotalPoints}} pts; {{weeklyPoolRemainingPoints}} pts remaining). Consider pacing heavy multi-agent bursts smoothly.',
+      wakeupPolicy: 'passive_index',
+      respectQuietHours: true,
+      delayMinutes: 0,
+      onQuotaGate: 'downgrade_passive',
+      factAllowlist: [
+        'windowHours',
+        'rolling5hPointsBurned',
+        'weeklyPoolTotalPoints',
+        'weeklyPoolRemainingPoints',
+        'burnPercentOfWeeklyPool',
+        'warnThresholdPercent',
+        'nextWeeklyResetAt',
+        'hardBlocked',
+      ],
       targetSelector: 'event_project',
       skipIfProjectTerminal: true,
     },
@@ -271,6 +295,7 @@ export function filterFactsByAllowlist(
   const out: AgentPulseFacts = {}
   for (const [k, v] of Object.entries(rawFacts)) {
     if (!k || k.length > 64) continue
+    if (isForbiddenAgentPulseFactKey(k)) continue
     if (allowSet && !allowSet.has(k)) continue
     if (v === null || typeof v === 'boolean') {
       out[k] = v

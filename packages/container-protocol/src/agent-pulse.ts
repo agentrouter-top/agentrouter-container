@@ -110,6 +110,27 @@ export const AgentPulseFactsSchema = z.record(
 )
 export type AgentPulseFacts = z.infer<typeof AgentPulseFactsSchema>
 
+/**
+ * Founder policy guard ("丢缓数据就不给AGENT了吧"):
+ * Agent-facing pulse and pace-advisory payloads MUST NEVER inject cache-miss, cache-drop,
+ * cache-hit, or cache-read telemetry into the Agent context.
+ */
+export const FORBIDDEN_AGENT_PULSE_FACT_KEY_RE =
+  /(?:cache[_-]?(?:miss|drop|hit|read|ratio|rate|evict|loss|tokens)|drop[_-]?cache|prompt[_-]?cache)/i
+
+export function isForbiddenAgentPulseFactKey(key: string): boolean {
+  return FORBIDDEN_AGENT_PULSE_FACT_KEY_RE.test(key)
+}
+
+export function stripForbiddenAgentPulseFacts(facts: AgentPulseFacts): AgentPulseFacts {
+  const out: AgentPulseFacts = {}
+  for (const [k, v] of Object.entries(facts)) {
+    if (!k || isForbiddenAgentPulseFactKey(k)) continue
+    out[k] = v
+  }
+  return out
+}
+
 // ---- Quiet Hours & Per-Subject Operator Override Schemas ------------------------------------------------
 
 export const AgentPulseQuietHoursOverrideSchema = z

@@ -15,6 +15,7 @@ import {
   PlanSnapshotSchema,
   PoolResetPolicySchema,
   WEEKLY_ROLLING_SECONDS,
+  resolveDefaultBillingCycleDays,
   type BillingAuthorityMode,
   type EntitlementMap,
   type MonthlyPlanDefinition,
@@ -171,8 +172,9 @@ export function extractRawPlanEntitlementOverlays(rawPlans: unknown): {
     ) {
       overlay.windowCapPoints = obj.windowCapPoints
     }
-    if (typeof obj.billingCycleDays === 'number' && Number.isInteger(obj.billingCycleDays) && obj.billingCycleDays > 0) {
-      overlay.billingCycleDays = obj.billingCycleDays
+    const rawCycleDays = obj.billingCycleDays ?? obj.cycleDays
+    if (typeof rawCycleDays === 'number' && Number.isInteger(rawCycleDays) && rawCycleDays > 0) {
+      overlay.billingCycleDays = rawCycleDays
     }
     if (obj.laneQuotaPolicy && typeof obj.laneQuotaPolicy === 'object' && !Array.isArray(obj.laneQuotaPolicy)) {
       overlay.laneQuotaPolicy = PlanLaneQuotaPolicyPatchSchema.parse(obj.laneQuotaPolicy)
@@ -323,6 +325,8 @@ export function loadDeclarativePlanCatalog(options: {
 
   for (const legacy of options.legacyPlans ?? []) {
     const ov = options.overlaysByPlanId?.get(legacy.id)
+    const planKind = ov?.planKind ?? 'monthly_pool'
+    const resetPolicy = ov?.resetPolicy ?? (planKind === 'weekly_rolling' ? 'weekly_rolling' : planKind === 'project_pack' ? 'never' : 'monthly_cycle')
     const entry = PlanCatalogEntrySchema.parse({
       planId: legacy.id,
       revision: ov?.revision ?? 'r1',
@@ -330,11 +334,11 @@ export function loadDeclarativePlanCatalog(options: {
       summary: legacy.summary,
       tierOrder: ov?.tierOrder ?? 10,
       scope: ov?.scope ?? 'app_scoped',
-      planKind: ov?.planKind ?? 'monthly_pool',
+      planKind,
       priceFen: ov?.priceFen ?? legacy.priceCredits,
       priceCredits: legacy.priceCredits,
-      billingCycleDays: ov?.billingCycleDays ?? 30,
-      resetPolicy: ov?.resetPolicy ?? 'monthly_cycle',
+      billingCycleDays: ov?.billingCycleDays ?? resolveDefaultBillingCycleDays(planKind, resetPolicy),
+      resetPolicy,
       poolPoints: ov?.poolPoints ?? 0,
       monthlyTokens: legacy.monthlyTokens,
       workerPoolCapPoints: ov?.workerPoolCapPoints ?? null,
@@ -400,6 +404,8 @@ export function buildImmutablePlanSnapshot(
     scope: entry.scope,
     planKind: entry.planKind,
     resetPolicy: entry.resetPolicy,
+    billingCycleDays:
+      entry.billingCycleDays ?? resolveDefaultBillingCycleDays(entry.planKind, entry.resetPolicy),
     tierOrder: entry.tierOrder,
     priceFen: entry.priceFen,
     priceCredits: entry.priceCredits,
@@ -463,11 +469,19 @@ export function resetCycleSecondsForPolicy(policy: PoolResetPolicy): number | nu
 export function computeInitialNextResetAt(
   policy: PoolResetPolicy,
   startedAt: Date | number = new Date(),
+  periodEnd?: Date | number | null,
 ): Date | null {
   const cycleSec = resetCycleSecondsForPolicy(policy)
   if (cycleSec === null) return null
   const baseMs = typeof startedAt === 'number' ? startedAt : startedAt.getTime()
-  return new Date(baseMs + cycleSec * 1000)
+  const nextMs = baseMs + cycleSec * 1000
+  if (periodEnd !== undefined && periodEnd !== null) {
+    const endMs = typeof periodEnd === 'number' ? periodEnd : periodEnd.getTime()
+    if (Number.isFinite(endMs)) {
+      if (policy === 'weekly_rolling' ? nextMs >= endMs : nextMs > endMs) return null
+    }
+  }
+  return new Date(nextMs)
 }
 
 /**
@@ -476,6 +490,11 @@ export function computeInitialNextResetAt(
  * and debit (`applyLocalPointsLegTx` / `applyUsageDeductionTx`): when `next_reset_at <= now`,
  * zeroes `pool_points_used` / `worker_pool_used_points` / `monthly_tokens_used` and advances
  * `next_reset_at` by exact cycle multiples until strictly `> now`.
+ *
+ * Boundary guarantee for 28-day weekly-pool plans (`4 × 7d = 28d`):
+ * - When `row.period_end` is present, resets ONLY occur strictly before `period_end` (days 7, 14, 21).
+ * - Entering the final window (day 21..28) clears `nextResetAt = null` (no 5th reset at day 28!).
+ * - At/after `period_end` (day 28+), NEVER triggers a 5th reset (`resetDue: false`, `nextResetAt: null`).
  */
 export function advanceLocalResetIfDue(
   row: Record<string, unknown>,
@@ -493,6 +512,8 @@ export function advanceLocalResetIfDue(
   const rawWorkerUsed = Math.max(0, Math.floor(Number(row.worker_pool_used_points ?? 0)))
   const rawTokensUsed = Math.max(0, Math.floor(Number(row.monthly_tokens_used ?? 0)))
   const rawNextResetIso = toIsoDateOrNull(row.next_reset_at)
+  const periodEndIso = toIsoDateOrNull(row.period_end)
+  const periodEndMs = periodEndIso ? Date.parse(periodEndIso) : null
   const cycleSec = resetCycleSecondsForPolicy(resetPolicy)
 
   if (cycleSec === null || !rawNextResetIso) {
@@ -506,6 +527,19 @@ export function advanceLocalResetIfDue(
   }
 
   const nextResetMs = Date.parse(rawNextResetIso)
+  // Subscription already expired at/after period_end OR next_reset_at falls at/after expiry -> never fire a 5th reset!
+  if (periodEndMs !== null && Number.isFinite(periodEndMs)) {
+    if (nowMs >= periodEndMs || !Number.isFinite(nextResetMs) || nextResetMs >= periodEndMs) {
+      return {
+        resetDue: false,
+        poolPointsUsed: rawPoolUsed,
+        workerPoolUsedPoints: rawWorkerUsed,
+        monthlyTokensUsed: rawTokensUsed,
+        nextResetAt: null,
+      }
+    }
+  }
+
   if (!Number.isFinite(nextResetMs) || nextResetMs > nowMs) {
     return {
       resetDue: false,
@@ -518,12 +552,18 @@ export function advanceLocalResetIfDue(
 
   const cycleMs = cycleSec * 1000
   const cyclesToAdvance = Math.floor((nowMs - nextResetMs) / cycleMs) + 1
+  const advancedMs = nextResetMs + cyclesToAdvance * cycleMs
+  const cappedNextResetAt =
+    periodEndMs !== null && Number.isFinite(periodEndMs) && advancedMs >= periodEndMs
+      ? null
+      : new Date(advancedMs).toISOString()
+
   return {
     resetDue: true,
     poolPointsUsed: 0,
     workerPoolUsedPoints: 0,
     monthlyTokensUsed: 0,
-    nextResetAt: new Date(nextResetMs + cyclesToAdvance * cycleMs).toISOString(),
+    nextResetAt: cappedNextResetAt,
   }
 }
 

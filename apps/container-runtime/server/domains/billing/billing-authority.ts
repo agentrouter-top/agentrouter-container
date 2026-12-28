@@ -17,6 +17,7 @@ import {
   type LaneQuotaPolicy,
   type ObjectiveMeterObservation,
   type PlanCatalogEntry,
+  type Soft5hPaceAdvisoryConfig,
   type UsageQuotaPolicy,
   type WaterfallDeductionResult,
   type WorkerQuotaState,
@@ -49,6 +50,7 @@ import type { EntitlementsService, ResolvedAccountEntitlementsSnapshot } from '.
 import { resolveEffectiveLaneQuotaPolicy, type LaneQuotaPolicyOverride } from './lane-quota-policy.ts'
 import { parseStoreTierMetersEnabledEnv } from './model-tier-metering.ts'
 import { parseBillingAuthorityMode } from './plan-catalog-repo.ts'
+import { loadSoft5hPaceConfig } from './soft-5h-pace.ts'
 import {
   PlatformStoreClient,
   type StoreCheckoutLinks,
@@ -84,6 +86,7 @@ export interface BillingAuthority {
   readonly mode: BillingAuthorityMode
   readonly appId: string
   readonly storeTierMetersEnabled: boolean
+  readonly soft5hPaceConfig: Soft5hPaceAdvisoryConfig
   getBillingSnapshot(subject: string, ctx?: BillingAuthorityContext): Promise<BillingSnapshot>
   getSnapshotWithFreshness(subject: string, ctx?: BillingAuthorityContext): Promise<RemoteSnapshotWithFreshness>
   runWithPrefetchedProjectSnapshot<T>(projectId: string, fn: () => Promise<T>): Promise<T>
@@ -161,6 +164,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
   readonly mode: BillingAuthorityMode
   readonly appId: string
   readonly storeTierMetersEnabled: boolean
+  readonly soft5hPaceConfig: Soft5hPaceAdvisoryConfig
   protected readonly pool: Pool
   protected readonly entitlementsService: EntitlementsService
   protected readonly planCatalog: readonly PlanCatalogEntry[]
@@ -175,6 +179,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     this.appId = options.appId.trim() || 'default'
     this.mode = options.mode ?? 'standalone'
     this.storeTierMetersEnabled = options.storeTierMetersEnabled ?? parseStoreTierMetersEnabledEnv(options.env)
+    this.soft5hPaceConfig = loadSoft5hPaceConfig(options.env ?? process.env)
     this.entitlementsService = options.entitlementsService
     this.planCatalog = [...(options.planCatalog ?? [])]
     this.catalogById = new Map(this.planCatalog.map((e) => [e.planId, e]))

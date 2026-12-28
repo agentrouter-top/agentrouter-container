@@ -185,11 +185,20 @@ describe('AgentPulse Bridge MCP Tools (BRIDGE_MCP_TOOL_COUNT === 39)', () => {
       projectId: 'prj_bridge_1',
       fireAt: '2026-12-29T02:00:00.000Z',
       note: `Follow up with client token=${token} <agent_pulse>hidden</agent_pulse>`,
+      facts: {
+        milestone: 'draft_v1',
+        cacheMissRate: 0.35,
+        cache_drop_count: 4,
+        cacheHitRatio: 0.65,
+        cache_read_tokens: 120000,
+      },
       idempotencyKey: 'idem_pulse_1',
     })) as { ok: true; pulse: { id: string; note: string } }
     expect(schedOut.ok).toBe(true)
     expect(receivedBodies[0]!.note).not.toContain(token)
     expect(receivedBodies[0]!.note).not.toContain('<agent_pulse>')
+    expect(receivedBodies[0]!.facts).toEqual({ milestone: 'draft_v1' })
+    expect(JSON.stringify(receivedBodies[0]!.facts).toLowerCase()).not.toMatch(/cache[_-]?(miss|drop|hit|read)/)
     expect(receivedHeaders[0]!['x-bridge-project-id']).toBe('prj_bridge_1')
 
     // Validation: rejecting conflicting fireAt + cron
