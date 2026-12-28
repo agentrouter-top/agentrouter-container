@@ -17,6 +17,7 @@ import {
 } from './space-filter.js'
 import { createInlineRenameInput } from './tree-context-modals.js'
 import { createTreeDndSelectionController } from './tree-dnd-selection.js'
+import { computeLatestDeliverableState, createRailLatestBundleBar, isArchivedHistoryFolderName, resolveRepoLeafLatestFlags } from './latest-bundle-helper.js'
 import { findAncestorFolderKeysForFile, flattenVisibleSelectableNodeKeys, highlightLocatedTreeLeaf, makeFileNodeKey } from './tree-taxonomy.js'
 
 export {
@@ -44,12 +45,14 @@ export function createDualSpaceRailController({
   onSelectFile = null, onSelectPersonalFolder = null, onArchiveRepo = null, onStartZeroFile = null,
   onTriggerPersonalUpload = null, onFocusUploadErrors = null, onSearchChange = null,
   onOpenConfirmPopover = null, onOpenPlans = null, onHoverPrefetch = null,
+  onShowToast = null, fetchImpl = null,
 } = {}) {
   const repoFolderToggleState = new Map()
   const personalFolderToggleState = new Map()
   const expandedOverflowFolders = new Set()
   let activePersonalFolder = null
   let railInteractRev = 0
+  let downloadingLatestBundle = false
   let lastSubbarSig = ''
   let lastRailSig = ''
   let lastRenderedEditingKey = ''
@@ -68,6 +71,7 @@ export function createDualSpaceRailController({
     const stateKey = `${repoId}::${folderNode.nodeKey}`
     if (repoFolderToggleState.has(stateKey)) return Boolean(repoFolderToggleState.get(stateKey))
     if (folderNode.isBucket) return Boolean(folderNode.defaultExpanded)
+    if (isArchivedHistoryFolderName(folderNode.rawName || folderNode.name, folderNode.rawPath)) return Boolean(activeFileId && subtreeContainsFile(folderNode, activeFileId))
     if (folderNode.bucket === 'final' && folderNode.rawPath === '正式交付') return true
     if (activeFileId && subtreeContainsFile(folderNode, activeFileId)) return true
     return false
@@ -196,7 +200,7 @@ export function createDualSpaceRailController({
     ], d)
   }
 
-  function renderRepoFileLeaf(d, f, folderNode, depth, activeFileId, selectedSet) {
+  function renderRepoFileLeaf(d, f, folderNode, depth, activeFileId, selectedSet, latestState = null, insideArchived = false) {
     const fileKey = makeFileNodeKey(f.id)
     const displayName = f.filename || String(f.path || '').split('/').pop() || f.id
     const fileTooltip = formatTooltipPath(f.path || `${folderNode.rawPath}/${displayName}`, displayName)
@@ -207,6 +211,7 @@ export function createDualSpaceRailController({
     const isFileSelected = selectedSet.has(fileKey)
     const isFileRenaming = state.treeEditingNodeKey === fileKey
     const verNum = Number(f.versionNum || 1) || 1
+    const { isLatestOfficial, isSupersededHistory } = resolveRepoLeafLatestFlags(f.id, latestState, insideArchived)
 
     const labelEl = isFileRenaming
       ? createInlineRenameInput({ doc: d, initialValue: displayName, isFile: true, testId: `rename-input-${f.id}`, onCommit: (val) => treeCrud?.commitNodeRename?.(fileKey, val), onCancel: () => treeCrud?.cancelInlineRename?.() })
@@ -223,38 +228,34 @@ export function createDualSpaceRailController({
       },
     }, [createTreeActionSvg('more', 13, d)], d) : null
 
+    const tailNodes = [
+      isLatestOfficial ? h('span', { class: 'v5-tree-latest-pill', dataset: { testid: `latest-badge-${f.id}` }, text: '最新定稿' }, [], d) : null,
+      isSupersededHistory ? h('span', { class: 'v5-tree-old-pill', text: '旧版' }, [], d) : null,
+      verNum >= 2 ? h('span', { class: 'v5-tree-ver-badge', dataset: { testid: `ver-badge-${f.id}` }, text: `v${verNum}` }, [], d) : null,
+      moreBtn,
+    ]
     return h('div', {
       role: 'treeitem', tabindex: '0', draggable: isFileRenaming ? undefined : 'true',
-      class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}${isFileSelected ? ' is-multi-selected' : ''}`,
-      dataset: { fileId: f.id, nodeKey: fileKey, dropKey: folderNode.nodeKey, bucket: folderNode.bucket, depth: String(depth + 1), fullTooltip: fileTooltip, ...(updatedIso ? { updatedAt: updatedIso, updatedLabel } : {}) },
-      title: fileTitle,
+      class: `v5-tree-item-btn v5-tree-leaf-btn v5-tree-sub-file${isFileActive ? ' is-active' : ''}${isFileSelected ? ' is-multi-selected' : ''}${isLatestOfficial ? ' is-latest-official' : ''}${isSupersededHistory ? ' is-superseded-history' : ''}`,
+      dataset: { fileId: f.id, nodeKey: fileKey, dropKey: folderNode.nodeKey, bucket: folderNode.bucket, depth: String(depth + 1), fullTooltip: fileTooltip, ...(updatedIso ? { updatedAt: updatedIso, updatedLabel } : {}), ...(isLatestOfficial ? { latestOfficial: 'true' } : {}), ...(isSupersededHistory ? { supersededHistory: 'true' } : {}) },
+      title: isLatestOfficial ? `${fileTitle} · 最新定稿` : isSupersededHistory ? `${fileTitle} · 历史版本` : fileTitle,
       on: {
         mousedown: (e) => { if (!isFileRenaming && e.shiftKey) e.preventDefault?.() },
         dragstart: (e) => { if (isFileRenaming) { e.preventDefault?.(); return } dndSelection.startInternalDrag(fileKey, displayName, e) },
         dragend: () => dndSelection.resetDragState(),
         click: (e) => { e.stopPropagation?.(); if (!isFileRenaming) dndSelection.handleRowClick(fileKey, e, () => onSelectFile?.(f, 'repo')) },
         dblclick: (e) => { if (!treeCrud) return; e.stopPropagation?.(); treeCrud.startInlineRename(fileKey) },
-        contextmenu: (e) => {
-          if (!treeCrud) return
-          e.preventDefault?.(); e.stopPropagation?.()
-          treeCrud.openFileContextMenu(e.clientX || 120, e.clientY || 120, f, fileKey, { isSelected: isFileSelected, onToggleSelect: () => dndSelection.toggleSelectKey(fileKey) })
-        },
+        contextmenu: (e) => { if (!treeCrud) return; e.preventDefault?.(); e.stopPropagation?.(); treeCrud.openFileContextMenu(e.clientX || 120, e.clientY || 120, f, fileKey, { isSelected: isFileSelected, onToggleSelect: () => dndSelection.toggleSelectKey(fileKey) }) },
       },
-    }, [
-      h('span', { class: 'v5-tree-item-l' }, [createTreeFileSvg(displayName, d), labelEl], d),
-      h('span', { class: 'v5-tree-tail' }, [
-        verNum >= 2 ? h('span', { class: 'v5-tree-ver-badge', dataset: { testid: `ver-badge-${f.id}` }, text: `v${verNum}` }, [], d) : null,
-        moreBtn,
-      ], d),
-    ], d)
+    }, [h('span', { class: 'v5-tree-item-l' }, [createTreeFileSvg(displayName, d), labelEl], d), h('span', { class: 'v5-tree-tail' }, tailNodes, d)], d)
   }
 
-  function buildRepoFolderChildrenEl(d, repoId, folderNode, depth, q, activeFileId, selectedSet) {
+  function buildRepoFolderChildrenEl(d, repoId, folderNode, depth, q, activeFileId, selectedSet, latestState = null, insideArchived = false) {
     const stateKey = `${repoId}::${folderNode.nodeKey}`
-    const nestedEls = (folderNode.folders || []).map((sub) => renderRepoFolderBranch(d, repoId, sub, depth + 1, q, activeFileId, selectedSet))
+    const nestedEls = (folderNode.folders || []).map((sub) => renderRepoFolderBranch(d, repoId, sub, depth + 1, q, activeFileId, selectedSet, latestState, insideArchived))
     const files = folderNode.files || []
     const showAll = expandedOverflowFolders.has(stateKey)
-    for (const f of showAll ? files : files.slice(0, TREE_LEAF_PAGE_LIMIT)) nestedEls.push(renderRepoFileLeaf(d, f, folderNode, depth, activeFileId, selectedSet))
+    for (const f of showAll ? files : files.slice(0, TREE_LEAF_PAGE_LIMIT)) nestedEls.push(renderRepoFileLeaf(d, f, folderNode, depth, activeFileId, selectedSet, latestState, insideArchived))
     if (!showAll && files.length > TREE_LEAF_PAGE_LIMIT) {
       nestedEls.push(h('button', {
         type: 'button', class: 'v5-tree-more-btn', text: `+ 显示其余 ${files.length - TREE_LEAF_PAGE_LIMIT} 份文件`,
@@ -266,11 +267,12 @@ export function createDualSpaceRailController({
       : null
   }
 
-  function renderRepoFolderBranch(d, repoId, folderNode, depth, q, activeFileId, selectedSet) {
+  function renderRepoFolderBranch(d, repoId, folderNode, depth, q, activeFileId, selectedSet, latestState = null, parentArchived = false) {
     const stateKey = `${repoId}::${folderNode.nodeKey}`
     const isExpanded = isNodeExpandedForRepo(repoId, folderNode, q, activeFileId)
     const isMultiSelected = !folderNode.isBucket && selectedSet.has(folderNode.nodeKey)
     const isRenaming = !folderNode.isBucket && state.treeEditingNodeKey === folderNode.nodeKey
+    const isArchivedFolder = Boolean(parentArchived || (!folderNode.isBucket && isArchivedHistoryFolderName(folderNode.rawName || folderNode.name, folderNode.rawPath)))
     const folderTooltip = folderNode.isBucket ? folderNode.name : formatTooltipPath(folderNode.rawPath, folderNode.name)
     const openMenu = (x, y) => folderNode.isBucket
       ? treeCrud.openBucketContextMenu(x, y, folderNode)
@@ -287,9 +289,9 @@ export function createDualSpaceRailController({
 
     const folderRow = h('div', {
       role: 'button', tabindex: '0', draggable: !folderNode.isBucket && !isRenaming ? 'true' : undefined,
-      class: `v5-tree-item-btn v5-tree-folder-btn${folderNode.isBucket ? ' is-bucket-head' : ''}${depth > 0 ? ' is-subfolder' : ''}${isExpanded ? ' is-expanded' : ''}${isMultiSelected ? ' is-multi-selected' : ''}`,
-      'aria-expanded': String(isExpanded), title: folderTooltip,
-      dataset: { bucket: folderNode.bucket, folder: folderNode.isBucket ? folderNode.name : folderNode.rawPath, folderName: folderNode.name, rawPath: folderNode.rawPath || '', nodeKey: folderNode.nodeKey, dropKey: folderNode.nodeKey, dropTargetSelf: '1', depth: String(depth), fullTooltip: folderTooltip },
+      class: `v5-tree-item-btn v5-tree-folder-btn${folderNode.isBucket ? ' is-bucket-head' : ''}${depth > 0 ? ' is-subfolder' : ''}${isExpanded ? ' is-expanded' : ''}${isMultiSelected ? ' is-multi-selected' : ''}${isArchivedFolder ? ' is-archived-folder' : ''}`,
+      'aria-expanded': String(isExpanded), title: isArchivedFolder ? `${folderTooltip} · 历史归档目录` : folderTooltip,
+      dataset: { bucket: folderNode.bucket, folder: folderNode.isBucket ? folderNode.name : folderNode.rawPath, folderName: folderNode.name, rawPath: folderNode.rawPath || '', nodeKey: folderNode.nodeKey, dropKey: folderNode.nodeKey, dropTargetSelf: '1', depth: String(depth), fullTooltip: folderTooltip, ...(isArchivedFolder ? { archivedFolder: 'true' } : {}) },
       on: {
         mousedown: (e) => { if (!folderNode.isBucket && !isRenaming && e.shiftKey) e.preventDefault?.() },
         dragstart: (e) => { if (folderNode.isBucket || isRenaming) { e.preventDefault?.(); return } dndSelection.startInternalDrag(folderNode.nodeKey, folderNode.name, e) },
@@ -304,13 +306,13 @@ export function createDualSpaceRailController({
       },
     }, [
       h('span', { class: 'v5-tree-item-l' }, [h('span', { class: `v5-tree-caret${isExpanded ? ' is-open' : ''}`, 'aria-hidden': 'true' }, [createTreeChevronSvg(d)], d), createTreeFolderSvg(isExpanded, d), labelEl], d),
-      h('span', { class: 'v5-tree-tail' }, [h('span', { class: 'v5-tree-fnum', text: String(folderNode.totalFileCount) }, [], d), moreBtn], d),
+      h('span', { class: 'v5-tree-tail' }, [isArchivedFolder ? h('span', { class: 'v5-tree-old-pill', text: '历史' }, [], d) : null, h('span', { class: 'v5-tree-fnum', text: String(folderNode.totalFileCount) }, [], d), moreBtn], d),
     ], d)
 
-    const childrenEl = isExpanded ? buildRepoFolderChildrenEl(d, repoId, folderNode, depth, q, activeFileId, selectedSet) : null
+    const childrenEl = isExpanded ? buildRepoFolderChildrenEl(d, repoId, folderNode, depth, q, activeFileId, selectedSet, latestState, isArchivedFolder) : null
     return h('div', {
-      class: `v5-tree-branch${isExpanded ? ' is-expanded' : ''}`, role: 'treeitem', 'aria-expanded': String(isExpanded),
-      dataset: { folderBranch: folderNode.isBucket ? folderNode.name : folderNode.rawPath, bucket: folderNode.bucket, depth: String(depth) },
+      class: `v5-tree-branch${isExpanded ? ' is-expanded' : ''}${isArchivedFolder ? ' is-archived-branch' : ''}`, role: 'treeitem', 'aria-expanded': String(isExpanded),
+      dataset: { folderBranch: folderNode.isBucket ? folderNode.name : folderNode.rawPath, bucket: folderNode.bucket, depth: String(depth), ...(isArchivedFolder ? { archivedFolder: 'true' } : {}) },
     }, childrenEl ? [folderRow, childrenEl] : [folderRow], d)
   }
 
@@ -335,7 +337,9 @@ export function createDualSpaceRailController({
     branchEl.classList?.add?.('is-expanded'); branchEl.setAttribute?.('aria-expanded', 'true')
     if (!Array.from(branchEl.children || []).some((c) => c?.classList?.contains?.('v5-tree-children'))) {
       const selectedSet = state.treeSelectedIds instanceof Set ? state.treeSelectedIds : new Set()
-      const childrenEl = buildRepoFolderChildrenEl(d, pid, found.node, found.depth, normalizeSearchQuery(state.railSearchQuery), state.activePreviewFile?.id || state.activeCanvasFileId || null, selectedSet)
+      const latestState = computeLatestDeliverableState(getPreviewFiles(), state.previewArtifacts)
+      const isArch = !found.node.isBucket && isArchivedHistoryFolderName(found.node.rawName || found.node.name, found.node.rawPath)
+      const childrenEl = buildRepoFolderChildrenEl(d, pid, found.node, found.depth, normalizeSearchQuery(state.railSearchQuery), state.activePreviewFile?.id || state.activeCanvasFileId || null, selectedSet, latestState, isArch)
       if (childrenEl) branchEl.appendChild(childrenEl)
     }
   }
@@ -426,18 +430,22 @@ export function createDualSpaceRailController({
         const rawBuckets = groupRepoFilesForTreeCached(previewFiles, state.previewFolders)
         const visibleBuckets = q ? filterRepoTreeNodes(rawBuckets, q) : rawBuckets
         lastRenderedBuckets = visibleBuckets
+        const latestState = computeLatestDeliverableState(previewFiles, state.previewArtifacts)
 
-        for (const bucketNode of visibleBuckets) treeChildren.push(renderRepoFolderBranch(d, repo.id, bucketNode, 0, q, activeFileId, selectedSet))
+        let insertedBundleBar = false
+        for (const bucketNode of visibleBuckets) {
+          if (!insertedBundleBar && !q && latestState.latestFiles.length > 0 && (bucketNode.bucket === 'output' || bucketNode.bucket === 'final')) {
+            insertedBundleBar = true
+            treeChildren.push(createRailLatestBundleBar({ doc: d, h, repoId: repo.id, repoTitle: repoTitleText, latestCount: latestState.latestFiles.length, isBusy: downloadingLatestBundle, fetchImpl, win: getWin(), onShowToast, onSetBusy: (busy) => { downloadingLatestBundle = busy; railInteractRev += 1; renderRail({ force: true }) } }))
+          }
+          treeChildren.push(renderRepoFolderBranch(d, repo.id, bucketNode, 0, q, activeFileId, selectedSet, latestState, false))
+        }
         const extSection = renderExternalRefsSection(d, {
-          refs: state.previewExternalRefs, query: rawQuery,
-          activeRefId: state.activePreviewFile?.refId || null,
+          refs: state.previewExternalRefs, query: rawQuery, activeRefId: state.activePreviewFile?.refId || null,
           activeRefFileId: state.activePreviewFile?.isExternalRef ? state.activePreviewFile?.id || null : null,
-          expandedRefIds: treeCrud?.expandedRefIds || new Set(),
-          refFolderFilesMap: treeCrud?.refFolderFilesMap || new Map(),
-          onOpenMountModal: () => treeCrud?.openMountRefModal?.(),
-          onSelectRef: (ref) => treeCrud?.openExternalRefInCanvas?.(ref, null),
-          onToggleRefFolder: (ref) => void treeCrud?.toggleExternalRefFolder?.(ref),
-          onSelectRefChildFile: (ref, cf) => treeCrud?.openExternalRefInCanvas?.(ref, cf),
+          expandedRefIds: treeCrud?.expandedRefIds || new Set(), refFolderFilesMap: treeCrud?.refFolderFilesMap || new Map(),
+          onOpenMountModal: () => treeCrud?.openMountRefModal?.(), onSelectRef: (ref) => treeCrud?.openExternalRefInCanvas?.(ref, null),
+          onToggleRefFolder: (ref) => void treeCrud?.toggleExternalRefFolder?.(ref), onSelectRefChildFile: (ref, cf) => treeCrud?.openExternalRefInCanvas?.(ref, cf),
           onContextMenuRef: (x, y, ref) => treeCrud?.openExternalRefContextMenu?.(x, y, ref),
         })
 
@@ -453,23 +461,9 @@ export function createDualSpaceRailController({
 
   function renderPersonalListBody(d, rawQuery) {
     return renderPersonalRailListBody(d, {
-      rawQuery,
-      activePersonalFolder,
-      personalFolderToggleState,
-      expandedOverflowFolders,
-      leafPageLimit: TREE_LEAF_PAGE_LIMIT,
-      formatTooltipPath,
-      subtreeContainsFile,
-      renderZeroMatchRail,
-      onFocusUploadErrors,
-      onTriggerPersonalUpload,
-      onSelectPersonalFolder: (nextFolder, notifyParent) => {
-        activePersonalFolder = nextFolder || null
-        railInteractRev += 1
-        renderRail({ force: true })
-        if (notifyParent) onSelectPersonalFolder?.(activePersonalFolder)
-      },
-      onSelectFile,
+      rawQuery, activePersonalFolder, personalFolderToggleState, expandedOverflowFolders, leafPageLimit: TREE_LEAF_PAGE_LIMIT,
+      formatTooltipPath, subtreeContainsFile, renderZeroMatchRail, onFocusUploadErrors, onTriggerPersonalUpload, onSelectFile,
+      onSelectPersonalFolder: (nextFolder, notifyParent) => { activePersonalFolder = nextFolder || null; railInteractRev += 1; renderRail({ force: true }); if (notifyParent) onSelectPersonalFolder?.(activePersonalFolder) },
       onRedraw: () => { railInteractRev += 1; renderRail({ force: true }) },
     })
   }
@@ -512,11 +506,7 @@ export function createDualSpaceRailController({
           ], d)
     }
 
-    const crudFooterEl = crudFooterRow
-      ? h('div', { id: 'v5-rail-footer', class: 'v5-rail-footer' }, [
-          h('div', { dataset: { role: 'rail-drag-stack-slot' } }, [], d), crudFooterRow,
-        ], d)
-      : null
+    const crudFooterEl = crudFooterRow ? h('div', { id: 'v5-rail-footer', class: 'v5-rail-footer' }, [h('div', { dataset: { role: 'rail-drag-stack-slot' } }, [], d), crudFooterRow], d) : null
     return { crudFooterEl, quotaMicroBarEl }
   }
 
@@ -550,7 +540,8 @@ export function createDualSpaceRailController({
           return `${id}:${Array.isArray(list) ? list.map((c) => c?.id || c?.path || '').join('~') : 'L'}`
         }).join(',')
       : ''
-    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${activePreviewId}|${reposSig}|${updatedSig}|${filesSig}|${activePersonalFolder || ''}|${u1.valText}:${u1.fillPct}:${u1.tone}|${selSig}|${editingKey}|${extExpSig}|${railInteractRev}`
+    const artSig = Array.isArray(state.previewArtifacts) ? `${state.previewArtifacts.length}:${state.previewArtifacts.map((a) => `${a?.id || ''}:${a?.status || ''}:${a?.includeInPack ? 1 : 0}`).join(',')}` : '0'
+    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${activePreviewId}|${reposSig}|${updatedSig}|${filesSig}|${artSig}|${downloadingLatestBundle ? 1 : 0}|${activePersonalFolder || ''}|${u1.valText}:${u1.fillPct}:${u1.tone}|${selSig}|${editingKey}|${extExpSig}|${railInteractRev}`
     if (!force && nextRailSig === lastRailSig && railMountEl.childNodes?.length > 0) return false
     lastRailSig = nextRailSig
     lastRenderedEditingKey = editingKey

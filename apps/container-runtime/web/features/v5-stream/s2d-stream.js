@@ -21,6 +21,17 @@ import { appendInlineAudioBars, isInlineAudioAttachment } from '../../modules/in
 import { isVoiceAttachment } from '../../modules/voice-bubble.js'
 import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
 import {
+  downloadLatestDeliverablesBundle,
+  isArchivedOrSupersededDeliverablePath,
+  isLatestDeliverableBundleEvent,
+} from '../v5-shell/latest-bundle-helper.js'
+import {
+  createInitialIgaState,
+  extractDesignComparisonSpec,
+  renderIgaComparisonCard,
+  resolveIgaConfirmedLabel,
+} from './iga-comparison-card.js'
+import {
   createInitialQaState,
   extractQaStepperSpec,
   renderQaStepperElement,
@@ -28,7 +39,7 @@ import {
 } from './qa-stepper.js'
 
 export { formatSettledTurnCompactSummary }
-export { extractQaStepperSpec }
+export { extractQaStepperSpec, extractDesignComparisonSpec }
 
 const CIRCLED_NUMS = Object.freeze(['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'])
 const DECISION_LABEL_ZH = Object.freeze({
@@ -139,6 +150,9 @@ export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText, fa
 
   const qaSpec = extractQaStepperSpec(evt, sanitize, fallbackIdx)
   if (qaSpec) return qaSpec
+
+  const cmpSpec = extractDesignComparisonSpec(evt, sanitize, fallbackIdx)
+  if (cmpSpec) return cmpSpec
 
   const card = payload.card && typeof payload.card === 'object' ? payload.card : {}
   const cardId = String(payload.cardId || evt?.id || `card_${evt?.seq ?? fallbackIdx}`)
@@ -365,6 +379,12 @@ export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText, fa
     hint: '点选一项即可继续推进',
     desc,
     items,
+    ...(cardType === 'deliverable_bundle'
+      ? {
+          bundleVersion: String(card.version || '').trim(),
+          bundleFiles: Array.isArray(card.files) ? card.files : [],
+        }
+      : {}),
   }
 }
 
@@ -1082,6 +1102,9 @@ function computeCompactionInputSig(rows) {
 export function createS2dStream({
   mountEl,
   doc,
+  win = typeof window !== 'undefined' ? window : null,
+  fetchImpl = null,
+  onShowToast = null,
   onCanvasFocus = null,
   onRespondCard = null,
   onQuickOptionSelect = null,
@@ -1106,11 +1129,13 @@ export function createS2dStream({
   const agentNodesByKey = new Map() // key -> HTMLElement (.v5-open-ans)
   const agentBodyByKey = new Map() // key -> rawBody (skips repeated 25-regex sanitize on cached replies)
   const agentQuickOptsByKey = new Map() // key -> extracted quickOptions spec | null
+  const agentComparisonByKey = new Map() // key -> extracted design_comparison spec | null
   const cardSpecCacheByKey = new Map() // key -> { evtRef, status, spec }
   const railNodesByKey = new Map() // railKey -> HTMLElement (.v5-s2d-rail-wrap)
   const turnNodesByKey = new Map() // turnKey -> HTMLElement (.v5-s2d-turn)
-  const decisionNodesByKey = new Map() // decKey -> HTMLElement (.v5-decision-strip | .v5-qa-stepper | .v5-decision-confirmed)
+  const decisionNodesByKey = new Map() // decKey -> HTMLElement (.v5-decision-strip | .v5-qa-stepper | .v5-iga-card | .v5-decision-confirmed)
   const qaStateByCardId = new Map() // cardId -> { currentIdx, answers, submitting, errorText }
+  const igaStateByKey = new Map() // decKey -> IGA comparison card state
   const seenOpenCardIds = new Set() // cardId already revealed in viewport
   const collapseTimersByRailKey = new Map() // railKey -> timeoutId
   const localRespondedCards = new Map() // cardId -> chosenLabel
@@ -1612,9 +1637,75 @@ export function createS2dStream({
     return out
   }
 
-  function renderDecisionElement(seg, { isResponded, confirmedLabel }) {
+  function renderDecisionElement(seg, { isResponded, confirmedLabel, isLatestBundle = true }) {
     const spec = seg.spec
     const key = seg.key
+
+    if (spec.kind === 'design_comparison') {
+      let igaState = igaStateByKey.get(key)
+      if (!igaState) {
+        igaState = createInitialIgaState(spec)
+        igaStateByKey.set(key, igaState)
+      }
+      const existing = decisionNodesByKey.get(key) || null
+      const submitLockKey = spec.cardId || key
+      const rerenderSelf = () => {
+        const localChosen =
+          spec.source === 'card' && spec.cardId
+            ? localRespondedCards.get(spec.cardId) || ''
+            : localSelectedQuickOpts.get(key) || ''
+        const nowResponded = Boolean(
+          isResponded || igaState.settled || localChosen || spec.status !== 'open',
+        )
+        const nowLabel = nowResponded
+          ? localChosen || igaState.settledLabel || confirmedLabel
+          : ''
+        renderIgaComparisonCard({
+          doc: d,
+          existingEl: decisionNodesByKey.get(key) || existing,
+          spec,
+          cardState: igaState,
+          isResponded: nowResponded,
+          confirmedLabel: nowLabel,
+          onSubmitSelection: handleIgaSubmit,
+          onRerender: rerenderSelf,
+        })
+      }
+      const handleIgaSubmit = (selection) => {
+        if (pendingCardSubmissions.has(submitLockKey)) return Promise.resolve()
+        pendingCardSubmissions.add(submitLockKey)
+        const runPromise =
+          spec.source === 'card' && spec.cardId
+            ? Promise.resolve(onRespondCard?.(spec.cardId, selection.cardPayload))
+            : Promise.resolve(onQuickOptionSelect?.(selection.messageText))
+        return runPromise
+          .then(() => {
+            if (spec.source === 'card' && spec.cardId) {
+              localRespondedCards.set(spec.cardId, selection.confirmedLabel)
+            } else {
+              localSelectedQuickOpts.set(key, selection.confirmedLabel)
+            }
+            igaState.settled = true
+            igaState.settledLabel = selection.confirmedLabel
+            localMutationVersion += 1
+          })
+          .finally(() => {
+            pendingCardSubmissions.delete(submitLockKey)
+          })
+      }
+      const igaEl = renderIgaComparisonCard({
+        doc: d,
+        existingEl: existing,
+        spec,
+        cardState: igaState,
+        isResponded: Boolean(isResponded || igaState.settled),
+        confirmedLabel: confirmedLabel || igaState.settledLabel || '',
+        onSubmitSelection: handleIgaSubmit,
+        onRerender: rerenderSelf,
+      })
+      decisionNodesByKey.set(key, igaEl)
+      return igaEl
+    }
 
     if (spec.kind === 'qa_stepper') {
       let stepState = qaStateByCardId.get(spec.cardId)
@@ -1674,6 +1765,8 @@ export function createS2dStream({
       return qaEl
     }
 
+    const isDeliverableBundle = spec.cardType === 'deliverable_bundle'
+    const bundleFilesCount = Array.isArray(spec.bundleFiles) ? spec.bundleFiles.length : 0
     const desiredState = isResponded ? 'confirmed' : 'open'
     const headerLabel =
       spec.semanticHeader &&
@@ -1681,7 +1774,7 @@ export function createS2dStream({
       !spec.title.includes(spec.semanticHeader)
         ? `${spec.semanticHeader} · ${spec.title}`
         : spec.title
-    const stateSig = `${desiredState}:${confirmedLabel || ''}:${spec.items.length}:${headerLabel}`
+    const stateSig = `${desiredState}:${confirmedLabel || ''}:${spec.items.length}:${headerLabel}:${isDeliverableBundle ? (isLatestBundle ? 'latest' : 'old') : ''}:${bundleFilesCount}:${currentProjectId || ''}`
     const existing = decisionNodesByKey.get(key)
     if (existing && existing.dataset.decisionSig === stateSig) {
       return existing
@@ -1691,6 +1784,9 @@ export function createS2dStream({
     wrap.dataset.decisionSig = stateSig
     wrap.dataset.decisionState = desiredState
     if (spec.cardId) wrap.dataset.cardId = spec.cardId
+    if (isDeliverableBundle) {
+      wrap.dataset.latestBundle = isLatestBundle ? 'true' : 'false'
+    }
 
     if (isResponded) {
       wrap.className = 'v5-decision-confirmed'
@@ -1702,16 +1798,81 @@ export function createS2dStream({
       return wrap
     }
 
-    wrap.className = 'v5-decision-strip'
+    wrap.className = `v5-decision-strip${isDeliverableBundle ? (isLatestBundle ? ' is-latest-deliverable-bundle' : ' is-superseded-deliverable-bundle') : ''}`
     const eyebrow = createEl(d, 'div', 'v5-dec-eyebrow')
+    const titleGroup = createEl(d, 'span', 'v5-dec-title-grp')
+    titleGroup.appendChild(createEl(d, 'span', 'v5-dec-title', headerLabel))
+    if (isDeliverableBundle) {
+      if (isLatestBundle) {
+        const latestPill = createEl(d, 'span', 'v5-deliv-latest-pill', '最新定稿')
+        latestPill.dataset.latestOfficial = 'true'
+        titleGroup.appendChild(latestPill)
+      } else {
+        titleGroup.appendChild(createEl(d, 'span', 'v5-deliv-superseded-pill', '历史版本 · 已有更新定稿'))
+      }
+    }
     eyebrow.append(
-      createEl(d, 'span', 'v5-dec-title', headerLabel),
+      titleGroup,
       createEl(d, 'span', 'v5-dec-hint', spec.hint),
     )
 
     const kids = [eyebrow]
     if (spec.desc) {
       kids.push(createEl(d, 'div', 'v5-dec-desc', spec.desc))
+    }
+
+    if (isDeliverableBundle && (bundleFilesCount > 0 || currentProjectId)) {
+      const delivBox = createEl(d, 'div', 'v5-deliv-bundle-box')
+      if (bundleFilesCount > 0) {
+        const fileListEl = createEl(d, 'div', 'v5-deliv-bundle-files')
+        for (const f of spec.bundleFiles.slice(0, 6)) {
+          if (!f || !f.filename) continue
+          const isOldFile = isArchivedOrSupersededDeliverablePath(f.path || '', f.filename)
+          const row = createEl(d, 'div', `v5-deliv-bundle-file${isOldFile ? ' is-superseded-history' : ''}`)
+          row.appendChild(createEl(d, 'span', 'v5-deliv-bundle-fname', sanitizeAgentText(f.filename) || f.filename))
+          if (isLatestBundle && !isOldFile) {
+            row.appendChild(createEl(d, 'span', 'v5-deliv-latest-pill is-compact', '最新定稿'))
+          }
+          fileListEl.appendChild(row)
+        }
+        delivBox.appendChild(fileListEl)
+      }
+      if (isLatestBundle && currentProjectId) {
+        const packRow = createEl(d, 'div', 'v5-deliv-bundle-pack-row')
+        const packStatus = createEl(d, 'span', 'v5-deliv-pack-status')
+        const packBtn = createEl(d, 'button', 'v5-deliv-zip-btn', '一键打包下载最新送审包')
+        packBtn.type = 'button'
+        packBtn.dataset.action = 'download-latest-bundle'
+        packBtn.dataset.projectId = currentProjectId
+        let packing = false
+        packBtn.addEventListener('click', () => {
+          if (packing || !currentProjectId) return
+          packing = true
+          packBtn.disabled = true
+          packBtn.textContent = '正在打包最新送审包…'
+          packStatus.textContent = ''
+          packStatus.classList.remove('is-error')
+          void downloadLatestDeliverablesBundle(currentProjectId, {
+            fetchImpl,
+            doc: d,
+            win,
+            onShowToast: (msg, tone) => {
+              onShowToast?.(msg, tone)
+              packStatus.textContent = msg
+              packStatus.classList.toggle('is-error', tone === 'warn')
+            },
+          })
+            .catch(() => {})
+            .finally(() => {
+              packing = false
+              packBtn.disabled = false
+              packBtn.textContent = '一键打包下载最新送审包'
+            })
+        })
+        packRow.append(packBtn, packStatus)
+        delivBox.appendChild(packRow)
+      }
+      kids.push(delivBox)
     }
 
     const listEl = createEl(d, 'div', 'v5-dec-list')
@@ -1821,11 +1982,13 @@ export function createS2dStream({
     agentNodesByKey.clear()
     agentBodyByKey.clear()
     agentQuickOptsByKey.clear()
+    agentComparisonByKey.clear()
     cardSpecCacheByKey.clear()
     railNodesByKey.clear()
     turnNodesByKey.clear()
     decisionNodesByKey.clear()
     qaStateByCardId.clear()
+    igaStateByKey.clear()
     seenOpenCardIds.clear()
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()
@@ -2390,17 +2553,24 @@ export function createS2dStream({
           const hasCachedNode = agentNodesByKey.has(key) && agentBodyByKey.get(key) === bodyKey
           let cleanBody = ''
           let qoSpec = null
+          let cmpSpec = null
           if (hasCachedNode) {
             qoSpec = agentQuickOptsByKey.get(key) || null
+            cmpSpec = agentComparisonByKey.get(key) || null
           } else {
             cleanBody = rawBody ? sanitizeAgentText(rawBody) : ''
             if (!cleanBody && !hasAudioAtts) continue
             qoSpec = extractQuickOptionsSpec(evt, sanitizeAgentText)
+            cmpSpec = extractDesignComparisonSpec(evt, sanitizeAgentText, idx)
             agentBodyByKey.set(key, bodyKey)
             agentQuickOptsByKey.set(key, qoSpec)
+            agentComparisonByKey.set(key, cmpSpec)
           }
           seenMsgKeys.add(key)
           segments.push({ type: 'agent', key, evt, cleanBody })
+          if (cmpSpec) {
+            segments.push({ type: 'decision', key: `cmp:${key}`, evt, spec: cmpSpec })
+          }
           if (qoSpec) {
             segments.push({ type: 'decision', key: `qo:${key}`, evt, spec: qoSpec })
           }
@@ -2707,7 +2877,24 @@ export function createS2dStream({
             const confirmedLabel = isResponded
               ? spec.kind === 'qa_stepper'
                 ? resolveQaConfirmedLabel(spec, resp, localChosen)
-                : resolveConfirmedDecisionLabel(spec, resp, localChosen)
+                : spec.kind === 'design_comparison'
+                  ? resolveIgaConfirmedLabel(spec, resp, localChosen)
+                  : resolveConfirmedDecisionLabel(spec, resp, localChosen)
+              : ''
+            const isLatestBundle =
+              spec.cardType === 'deliverable_bundle'
+                ? isLatestDeliverableBundleEvent(evList, spec.cardId, seg.evt?.seq)
+                : true
+            const decEl = renderDecisionElement(seg, { isResponded, confirmedLabel, isLatestBundle })
+            activeDecisionKeys.add(seg.key)
+            desiredTurnChildren.push(decEl)
+          } else if (spec.source === 'text_comparison') {
+            const localChosen = localSelectedQuickOpts.get(seg.key) || ''
+            const isResponded = Boolean(
+              localChosen || spec.settled || spec.selectedOptionIds?.length > 0,
+            )
+            const confirmedLabel = isResponded
+              ? resolveIgaConfirmedLabel(spec, null, localChosen)
               : ''
             const decEl = renderDecisionElement(seg, { isResponded, confirmedLabel })
             activeDecisionKeys.add(seg.key)
@@ -2951,11 +3138,13 @@ export function createS2dStream({
     agentNodesByKey.clear()
     agentBodyByKey.clear()
     agentQuickOptsByKey.clear()
+    agentComparisonByKey.clear()
     cardSpecCacheByKey.clear()
     railNodesByKey.clear()
     turnNodesByKey.clear()
     decisionNodesByKey.clear()
     qaStateByCardId.clear()
+    igaStateByKey.clear()
     seenOpenCardIds.clear()
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()

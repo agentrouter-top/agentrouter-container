@@ -13,6 +13,7 @@ import {
   state,
 } from '../../modules/state.js'
 import { clearEl, h, resolveDoc, resolveWin } from './dom-utils.js'
+import { computeLatestDeliverableState, downloadLatestDeliverablesBundle } from './latest-bundle-helper.js'
 
 function deriveChecklistItems(project, files, annotations, readme) {
   const deliverables = files.filter((f) => f && f.area === 'deliverables')
@@ -95,6 +96,7 @@ export function createDeliveryCloseoutController({
 } = {}) {
   const confirmedByProject = new Map()
   let busy = false
+  let packingBundle = false
 
   function getDoc() {
     return resolveDoc(doc)
@@ -206,6 +208,7 @@ export function createDeliveryCloseoutController({
     const confirmed = isProjectConfirmed(project)
 
     const deliverableFiles = files.filter((f) => f && f.area === 'deliverables')
+    const latestState = computeLatestDeliverableState(files, state.previewArtifacts)
     const exportRows = []
 
     if (state.previewMasterDoc?.available) {
@@ -257,6 +260,8 @@ export function createDeliveryCloseoutController({
     for (const file of deliverableFiles) {
       const fname = file.filename || file.path || file.id
       const isMd = /\.md$/i.test(fname)
+      const isLatestOfficial = latestState.latestFileIds.has(file.id)
+      const isSuperseded = !isLatestOfficial && latestState.supersededFileIds.has(file.id)
       const dlHref = api.buildFileDownloadUrl(project.id, file.id)
       const docxHref = isMd ? api.buildFileExportUrl(project.id, file.id, 'docx') : null
 
@@ -293,13 +298,17 @@ export function createDeliveryCloseoutController({
       exportRows.push(
         h(
           'div',
-          { class: 'v5-del-file-row', dataset: { fileId: file.id } },
+          { class: `v5-del-file-row${isSuperseded ? ' is-superseded-history' : ''}`, dataset: { fileId: file.id } },
           [
             h(
               'div',
               { class: 'v5-del-file-l' },
               [
-                h('span', { class: 'v5-del-file-name', text: fname }, [], d),
+                h('div', { class: 'v5-del-file-title-row' }, [
+                  h('span', { class: 'v5-del-file-name', text: fname }, [], d),
+                  isLatestOfficial ? h('span', { class: 'v5-tree-latest-pill', text: '最新定稿' }, [], d) : null,
+                  isSuperseded ? h('span', { class: 'v5-tree-old-pill', text: '旧版' }, [], d) : null,
+                ], d),
                 h(
                   'span',
                   {
@@ -562,7 +571,41 @@ export function createDeliveryCloseoutController({
           { class: 'v5-del-sec-head' },
           [
             h('span', { text: '交付文件包' }, [], d),
-            h('span', { class: 'v5-del-sec-meta', text: '点击单文件即刻下载' }, [], d),
+            latestState.latestFiles.length > 0
+              ? h(
+                  'button',
+                  {
+                    id: 'v5-del-latest-bundle-btn',
+                    type: 'button',
+                    class: 'v5-del-bundle-zip-btn',
+                    disabled: packingBundle,
+                    dataset: { action: 'download-latest-bundle' },
+                    text: packingBundle
+                      ? '正在打包最新送审包…'
+                      : `一键打包下载最新送审包 (${latestState.latestFiles.length})`,
+                    on: {
+                      click: () => {
+                        if (packingBundle) return
+                        packingBundle = true
+                        render(targetEl)
+                        void downloadLatestDeliverablesBundle(project.id, {
+                          doc: d,
+                          win: getWin(),
+                          onShowToast,
+                          fallbackFilename: `${project.title || '项目交付'}-最新正式送审包.zip`,
+                        })
+                          .catch(() => {})
+                          .finally(() => {
+                            packingBundle = false
+                            render(targetEl)
+                          })
+                      },
+                    },
+                  },
+                  [],
+                  d,
+                )
+              : h('span', { class: 'v5-del-sec-meta', text: '点击单文件即刻下载' }, [], d),
           ],
           d,
         ),

@@ -26,6 +26,8 @@ import {
 } from '../domains/spaces/tree-crud-schemas.ts'
 import { isPinnedReadmeFile } from '../domains/spaces/tree-taxonomy.ts'
 import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.ts'
+import { streamZipPackToHttpResponse } from '../domains/artifacts/zip-pack.ts'
+import { resolveLatestDeliverablesBundleForCustomer } from '../domains/projects/latest-deliverables-bundle.ts'
 import { tryRouteProjectArtifacts } from './artifacts.ts'
 import { tryRouteProjectMeetings } from './meetings.ts'
 import { tryRouteProjectShares } from './shares.ts'
@@ -443,6 +445,25 @@ export async function tryRouteCustomerProjects(
     if (method === 'GET' && rest === '/versions') {
       const result = await listProjectRepoVersions(store, projectId, access)
       sendJson(res, 200, result)
+      return true
+    }
+
+    if ((method === 'GET' || method === 'HEAD') && rest === '/deliverables/latest-bundle.zip') {
+      const bundle = await resolveLatestDeliverablesBundleForCustomer(store, projectId, access)
+      await streamZipPackToHttpResponse({
+        res,
+        method,
+        downloadFilename: bundle.downloadFilename,
+        entries: bundle.entries,
+        limits: bundle.limits,
+        extraHeaders: {
+          'X-Latest-Bundle-Excluded-Count': String(bundle.excludedCount),
+        },
+        onBeforeEnd: (outBytes) =>
+          outBytes > 0
+            ? store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes })
+            : Promise.resolve(),
+      })
       return true
     }
 

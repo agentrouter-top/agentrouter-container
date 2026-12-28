@@ -515,6 +515,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
       sync()
     },
     onOpenConfirmPopover: (popOpts) => confirmPopover.open(popOpts),
+    onShowToast: (msg, tone, ms) => ctx.showToast?.(msg, tone, ms),
     onHoverPrefetch: (file, space) => {
       if (!file?.id) return
       const projectId = getPreviewProjectId() || getChatProjectId()

@@ -11,6 +11,7 @@
 // STRICT CRAFT & SECURITY: Pure DOM builders only; solid porcelain surface, zero raw HTML sinks.
 
 import { h, renderSafeMarkdownInto, resolveDoc } from './dom-utils.js'
+import { mountCommsDesignComparison } from '../v5-stream/iga-comparison-card.js'
 
 export const COMMS_BLOCK_PRIMITIVES = Object.freeze([
   'status_timeline', 'rating_scale', 'decision_picker', 'kv_spec_table',
@@ -193,6 +194,16 @@ function renderDecisionPicker(block, renderState, onAction, d) {
       h('span', { class: 'v5x-ck-receipt-meta', text: `共 ${chosen.length}/${options.length} 项` }, [], d),
     ], d))
     return root
+  }
+
+  if (isDesignComp) {
+    const igaHost = mountCommsDesignComparison({ doc: d, block, renderState, isArchived, onAction })
+    if (igaHost) {
+      const badge = isArchived ? '只读归档' : options.length >= 2 ? `共 ${options.length} 个方向 · 可单选或混搭` : '待确认'
+      root.appendChild(makeBlockHead(kicker, badge, isArchived ? '' : 'indigo', d))
+      root.appendChild(igaHost)
+      return root
+    }
   }
 
   root.appendChild(makeBlockHead(kicker, isArchived ? '只读归档' : isMulti ? '多选 · 待确认' : '单选 · 待确认', isArchived ? '' : 'indigo', d))

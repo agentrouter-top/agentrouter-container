@@ -90,4 +90,7 @@
 @import './styles/features/v5-meetings/meeting.css';
 @import './styles/features/v5-shell/im-contacts.css';
 @import './styles/features/v5-shell/settings-center.css';
+@import './styles/features/workroom/latest-bundle-cards.css';
+@import './styles/features/v5-shell/latest-bundle-badge.css';
+@import './styles/features/v5-stream/iga-comparison-card.css';
 
