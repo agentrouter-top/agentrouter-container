@@ -7,6 +7,7 @@ import { AnnotationPresetSchema } from './annotations.ts'
 import { ArtifactSubstrateConfigSchema } from './artifacts.ts'
 import { LaneQuotaPolicySchema } from './lane-quota.ts'
 import { AudioIngestSubstrateConfigSchema } from './meetings.ts'
+import { ModelTierOverridesSchema, ModelTierWeightsBpsSchema } from './model-tiers.ts'
 
 export const PRIMITIVE_IDS = [
   'frontdoor',
@@ -464,6 +465,8 @@ export const UsageQuotaPolicySchema = z
     minCreditsToContinue: z.number().int().nonnegative().optional(),
     cacheReadWeightBps: z.number().int().min(0).max(10_000).default(1000),
     outputWeightBps: z.number().int().min(0).max(100_000).default(10_000),
+    modelTierWeightsBps: ModelTierWeightsBpsSchema.optional(),
+    modelTierOverrides: ModelTierOverridesSchema.optional(),
     waiveFlatRevisionFeeInOverage: z.boolean().default(true),
     hardCapMessage: z.string().max(400).optional(),
     laneQuota: LaneQuotaPolicySchema.optional(),

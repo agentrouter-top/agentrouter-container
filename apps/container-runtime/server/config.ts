@@ -47,6 +47,10 @@ import {
   type LaneQuotaPolicyOverride,
 } from './domains/billing/lane-quota-policy.ts'
 import {
+  parseModelTierOverridesEnv,
+  parseModelTierWeightsEnv,
+} from './domains/billing/model-tier-metering.ts'
+import {
   loadExternalIngestConfig,
   type ExternalIngestConfig,
 } from './domains/external-ingest/index.ts'
@@ -360,6 +364,8 @@ function applyBillingAndQuotaEnvOverrides(
     'USAGE_QUOTA_MIN_CREDITS_TO_CONTINUE',
     'USAGE_QUOTA_CACHE_READ_WEIGHT_BPS',
     'USAGE_QUOTA_OUTPUT_WEIGHT_BPS',
+    'USAGE_QUOTA_MODEL_TIER_WEIGHTS_JSON',
+    'USAGE_QUOTA_MODEL_TIER_OVERRIDES_JSON',
     'USAGE_QUOTA_WAIVE_FLAT_REVISION_FEE',
     'USAGE_QUOTA_HARD_CAP_MESSAGE',
   ] as const
@@ -445,6 +451,12 @@ function applyBillingAndQuotaEnvOverrides(
       const minCreditsOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_MIN_CREDITS_TO_CONTINUE')
       const cacheWeightOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_CACHE_READ_WEIGHT_BPS')
       const outputWeightOverride = parseOptionalEnvInt(env, 'USAGE_QUOTA_OUTPUT_WEIGHT_BPS')
+      const modelTierWeightsOverride = parseModelTierWeightsEnv(
+        env.USAGE_QUOTA_MODEL_TIER_WEIGHTS_JSON,
+      )
+      const modelTierOverridesEnv = parseModelTierOverridesEnv(
+        env.USAGE_QUOTA_MODEL_TIER_OVERRIDES_JSON,
+      )
       const waiveFlatOverride = parseOptionalEnvBoolean(env, 'USAGE_QUOTA_WAIVE_FLAT_REVISION_FEE')
       const hardCapMessageOverride = env.USAGE_QUOTA_HARD_CAP_MESSAGE?.trim()
 
@@ -463,6 +475,22 @@ function applyBillingAndQuotaEnvOverrides(
         ...(minCreditsOverride !== undefined ? { minCreditsToContinue: minCreditsOverride } : {}),
         ...(cacheWeightOverride !== undefined ? { cacheReadWeightBps: cacheWeightOverride } : {}),
         ...(outputWeightOverride !== undefined ? { outputWeightBps: outputWeightOverride } : {}),
+        ...(modelTierWeightsOverride !== undefined
+          ? {
+              modelTierWeightsBps: {
+                ...(baseQuota?.modelTierWeightsBps ?? {}),
+                ...modelTierWeightsOverride,
+              },
+            }
+          : {}),
+        ...(modelTierOverridesEnv !== undefined
+          ? {
+              modelTierOverrides: {
+                ...(baseQuota?.modelTierOverrides ?? {}),
+                ...modelTierOverridesEnv,
+              },
+            }
+          : {}),
         ...(waiveFlatOverride !== undefined
           ? { waiveFlatRevisionFeeInOverage: waiveFlatOverride }
           : {}),

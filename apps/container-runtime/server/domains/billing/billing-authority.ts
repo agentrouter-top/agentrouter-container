@@ -582,7 +582,8 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     for (const leg of buildSplitUsageLegs(input)) {
       const meters = buildObjectiveMetersFromUsage({
         lane: leg.lane, deltaInput: leg.deltaInput, deltaCacheRead: leg.deltaCacheRead, deltaOutput: leg.deltaOutput,
-        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel, metadata: input.metadata,
+        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel,
+        byTier: leg.byTier, modelTierOverrides: input.modelTierOverrides, metadata: input.metadata,
       })
       if (meters.length === 0) continue
       allMeters.push(...meters)
@@ -740,7 +741,8 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     for (const leg of buildSplitUsageLegs(input)) {
       const legMeters = buildObjectiveMetersFromUsage({
         lane: leg.lane, deltaInput: leg.deltaInput, deltaCacheRead: leg.deltaCacheRead, deltaOutput: leg.deltaOutput,
-        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel, metadata: input.metadata,
+        deltaBillableTokens: leg.deltaBillableTokens, effectiveModel: input.effectiveModel,
+        byTier: leg.byTier, modelTierOverrides: input.modelTierOverrides, metadata: input.metadata,
       })
       allMeters.push(...legMeters)
       const res = await applyLocalPointsLegTx(client, {

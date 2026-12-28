@@ -14,6 +14,7 @@ import {
   type BillingQuotaPool,
   type BillingSnapshot,
   type LaneQuotaPolicy,
+  type ModelBillingTier,
   type ObjectiveMeterObservation,
   type PlanCatalogEntry,
   type PlanKind,
@@ -22,6 +23,12 @@ import {
   type PoolResetPolicy,
 } from '@agentrouter-top/container-protocol'
 import type { BillingAccountRow } from '../shared/types.ts'
+import {
+  buildTierObjectiveMeters,
+  hasNonZeroTierUsage,
+  sumTierRawTokens,
+  type ModelTierBreakdownMap,
+} from './model-tier-metering.ts'
 import {
   advanceLocalResetIfDue,
   computeInitialNextResetAt,
@@ -65,6 +72,10 @@ export interface PrepareRemoteUsageDebitInput {
   protectedLane?: string | null
   gatedLane?: string | null
   effectiveModel: string | null
+  byTier?: ModelTierBreakdownMap
+  protectedByTier?: ModelTierBreakdownMap
+  gatedByTier?: ModelTierBreakdownMap
+  modelTierOverrides?: Record<string, ModelBillingTier>
   turnDueCredits: number
   protectedDueCredits: number
   gatedDueCredits: number
@@ -104,6 +115,7 @@ export interface UsageDebitLeg {
   deltaCacheRead: number
   deltaOutput: number
   deltaBillableTokens: number
+  byTier?: ModelTierBreakdownMap
 }
 
 export const parsePlanScope = (raw: unknown): PlanScope =>
@@ -151,14 +163,24 @@ export function buildSplitUsageLegs(input: PrepareRemoteUsageDebitInput): UsageD
   const protBill = Math.max(0, Math.floor(input.deltaProtectedBillable ?? 0))
   const gatedBill = Math.max(0, Math.floor(input.deltaGatedBillable ?? 0))
   if (protBill > 0 && gatedBill > 0 && input.lanePolicy.enabled) {
-    const total = protBill + gatedBill
-    const split = (v: number) => {
-      const p = Math.floor((v * protBill) / total)
-      return [p, Math.max(0, v - p)] as const
+    const hasExactTiers =
+      hasNonZeroTierUsage(input.protectedByTier) && hasNonZeroTierUsage(input.gatedByTier)
+    let inP: number, inG: number, crP: number, crG: number, outP: number, outG: number
+    if (hasExactTiers) {
+      const pRaw = sumTierRawTokens(input.protectedByTier)
+      const gRaw = sumTierRawTokens(input.gatedByTier)
+      inP = pRaw.inputTokens; crP = pRaw.cacheReadTokens; outP = pRaw.outputTokens
+      inG = gRaw.inputTokens; crG = gRaw.cacheReadTokens; outG = gRaw.outputTokens
+    } else {
+      const total = protBill + gatedBill
+      const split = (v: number) => {
+        const p = Math.floor((v * protBill) / total)
+        return [p, Math.max(0, v - p)] as const
+      }
+      ;[inP, inG] = split(Math.max(0, input.deltaInput))
+      ;[crP, crG] = split(Math.max(0, input.deltaCacheRead))
+      ;[outP, outG] = split(Math.max(0, input.deltaOutput))
     }
-    const [inP, inG] = split(Math.max(0, input.deltaInput))
-    const [crP, crG] = split(Math.max(0, input.deltaCacheRead))
-    const [outP, outG] = split(Math.max(0, input.deltaOutput))
     return [
       {
         suffix: ':protected',
@@ -169,6 +191,7 @@ export function buildSplitUsageLegs(input: PrepareRemoteUsageDebitInput): UsageD
         deltaCacheRead: crP,
         deltaOutput: outP,
         deltaBillableTokens: protBill,
+        ...(input.protectedByTier ? { byTier: input.protectedByTier } : {}),
       },
       {
         suffix: ':gated',
@@ -179,9 +202,28 @@ export function buildSplitUsageLegs(input: PrepareRemoteUsageDebitInput): UsageD
         deltaCacheRead: crG,
         deltaOutput: outG,
         deltaBillableTokens: gatedBill,
+        ...(input.gatedByTier ? { byTier: input.gatedByTier } : {}),
       },
     ]
   }
+  if (protBill === 0 && gatedBill > 0 && !input.isGatedLane && input.lanePolicy.enabled) {
+    return [
+      {
+        suffix: ':gated',
+        lane: input.gatedLane || input.lanePolicy.gatedLanes[0] || 'worker',
+        isGatedLane: true,
+        dueCredits: Math.max(0, Math.floor(input.gatedDueCredits)),
+        deltaInput: input.deltaInput,
+        deltaCacheRead: input.deltaCacheRead,
+        deltaOutput: input.deltaOutput,
+        deltaBillableTokens: gatedBill,
+        ...(input.gatedByTier ? { byTier: input.gatedByTier } : {}),
+      },
+    ]
+  }
+  const singleByTier = input.isGatedLane
+    ? (input.gatedByTier ?? input.byTier)
+    : (input.protectedByTier ?? input.byTier)
   return [
     {
       suffix: '',
@@ -192,6 +234,7 @@ export function buildSplitUsageLegs(input: PrepareRemoteUsageDebitInput): UsageD
       deltaCacheRead: input.deltaCacheRead,
       deltaOutput: input.deltaOutput,
       deltaBillableTokens: input.deltaBillableTokens,
+      ...(singleByTier ? { byTier: singleByTier } : {}),
     },
   ]
 }
@@ -203,6 +246,8 @@ export function buildObjectiveMetersFromUsage(input: {
   deltaOutput: number
   deltaBillableTokens: number
   effectiveModel: string | null
+  byTier?: ModelTierBreakdownMap
+  modelTierOverrides?: Record<string, ModelBillingTier>
   metadata?: Record<string, unknown>
 }): ObjectiveMeterObservation[] {
   const meters: ObjectiveMeterObservation[] = []
@@ -234,33 +279,7 @@ export function buildObjectiveMetersFromUsage(input: {
       },
     })
   }
-  const totalRaw =
-    Math.max(0, input.deltaInput) +
-    Math.max(0, input.deltaCacheRead) +
-    Math.max(0, input.deltaOutput)
-  if (totalRaw > 0 || input.deltaBillableTokens > 0) {
-    const collab =
-      typeof input.metadata?.collaborationMode === 'string'
-        ? input.metadata.collaborationMode
-        : ''
-    const meterKey =
-      collab === 'swarm'
-        ? 'ag_swarm_tokens'
-        : input.lane === 'frontdesk'
-          ? 'ag_frontdesk_tokens'
-          : 'ag_worker_tokens'
-    meters.push({
-      meterKey,
-      quantity: totalRaw > 0 ? totalRaw : input.deltaBillableTokens,
-      breakdown: {
-        inputTokens: Math.max(0, input.deltaInput),
-        cacheReadTokens: Math.max(0, input.deltaCacheRead),
-        outputTokens: Math.max(0, input.deltaOutput),
-        billableTokens: Math.max(0, input.deltaBillableTokens),
-        ...(input.effectiveModel ? { model: input.effectiveModel } : {}),
-      },
-    })
-  }
+  meters.push(...buildTierObjectiveMeters(input))
   return meters
 }
 

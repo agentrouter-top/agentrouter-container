@@ -8,6 +8,7 @@ import {
   PlanLaneQuotaPolicyPatchSchema,
   ReserveEffortStrategySchema,
 } from './lane-quota.ts'
+export * from './model-tiers.ts'
 
 // ---- 1. Authority Mode, Plan Scope, Kind & Reset Policy Enums --------------------------------------------
 
@@ -66,6 +67,10 @@ export const OBJECTIVE_METER_KEYS = [
   'ag_frontdesk_tokens',
   'ag_worker_tokens',
   'ag_swarm_tokens',
+  'ag_tokens_flash',
+  'ag_tokens_standard',
+  'ag_tokens_pro',
+  'ag_tokens_ultra',
   'moss_asr_seconds',
   'tts_seconds',
   'gotenberg_renders',

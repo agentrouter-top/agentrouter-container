@@ -1,10 +1,15 @@
 import type { PoolClient } from 'pg'
-import {
-  computeBillableTokens,
-  type ModelUsageBreakdown,
-  type UsageQuotaPolicy,
-  type UsageReportStep,
+import type {
+  ModelUsageBreakdown,
+  UsageQuotaPolicy,
+  UsageReportStep,
 } from '@agentrouter-top/container-protocol'
+import {
+  accumulateTierUsage,
+  mergeTierBreakdowns,
+  sumTierBillableTokens,
+  type ModelTierBreakdownMap,
+} from './model-tier-metering.ts'
 
 export interface ConversationStepInput {
   conversationId: string
@@ -43,6 +48,9 @@ export interface UsageStepComputationResult {
   newSubagentRuns: number
   reportConversationId: string | null
   computedByModel: Record<string, ModelUsageBreakdown>
+  rootByTier: ModelTierBreakdownMap
+  subagentByTier: ModelTierBreakdownMap
+  computedByTier: ModelTierBreakdownMap
 }
 
 export async function computeAndAdvanceUsageStepDeltasTx(
@@ -53,12 +61,6 @@ export async function computeAndAdvanceUsageStepDeltasTx(
   let deltaInput = 0
   let deltaCacheRead = 0
   let deltaOutput = 0
-  let rootInput = 0
-  let rootCacheRead = 0
-  let rootOutput = 0
-  let subInput = 0
-  let subCacheRead = 0
-  let subOutput = 0
   let appliedSteps = 0
   let stepFrom: number | null = null
   let stepTo: number | null = null
@@ -66,22 +68,27 @@ export async function computeAndAdvanceUsageStepDeltasTx(
   let newSubagentRuns = 0
   let reportConversationId: string | null = input.conversationId ?? null
   const computedByModel: Record<string, ModelUsageBreakdown> = {}
+  const rootByTier: ModelTierBreakdownMap = {}
+  const subagentByTier: ModelTierBreakdownMap = {}
 
-  const addStepToByModel = (modelName: string | null | undefined, s: UsageReportStep) => {
-    if (!modelName) return
-    const stepBillable = computeBillableTokens(
+  const recordStep = (
+    modelName: string | null | undefined,
+    s: UsageReportStep,
+    isSubagent: boolean,
+  ) => {
+    const targetTierMap = isSubagent ? subagentByTier : rootByTier
+    const { billableTokens: stepBillable } = accumulateTierUsage(
+      targetTierMap,
       {
         inputTokens: s.inputTokens,
         cacheReadTokens: s.cacheReadTokens,
         outputTokens: s.outputTokens,
+        model: modelName,
+        stepIncrement: 1,
       },
-      policy
-        ? {
-            cacheReadWeightBps: policy.cacheReadWeightBps,
-            outputWeightBps: policy.outputWeightBps,
-          }
-        : undefined,
+      policy,
     )
+    if (!modelName) return
     const existing = computedByModel[modelName] ?? {
       inputTokens: 0,
       cacheReadTokens: 0,
@@ -186,19 +193,10 @@ export async function computeAndAdvanceUsageStepDeltasTx(
         deltaInput += s.inputTokens
         deltaCacheRead += s.cacheReadTokens
         deltaOutput += s.outputTokens
-        if (effectiveIsSubagent) {
-          subInput += s.inputTokens
-          subCacheRead += s.cacheReadTokens
-          subOutput += s.outputTokens
-        } else {
-          rootInput += s.inputTokens
-          rootCacheRead += s.cacheReadTokens
-          rootOutput += s.outputTokens
-        }
         appliedSteps += 1
         const stepModel = s.model ?? conv.model ?? input.model ?? null
         if (stepModel) effectiveModel = stepModel
-        addStepToByModel(stepModel, s)
+        recordStep(stepModel, s, effectiveIsSubagent)
       }
 
       if (freshSteps.length > 0) {
@@ -262,18 +260,10 @@ export async function computeAndAdvanceUsageStepDeltasTx(
       deltaInput += s.inputTokens
       deltaCacheRead += s.cacheReadTokens
       deltaOutput += s.outputTokens
-      if (persistedIsSubagent) {
-        subInput += s.inputTokens
-        subCacheRead += s.cacheReadTokens
-        subOutput += s.outputTokens
-      } else {
-        rootInput += s.inputTokens
-        rootCacheRead += s.cacheReadTokens
-        rootOutput += s.outputTokens
-      }
       appliedSteps += 1
+      const stepModel = s.model ?? input.model ?? null
       if (s.model) effectiveModel = s.model
-      addStepToByModel(s.model ?? input.model ?? null, s)
+      recordStep(stepModel, s, persistedIsSubagent)
     }
     if (freshSteps.length > 0) {
       stepFrom = freshSteps[0]!.stepIndex
@@ -294,30 +284,25 @@ export async function computeAndAdvanceUsageStepDeltasTx(
     deltaInput = input.inputTokens ?? 0
     deltaCacheRead = input.cacheReadTokens ?? 0
     deltaOutput = input.outputTokens ?? 0
-    rootInput = deltaInput
-    rootCacheRead = deltaCacheRead
-    rootOutput = deltaOutput
     newSubagentRuns = input.subagentRunsCount ?? 0
+    if (deltaInput > 0 || deltaCacheRead > 0 || deltaOutput > 0) {
+      accumulateTierUsage(
+        rootByTier,
+        {
+          inputTokens: deltaInput,
+          cacheReadTokens: deltaCacheRead,
+          outputTokens: deltaOutput,
+          model: input.model,
+          stepIncrement: 0,
+        },
+        policy,
+      )
+    }
   }
 
-  const weights = policy
-    ? { cacheReadWeightBps: policy.cacheReadWeightBps, outputWeightBps: policy.outputWeightBps }
-    : undefined
-  const totalBillable = computeBillableTokens(
-    { inputTokens: deltaInput, cacheReadTokens: deltaCacheRead, outputTokens: deltaOutput },
-    weights,
-  )
-  const subagentBillableTokens =
-    subInput > 0 || subCacheRead > 0 || subOutput > 0
-      ? Math.min(
-          totalBillable,
-          computeBillableTokens(
-            { inputTokens: subInput, cacheReadTokens: subCacheRead, outputTokens: subOutput },
-            weights,
-          ),
-        )
-      : 0
-  const rootBillableTokens = Math.max(0, totalBillable - subagentBillableTokens)
+  const rootBillableTokens = sumTierBillableTokens(rootByTier)
+  const subagentBillableTokens = sumTierBillableTokens(subagentByTier)
+  const computedByTier = mergeTierBreakdowns(rootByTier, subagentByTier)
 
   return {
     deltaInput,
@@ -332,5 +317,8 @@ export async function computeAndAdvanceUsageStepDeltasTx(
     newSubagentRuns,
     reportConversationId,
     computedByModel,
+    rootByTier,
+    subagentByTier,
+    computedByTier,
   }
 }

@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
   ReportProjectUsageRequestSchema,
-  computeBillableTokens,
   evaluateUsageQuotaState,
   isProjectQuotaBlocked,
   type CreditLedgerEntry,
@@ -22,13 +21,13 @@ import {
   applyLaneUsageDeltas,
   attachLaneQuotaToUsageSummary,
   buildLocalSubscriptionLanePools,
-  classifyLane,
   clearBlockedStatusIfPoolsHaveRemaining,
   computeDualPoolUsageSettlement,
   isPointsPoolSubscription,
   parseUsageByLane,
   resolveLaneQuotaMessages,
 } from './lane-quota-engine.ts'
+import { attributeUsageLanesAndTiers } from './model-tier-metering.ts'
 import { computeAndAdvanceUsageStepDeltasTx } from './usage-steps-helper.ts'
 
 export class UsageReportDomain {
@@ -153,47 +152,20 @@ export class UsageReportDomain {
 
       // Compute step deltas with atomic conversation watermark filtering
       const {
-        deltaInput,
-        deltaCacheRead,
-        deltaOutput,
-        rootBillableTokens,
-        subagentBillableTokens,
-        appliedSteps,
-        stepFrom,
-        stepTo,
-        effectiveModel,
-        newSubagentRuns,
-        reportConversationId,
-        computedByModel,
+        deltaInput, deltaCacheRead, deltaOutput, rootBillableTokens, subagentBillableTokens,
+        appliedSteps, stepFrom, stepTo, effectiveModel, newSubagentRuns, reportConversationId,
+        computedByModel, rootByTier, subagentByTier, computedByTier,
       } = await computeAndAdvanceUsageStepDeltasTx(client, {
-        projectId,
-        lane: body.lane,
-        model: body.model,
-        conversationId: body.conversationId,
-        inputTokens: body.inputTokens,
-        cacheReadTokens: body.cacheReadTokens,
-        outputTokens: body.outputTokens,
-        steps: body.steps,
-        conversationSteps: body.conversationSteps,
-        subagentRunsCount: body.subagentRunsCount,
-        policy,
+        projectId, lane: body.lane, model: body.model, conversationId: body.conversationId,
+        inputTokens: body.inputTokens, cacheReadTokens: body.cacheReadTokens, outputTokens: body.outputTokens,
+        steps: body.steps, conversationSteps: body.conversationSteps, subagentRunsCount: body.subagentRunsCount, policy,
       })
 
       const hasStepArray =
-        (body.conversationSteps !== undefined &&
-          body.conversationSteps.some((c) => c.steps.length > 0)) ||
+        (body.conversationSteps !== undefined && body.conversationSteps.some((c) => c.steps.length > 0)) ||
         (body.steps !== undefined && body.steps.length > 0)
       const effectiveTurnCount = hasStepArray && appliedSteps === 0 ? 0 : body.turnCount
-
-      const deltaBillableTokens = computeBillableTokens(
-        { inputTokens: deltaInput, cacheReadTokens: deltaCacheRead, outputTokens: deltaOutput },
-        policy
-          ? {
-              cacheReadWeightBps: policy.cacheReadWeightBps,
-              outputWeightBps: policy.outputWeightBps,
-            }
-          : undefined,
-      )
+      const deltaBillableTokens = rootBillableTokens + subagentBillableTokens
 
       const effectiveByModel: Record<string, ModelUsageBreakdown> =
         Object.keys(computedByModel).length > 0
@@ -219,27 +191,14 @@ export class UsageReportDomain {
       const prevWorkerPausedAt = toIsoOrNull(projRow.worker_quota_paused_at)
       const prevUsageByLane = parseUsageByLane(projRow.usage_by_lane, projRow)
 
-      // Attribute tokens across protected vs gated lanes (subagent steps inside a Frontdesk turn
-      // attribute to the primary gated lane so inline subagents can never breach the protected floor!)
-      const effectiveLane = body.lane?.trim() || lanePolicy.protectedLanes[0] || 'frontdesk'
-      const primaryGatedLane = lanePolicy.gatedLanes[0] ?? 'worker'
-      const effectiveLaneClass = classifyLane(effectiveLane, lanePolicy)
-      let deltaProtectedBillable = 0
-      let deltaGatedBillable = 0
-      let protectedLaneKey: string | null = null
-      let gatedLaneKey: string | null = null
-      if (effectiveLaneClass === 'gated') {
-        deltaGatedBillable = deltaBillableTokens
-        gatedLaneKey = effectiveLane
-      } else if (subagentBillableTokens > 0 && lanePolicy.enabled && lanePolicy.gatedLanes.length > 0) {
-        deltaProtectedBillable = rootBillableTokens
-        deltaGatedBillable = subagentBillableTokens
-        protectedLaneKey = effectiveLane
-        gatedLaneKey = primaryGatedLane
-      } else {
-        deltaProtectedBillable = deltaBillableTokens
-        protectedLaneKey = effectiveLane
-      }
+      // Attribute weighted tokens & per-tier breakdowns across protected vs gated lanes
+      const {
+        effectiveLane, effectiveLaneClass, deltaProtectedBillable, deltaGatedBillable,
+        protectedLaneKey, gatedLaneKey, protectedByTier, gatedByTier,
+      } = attributeUsageLanesAndTiers({
+        lane: body.lane, lanePolicy, deltaBillableTokens, rootBillableTokens, subagentBillableTokens,
+        rootByTier, subagentByTier, computedByTier,
+      })
 
       // Organization per-member monthly usage attribution
       let nextMemberTokensUsed = billingCtx.memberMonthlyTokensUsed
@@ -336,7 +295,10 @@ export class UsageReportDomain {
 
       const billingAuth = this.ctx.billingAuthority
       let remoteOutboxIds: string[] = []
-      let objectiveMetersJson = JSON.stringify(buildObjectiveMetersFromUsage({ lane: effectiveLane, deltaInput, deltaCacheRead, deltaOutput, deltaBillableTokens, effectiveModel, metadata: body.metadata }))
+      let objectiveMetersJson = JSON.stringify(buildObjectiveMetersFromUsage({
+        lane: effectiveLane, deltaInput, deltaCacheRead, deltaOutput, deltaBillableTokens, effectiveModel,
+        byTier: computedByTier, modelTierOverrides: policy?.modelTierOverrides, metadata: body.metadata,
+      }))
       let reportAuthorityMode = 'standalone'
       const hasLocalPricing = Boolean(policy?.overageMode === 'metered_overage' && policy.overageUnitTokens > 0 && policy.overageCreditsPerUnit > 0)
       const turnDue = Math.max(0, settlement.totalDueCredits - prevCreditsCharged - prevWorkerArrears)
@@ -356,7 +318,8 @@ export class UsageReportDomain {
         lane: effectiveLane, isGatedLane: lanePolicy.enabled && effectiveLaneClass === 'gated',
         idempotencyKey: body.idempotencyKey, occurredAt: nowIso, deltaInput, deltaCacheRead, deltaOutput,
         deltaBillableTokens, deltaProtectedBillable, deltaGatedBillable, protectedLane: protectedLaneKey, gatedLane: gatedLaneKey,
-        effectiveModel, turnDueCredits: turnDue, protectedDueCredits: settlement.protectedDue, gatedDueCredits: settlement.gatedDue,
+        effectiveModel, byTier: computedByTier, protectedByTier, gatedByTier, modelTierOverrides: policy?.modelTierOverrides,
+        turnDueCredits: turnDue, protectedDueCredits: settlement.protectedDue, gatedDueCredits: settlement.gatedDue,
         localPassAbsorbed: passAbsorbed, hasLocalPricing, lanePolicy, metadata: body.metadata, chargeLocalWalletTx,
       }
 
