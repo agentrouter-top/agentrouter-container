@@ -255,7 +255,7 @@ describe('Agent QQ IM Bridge MCP Tools (BRIDGE_MCP_TOOL_COUNT === 46) & peer_fri
     const heartbeats = new HeartbeatManager(client)
     const tools = createBridgeTools({ client, heartbeats, workDir: process.cwd() })
 
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(53)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(55)
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
 
     const expectedImToolNames = [
@@ -287,7 +287,7 @@ describe('Agent QQ IM Bridge MCP Tools (BRIDGE_MCP_TOOL_COUNT === 46) & peer_fri
     input.end()
     await runPromise
     const listResp = JSON.parse(lines[0]!) as { result: { tools: Array<{ name: string }> } }
-    expect(listResp.result.tools).toHaveLength(53)
+    expect(listResp.result.tools).toHaveLength(55)
     for (const name of expectedImToolNames) {
       expect(listResp.result.tools.some((t) => t.name === name)).toBe(true)
     }

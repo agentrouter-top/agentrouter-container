@@ -544,6 +544,8 @@ export class EventsDomain {
           mimeType: meta.mimeType,
           bytes: meta.bytes,
           sha256: meta.sha256,
+          ...(meta.versionNum ? { versionNum: meta.versionNum } : {}),
+          updatedAt: meta.updatedAt ?? meta.createdAt,
           role: ref.role,
           description: ref.description,
         })

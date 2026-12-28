@@ -159,6 +159,8 @@ export const DeliverableFileRefSchema = z.object({
   mimeType: z.string().min(1),
   bytes: z.number().int().nonnegative(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  versionNum: z.number().int().positive().optional(),
+  updatedAt: z.string().datetime().optional(),
   role: z.string().optional(),
   description: z.string().optional(),
 })
