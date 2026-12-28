@@ -134,8 +134,8 @@ describe('AgentPulse Bridge MCP Tools (BRIDGE_MCP_TOOL_COUNT === 39)', () => {
       workDir: process.cwd(),
     })
 
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(51)
-    expect(tools).toHaveLength(51)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(53)
+    expect(tools).toHaveLength(53)
 
     const pulseToolNames = [
       'container_pulse_schedule',
@@ -171,7 +171,7 @@ describe('AgentPulse Bridge MCP Tools (BRIDGE_MCP_TOOL_COUNT === 39)', () => {
     const listResp = responses.find((r) => r.id === 1) as {
       result: { tools: Array<{ name: string }> }
     }
-    expect(listResp.result.tools).toHaveLength(51)
+    expect(listResp.result.tools).toHaveLength(53)
     expect(listResp.result.tools.map((t) => t.name)).toEqual(
       expect.arrayContaining(pulseToolNames),
     )
