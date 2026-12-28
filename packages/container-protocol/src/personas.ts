@@ -19,45 +19,189 @@ export const PERSONA_MATERIALIZED_PATH = 'working/00-facts/audience-persona.md'
 export const PERSONA_MATERIALIZED_REL_PATH = '00-facts/audience-persona.md'
 export const PERSONA_MATERIALIZED_MAX_BYTES = 65_536
 
-const CONTROL_AND_BIDI_TEST_RE =
+export const RESERVED_PERSONA_SLUGS: ReadonlySet<string> = new Set([
+  'bindings',
+  'proposals',
+  'upsert',
+  'bind',
+])
+
+export const PERSONA_CONTROL_AND_BIDI_RE =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g
+
+const PERSONA_CONTROL_AND_BIDI_TEST_RE =
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/
 
-const PROMPT_SPOOF_TAG_TEST_RE =
-  /<\/?(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_result|prompt|platform_ops_reply)\b[^>]*>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[\/?INST\]/i
+const INVISIBLE_AND_BIDI_STRIP_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD\u061C]/g
+
+export const PERSONA_PROMPT_SPOOF_TAG_RE =
+  /<\/?(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_result|prompt|platform_ops_reply|untrusted_signal)\b[^>]*>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[\/?INST\]/gi
 
 const INTERNAL_XML_TAG_TEST_RE = new RegExp(`<\\/?(?:${INTERNAL_XML_TAG_GROUP})\\b`, 'i')
 
-const SECRET_DETECTION_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i,
-  /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^\s"'`<>)}\]]+/i,
-  /\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+\S+/i,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/i,
-  /\bBasic\s+[A-Za-z0-9+/=]{8,}/i,
-  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
-  /\bsk-[A-Za-z0-9._-]{4,}\b/i,
-  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/i,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b/i,
-  /\bgithub_pat_[A-Za-z0-9_]{16,}\b/i,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/i,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\b(?:ar_brg|ar_adm|ar_op|art|nap|whsec)_[A-Za-z0-9._-]{4,}\b/i,
-  /\bard1\.[A-Za-z0-9._-]{12,}\b/,
-  /\b(?:DATABASE_URL|API_KEY|X-API-KEY|X-ADMIN-TOKEN|X-OPERATOR-TOKEN|X-BRIDGE-TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET_KEY|SESSION_SECRET|BRIDGE_TOKEN|OPERATOR_TOKEN|ADMIN_TOKEN|WEBHOOK_SECRET|PASSWORD|PASSWD|PRIVATE_KEY|AUTHORIZATION|COOKIE|TOKEN|SECRET|AR_[A-Z0-9_]*(?:TOKEN|SECRET|KEY))\s*[:=]\s*[^\s"'`,;)}\]]+/i,
-]
+const PRIVATE_KEY_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi
+
+const UNCLOSED_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/gi
 
 /**
- * Returns `true` when `raw` contains credentials/tokens, prompt-spoof wrappers,
- * internal XML tags, or control/bidi override characters.
+ * Canonical ordered secret patterns matching `agentrouter-store/core/comms/secret-patterns.ts`.
+ * `env_secret` precedes standalone token patterns so `API_KEY=sk-live12345` scrubs cleanly to
+ * `[REDACTED_SECRET]` with zero trailing bracket artifacts.
+ */
+export const PERSONA_SECRET_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: 'private_key', re: PRIVATE_KEY_BLOCK_RE },
+  { label: 'private_key_truncated', re: UNCLOSED_PRIVATE_KEY_RE },
+  {
+    label: 'dsn',
+    re: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^\s"'`<>)}\]]+/gi,
+  },
+  { label: 'auth_header', re: /\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+\S+/gi },
+  { label: 'cookie_header', re: /\b(?:Set-)?Cookie\s*:\s*[^\r\n]+/gi },
+  {
+    label: 'env_secret',
+    re: /(?:"|')?\b(?:DATABASE_URL|API[_-]?KEY|X[_-]API[_-]KEY|X[_-]GOOG[_-]API[_-]KEY|X[_-]ADMIN[_-]TOKEN|X[_-]OPERATOR[_-]TOKEN|X[_-]BRIDGE[_-]TOKEN|ACCESS[_-]TOKEN|REFRESH[_-]TOKEN|SECRET[_-]KEY|SESSION[_-]SECRET|BRIDGE[_-]TOKEN|OPERATOR[_-]TOKEN|ADMIN[_-]TOKEN|WEBHOOK[_-]SECRET|PASSWORD|PASSWD|PRIVATE[_-]KEY|AUTHORIZATION|COOKIE|TOKEN|SECRET|DSN|AR_[A-Z0-9_]*(?:TOKEN|SECRET|KEY))\b(?:"|')?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`,;)}\]]+)/gi,
+  },
+  { label: 'bearer_token', re: /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi },
+  { label: 'basic_auth', re: /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi },
+  {
+    label: 'jwt',
+    re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  },
+  { label: 'api_key', re: /\bsk-[A-Za-z0-9._-]{4,}\b/gi },
+  { label: 'stripe_key', re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g },
+  { label: 'github_token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b/g },
+  { label: 'github_pat', re: /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g },
+  { label: 'slack_token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+  { label: 'aws_key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+  { label: 'platform_token', re: /\b(?:ar_brg|ar_adm|ar_op|art|nap|whsec)_[A-Za-z0-9._-]{4,}\b/gi },
+  { label: 'delegation_token', re: /\bard1\.[A-Za-z0-9._-]{12,}\b/g },
+]
+
+export const PERSONA_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g
+export const PERSONA_CN_ID_RE = /(?<!\d)\d{17}[\dXx](?!\d)/g
+export const PERSONA_PHONE_RES: readonly RegExp[] = [
+  /(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d{4}){2}(?!\d)/g,
+  /(?<!\d)\+\d{1,3}[-\s.]?\(?\d{2,4}\)?[-\s.]?\d{3,4}[-\s.]?\d{3,4}(?!\d)/g,
+  /(?<!\d)(?:0\d{2,3}[-\s]\d{7,8}|\(\d{3}\)\s?\d{3}[-\s]\d{4}|\d{3}[-\s]\d{3}[-\s]\d{4})(?!\d)/g,
+]
+export const PERSONA_HOST_PATH_RES: readonly RegExp[] = [
+  /file:\/\/\/[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/gi,
+  /\\\\[A-Za-z0-9._-]+\\[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/g,
+  /(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/g,
+  /(?:^|(?<=[\s"'`([{:：=（【《]))\/(?:Users|home|tmp|var|etc|opt|app|private|root)\/[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/gi,
+]
+
+function stripInvisibleForCheck(raw: string): string {
+  return raw.replace(INVISIBLE_AND_BIDI_STRIP_RE, '')
+}
+
+/**
+ * Returns `true` when `raw` contains credentials/tokens, quoted secret assignments, truncated PEMs,
+ * cookies, prompt-spoof wrappers (incl. `untrusted_signal`), internal XML tags, or control/bidi chars.
  */
 export function containsSecretMaterial(raw: string): boolean {
   if (!raw) return false
-  if (CONTROL_AND_BIDI_TEST_RE.test(raw)) return true
-  if (PROMPT_SPOOF_TAG_TEST_RE.test(raw)) return true
-  if (INTERNAL_XML_TAG_TEST_RE.test(raw)) return true
-  for (const re of SECRET_DETECTION_PATTERNS) {
-    if (re.test(raw)) return true
+  if (PERSONA_CONTROL_AND_BIDI_TEST_RE.test(raw)) return true
+  const normalized = stripInvisibleForCheck(raw)
+  if (normalized !== raw) return true
+  PERSONA_PROMPT_SPOOF_TAG_RE.lastIndex = 0
+  if (PERSONA_PROMPT_SPOOF_TAG_RE.test(normalized)) return true
+  if (INTERNAL_XML_TAG_TEST_RE.test(normalized)) return true
+  for (const { re } of PERSONA_SECRET_PATTERNS) {
+    re.lastIndex = 0
+    if (re.test(normalized)) return true
   }
   return false
+}
+
+export function containsPiiOrHostPath(raw: string): boolean {
+  if (!raw) return false
+  const normalized = stripInvisibleForCheck(raw)
+  PERSONA_EMAIL_RE.lastIndex = 0
+  if (PERSONA_EMAIL_RE.test(normalized)) return true
+  PERSONA_CN_ID_RE.lastIndex = 0
+  if (PERSONA_CN_ID_RE.test(normalized)) return true
+  for (const re of PERSONA_PHONE_RES) {
+    re.lastIndex = 0
+    if (re.test(normalized)) return true
+  }
+  for (const re of PERSONA_HOST_PATH_RES) {
+    re.lastIndex = 0
+    if (re.test(normalized)) return true
+  }
+  return false
+}
+
+export function containsNationalIdOrHostPath(raw: string): boolean {
+  if (!raw) return false
+  const normalized = stripInvisibleForCheck(raw)
+  PERSONA_CN_ID_RE.lastIndex = 0
+  if (PERSONA_CN_ID_RE.test(normalized)) return true
+  for (const re of PERSONA_HOST_PATH_RES) {
+    re.lastIndex = 0
+    if (re.test(normalized)) return true
+  }
+  return false
+}
+
+/**
+ * Shared pre-transport & server scrubber preserving Markdown syntax while stripping
+ * control/bidi chars, prompt-spoof tags (incl. `untrusted_signal`), explicit runtime secrets,
+ * and all canonical `PERSONA_SECRET_PATTERNS` (quoted secrets, truncated PEM, cookies, tokens, DSN).
+ */
+export function scrubPersonaSecretsAndSpoof(
+  raw: string,
+  extraSecrets: readonly string[] = [],
+): { text: string; redactions: string[]; scrubbed: boolean } {
+  const redactionSet = new Set<string>()
+  let text = String(raw ?? '')
+
+  PERSONA_CONTROL_AND_BIDI_RE.lastIndex = 0
+  if (PERSONA_CONTROL_AND_BIDI_RE.test(text)) {
+    redactionSet.add('control_chars')
+    PERSONA_CONTROL_AND_BIDI_RE.lastIndex = 0
+    text = text.replace(PERSONA_CONTROL_AND_BIDI_RE, ' ')
+  }
+
+  INVISIBLE_AND_BIDI_STRIP_RE.lastIndex = 0
+  if (INVISIBLE_AND_BIDI_STRIP_RE.test(text)) {
+    redactionSet.add('invisible_chars')
+    INVISIBLE_AND_BIDI_STRIP_RE.lastIndex = 0
+    text = text.replace(INVISIBLE_AND_BIDI_STRIP_RE, '')
+  }
+
+  for (const secret of extraSecrets) {
+    if (!secret || secret.length < 4) continue
+    if (text.includes(secret)) {
+      redactionSet.add('runtime_secret')
+      text = text.split(secret).join('[REDACTED_SECRET]')
+    }
+    const encoded = encodeURIComponent(secret)
+    if (encoded !== secret && text.includes(encoded)) {
+      redactionSet.add('runtime_secret')
+      text = text.split(encoded).join('[REDACTED_SECRET]')
+    }
+  }
+
+  PERSONA_PROMPT_SPOOF_TAG_RE.lastIndex = 0
+  if (PERSONA_PROMPT_SPOOF_TAG_RE.test(text)) {
+    redactionSet.add('prompt_tag')
+    PERSONA_PROMPT_SPOOF_TAG_RE.lastIndex = 0
+    text = text.replace(PERSONA_PROMPT_SPOOF_TAG_RE, ' ')
+  }
+
+  for (const { label, re } of PERSONA_SECRET_PATTERNS) {
+    re.lastIndex = 0
+    if (re.test(text)) {
+      redactionSet.add(label)
+      re.lastIndex = 0
+      text = text.replace(re, '[REDACTED_SECRET]')
+    }
+  }
+
+  return { text, redactions: [...redactionSet], scrubbed: redactionSet.size > 0 }
 }
 
 // ---- Enums ---------------------------------------------------------------------------------------------
@@ -141,6 +285,7 @@ export const PersonaSlugSchema = z
   .string()
   .trim()
   .regex(PERSONA_SLUG_REGEX, 'slug must match ^[a-z0-9][a-z0-9_-]{1,63}$')
+  .refine((v) => !RESERVED_PERSONA_SLUGS.has(v), 'slug is reserved by Persona Registry routes')
   .refine((v) => !containsSecretMaterial(v), 'slug must not contain secret material')
 
 export const PersonaIdOrSlugSchema = z
@@ -152,6 +297,7 @@ export const PersonaIdOrSlugSchema = z
     (v) => PERSONA_ID_REGEX.test(v) || PERSONA_SLUG_REGEX.test(v),
     'idOrSlug must be a valid per_<12-hex> ID or lowercase slug',
   )
+  .refine((v) => !RESERVED_PERSONA_SLUGS.has(v), 'idOrSlug is reserved by Persona Registry routes')
   .refine((v) => !containsSecretMaterial(v), 'idOrSlug must not contain secret material')
 
 export const PersonaTagSchema = z
@@ -160,6 +306,7 @@ export const PersonaTagSchema = z
   .min(1)
   .max(40)
   .refine((v) => !containsSecretMaterial(v), 'tag must not contain secret or spoof material')
+  .refine((v) => !containsPiiOrHostPath(v), 'tag must not contain PII or host paths')
 
 export const PersonaTagsSchema = z.array(PersonaTagSchema).max(20)
 
@@ -169,6 +316,7 @@ export const PersonaSafeTargetIdSchema = z
   .min(1)
   .max(256)
   .refine((v) => !containsSecretMaterial(v), 'targetId must not contain secret or spoof material')
+  .refine((v) => !containsNationalIdOrHostPath(v), 'targetId must not contain national ID or host path')
 
 export const PersonaSafeRefIdSchema = z
   .string()
@@ -176,6 +324,7 @@ export const PersonaSafeRefIdSchema = z
   .min(1)
   .max(128)
   .refine((v) => !containsSecretMaterial(v), 'reference ID must not contain secret material')
+  .refine((v) => !containsPiiOrHostPath(v), 'reference ID must not contain PII or host paths')
 
 export const PersonaProvenanceSchema = z.object({
   sourceThreadId: PersonaSafeRefIdSchema.optional(),

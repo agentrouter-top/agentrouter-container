@@ -29,6 +29,8 @@ import {
 import { ensurePersonasSchema } from './personas-schema.ts'
 import {
   assertCleanMetadata,
+  assertOwnedContact,
+  assertOwnedThread,
   computeUnifiedLineDiff,
   enforceTargetScope,
   mapBindingRow,
@@ -44,6 +46,8 @@ import {
 } from './personas-sanitizer.ts'
 
 export {
+  assertOwnedContact,
+  assertOwnedThread,
   computeUnifiedLineDiff,
   enforceTargetScope,
   sanitizePersonaMarkdown,
@@ -328,6 +332,9 @@ export async function upsertPersonaLocal(
         throw new HttpError(400, 'INVALID_REQUEST', 'bodyMd and changeSummary cannot be empty after sanitization')
       }
       const cleanProv = sanitizeProvenance(input.provenance)
+      if (cleanProv.provenance.sourceThreadId) {
+        await assertOwnedThread(client, subject, projectId, cleanProv.provenance.sourceThreadId)
+      }
       const scrubApplied = cleanBody.scrubApplied || cleanChange.scrubApplied || cleanProv.scrubApplied
       const proposalId = newPersonaPrefixedId('prp')
       const propRes = await client.query(
@@ -522,34 +529,43 @@ export async function listBindingsLocal(
   input: ListBindingsLocalInput,
 ): Promise<ResolvedPersonaBinding[]> {
   await ensurePersonasSchema(pool)
-  const params: unknown[] = [input.subject]
+  await ensureSignalBusSchema(pool)
+  const params: unknown[] = [input.subject, input.projectId]
   const push = (val: unknown): string => {
     params.push(val)
     return `$${params.length}`
   }
 
-  const conditions: string[] = ['b.subject = $1']
+  const conditions: string[] = [
+    'b.subject = $1',
+    `(b.target_type <> 'project' OR b.target_id = $2)`,
+    `(b.target_type <> 'thread' OR (pt.id IS NOT NULL AND pt.subject = $1 AND (pt.project_id IS NULL OR pt.project_id = $2)))`,
+  ]
   if (input.targetType) {
     const safeTargetId =
       input.targetType === 'project' || input.targetType === 'account'
         ? enforceTargetScope(input.targetType, input.targetId, input.subject, input.projectId)
         : input.targetId?.trim() || undefined
-    conditions.push(`b.target_type = ${push(input.targetType)}`)
     if (safeTargetId) {
       if (containsSecretMaterial(safeTargetId)) {
         throw new HttpError(400, 'INVALID_REQUEST', 'targetId must not contain secret material')
       }
+      if (input.targetType === 'thread') {
+        await assertOwnedThread(pool, input.subject, input.projectId, safeTargetId, pool)
+      } else if (input.targetType === 'contact') {
+        await assertOwnedContact(pool, input.subject, safeTargetId, pool)
+      }
+    }
+    conditions.push(`b.target_type = ${push(input.targetType)}`)
+    if (safeTargetId) {
       conditions.push(`b.target_id = ${push(safeTargetId)}`)
     }
-  } else {
-    conditions.push(`(b.target_type <> 'project' OR b.target_id = ${push(input.projectId)})`)
-    if (input.targetId?.trim()) {
-      const tid = input.targetId.trim()
-      if (containsSecretMaterial(tid)) {
-        throw new HttpError(400, 'INVALID_REQUEST', 'targetId must not contain secret material')
-      }
-      conditions.push(`b.target_id = ${push(tid)}`)
+  } else if (input.targetId?.trim()) {
+    const tid = input.targetId.trim()
+    if (containsSecretMaterial(tid)) {
+      throw new HttpError(400, 'INVALID_REQUEST', 'targetId must not contain secret material')
     }
+    conditions.push(`b.target_id = ${push(tid)}`)
   }
   if (input.relation) conditions.push(`b.relation = ${push(input.relation)}`)
 
@@ -568,6 +584,8 @@ export async function listBindingsLocal(
      INNER JOIN persona_profiles p ON p.id = b.persona_id
      INNER JOIN persona_versions v
        ON v.persona_id = p.id AND v.version = COALESCE(b.pinned_version, p.active_version)
+     LEFT JOIN platform_threads pt
+       ON b.target_type = 'thread' AND pt.id = b.target_id
      WHERE ${conditions.join(' AND ')}
      ORDER BY b.updated_at DESC, p.slug ASC`,
     params,
@@ -637,11 +655,21 @@ export async function bindPersonaLocal(
       }
       const row = mapBindingRow(existing.rows[0])
       enforceTargetScope(row.targetType, row.targetId, subject, projectId)
+      if (row.targetType === 'thread') {
+        await assertOwnedThread(pool, subject, projectId, row.targetId, pool)
+      } else if (row.targetType === 'contact') {
+        await assertOwnedContact(pool, subject, row.targetId, pool)
+      }
       await pool.query(`DELETE FROM persona_bindings WHERE id = $1 AND subject = $2`, [row.id, subject])
       return { action: 'unbind', targetType: row.targetType, targetId: row.targetId, binding: row, removed: true, resolved: null }
     }
 
     const targetId = enforceTargetScope(targetType, input.targetId, subject, projectId)
+    if (targetType === 'thread') {
+      await assertOwnedThread(pool, subject, projectId, targetId, pool)
+    } else if (targetType === 'contact') {
+      await assertOwnedContact(pool, subject, targetId, pool)
+    }
     const relation = input.relation ?? 'primary_reviewer'
     const profile = await resolveReadableProfile(pool, subject, projectId, input.personaId!)
     if (!profile) throw new HttpError(404, 'PERSONA_NOT_FOUND', `Persona not found: ${input.personaId}`)
@@ -656,9 +684,17 @@ export async function bindPersonaLocal(
   }
 
   const targetId = enforceTargetScope(targetType, input.targetId, subject, projectId)
+  if (targetType === 'thread') {
+    await assertOwnedThread(pool, subject, projectId, targetId, pool)
+  } else if (targetType === 'contact') {
+    await assertOwnedContact(pool, subject, targetId, pool)
+  }
   const relation = input.relation ?? 'primary_reviewer'
   const profile = await resolveReadableProfile(pool, subject, projectId, input.personaId!)
   if (!profile) throw new HttpError(404, 'PERSONA_NOT_FOUND', `Persona not found: ${input.personaId}`)
+  if (profile.status !== 'active') {
+    throw new HttpError(409, 'PERSONA_ARCHIVED', `Cannot bind archived persona: ${profile.id}`)
+  }
 
   const effectivePin =
     input.pinnedVersion !== undefined

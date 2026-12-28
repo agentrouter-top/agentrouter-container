@@ -10,6 +10,7 @@ import {
   BridgePersonaListQuerySchema,
   BridgePersonaUpsertRequestSchema,
   PERSONA_BODY_MAX_CHARS,
+  scrubPersonaSecretsAndSpoof,
   stripInternalXmlTags,
   type PersonaProvenance,
 } from '@agentrouter-top/container-protocol'
@@ -63,7 +64,8 @@ export function scrubPersonaMarkdownForTransport(
   secrets: readonly string[],
 ): string {
   const xmlClean = stripInternalXmlTags(raw)
-  const scrubbed = scrubSignalText(xmlClean, secrets).replace(/\r\n?/g, '\n').trim()
+  const canonicalClean = scrubPersonaSecretsAndSpoof(xmlClean, secrets).text
+  const scrubbed = scrubSignalText(canonicalClean, secrets).replace(/\r\n?/g, '\n').trim()
   return scrubbed.slice(0, PERSONA_BODY_MAX_CHARS) || '[REDACTED]'
 }
 
@@ -73,8 +75,9 @@ function scrubPersonaShortForTransport(
   secrets: readonly string[],
 ): string {
   const xmlClean = stripInternalXmlTags(raw)
+  const canonicalClean = scrubPersonaSecretsAndSpoof(xmlClean, secrets).text
   return (
-    scrubSignalText(xmlClean, secrets)
+    scrubSignalText(canonicalClean, secrets)
       .replace(/[\r\n\t]+/g, ' ')
       .replace(/\s{2,}/g, ' ')
       .trim()

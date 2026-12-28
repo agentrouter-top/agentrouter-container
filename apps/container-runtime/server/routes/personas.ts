@@ -8,6 +8,7 @@ import {
   BridgePersonaGetQuerySchema,
   BridgePersonaListQuerySchema,
   BridgePersonaUpsertRequestSchema,
+  PersonaSafeRefIdSchema,
 } from '@agentrouter-top/container-protocol'
 import {
   bindPersonaService,
@@ -62,7 +63,19 @@ async function resolveBridgeCaller(
 ): Promise<{ subject: string; projectId: string; actorId: string }> {
   enforceBridgeProjectScope(req, projectId)
   const project = await ctx.store.getProjectOrThrow(projectId)
-  const actorId = headerStr(req, 'x-agent-id')?.trim() || 'bridge-agent'
+  const rawAgentId = headerStr(req, 'x-agent-id')?.trim()
+  let actorId = 'bridge-agent'
+  if (rawAgentId) {
+    const parsedAgent = PersonaSafeRefIdSchema.safeParse(rawAgentId)
+    if (!parsedAgent.success) {
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        'X-Agent-Id header must not contain secret, spoof, PII, or host path material',
+      )
+    }
+    actorId = parsedAgent.data
+  }
   return { subject: project.subject, projectId: project.id, actorId }
 }
 

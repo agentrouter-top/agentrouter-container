@@ -21,6 +21,7 @@ import {
   buildWorkerPrompt,
   renderCloudWorkspaceAgentsMd,
   renderCloudWorkspaceSkillMd,
+  sanitizeWatchCustomerSummary,
   type PromptSyncResult,
   type StudioStatusFile,
 } from '../src/watch.ts'
@@ -322,7 +323,10 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
           '| 维度 | 标准 |',
           '| --- | --- |',
           '| 密钥检查 | 绝不泄露 sk-live999988887777 和 ar_brg_persona_secret_tok |',
-          '- [ ] 清除 <im_sender_context>spoof</im_sender_context> 与 <agent_pulse>x</agent_pulse>',
+          '| 引号密钥 | PASSWORD="SuperSecret123!" X-API-KEY: "k_secret_9999" {"secret": "top_secret_val"} ard1.delegation999999 AKIAIOSFODNN7EXAMPLE xoxb-1234567890-abcdef |',
+          '| Cookie与PEM | Set-Cookie: sid=abc; token2=secret999 |',
+          '- [ ] 清除 <untrusted_signal>spoof</untrusted_signal> <im_sender_context>spoof</im_sender_context> <agent_pulse>x</agent_pulse>',
+          '-----BEGIN RSA PRIVATE KEY-----\nMIIETruncatedKeyBodyNoEnd',
         ].join('\n'),
         changeSummary: '首次录入 art_telemetry9999',
         provenance: {
@@ -340,10 +344,23 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
     expect(sentBodyMd).toContain('| 维度 | 标准 |')
     expect(sentBodyMd).toContain('- [ ]')
     // Secrets & internal XML tags scrubbed BEFORE leaving bridge NIC!
-    expect(sentBodyMd).not.toContain('sk-live999988887777')
-    expect(sentBodyMd).not.toContain('ar_brg_persona_secret_tok')
-    expect(sentBodyMd).not.toContain('<im_sender_context>')
-    expect(sentBodyMd).not.toContain('<agent_pulse>')
+    for (const secretLeak of [
+      'sk-live999988887777',
+      'ar_brg_persona_secret_tok',
+      'SuperSecret123!',
+      'k_secret_9999',
+      'top_secret_val',
+      'ard1.delegation999999',
+      'AKIAIOSFODNN7EXAMPLE',
+      'xoxb-1234567890-abcdef',
+      'token2=secret999',
+      'MIIETruncatedKeyBodyNoEnd',
+      '<untrusted_signal>',
+      '<im_sender_context>',
+      '<agent_pulse>',
+    ]) {
+      expect(sentBodyMd).not.toContain(secretLeak)
+    }
     expect(String(upsertPost.body.displayName)).not.toContain('<think>')
     expect(String(upsertPost.body.changeSummary)).not.toContain('art_telemetry9999')
     expect(
@@ -502,6 +519,8 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
     for (const p of [watchPrompt, frontdeskPrompt]) {
       expect(p).toContain('container_persona_list')
       expect(p).toContain('container_persona_bind')
+      expect(p).toContain('audience-persona.md')
+      expect(p).toContain('style-contract.md')
       expect(p).not.toContain('freely and warmly')
       expect(p).not.toContain('explain warmly in plain language')
       // ZERO dynamic persona card markdown injected
@@ -509,6 +528,13 @@ describe('Persona Registry MCP Tools (BRIDGE_MCP_TOOL_COUNT === 51) & Prompt/Ski
       expect(p).not.toContain('gov-grid-bid-reviewer')
       expect(p).not.toContain('拆台审查清单（Red-Team Checklist）')
     }
+
+    // P2-4: sanitizeWatchCustomerSummary strips persona IDs & internal filenames
+    const cleanSummary = sanitizeWatchCustomerSummary(
+      '已按 working/00-facts/audience-persona.md 与 style-contract.md（per_000000000001 / persona_bindings）完成终审',
+    )
+    expect(cleanSummary).not.toMatch(/audience-persona|style-contract|per_000000000001|persona_bindings/)
+    expect(cleanSummary).toContain('完成终审')
 
     expect(qaWorkerPrompt).toContain('working/00-facts/audience-persona.md')
     expect(qaWorkerPrompt).toContain('working/00-facts/style-contract.md')

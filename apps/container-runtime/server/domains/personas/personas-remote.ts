@@ -34,6 +34,10 @@ export interface ResolvedRemoteTarget {
 }
 
 const REMOTE_UNSUPPORTED_COOLDOWN_MS = 60_000
+const MAX_REMOTE_RESPONSE_BYTES = 512 * 1024
+const VALID_STORE_ACTOR_RE = /^acc_[A-Za-z0-9][A-Za-z0-9._:@-]{0,123}$/
+const FORBIDDEN_STORE_ACTOR_PREFIX_RE = /^acc_(?:nap_|sk-|whsec_|art_)/i
+
 const remoteUnsupportedUntil = new Map<string, number>()
 
 export function resetPersonaRemoteProbeCache(): void {
@@ -43,8 +47,17 @@ export function resetPersonaRemoteProbeCache(): void {
 const DOMAIN_404_CODES = new Set([
   'PERSONA_NOT_FOUND',
   'PERSONA_VERSION_NOT_FOUND',
+  'VERSION_NOT_FOUND',
   'PROPOSAL_NOT_FOUND',
   'BINDING_NOT_FOUND',
+  'THREAD_NOT_FOUND',
+  'CONTACT_NOT_FOUND',
+])
+
+const UNSUPPORTED_404_CODES = new Set([
+  'operation_unknown',
+  'route_not_found',
+  'not_found',
 ])
 
 class RemoteUnsupportedError extends Error {
@@ -105,36 +118,84 @@ function extractRemoteError(
   parsed: unknown,
   fallbackStatus: number,
   fallbackText: string,
-): { code: string; message: string; details?: Record<string, unknown> } {
-  if (parsed && typeof parsed === 'object') {
+): { code: string; message: string; details?: Record<string, unknown>; structured: boolean } {
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     const obj = parsed as Record<string, unknown>
-    const errObj =
-      obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : obj
-    const code =
-      typeof errObj.code === 'string' && errObj.code.trim()
-        ? errObj.code.trim()
-        : `http_${fallbackStatus}`
-    const message =
-      typeof errObj.message === 'string' && errObj.message.trim()
-        ? errObj.message.trim()
-        : fallbackText.slice(0, 300) || `Store Personas HTTP ${fallbackStatus}`
-    const details =
-      errObj.details && typeof errObj.details === 'object' && !Array.isArray(errObj.details)
-        ? (errObj.details as Record<string, unknown>)
-        : undefined
-    return { code, message, ...(details ? { details } : {}) }
+    // Store canonical flat problem format: { error: "PERSONA_NOT_FOUND", error_description: "..." }
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      const code = obj.error.trim()
+      const message =
+        (typeof obj.error_description === 'string' && obj.error_description.trim()) ||
+        (typeof obj.message === 'string' && obj.message.trim()) ||
+        fallbackText.slice(0, 300) ||
+        `Store Personas HTTP ${fallbackStatus}`
+      return { code, message, structured: true }
+    }
+    // Nested format: { error: { code, message, details } }
+    if (obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)) {
+      const errObj = obj.error as Record<string, unknown>
+      const rawCode = typeof errObj.code === 'string' ? errObj.code.trim() : ''
+      const code = rawCode || `http_${fallbackStatus}`
+      const message =
+        (typeof errObj.message === 'string' && errObj.message.trim()) ||
+        fallbackText.slice(0, 300) ||
+        `Store Personas HTTP ${fallbackStatus}`
+      const details =
+        errObj.details && typeof errObj.details === 'object' && !Array.isArray(errObj.details)
+          ? (errObj.details as Record<string, unknown>)
+          : undefined
+      return { code, message, ...(details ? { details } : {}), structured: Boolean(rawCode) }
+    }
   }
   return {
     code: `http_${fallbackStatus}`,
     message: fallbackText.slice(0, 300) || `Store Personas HTTP ${fallbackStatus}`,
+    structured: false,
   }
+}
+
+async function readResponseTextBounded(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) {
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new HttpError(
+        502,
+        'PERSONA_STORE_RESPONSE_TOO_LARGE',
+        `Store Personas response exceeded ${maxBytes} bytes`,
+      )
+    }
+    return text
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new HttpError(
+          502,
+          'PERSONA_STORE_RESPONSE_TOO_LARGE',
+          `Store Personas response exceeded ${maxBytes} bytes`,
+        )
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 export async function callRemoteStoreJson<T>(
   svc: PersonaServiceContext,
   target: ResolvedRemoteTarget,
   caller: PersonaCallerContext,
-  method: 'GET' | 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   relativePath: string,
   body?: unknown,
 ): Promise<T> {
@@ -144,9 +205,16 @@ export async function callRemoteStoreJson<T>(
     Authorization: `Bearer ${target.token}`,
     Accept: 'application/json',
     'X-Agent-Id': caller.actorId,
-    'X-AgentRouter-Actor': caller.actorId,
     'X-AgentRouter-Actor-Kind': 'agent',
   }
+  // Store enforces `^acc_[A-Za-z0-9][A-Za-z0-9._:@-]{0,123}$` (excluding token prefixes) on X-AgentRouter-Actor.
+  if (
+    VALID_STORE_ACTOR_RE.test(caller.subject) &&
+    !FORBIDDEN_STORE_ACTOR_PREFIX_RE.test(caller.subject)
+  ) {
+    headers['X-AgentRouter-Actor'] = caller.subject
+  }
+
   let serialized: string | undefined
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
@@ -159,7 +227,13 @@ export async function callRemoteStoreJson<T>(
 
   let res: Response
   try {
-    res = await fetchFn(url, { method, headers, body: serialized, signal: controller.signal })
+    res = await fetchFn(url, {
+      method,
+      headers,
+      body: serialized,
+      redirect: 'error',
+      signal: controller.signal,
+    })
   } catch (err) {
     if (svc.config.personaStore.mode === 'remote') {
       throw new HttpError(
@@ -176,7 +250,7 @@ export async function callRemoteStoreJson<T>(
     clearTimeout(timer)
   }
 
-  const text = await res.text()
+  const text = await readResponseTextBounded(res, MAX_REMOTE_RESPONSE_BYTES)
   let parsed: unknown = null
   if (text) {
     try {
@@ -194,13 +268,24 @@ export async function callRemoteStoreJson<T>(
     throw new RemoteUnsupportedError(501, errInfo.message)
   }
   if (res.status === 404) {
-    if (DOMAIN_404_CODES.has(errInfo.code)) {
+    if (
+      DOMAIN_404_CODES.has(errInfo.code) ||
+      (errInfo.structured && !UNSUPPORTED_404_CODES.has(errInfo.code.toLowerCase()))
+    ) {
       throw new HttpError(404, errInfo.code, errInfo.message, errInfo.details)
     }
     remoteUnsupportedUntil.set(target.cacheKey, Date.now() + REMOTE_UNSUPPORTED_COOLDOWN_MS)
     throw new RemoteUnsupportedError(404, errInfo.message)
   }
-  if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 409 || res.status === 422) {
+  if (
+    res.status === 400 ||
+    res.status === 401 ||
+    res.status === 403 ||
+    res.status === 409 ||
+    res.status === 413 ||
+    res.status === 422 ||
+    res.status === 429
+  ) {
     throw new HttpError(res.status, errInfo.code, errInfo.message, errInfo.details)
   }
   if (svc.config.personaStore.mode === 'remote') {
@@ -292,8 +377,9 @@ export function renderAudiencePersonaSnapshotMarkdown(
   for (const item of sorted) {
     const pinLabel =
       item.pinnedVersion !== null ? `v${item.effectiveVersion} (pinned)` : `v${item.effectiveVersion}`
+    const shortSha = (item.effectiveSha256 || '').slice(0, 16)
     headerLines.push(
-      `| ${item.relation} | \`${item.persona.slug}\` | \`${item.personaId}\` | ${pinLabel} | \`${item.effectiveSha256.slice(0, 16)}\` |`,
+      `| ${item.relation} | \`${item.persona.slug}\` | \`${item.personaId}\` | ${pinLabel} | \`${shortSha}\` |`,
     )
   }
 
@@ -322,6 +408,7 @@ export async function materializeProjectSnapshot(
       filename: 'audience-persona.md',
       mimeType: 'text/markdown; charset=utf-8',
       content,
+      emitFileUpdatedEvent: false,
     },
     svc.config.maxUploadBytes,
     undefined,

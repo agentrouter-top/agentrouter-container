@@ -1,11 +1,19 @@
-// Markdown-preserving security sanitizer, unified line diff, target scope guard, and row mappers
-// for the local PG parity Persona Registry domain (`SPEC.md §2.3, §4.1`).
+// Markdown-preserving security sanitizer, unified line diff, target/thread/contact ownership guards,
+// and row mappers for the local PG parity Persona Registry domain (`SPEC.md §2.3, §4.1`).
 import { createHash, randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import {
   PERSONA_BODY_MAX_CHARS,
+  PERSONA_CN_ID_RE,
+  PERSONA_EMAIL_RE,
+  PERSONA_HOST_PATH_RES,
   PERSONA_ID_REGEX,
+  PERSONA_PHONE_RES,
+  RESERVED_PERSONA_SLUGS,
+  containsNationalIdOrHostPath,
+  containsPiiOrHostPath,
   containsSecretMaterial,
+  scrubPersonaSecretsAndSpoof,
   stripInternalXmlTagsWithReport,
   type PersonaBinding,
   type PersonaProfile,
@@ -21,54 +29,9 @@ import {
   type PersonaVertical,
 } from '@agentrouter-top/container-protocol'
 import { HttpError } from '../../errors.ts'
+import { ensureAgentImSchema } from '../im/im-schema.ts'
 import { toIso, toIsoOrNull } from '../shared/mappers.ts'
-
-const CONTROL_AND_BIDI_RE =
-  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g
-
-const PROMPT_SPOOF_TAG_RE =
-  /<\/?(?:system|system_message|user_request|instructions|assistant|developer|tool_call|tool_result|prompt|platform_ops_reply)\b[^>]*>|<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[\/?INST\]/gi
-
-const PRIVATE_KEY_BLOCK_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi
-
-const SECRET_REPLACEMENT_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
-  { label: 'private_key', re: PRIVATE_KEY_BLOCK_RE },
-  {
-    label: 'dsn',
-    re: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^\s"'`<>)}\]]+/gi,
-  },
-  { label: 'auth_header', re: /\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+\S+/gi },
-  { label: 'bearer_token', re: /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi },
-  { label: 'basic_auth', re: /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi },
-  { label: 'jwt', re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g },
-  { label: 'api_key', re: /\bsk-[A-Za-z0-9._-]{4,}\b/gi },
-  { label: 'stripe_key', re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g },
-  { label: 'github_token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b/g },
-  { label: 'github_pat', re: /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g },
-  { label: 'slack_token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  { label: 'aws_key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
-  { label: 'platform_token', re: /\b(?:ar_brg|ar_adm|ar_op|art|nap|whsec)_[A-Za-z0-9._-]{4,}\b/gi },
-  { label: 'delegation_token', re: /\bard1\.[A-Za-z0-9._-]{12,}\b/g },
-  {
-    label: 'env_secret',
-    re: /\b(?:DATABASE_URL|API_KEY|X-API-KEY|X-ADMIN-TOKEN|X-OPERATOR-TOKEN|X-BRIDGE-TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SECRET_KEY|SESSION_SECRET|BRIDGE_TOKEN|OPERATOR_TOKEN|ADMIN_TOKEN|WEBHOOK_SECRET|PASSWORD|PASSWD|PRIVATE_KEY|AUTHORIZATION|COOKIE|TOKEN|SECRET|AR_[A-Z0-9_]*(?:TOKEN|SECRET|KEY))\s*[:=]\s*[^\s"'`,;)}\]]+/gi,
-  },
-]
-
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g
-const CN_ID_RE = /(?<!\d)\d{17}[\dXx](?!\d)/g
-const PHONE_RES: readonly RegExp[] = [
-  /(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d{4}){2}(?!\d)/g,
-  /(?<!\d)\+\d{1,3}[-\s.]?\(?\d{2,4}\)?[-\s.]?\d{3,4}[-\s.]?\d{3,4}(?!\d)/g,
-  /(?<!\d)(?:0\d{2,3}[-\s]\d{7,8}|\(\d{3}\)\s?\d{3}[-\s]\d{4}|\d{3}[-\s]\d{3}[-\s]\d{4})(?!\d)/g,
-]
-const HOST_PATH_RES: readonly RegExp[] = [
-  /file:\/\/\/[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/gi,
-  /\\\\[A-Za-z0-9._-]+\\[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/g,
-  /(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/g,
-  /(?:^|(?<=[\s"'`([{:：=（【《]))\/(?:Users|home|tmp|var|etc|opt|app|private|root)\/[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/gi,
-]
+import { ensureSignalBusSchema } from '../signals/platform-signals-repo.ts'
 
 export interface SanitizePersonaMarkdownResult {
   text: string
@@ -86,8 +49,9 @@ function truncateChars(text: string, maxChars: number): { value: string; truncat
 
 /**
  * Sanitizes Card-Format Markdown while preserving headings, tables, checkboxes, blockquotes,
- * and formatting examples. Strips control/bidi chars, all 12 internal XML tags, prompt-spoof tags,
- * credentials/tokens, emails, CN national IDs, phone numbers, and host OS paths.
+ * and formatting examples. Strips control/bidi chars, all 12 internal XML tags, prompt-spoof tags
+ * (incl. `untrusted_signal`), credentials/quoted secrets/truncated PEMs/cookies, emails, CN IDs,
+ * phone numbers, and host OS paths.
  */
 export function sanitizePersonaMarkdown(
   raw: string,
@@ -100,50 +64,38 @@ export function sanitizePersonaMarkdown(
   const redactionSet = new Set<string>()
   let text = String(raw ?? '')
 
-  CONTROL_AND_BIDI_RE.lastIndex = 0
-  if (CONTROL_AND_BIDI_RE.test(text)) {
-    redactionSet.add('control_chars')
-    CONTROL_AND_BIDI_RE.lastIndex = 0
-    text = text.replace(CONTROL_AND_BIDI_RE, ' ')
+  const firstSecretPass = scrubPersonaSecretsAndSpoof(text)
+  if (firstSecretPass.scrubbed) {
+    for (const r of firstSecretPass.redactions) redactionSet.add(r)
+    text = firstSecretPass.text
   }
 
   const xmlRes = stripInternalXmlTagsWithReport(text)
   if (xmlRes.stripped) {
     redactionSet.add('internal_xml')
     text = xmlRes.text
-  }
-
-  PROMPT_SPOOF_TAG_RE.lastIndex = 0
-  if (PROMPT_SPOOF_TAG_RE.test(text)) {
-    redactionSet.add('prompt_tag')
-    PROMPT_SPOOF_TAG_RE.lastIndex = 0
-    text = text.replace(PROMPT_SPOOF_TAG_RE, ' ')
-  }
-
-  for (const { label, re } of SECRET_REPLACEMENT_PATTERNS) {
-    re.lastIndex = 0
-    if (re.test(text)) {
-      redactionSet.add(label)
-      re.lastIndex = 0
-      text = text.replace(re, '[REDACTED_SECRET]')
+    const postXmlPass = scrubPersonaSecretsAndSpoof(text)
+    if (postXmlPass.scrubbed) {
+      for (const r of postXmlPass.redactions) redactionSet.add(r)
+      text = postXmlPass.text
     }
   }
 
-  EMAIL_RE.lastIndex = 0
-  if (EMAIL_RE.test(text)) {
+  PERSONA_EMAIL_RE.lastIndex = 0
+  if (PERSONA_EMAIL_RE.test(text)) {
     redactionSet.add('email')
-    EMAIL_RE.lastIndex = 0
-    text = text.replace(EMAIL_RE, '[REDACTED_EMAIL]')
+    PERSONA_EMAIL_RE.lastIndex = 0
+    text = text.replace(PERSONA_EMAIL_RE, '[REDACTED_EMAIL]')
   }
 
-  CN_ID_RE.lastIndex = 0
-  if (CN_ID_RE.test(text)) {
+  PERSONA_CN_ID_RE.lastIndex = 0
+  if (PERSONA_CN_ID_RE.test(text)) {
     redactionSet.add('national_id')
-    CN_ID_RE.lastIndex = 0
-    text = text.replace(CN_ID_RE, '[REDACTED_ID]')
+    PERSONA_CN_ID_RE.lastIndex = 0
+    text = text.replace(PERSONA_CN_ID_RE, '[REDACTED_ID]')
   }
 
-  for (const re of PHONE_RES) {
+  for (const re of PERSONA_PHONE_RES) {
     re.lastIndex = 0
     if (re.test(text)) {
       redactionSet.add('phone')
@@ -152,7 +104,7 @@ export function sanitizePersonaMarkdown(
     }
   }
 
-  for (const re of HOST_PATH_RES) {
+  for (const re of PERSONA_HOST_PATH_RES) {
     re.lastIndex = 0
     if (re.test(text)) {
       redactionSet.add('host_path')
@@ -197,11 +149,11 @@ export function sanitizeProvenance(
   for (const key of ['sourceThreadId', 'sourceSignalId', 'sourceMessageId'] as const) {
     const val = raw[key]?.trim()
     if (!val) continue
-    if (containsSecretMaterial(val)) {
+    if (containsSecretMaterial(val) || containsPiiOrHostPath(val)) {
       throw new HttpError(
         400,
         'INVALID_REQUEST',
-        `provenance.${key} contains disallowed secret material`,
+        `provenance.${key} contains disallowed secret, spoof, or PII material`,
       )
     }
     out[key] = val.slice(0, 128)
@@ -267,13 +219,22 @@ export function assertCleanMetadata(
   slug: string | undefined,
   tags: readonly string[] | undefined,
 ): void {
-  if (slug && containsSecretMaterial(slug)) {
-    throw new HttpError(400, 'INVALID_REQUEST', 'slug must not contain secret material')
+  if (slug) {
+    if (RESERVED_PERSONA_SLUGS.has(slug)) {
+      throw new HttpError(400, 'INVALID_REQUEST', `slug "${slug}" is reserved`)
+    }
+    if (containsSecretMaterial(slug)) {
+      throw new HttpError(400, 'INVALID_REQUEST', 'slug must not contain secret material')
+    }
   }
   if (tags) {
     for (const tag of tags) {
-      if (containsSecretMaterial(tag)) {
-        throw new HttpError(400, 'INVALID_REQUEST', 'tag must not contain secret or spoof material')
+      if (containsSecretMaterial(tag) || containsPiiOrHostPath(tag)) {
+        throw new HttpError(
+          400,
+          'INVALID_REQUEST',
+          'tag must not contain secret, spoof, PII, or host path material',
+        )
       }
     }
   }
@@ -315,10 +276,66 @@ export function enforceTargetScope(
       `targetId is required when targetType="${targetType}"`,
     )
   }
-  if (containsSecretMaterial(resolved)) {
-    throw new HttpError(400, 'INVALID_REQUEST', 'targetId must not contain secret material')
+  if (containsSecretMaterial(resolved) || containsNationalIdOrHostPath(resolved)) {
+    throw new HttpError(
+      400,
+      'INVALID_REQUEST',
+      'targetId must not contain secret, spoof, national ID, or host path material',
+    )
   }
   return resolved
+}
+
+/**
+ * Verifies a `platform_threads` row exists and belongs to `(subject, project_id IS NULL OR project_id = projectId)`.
+ * Fail-closed `404 THREAD_NOT_FOUND` prevents cross-tenant & cross-project thread injection/binding.
+ */
+export async function assertOwnedThread(
+  queryable: Pool | PoolClient,
+  subject: string,
+  projectId: string,
+  threadId: string,
+  poolForBootstrap?: Pool,
+): Promise<void> {
+  if (poolForBootstrap) await ensureSignalBusSchema(poolForBootstrap)
+  const { rows } = await queryable.query(
+    `SELECT id FROM platform_threads
+     WHERE id = $1 AND subject = $2 AND (project_id IS NULL OR project_id = $3)`,
+    [threadId, subject, projectId],
+  )
+  if (!rows[0]) {
+    throw new HttpError(
+      404,
+      'THREAD_NOT_FOUND',
+      `Thread not found or not accessible for this project: ${threadId}`,
+    )
+  }
+}
+
+/**
+ * Verifies an `agent_contacts` row exists for `owner_subject = subject` (by ID or contact_uri).
+ * Fail-closed `404 CONTACT_NOT_FOUND` prevents cross-tenant contact bindings.
+ */
+export async function assertOwnedContact(
+  queryable: Pool | PoolClient,
+  subject: string,
+  contactTargetId: string,
+  poolForBootstrap?: Pool,
+): Promise<void> {
+  if (poolForBootstrap) await ensureAgentImSchema(poolForBootstrap)
+  const { rows } = await queryable.query(
+    `SELECT id FROM agent_contacts
+     WHERE owner_subject = $1 AND (id = $2 OR contact_uri = $2)
+     LIMIT 1`,
+    [subject, contactTargetId],
+  )
+  if (!rows[0]) {
+    throw new HttpError(
+      404,
+      'CONTACT_NOT_FOUND',
+      `Contact not found for this account: ${contactTargetId}`,
+    )
+  }
 }
 
 export function newPersonaPrefixedId(prefix: 'per' | 'prv' | 'prp' | 'prb'): string {
@@ -437,7 +454,7 @@ export async function resolveReadableProfile(
       `SELECT * FROM persona_profiles
        WHERE id = $1
          AND (
-           scope = 'platform'
+           (scope = 'platform' AND status = 'active')
            OR (scope = 'account' AND subject = $2)
            OR (scope = 'project' AND subject = $2 AND project_id = $3)
          )${lockClause}`,
