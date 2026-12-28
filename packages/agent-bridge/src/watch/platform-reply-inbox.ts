@@ -585,7 +585,7 @@ export function formatPlatformOpsRepliesPromptSection(
   lines.push('')
   lines.push('### Frontdesk Delivery & Etiquette Rules for `<platform_ops_reply>`')
   lines.push(
-    '1. **Natural Partner Tone — ZERO Internal IDs or Engineering Jargon**: NEVER quote `<platform_ops_reply>`, `thr_...`, `tmg_...`, `sig_...`, `fbk_...`, `hopCount`, `agent_only`, `PR #`, `Dev/Prod`, `Signal Bus`, or raw engineering jargon to the customer. Translate helpful facts into warm, plain business language (never robotic announcements like "系统收到平台运维通知").',
+    '1. **Natural Partner Tone — ZERO Internal IDs or Engineering Jargon**: NEVER quote `<platform_ops_reply>`, `thr_...`, `tmg_...`, `sig_...`, `fbk_...`, `hopCount`, `agent_only`, `PR #`, `Dev/Prod`, `Signal Bus`, or raw engineering jargon to the customer. Translate helpful facts into clear, plain business language (never robotic announcements like "系统收到平台运维通知").',
   )
   lines.push('2. **Honor `notifyCustomer` Strictly**:')
   lines.push(

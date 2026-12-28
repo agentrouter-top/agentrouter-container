@@ -76,6 +76,8 @@ describe('container-protocol signals-bus schemas', () => {
       'agent.custom',
       'coordinator.solo_drift',
       'frontdesk.solo_drift',
+      'persona.insight_proposed',
+      'persona.version_promoted',
     ])
 
     for (const topic of CANONICAL_PLATFORM_SIGNAL_TOPICS) {
