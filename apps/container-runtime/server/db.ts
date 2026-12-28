@@ -298,11 +298,47 @@ const SCHEMA_STATEMENTS: string[] = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (subject, idempotency_key)
   )`,
-  `ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_type_check`,
-  `ALTER TABLE credit_ledger
-     ADD CONSTRAINT credit_ledger_type_check
-     CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release', 'charge', 'subscription'))`,
-  `ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_idempotency_key_key`,
+  `DO $$
+   DECLARE
+     v_def TEXT;
+   BEGIN
+     SELECT pg_get_constraintdef(c.oid) INTO v_def
+     FROM pg_constraint c
+     JOIN pg_class t ON t.oid = c.conrelid
+     JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = current_schema()
+       AND t.relname = 'credit_ledger'
+       AND c.conname = 'credit_ledger_type_check'
+     LIMIT 1;
+
+     IF v_def IS NULL
+        OR v_def NOT LIKE '%''grant''%'
+        OR v_def NOT LIKE '%''topup''%'
+        OR v_def NOT LIKE '%''hold''%'
+        OR v_def NOT LIKE '%''settle''%'
+        OR v_def NOT LIKE '%''release''%'
+        OR v_def NOT LIKE '%''charge''%'
+        OR v_def NOT LIKE '%''subscription''%' THEN
+       ALTER TABLE credit_ledger DROP CONSTRAINT IF EXISTS credit_ledger_type_check;
+       ALTER TABLE credit_ledger
+         ADD CONSTRAINT credit_ledger_type_check
+         CHECK (type IN ('grant', 'topup', 'hold', 'settle', 'release', 'charge', 'subscription'));
+     END IF;
+   END $$`,
+  `DO $$
+   BEGIN
+     IF EXISTS (
+       SELECT 1
+       FROM pg_constraint c
+       JOIN pg_class t ON t.oid = c.conrelid
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+       WHERE n.nspname = current_schema()
+         AND t.relname = 'credit_ledger'
+         AND c.conname = 'credit_ledger_idempotency_key_key'
+     ) THEN
+       ALTER TABLE credit_ledger DROP CONSTRAINT credit_ledger_idempotency_key_key;
+     END IF;
+   END $$`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_ledger_subject_idempotency
      ON credit_ledger (subject, idempotency_key)`,
   `CREATE INDEX IF NOT EXISTS idx_credit_ledger_subject ON credit_ledger (subject, created_at ASC)`,
@@ -622,7 +658,7 @@ const SCHEMA_STATEMENTS: string[] = [
     id TEXT NOT NULL UNIQUE,
     thread_id TEXT NOT NULL REFERENCES platform_threads(id) ON DELETE CASCADE,
     author_role TEXT NOT NULL
-      CHECK (author_role IN ('user', 'platform_agent', 'operator', 'system')),
+      CHECK (author_role IN ('user', 'project_agent', 'platform_agent', 'operator', 'system')),
     author_id TEXT NOT NULL,
     author_name TEXT,
     body TEXT NOT NULL,
@@ -631,24 +667,67 @@ const SCHEMA_STATEMENTS: string[] = [
     untrusted_telemetry BOOLEAN NOT NULL DEFAULT TRUE CHECK (untrusted_telemetry = TRUE),
     scrub_applied BOOLEAN NOT NULL DEFAULT FALSE,
     idempotency_key TEXT,
+    audience TEXT NOT NULL DEFAULT 'all'
+      CHECK (audience IN ('all', 'user_visible', 'agent_only')),
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_platform_thread_messages_thread_seq
      ON platform_thread_messages (thread_id, seq ASC)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_thread_messages_idem
      ON platform_thread_messages (thread_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
-  `ALTER TABLE platform_thread_messages
-     DROP CONSTRAINT IF EXISTS platform_thread_messages_author_role_check`,
-  `ALTER TABLE platform_thread_messages
-     ADD CONSTRAINT platform_thread_messages_author_role_check
-     CHECK (author_role IN ('user', 'project_agent', 'platform_agent', 'operator', 'system'))`,
+  `DO $$
+   DECLARE
+     v_def TEXT;
+   BEGIN
+     SELECT pg_get_constraintdef(c.oid) INTO v_def
+     FROM pg_constraint c
+     JOIN pg_class t ON t.oid = c.conrelid
+     JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = current_schema()
+       AND t.relname = 'platform_thread_messages'
+       AND c.conname = 'platform_thread_messages_author_role_check'
+     LIMIT 1;
+
+     IF v_def IS NULL
+        OR v_def NOT LIKE '%''user''%'
+        OR v_def NOT LIKE '%''project_agent''%'
+        OR v_def NOT LIKE '%''platform_agent''%'
+        OR v_def NOT LIKE '%''operator''%'
+        OR v_def NOT LIKE '%''system''%' THEN
+       ALTER TABLE platform_thread_messages
+         DROP CONSTRAINT IF EXISTS platform_thread_messages_author_role_check;
+       ALTER TABLE platform_thread_messages
+         ADD CONSTRAINT platform_thread_messages_author_role_check
+         CHECK (author_role IN ('user', 'project_agent', 'platform_agent', 'operator', 'system'));
+     END IF;
+   END $$`,
   `ALTER TABLE platform_thread_messages
      ADD COLUMN IF NOT EXISTS audience TEXT NOT NULL DEFAULT 'all'`,
-  `ALTER TABLE platform_thread_messages
-     DROP CONSTRAINT IF EXISTS platform_thread_messages_audience_check`,
-  `ALTER TABLE platform_thread_messages
-     ADD CONSTRAINT platform_thread_messages_audience_check
-     CHECK (audience IN ('all', 'user_visible', 'agent_only'))`,
+  `DO $$
+   DECLARE
+     v_def TEXT;
+   BEGIN
+     SELECT pg_get_constraintdef(c.oid) INTO v_def
+     FROM pg_constraint c
+     JOIN pg_class t ON t.oid = c.conrelid
+     JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = current_schema()
+       AND t.relname = 'platform_thread_messages'
+       AND c.conname = 'platform_thread_messages_audience_check'
+     LIMIT 1;
+
+     IF v_def IS NULL
+        OR v_def NOT LIKE '%''all''%'
+        OR v_def NOT LIKE '%''user_visible''%'
+        OR v_def NOT LIKE '%''agent_only''%' THEN
+       ALTER TABLE platform_thread_messages
+         DROP CONSTRAINT IF EXISTS platform_thread_messages_audience_check;
+       ALTER TABLE platform_thread_messages
+         ADD CONSTRAINT platform_thread_messages_audience_check
+         CHECK (audience IN ('all', 'user_visible', 'agent_only'));
+     END IF;
+   END $$`,
   `ALTER TABLE platform_thread_messages
      ADD COLUMN IF NOT EXISTS metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb`,
   `CREATE INDEX IF NOT EXISTS idx_platform_thread_messages_thread_audience_seq
@@ -704,10 +783,158 @@ const SCHEMA_STATEMENTS: string[] = [
   ...ARTIFACTS_SCHEMA_STATEMENTS,
 ]
 
+// Stable 2x int32 Postgres advisory lock keys ('arct', 'sche') to serialize concurrent
+// pod schema bootstraps during rolling deploys without table-lock storms.
+const SCHEMA_BOOTSTRAP_LOCK_KEY_1 = 0x61726374
+const SCHEMA_BOOTSTRAP_LOCK_KEY_2 = 0x73636865
+
+const ADD_COLUMN_IF_NOT_EXISTS_RE =
+  /^\s*ALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/i
+const ALTER_COLUMN_SET_DEFAULT_RE =
+  /^\s*ALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+ALTER\s+COLUMN\s+([a-z_][a-z0-9_]*)\s+SET\s+DEFAULT\s+(.+?)\s*;?\s*$/i
+const DROP_CONSTRAINT_IF_EXISTS_RE =
+  /^\s*ALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+DROP\s+CONSTRAINT\s+IF\s+EXISTS\s+([a-z_][a-z0-9_]*)\s*;?\s*$/i
+const ADD_CHECK_CONSTRAINT_RE =
+  /^\s*ALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+ADD\s+CONSTRAINT\s+([a-z_][a-z0-9_]*)\s+CHECK\s*\(([\s\S]+)\)\s*;?\s*$/i
+const CREATE_TABLE_IF_NOT_EXISTS_RE =
+  /^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/i
+
+interface BootstrapCatalogSnapshot {
+  columns: Set<string>
+  columnDefaults: Map<string, string>
+  constraints: Map<string, string>
+}
+
+async function acquireSchemaBootstrapAdvisoryLock(client: PoolClient): Promise<void> {
+  try {
+    await client.query('SAVEPOINT sp_schema_advisory_lock')
+    await client.query('SELECT pg_advisory_xact_lock($1, $2)', [
+      SCHEMA_BOOTSTRAP_LOCK_KEY_1,
+      SCHEMA_BOOTSTRAP_LOCK_KEY_2,
+    ])
+    await client.query('RELEASE SAVEPOINT sp_schema_advisory_lock')
+  } catch (err) {
+    const pgCode = (err as { code?: string } | null)?.code
+    const msg = err instanceof Error ? err.message : String(err)
+    if (pgCode === '42883' || /pg_advisory_xact_lock/i.test(msg)) {
+      await client.query('ROLLBACK TO SAVEPOINT sp_schema_advisory_lock').catch(() => {})
+      await client.query('RELEASE SAVEPOINT sp_schema_advisory_lock').catch(() => {})
+      return
+    }
+    throw err
+  }
+}
+
+async function loadBootstrapCatalogSnapshot(client: PoolClient): Promise<BootstrapCatalogSnapshot> {
+  const columns = new Set<string>()
+  const columnDefaults = new Map<string, string>()
+  const constraints = new Map<string, string>()
+
+  const colRes = await client.query(
+    `SELECT table_name, column_name, column_default
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()`,
+  )
+  for (const row of colRes.rows) {
+    if (row.table_name && row.column_name) {
+      const key = `${String(row.table_name).toLowerCase()}.${String(row.column_name).toLowerCase()}`
+      columns.add(key)
+      if (row.column_default !== null && row.column_default !== undefined) {
+        columnDefaults.set(key, String(row.column_default))
+      }
+    }
+  }
+
+  const conRes = await client.query(
+    `SELECT t.relname AS table_name,
+            c.conname AS constraint_name,
+            pg_get_constraintdef(c.oid) AS definition
+     FROM pg_constraint c
+     JOIN pg_class t ON t.oid = c.conrelid
+     JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = current_schema()`,
+  )
+  for (const row of conRes.rows) {
+    if (row.table_name && row.constraint_name && row.definition) {
+      constraints.set(
+        `${String(row.table_name).toLowerCase()}.${String(row.constraint_name).toLowerCase()}`,
+        String(row.definition),
+      )
+    }
+  }
+
+  return { columns, columnDefaults, constraints }
+}
+
+async function refreshTableCatalogSnapshot(
+  client: PoolClient,
+  snapshot: BootstrapCatalogSnapshot,
+  tableName: string,
+): Promise<void> {
+  const normTable = tableName.toLowerCase()
+  const colRes = await client.query(
+    `SELECT column_name, column_default
+     FROM information_schema.columns
+     WHERE table_schema = current_schema() AND table_name = $1`,
+    [normTable],
+  )
+  for (const row of colRes.rows) {
+    if (row.column_name) {
+      const key = `${normTable}.${String(row.column_name).toLowerCase()}`
+      snapshot.columns.add(key)
+      if (row.column_default !== null && row.column_default !== undefined) {
+        snapshot.columnDefaults.set(key, String(row.column_default))
+      } else {
+        snapshot.columnDefaults.delete(key)
+      }
+    }
+  }
+
+  const conPrefix = `${normTable}.`
+  for (const key of [...snapshot.constraints.keys()]) {
+    if (key.startsWith(conPrefix)) snapshot.constraints.delete(key)
+  }
+  const conRes = await client.query(
+    `SELECT c.conname AS constraint_name,
+            pg_get_constraintdef(c.oid) AS definition
+     FROM pg_constraint c
+     JOIN pg_class t ON t.oid = c.conrelid
+     JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = current_schema() AND t.relname = $1`,
+    [normTable],
+  )
+  for (const row of conRes.rows) {
+    if (row.constraint_name && row.definition) {
+      snapshot.constraints.set(
+        `${normTable}.${String(row.constraint_name).toLowerCase()}`,
+        String(row.definition),
+      )
+    }
+  }
+}
+
+function checkConstraintSatisfiesExpr(existingDef: string, targetExpr: string): boolean {
+  const quotedLiterals = targetExpr.match(/'(?:''|[^'])*'/g) ?? []
+  for (const lit of quotedLiterals) {
+    if (!existingDef.includes(lit)) return false
+  }
+  const withoutStrings = targetExpr.replace(/'(?:''|[^'])*'/g, ' ')
+  if (/\bIS\s+NULL\b/i.test(withoutStrings) && !/\bIS\s+NULL\b/i.test(existingDef)) {
+    return false
+  }
+  const numericTokens = withoutStrings.match(/\b\d+\b/g) ?? []
+  for (const num of numericTokens) {
+    if (!new RegExp(`\\b${num}\\b`).test(existingDef)) return false
+  }
+  return quotedLiterals.length > 0 || numericTokens.length > 0
+}
+
 export async function bootstrapSchema(pool: Pool): Promise<void> {
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
+    await acquireSchemaBootstrapAdvisoryLock(client)
+    const catalog = await loadBootstrapCatalogSnapshot(client)
     const statements = [
       ...SCHEMA_STATEMENTS,
       ...AGENT_MESH_SCHEMA_STATEMENTS,
@@ -720,8 +947,80 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
       ...PERSONAS_SCHEMA_STATEMENTS,
       ...WATCH_LEASES_SCHEMA_STATEMENTS,
     ]
-    for (const sql of statements) {
+    for (let i = 0; i < statements.length; i += 1) {
+      const sql = statements[i]!
+
+      // Guard `ALTER TABLE <tbl> ADD COLUMN IF NOT EXISTS <col>` so steady-state restarts
+      // acquire ZERO ACCESS EXCLUSIVE locks when the column already exists.
+      const addColMatch = ADD_COLUMN_IF_NOT_EXISTS_RE.exec(sql)
+      if (addColMatch) {
+        const tbl = addColMatch[1]!.toLowerCase()
+        const col = addColMatch[2]!.toLowerCase()
+        if (catalog.columns.has(`${tbl}.${col}`)) {
+          continue
+        }
+        await client.query(sql)
+        await refreshTableCatalogSnapshot(client, catalog, tbl)
+        continue
+      }
+
+      // Guard `ALTER TABLE <tbl> ALTER COLUMN <col> SET DEFAULT <val>` so steady-state restarts
+      // acquire ZERO ACCESS EXCLUSIVE locks when the column default already matches.
+      const setDefMatch = ALTER_COLUMN_SET_DEFAULT_RE.exec(sql)
+      if (setDefMatch) {
+        const tbl = setDefMatch[1]!.toLowerCase()
+        const col = setDefMatch[2]!.toLowerCase()
+        const targetVal = setDefMatch[3]!.trim()
+        const existingDef = catalog.columnDefaults.get(`${tbl}.${col}`)
+        const normalizedExisting = existingDef?.replace(/::[a-z0-9_ ]+$/i, '').trim()
+        if (normalizedExisting !== undefined && normalizedExisting === targetVal) {
+          continue
+        }
+        await client.query(sql)
+        await refreshTableCatalogSnapshot(client, catalog, tbl)
+        continue
+      }
+
+      // Guard `ALTER TABLE <tbl> DROP CONSTRAINT IF EXISTS <con>` (+ optional paired `ADD CONSTRAINT`)
+      // across all domain schema arrays so steady-state restarts execute ZERO ALTER TABLE statements.
+      const dropConMatch = DROP_CONSTRAINT_IF_EXISTS_RE.exec(sql)
+      if (dropConMatch) {
+        const tbl = dropConMatch[1]!.toLowerCase()
+        const con = dropConMatch[2]!.toLowerCase()
+        const nextSql = statements[i + 1]
+        const nextAddMatch = nextSql ? ADD_CHECK_CONSTRAINT_RE.exec(nextSql) : null
+        const existingDef = catalog.constraints.get(`${tbl}.${con}`)
+
+        if (
+          nextAddMatch &&
+          nextAddMatch[1]!.toLowerCase() === tbl &&
+          nextAddMatch[2]!.toLowerCase() === con
+        ) {
+          if (existingDef && checkConstraintSatisfiesExpr(existingDef, nextAddMatch[3]!)) {
+            i += 1
+            continue
+          }
+          await client.query(sql)
+          await client.query(nextSql!)
+          await refreshTableCatalogSnapshot(client, catalog, tbl)
+          i += 1
+          continue
+        }
+
+        if (!existingDef) {
+          continue
+        }
+        await client.query(sql)
+        await refreshTableCatalogSnapshot(client, catalog, tbl)
+        continue
+      }
+
       await client.query(sql)
+
+      const createTblMatch = CREATE_TABLE_IF_NOT_EXISTS_RE.exec(sql)
+      if (createTblMatch) {
+        await refreshTableCatalogSnapshot(client, catalog, createTblMatch[1]!)
+      }
     }
     await seedDay1ReleasesWithQueryable(client)
     await seedPlatformPersonasWithQueryable(client)

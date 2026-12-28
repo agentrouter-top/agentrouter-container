@@ -21,6 +21,7 @@ import { ensureUnifiedPlanSchema } from './unified-plan-schemas.ts'
 
 export const MAX_DEBIT_OUTBOX_ATTEMPTS = 50
 export const DEFAULT_OUTBOX_POLL_INTERVAL_MS = 2_000
+export const DEFAULT_OUTBOX_CLAIM_LEASE_MS = 30_000
 export const BILLING_OUTBOX_ABANDONED_EVENT = 'billing.outbox_abandoned.v1'
 
 export const STORE_CACHE_INVALIDATING_EVENTS = new Set<string>([
@@ -91,6 +92,7 @@ export interface BillingDebitOutboxServiceOptions {
   storeClient: PlatformStoreClient | null
   enabled: boolean
   pollIntervalMs?: number
+  claimLeaseMs?: number
   maxAttempts?: number
   eventsBus?: EventEmitter
   nowMs?: () => number
@@ -103,6 +105,7 @@ export class BillingDebitOutboxService {
   private readonly storeClient: PlatformStoreClient | null
   private readonly enabled: boolean
   private readonly pollIntervalMs: number
+  private readonly claimLeaseMs: number
   private readonly maxAttempts: number
   private readonly eventsBus?: EventEmitter
   private readonly nowMs: () => number
@@ -118,6 +121,7 @@ export class BillingDebitOutboxService {
     this.storeClient = options.storeClient
     this.enabled = options.enabled && Boolean(options.storeClient)
     this.pollIntervalMs = Math.max(0, Math.floor(options.pollIntervalMs ?? DEFAULT_OUTBOX_POLL_INTERVAL_MS))
+    this.claimLeaseMs = Math.max(1_000, Math.min(300_000, Math.floor(options.claimLeaseMs ?? DEFAULT_OUTBOX_CLAIM_LEASE_MS)))
     this.maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? MAX_DEBIT_OUTBOX_ATTEMPTS))
     this.eventsBus = options.eventsBus
     this.nowMs = options.nowMs ?? (() => Date.now())
@@ -145,15 +149,77 @@ export class BillingDebitOutboxService {
     this.activeFlushPromise = this.flushPending().then(() => {}).catch(() => {}).finally(() => { this.activeFlushPromise = null })
   }
 
-  async deliverById(outboxId: string, options: { timeoutMs?: number } = {}): Promise<BillingOutboxDeliveryResult> {
+  /**
+   * Atomically claims up to `batchSize` due outbox rows using `FOR UPDATE SKIP LOCKED`
+   * and advances `next_attempt_at` by `claimLeaseMs` so concurrent replicas never double-pick
+   * the same row while HTTP delivery is in-flight, and crashed replicas self-heal on lease expiry.
+   */
+  private async claimDueBatch(batchSize: number, nowIso: string): Promise<Array<Record<string, unknown>>> {
+    const parsedNow = Date.parse(nowIso)
+    const baseMs = Number.isFinite(parsedNow) ? parsedNow : this.nowMs()
+    const leaseUntilIso = new Date(baseMs + this.claimLeaseMs).toISOString()
+    return withTransaction(this.pool, async (client) => {
+      const { rows } = await client.query(
+        `WITH due AS (
+           SELECT id
+           FROM billing_debit_outbox
+           WHERE status = 'pending'
+             AND next_attempt_at <= $1::timestamptz
+           ORDER BY next_attempt_at ASC, created_at ASC
+           LIMIT $2
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE billing_debit_outbox o
+         SET next_attempt_at = $3::timestamptz,
+             updated_at = NOW()
+         FROM due
+         WHERE o.id = due.id
+         RETURNING o.*`,
+        [nowIso, batchSize, leaseUntilIso],
+      )
+      return rows
+    })
+  }
+
+  /**
+   * Atomically claims a specific pending outbox row via `FOR UPDATE SKIP LOCKED` and bumps its
+   * lease timestamp so a concurrent `flushPending` on another replica skips it.
+   */
+  private async claimSingleById(outboxId: string): Promise<Record<string, unknown> | null> {
+    const leaseUntilIso = new Date(this.nowMs() + this.claimLeaseMs).toISOString()
+    return withTransaction(this.pool, async (client) => {
+      const { rows } = await client.query(
+        `WITH target AS (
+           SELECT id
+           FROM billing_debit_outbox
+           WHERE id = $1 AND status = 'pending'
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE billing_debit_outbox o
+         SET next_attempt_at = GREATEST(o.next_attempt_at, $2::timestamptz),
+             updated_at = NOW()
+         FROM target
+         WHERE o.id = target.id
+         RETURNING o.*`,
+        [outboxId, leaseUntilIso],
+      )
+      return rows[0] ?? null
+    })
+  }
+
+  private async deliverClaimedRow(
+    row: Record<string, unknown>,
+    options: { timeoutMs?: number } = {},
+  ): Promise<BillingOutboxDeliveryResult> {
+    const outboxId = String(row.id)
     if (!this.enabled || !this.storeClient || this.inFlightIds.has(outboxId)) {
-      return { id: outboxId, outcome: 'skipped', attempts: 0 }
+      return { id: outboxId, outcome: 'skipped', attempts: Number(row.attempts ?? 0) }
     }
     this.inFlightIds.add(outboxId)
     try {
-      await ensureUnifiedPlanSchema(this.pool)
-      const row = (await this.pool.query(`SELECT * FROM billing_debit_outbox WHERE id = $1 LIMIT 1`, [outboxId])).rows[0]
-      if (!row || row.status !== 'pending') return { id: outboxId, outcome: 'skipped', attempts: Number(row?.attempts ?? 0) }
+      if (row.status !== 'pending') {
+        return { id: outboxId, outcome: 'skipped', attempts: Number(row.attempts ?? 0) }
+      }
       const payload = (typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload) as StoreUsageDebitRequest
       const prevAttempts = Number(row.attempts ?? 0)
       const projectId = String(row.project_id)
@@ -227,23 +293,32 @@ export class BillingDebitOutboxService {
     }
   }
 
+  async deliverById(outboxId: string, options: { timeoutMs?: number } = {}): Promise<BillingOutboxDeliveryResult> {
+    if (!this.enabled || !this.storeClient || this.inFlightIds.has(outboxId)) {
+      return { id: outboxId, outcome: 'skipped', attempts: 0 }
+    }
+    await ensureUnifiedPlanSchema(this.pool)
+    const claimed = await this.claimSingleById(outboxId)
+    if (!claimed) {
+      return { id: outboxId, outcome: 'skipped', attempts: 0 }
+    }
+    return this.deliverClaimedRow(claimed, options)
+  }
+
   async flushPending(options: { batchSize?: number; nowIso?: string } = {}): Promise<{ processed: number; sent: number; retried: number; abandoned: number }> {
     if (!this.enabled || !this.storeClient) return { processed: 0, sent: 0, retried: 0, abandoned: 0 }
     await ensureUnifiedPlanSchema(this.pool)
     const batchSize = Math.max(1, Math.min(50, Math.floor(options.batchSize ?? 20)))
     const nowIso = options.nowIso ?? new Date(this.nowMs()).toISOString()
-    const { rows } = await this.pool.query(
-      `SELECT id FROM billing_debit_outbox WHERE status = 'pending' AND next_attempt_at <= $1::timestamptz ORDER BY next_attempt_at ASC, created_at ASC LIMIT $2`,
-      [nowIso, batchSize],
-    )
+    const claimedRows = await this.claimDueBatch(batchSize, nowIso)
     let sent = 0, retried = 0, abandoned = 0
-    for (const r of rows) {
-      const res = await this.deliverById(String(r.id))
+    for (const row of claimedRows) {
+      const res = await this.deliverClaimedRow(row)
       if (res.outcome === 'sent') sent += 1
       else if (res.outcome === 'retry_scheduled') retried += 1
       else if (res.outcome === 'abandoned') abandoned += 1
     }
-    return { processed: rows.length, sent, retried, abandoned }
+    return { processed: claimedRows.length, sent, retried, abandoned }
   }
 }
 
