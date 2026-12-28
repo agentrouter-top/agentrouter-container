@@ -52,6 +52,7 @@ import {
   type SignalWaitSource,
 } from './sidecar/index.ts'
 import { createBridgeTools } from './tools.ts'
+import { resolveToolProfile, type BridgeToolProfile } from './tool-profiles.ts'
 import {
   AgentWatchDaemon,
   DEFAULT_DRAIN_MAX_WAIT_MS,
@@ -80,6 +81,7 @@ export interface BridgeCliConfig {
   token: string
   agentId: string
   workDir: string
+  toolProfile?: BridgeToolProfile
 }
 
 export interface WatchDrainCliConfig {
@@ -172,6 +174,7 @@ Core environment variables (or CLI flags):
   AR_BRIDGE_TOKEN / --token <token>    Scoped Bearer token for Agent Bridge (required)
   AR_AGENT_ID     / --agent-id <id>    Agent identifier (default: local-<hostname>)
   AR_WORK_DIR     / --work-dir <dir>   Local sandbox directory (default: ./ar-work)
+  AR_TOOL_PROFILE / --tool-profile <p> Role-scoped MCP tool profile: full (default), frontdesk, doc_specialist, reviewer, ops
 
 Sidecar & Signal CLI options:
   AR_SIGNAL_SPOOL_DIR / --spool-dir <dir>
@@ -504,6 +507,7 @@ export function parseCliArgs(
     ? path.resolve(env.AR_WORK_DIR)
     : path.resolve(process.cwd(), 'ar-work')
   let explicitWorkDir: string | undefined
+  let toolProfileRaw = env.AR_TOOL_PROFILE || undefined
 
   // Sidecar / Signal CLI variables
   let spoolDirRaw = env.AR_SIGNAL_SPOOL_DIR || undefined
@@ -722,6 +726,8 @@ export function parseCliArgs(
     } else if (arg === '--work-dir' && argv[i + 1]) {
       explicitWorkDir = argv[++i]!
       workDir = path.resolve(explicitWorkDir)
+    } else if (arg === '--tool-profile' && argv[i + 1]) {
+      toolProfileRaw = argv[++i]!
     } else if (arg === '--spool-dir' && argv[i + 1]) {
       spoolDirRaw = argv[++i]!
     } else if (arg === '--topics' && argv[i + 1]) {
@@ -1256,9 +1262,11 @@ export function parseCliArgs(
     }
   }
 
+  const toolProfile = resolveToolProfile(toolProfileRaw, env)
+
   return {
     mode: 'run',
-    config: { url, token, agentId, workDir },
+    config: { url, token, agentId, workDir, toolProfile },
   }
 }
 
@@ -1511,13 +1519,18 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
       process.stderr.write(`[agent-bridge] heartbeat error (${projectId}): ${msg}\n`)
     },
   })
-  const tools = createBridgeTools({
-    client,
-    heartbeats,
-    workDir: config.workDir,
-  })
+  const tools = createBridgeTools(
+    {
+      client,
+      heartbeats,
+      workDir: config.workDir,
+      toolProfile: config.toolProfile,
+    },
+    { profile: config.toolProfile },
+  )
   const server = new McpStdioServer({
     tools,
+    toolProfile: config.toolProfile,
     onClose: () => {
       heartbeats.stopAll()
     },

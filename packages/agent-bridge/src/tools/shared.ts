@@ -13,6 +13,7 @@ import {
 } from '../edge-filter.ts'
 import type { HeartbeatManager } from '../heartbeat.ts'
 import { getProjectSandboxDir } from '../sandbox.ts'
+import type { BridgeToolProfile } from '../tool-profiles.ts'
 import { readLeaseContext } from '../watch/lease-manager.ts'
 
 export interface BridgeToolContext {
@@ -23,6 +24,7 @@ export interface BridgeToolContext {
   strictIsolation?: boolean
   fetchCacheDir?: string
   fetchCacheMaxBytes?: number
+  toolProfile?: BridgeToolProfile | string | null
 }
 
 export interface BridgeToolDefinition {

@@ -469,8 +469,8 @@ describe('Cache-Preserving medium-Effort Reserve, Warm-Pool Recycle, Watch Entit
       heartbeats: {} as HeartbeatManager,
       workDir: os.tmpdir(),
     })
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(56)
-    expect(tools).toHaveLength(56)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(59)
+    expect(tools).toHaveLength(59)
     expect(tools.some((t) => t.name === 'container_dispatch_specialist')).toBe(true)
 
     // 3. Watch runtime entitlement gate blocks/downgrades `/swarm` on Trial cleanly
