@@ -59,12 +59,12 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     }
   })
 
-  it('defaults to full profile (backward-compatible) and registers all 61 tools in non-overlapping groups', () => {
+  it('defaults to full profile (backward-compatible) and registers all 63 tools in non-overlapping groups', () => {
     delete process.env.AR_TOOL_PROFILE
     expect(resolveToolProfile()).toBe('full')
 
     const tools = createBridgeTools(createStubContext())
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(61)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(63)
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
 
     // Verify every tool name is unique and covered by exactly one group in TOOL_GROUP_METADATA
@@ -119,7 +119,7 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
       }
     }
 
-    expect(counts.full).toBe(61)
+    expect(counts.full).toBe(63)
     expect(counts.frontdesk).toBeGreaterThanOrEqual(18)
     expect(counts.frontdesk).toBeLessThanOrEqual(22)
     expect(counts.doc_specialist).toBeGreaterThanOrEqual(22)
@@ -142,6 +142,8 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     expect(reviewerNames.has('container_resolve_annotations')).toBe(true)
     expect(reviewerNames.has('container_vault_search')).toBe(true)
     expect(reviewerNames.has('container_office_extract')).toBe(true)
+    expect(reviewerNames.has('container_doc_diff')).toBe(true)
+    expect(reviewerNames.has('container_facts_ledger')).toBe(true)
     expect(reviewerNames.has('container_docx_patch')).toBe(false)
     expect(reviewerNames.has('container_space_write')).toBe(false)
     expect(reviewerNames.has('container_publish_deliverables')).toBe(false)
@@ -150,6 +152,8 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     expect(docNames.has('container_doc_assemble')).toBe(true)
     expect(docNames.has('container_office_extract')).toBe(true)
     expect(docNames.has('container_docx_patch')).toBe(true)
+    expect(docNames.has('container_doc_diff')).toBe(true)
+    expect(docNames.has('container_facts_ledger')).toBe(true)
     expect(docNames.has('container_vault_link')).toBe(true)
     expect(docNames.has('container_publish_deliverables')).toBe(true)
     expect(docNames.has('container_im_send')).toBe(false)
@@ -218,7 +222,7 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     const structured = (callResp.result as { structuredContent: Record<string, unknown> })
       .structuredContent
     expect(structured.activeProfile).toBe('reviewer')
-    expect(structured.totalToolCount).toBe(61)
+    expect(structured.totalToolCount).toBe(63)
     expect(structured.exposedToolCount).toBe(tools.length)
 
     const savings = structured.schemaSavings as {
