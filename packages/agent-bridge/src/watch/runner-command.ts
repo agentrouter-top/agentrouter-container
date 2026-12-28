@@ -4,8 +4,6 @@ import {
   type UsageReportStep,
 } from '@agentrouter-top/container-protocol'
 import {
-  DEFAULT_FRONTDESK_AGY_MODEL,
-  DEFAULT_WORKER_AGY_MODEL,
   MAX_INLINE_PROMPT_CHARS,
   MAX_STREAM_INLINE_PROMPT_CHARS,
   STUDIO_DISPATCH_FILENAME,
@@ -17,10 +15,23 @@ import {
   type RunnerTurnUsage,
   type WatchConfig,
 } from './types.ts'
+import { canPassAgyEffortFlag } from './entitlements-effort.ts'
 import {
-  canPassAgyEffortFlag,
-  resolveTurnEffortForWatch,
-} from './entitlements-effort.ts'
+  normalizeDispatchModelTier,
+  resolveWatchLaneEffort,
+  resolveWatchLaneModel,
+} from './model-tier-routing.ts'
+
+export {
+  DEFAULT_FAST_WORKER_AGY_EFFORT,
+  DEFAULT_FAST_WORKER_AGY_MODEL,
+  isForbiddenFastTierModel,
+  normalizeDispatchModelTier,
+  resolveFastWorkerEffort,
+  resolveFastWorkerModel,
+  resolveWatchLaneEffort,
+  resolveWatchLaneModel,
+} from './model-tier-routing.ts'
 
 export function parseNonNegInt(val: unknown): number {
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0
@@ -678,29 +689,11 @@ export function shouldUseShellForBinary(command: string): boolean {
 }
 
 export function resolveLaneModel(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
-  if (req.model) return req.model
-  if (req.lane === 'frontdesk') {
-    return (
-      config.frontdeskModel ??
-      (config.runner === 'agy' ? DEFAULT_FRONTDESK_AGY_MODEL : config.model)
-    )
-  }
-  if (req.lane === 'worker') {
-    return (
-      config.workerModel ??
-      config.model ??
-      (config.runner === 'agy' ? DEFAULT_WORKER_AGY_MODEL : undefined)
-    )
-  }
-  return config.model
+  return resolveWatchLaneModel(config, req, process.env)
 }
 
 export function resolveLaneEffort(config: WatchConfig, req: RunnerTurnRequest): string | undefined {
-  const effectiveModel = resolveLaneModel(config, req)
-  if (config.runner === 'agy' && !canPassAgyEffortFlag(effectiveModel)) {
-    return undefined
-  }
-  return resolveTurnEffortForWatch(config, req, process.env, effectiveModel)
+  return resolveWatchLaneEffort(config, req, process.env)
 }
 
 export function buildRunnerEnv(
@@ -725,6 +718,7 @@ export function buildRunnerEnv(
     AR_WATCH_EFFECTIVE_MODEL: effectiveModel ?? '',
     AR_WATCH_STRICT_ISOLATION: (req.strictIsolation ?? config.strictIsolation) ? '1' : '0',
     AR_STUDIO_DISPATCH_TYPE: req.dispatch?.taskType ?? '',
+    AR_STUDIO_MODEL_TIER: normalizeDispatchModelTier(req.dispatch?.modelTier) ?? '',
     AR_DISPATCH_ID: req.dispatch?.dispatchId ?? '',
     AR_WAVE_ID: req.dispatch?.waveId ?? '',
     AR_SPECIALIST_ROLE: req.dispatch?.specialistRole ?? '',
