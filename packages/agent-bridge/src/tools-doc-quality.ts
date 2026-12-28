@@ -10,10 +10,18 @@
 //   composable rules with zero heavy global blacklist: `no_duplicate_blocks`, `required_sections`,
 //   `terminology_consistency`, `numeric_consistency`, `no_placeholder_tokens`, `vault_ref_integrity`,
 //   `audience_persona_check`, `custom_regex`).
-// Modular extension spread into `createBridgeTools` (`BRIDGE_MCP_TOOL_COUNT: 53 -> 55`).
+// - `container_doc_diagram`: Zero-external-dep deterministic SVG + Mermaid visual distillation engine
+//   supporting 4 Chinese business/proposal diagram types (`flowchart`, `gantt`, `matrix`, `org_roadmap`)
+//   with CJK-safe typography measurement & wrapping and color-blind-safe executive palettes.
+// Modular extension spread into `createBridgeTools` (`BRIDGE_MCP_TOOL_COUNT: 55 -> 56`).
 import { z } from 'zod'
 import { runSandboxDocAssemble } from './doc-assembler.ts'
 import { runSandboxDocCi } from './doc-ci.ts'
+import {
+  DiagramPaletteNameSchema,
+  DiagramSpecSchema,
+  runSandboxDocDiagram,
+} from './doc-diagram.ts'
 import {
   DocCitationStyleSchema,
   DocCiRuleConfigSchema,
@@ -26,6 +34,7 @@ import { runSandboxXlsxPreserveSheets } from './xlsx-ooxml-preserve.ts'
 export * from './doc-engineering-types.ts'
 export * from './doc-assembler.ts'
 export * from './doc-ci.ts'
+export * from './doc-diagram.ts'
 
 export const GlossaryTermInputSchema = z.object({
   canonical: z.string().trim().min(1).max(120),
@@ -82,8 +91,25 @@ export const ContainerDocAssembleInputSchema = z.object({
   failOnMissingVaultRef: z.boolean().default(true),
   failOnDraftVaultRef: z.boolean().default(false),
   failOnUnresolvedFact: z.boolean().default(false),
+  failOnMissingDiagram: z.boolean().default(true),
 })
 export type ContainerDocAssembleInput = z.input<typeof ContainerDocAssembleInputSchema>
+
+export const ContainerDocDiagramInputSchema = z
+  .object({
+    projectId: z.string().trim().min(1).max(128),
+    specPath: z.string().trim().min(1).max(512).optional(),
+    spec: DiagramSpecSchema.optional(),
+    outputSvgPath: z.string().trim().min(1).max(512).optional(),
+    outputMermaidPath: z.string().trim().min(1).max(512).optional(),
+    writeMermaid: z.boolean().default(true),
+    writeSpecPath: z.string().trim().min(1).max(512).optional(),
+    palette: DiagramPaletteNameSchema.optional(),
+  })
+  .refine((v) => Boolean(v.specPath || v.spec), {
+    message: 'Either specPath or inline spec must be provided',
+  })
+export type ContainerDocDiagramInput = z.input<typeof ContainerDocDiagramInputSchema>
 
 export const ContainerDocCiRunInputSchema = z.object({
   projectId: z.string().trim().min(1).max(128),
@@ -200,6 +226,7 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
           failOnMissingVaultRef: args.failOnMissingVaultRef,
           failOnDraftVaultRef: args.failOnDraftVaultRef,
           failOnUnresolvedFact: args.failOnUnresolvedFact,
+          failOnMissingDiagram: args.failOnMissingDiagram,
         })
       },
     ),
@@ -216,6 +243,25 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
           paths: args.paths,
           rulesOverride: args.rules,
           failOnWarn: args.failOnWarn,
+        })
+      },
+    ),
+
+    defineTool(
+      'container_doc_diagram',
+      'Deterministically render a declarative JSON diagram spec (`flowchart`, `gantt`, `matrix`, or `org_roadmap`) into a crisp standalone `.svg` + editable companion `.mmd` Mermaid file inside the project sandbox (zero Python/matplotlib dependency). Uses accurate full-width CJK vs half-width character measurement, automatic multi-line text wrapping, explicit CJK font fallback stack, color-blind-safe executive palettes (`executive_blue`, `slate_editorial`, `emerald_ops`, `warm_proposal`), and XML escaping so Chinese labels never overlap or clip. Can load from `specPath` or accept an inline `spec` (optionally persisting `writeSpecPath` for `{{diagram:...}}` embedding in `container_doc_assemble`).',
+      ContainerDocDiagramInputSchema,
+      async (args) => {
+        const sandboxDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
+        return runSandboxDocDiagram({
+          sandboxDir,
+          specPath: args.specPath,
+          spec: args.spec,
+          outputSvgPath: args.outputSvgPath,
+          outputMermaidPath: args.outputMermaidPath,
+          writeMermaid: args.writeMermaid,
+          writeSpecPath: args.writeSpecPath,
+          palette: args.palette,
         })
       },
     ),

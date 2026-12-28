@@ -273,8 +273,8 @@ describe('PR #86 Worker B: A2A signal-reply CLI, MCP tools (#27/#28), Sidecar an
 
     const client = new AgentBridgeClient({ baseUrl, token, agentId: 'frontdesk-agent' })
     const tools = createBridgeTools({ client, heartbeats: new HeartbeatManager(client), workDir })
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(55)
-    expect(tools).toHaveLength(55)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(56)
+    expect(tools).toHaveLength(56)
 
     const mcp = createMcpHarness(tools)
     cleanups.push(() => mcp.close())
