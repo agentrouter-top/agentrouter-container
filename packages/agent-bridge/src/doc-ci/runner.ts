@@ -1,30 +1,28 @@
-// Layer 4 Document CI runner orchestration: target resolution, rule dispatch, and result summary.
+// Local FS Document CI Adapter (`packages/agent-bridge/src/doc-ci/runner.ts`).
+// Loads local sandbox files, Vault snapshots, and Audience Persona files safely from disk,
+// then delegates 100% of 8-rule evaluation to the pure shared core (`evaluateDocCi`) in
+// `@agentrouter-top/container-protocol`.
+import { createHash } from 'node:crypto'
 import { lstat, readFile } from 'node:fs/promises'
 import path from 'node:path'
-import type {
-  DocCiFinding,
-  DocCiResult,
-  DocCiRuleConfig,
-} from '../doc-engineering-types.ts'
+import {
+  MAX_DOC_CI_FILE_BYTES,
+  evaluateDocCi,
+  resolveEffectiveDocCiRules,
+  type DocCiDocument,
+  type DocCiResolvedPersona,
+  type DocCiResult,
+  type DocCiRuleConfig,
+  type DocCiVaultSnapshotInfo,
+  type VaultLinkEntry,
+} from '@agentrouter-top/container-protocol'
 import {
   loadDocProjectConfig,
   loadVaultLinks,
   resolveSafeSandboxFile,
 } from '../doc-assembler.ts'
-import { collectFilesInDir, loadDocCiConfig } from './config.ts'
-import {
-  runNoDuplicateBlocks,
-  runNoPlaceholderTokens,
-  runRequiredSections,
-  runTerminologyConsistency,
-} from './rules-content.ts'
-import {
-  runAudiencePersonaCheck,
-  runCustomRegex,
-  runNumericConsistency,
-  runVaultRefIntegrity,
-} from './rules-integrity.ts'
-import { MAX_CI_FILE_BYTES, type LoadedTargetFile } from './shared.ts'
+import { isPathSafelyInsideRoot } from '../path-safety.ts'
+import { collectFilesInDir, loadDocCiConfig, resolveAudiencePersona } from './config.ts'
 
 export interface ExternalCiTextTarget {
   label: string
@@ -40,6 +38,38 @@ export interface DocCiRunOptions {
   failOnWarn?: boolean
 }
 
+async function resolveLocalVaultSnapshots(
+  sandboxRoot: string,
+  vaultById: ReadonlyMap<string, VaultLinkEntry>,
+): Promise<Map<string, DocCiVaultSnapshotInfo>> {
+  const out = new Map<string, DocCiVaultSnapshotInfo>()
+  for (const [id, entry] of vaultById) {
+    if (!entry.localSnapshotPath) continue
+    let absPath: string
+    try {
+      const resolved = await resolveSafeSandboxFile(sandboxRoot, entry.localSnapshotPath)
+      absPath = resolved.absPath
+    } catch {
+      out.set(id, { exists: false, sha256: null, unsafe: true })
+      continue
+    }
+    try {
+      const st = await lstat(absPath)
+      if (st.isSymbolicLink() || !(await isPathSafelyInsideRoot(sandboxRoot, absPath))) {
+        out.set(id, { exists: false, sha256: null, unsafe: true })
+      } else if (entry.sha256) {
+        const actualSha = createHash('sha256').update(await readFile(absPath)).digest('hex')
+        out.set(id, { exists: true, sha256: actualSha })
+      } else {
+        out.set(id, { exists: true, sha256: null })
+      }
+    } catch {
+      out.set(id, { exists: false, sha256: null })
+    }
+  }
+  return out
+}
+
 export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiResult> {
   const startedAt = Date.now()
   const sandboxRoot = path.resolve(options.sandboxDir)
@@ -51,13 +81,15 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiRe
     loadedCfg?.config.vaultLinksPath ?? loadedProject?.config.vaultLinksPath
   const loadedVault = await loadVaultLinks(sandboxRoot, vaultLinksPath).catch(() => null)
 
-  const effectiveRules: DocCiRuleConfig[] =
-    options.rulesOverride && options.rulesOverride.length > 0
-      ? [...options.rulesOverride]
-      : loadedCfg?.effectiveRules ?? []
+  const effectiveRules = resolveEffectiveDocCiRules(
+    loadedCfg?.config ?? null,
+    options.rulesOverride,
+  )
+  const activeRules = effectiveRules.filter((r) => r.enabled && r.severity !== 'off')
 
-  const findings: DocCiFinding[] = []
-  const targetFiles: LoadedTargetFile[] = []
+  const documents: DocCiDocument[] = []
+  const missingTargets: string[] = []
+  const skippedTargets: Array<{ label: string; bytes?: number; maxBytes?: number; detail?: string }> = []
   const seenAbs = new Set<string>()
 
   const relPathsToCheck: string[] =
@@ -76,14 +108,7 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiRe
     try {
       st = await lstat(absPath)
     } catch {
-      findings.push({
-        ruleId: 'target-resolution',
-        rule: 'file-not-found',
-        severity: 'error',
-        file: cleanRel,
-        line: 1,
-        message: `Target path does not exist: ${cleanRel}`,
-      })
+      missingTargets.push(cleanRel)
       continue
     }
     if (st.isSymbolicLink()) {
@@ -100,124 +125,79 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiRe
   for (const absFile of collectedAbs) {
     const label = path.relative(sandboxRoot, absFile).replace(/\\/g, '/')
     const st = await lstat(absFile)
-    if (st.size > MAX_CI_FILE_BYTES) {
-      findings.push({
-        ruleId: 'target-resolution',
-        rule: 'file-skipped',
-        severity: 'warn',
-        file: label,
-        line: 1,
-        message: `Skipped oversized file (${st.size} bytes > ${MAX_CI_FILE_BYTES} bytes)`,
-      })
+    if (st.size > MAX_DOC_CI_FILE_BYTES) {
+      skippedTargets.push({ label, bytes: st.size, maxBytes: MAX_DOC_CI_FILE_BYTES })
       continue
     }
     const content = await readFile(absFile, 'utf8')
-    targetFiles.push({
-      label,
-      content,
-      lines: content.replace(/\r\n/g, '\n').split('\n'),
-    })
+    documents.push({ label, content })
   }
 
   for (const ext of options.externalTargets ?? []) {
-    if (Buffer.byteLength(ext.content, 'utf8') > MAX_CI_FILE_BYTES) {
-      findings.push({
-        ruleId: 'target-resolution',
-        rule: 'file-skipped',
-        severity: 'warn',
-        file: ext.label,
-        line: 1,
-        message: `Skipped oversized publish target (${ext.label})`,
+    if (Buffer.byteLength(ext.content, 'utf8') > MAX_DOC_CI_FILE_BYTES) {
+      skippedTargets.push({
+        label: ext.label,
+        detail: `Skipped oversized publish target (${ext.label})`,
       })
       continue
     }
-    targetFiles.push({
-      label: ext.label,
-      content: ext.content,
-      lines: ext.content.replace(/\r\n/g, '\n').split('\n'),
-    })
+    documents.push({ label: ext.label, content: ext.content })
   }
 
-  const rulesExecuted: string[] = []
-  for (let idx = 0; idx < effectiveRules.length; idx += 1) {
-    const rule = effectiveRules[idx]!
-    if (!rule.enabled || rule.severity === 'off') continue
-    const ruleId = rule.id ?? `${rule.type}#${idx + 1}`
-    rulesExecuted.push(ruleId)
-    const sev: 'error' | 'warn' = rule.severity === 'warn' ? 'warn' : 'error'
+  // Pre-resolve local Vault snapshots only if a `vault_ref_integrity` rule is active
+  const needsVaultSnapshots = activeRules.some(
+    (r) => r.type === 'vault_ref_integrity' && r.options.verifyLocalSnapshot !== false,
+  )
+  const vaultSnapshotInfo =
+    needsVaultSnapshots && loadedVault
+      ? await resolveLocalVaultSnapshots(sandboxRoot, loadedVault.byId)
+      : new Map<string, DocCiVaultSnapshotInfo>()
 
-    switch (rule.type) {
-      case 'no_duplicate_blocks':
-        runNoDuplicateBlocks(ruleId, sev, rule.options, targetFiles, findings)
-        break
-      case 'required_sections':
-        runRequiredSections(ruleId, sev, rule.options, targetFiles, findings)
-        break
-      case 'terminology_consistency':
-        runTerminologyConsistency(ruleId, sev, rule.options, targetFiles, findings)
-        break
-      case 'numeric_consistency':
-        runNumericConsistency(
-          ruleId,
-          sev,
-          rule.options,
-          loadedProject?.config.facts ?? {},
-          targetFiles,
-          findings,
-        )
-        break
-      case 'no_placeholder_tokens':
-        runNoPlaceholderTokens(ruleId, sev, rule.options, targetFiles, findings)
-        break
-      case 'vault_ref_integrity':
-        await runVaultRefIntegrity(
-          ruleId,
-          sev,
-          rule.options,
-          sandboxRoot,
-          loadedVault?.byId ?? new Map(),
-          loadedVault !== null,
-          targetFiles,
-          findings,
-        )
-        break
-      case 'audience_persona_check':
-        await runAudiencePersonaCheck(
-          ruleId,
-          sev,
-          rule.options,
-          sandboxRoot,
-          loadedProject?.config.audiencePersona,
-          loadedProject?.config.personaPath,
-          loadedCfg?.config.personaPath,
-          targetFiles,
-          findings,
-        )
-        break
-      case 'custom_regex':
-        runCustomRegex(ruleId, sev, rule.options, targetFiles, findings)
-        break
+  // Pre-resolve default and rule-specific Audience Persona cards only if `audience_persona_check` is active
+  const personaRules = activeRules.filter((r) => r.type === 'audience_persona_check')
+  let defaultPersona: { card: DocCiResolvedPersona['card'] | null; source: string | null } = {
+    card: null,
+    source: null,
+  }
+  const personaByPath = new Map<string, DocCiResolvedPersona>()
+
+  if (personaRules.length > 0) {
+    defaultPersona = await resolveAudiencePersona({
+      sandboxRoot,
+      personaPath: loadedCfg?.config.personaPath,
+      projectConfigPersona: loadedProject?.config.audiencePersona,
+      projectConfigPersonaPath: loadedProject?.config.personaPath,
+    })
+    for (const rule of personaRules) {
+      const rulePath =
+        typeof rule.options.personaPath === 'string' ? rule.options.personaPath.trim() : ''
+      if (rulePath && !personaByPath.has(rulePath)) {
+        const resolved = await resolveAudiencePersona({ sandboxRoot, personaPath: rulePath })
+        if (resolved.card && resolved.source) {
+          personaByPath.set(rulePath, { card: resolved.card, source: resolved.source })
+        }
+      }
     }
   }
 
-  const errors = findings.filter((f) => f.severity === 'error').length
-  const warnings = findings.filter((f) => f.severity === 'warn').length
-  const failOnWarn = Boolean(options.failOnWarn)
-
-  return {
-    ok: errors === 0 && (!failOnWarn || warnings === 0),
-    blocked: errors > 0,
-    failOnWarn,
+  return evaluateDocCi({
     configLoaded: loadedCfg !== null,
     configPath: loadedCfg?.configPath ?? null,
-    filesChecked: targetFiles.map((f) => f.label),
-    rulesExecuted,
-    summary: {
-      errors,
-      warnings,
-      total: findings.length,
-    },
-    findings,
-    durationMs: Date.now() - startedAt,
-  }
+    config: loadedCfg?.config ?? null,
+    rulesOverride: options.rulesOverride,
+    failOnWarn: options.failOnWarn,
+    locale: 'en',
+    includeSuggestions: false,
+    projectFacts: loadedProject?.config.facts ?? {},
+    audiencePersona: defaultPersona.card,
+    audiencePersonaSource: defaultPersona.source,
+    personaByPath,
+    vaultLinksLoaded: loadedVault !== null,
+    vaultById: loadedVault?.byId,
+    vaultSnapshotInfo,
+    documents,
+    missingTargets,
+    skippedTargets,
+    startedAtMs: startedAt,
+  })
 }
