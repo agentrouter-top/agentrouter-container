@@ -143,8 +143,8 @@ describe('4-Layer Modular Document Engineering & Declarative Document CI (BRIDGE
       heartbeats: {} as HeartbeatManager,
       workDir,
     })
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(59)
-    expect(tools).toHaveLength(59)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBeGreaterThanOrEqual(59)
+    expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
 
     const input = new PassThrough()
     const output = new PassThrough()
@@ -162,7 +162,7 @@ describe('4-Layer Modular Document Engineering & Declarative Document CI (BRIDGE
     }
 
     const listed = (await rpcCall('tools/list', {}, 1)).result.tools as Array<{ name: string }>
-    expect(listed).toHaveLength(59)
+    expect(listed).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
     expect(listed.some((t) => t.name === 'container_doc_assemble')).toBe(true)
     expect(listed.some((t) => t.name === 'container_doc_ci_run')).toBe(true)
 

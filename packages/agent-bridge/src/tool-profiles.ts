@@ -95,9 +95,9 @@ export const TOOL_GROUP_METADATA: readonly ToolGroupMetadata[] = [
     tools: [
       'container_doc_lint', 'container_xlsx_preserve_sheets', 'container_doc_assemble',
       'container_doc_ci_run', 'container_doc_diagram', 'container_office_render_verify',
-      'container_office_verify_status',
+      'container_office_verify_status', 'container_office_extract', 'container_docx_patch',
       // Forward-compatible Wave 8 doc-engineering tools
-      'container_office_extract', 'container_docx_patch', 'container_doc_diff', 'container_facts_ledger',
+      'container_doc_diff', 'container_facts_ledger',
     ],
   },
   {
@@ -184,9 +184,9 @@ export const TOOL_PROFILE_ALLOWLISTS: Record<
     'container_sync_sandbox', 'container_get_spaces', 'container_doc_assemble',
     'container_doc_ci_run', 'container_doc_lint', 'container_doc_diagram',
     'container_xlsx_preserve_sheets', 'container_office_render_verify',
-    'container_office_verify_status',
+    'container_office_verify_status', 'container_office_extract', 'container_docx_patch',
     // Forward-compatible allowlist entries
-    'container_office_extract', 'container_docx_patch', 'container_doc_diff', 'container_facts_ledger',
+    'container_doc_diff', 'container_facts_ledger',
     'container_vault_search', 'container_vault_link', 'container_publish_deliverables',
     'container_propose_vault', 'container_persona_get', 'container_persona_list',
     'container_persona_bindings', 'container_artifact_list', 'container_artifact_upsert',
@@ -195,9 +195,9 @@ export const TOOL_PROFILE_ALLOWLISTS: Record<
   reviewer: new Set([
     'container_space_list', 'container_space_read', 'container_space_fetch_local',
     'container_doc_ci_run', 'container_doc_lint', 'container_office_render_verify',
-    'container_office_verify_status',
+    'container_office_verify_status', 'container_office_extract',
     // Forward-compatible allowlist entries
-    'container_office_extract', 'container_doc_diff', 'container_facts_ledger',
+    'container_doc_diff', 'container_facts_ledger',
     'container_vault_search', 'container_persona_get', 'container_persona_list',
     'container_persona_bindings', 'container_list_annotations', 'container_update_annotation',
     'container_resolve_annotations', 'container_canvas_focus', 'container_post_team_event',
