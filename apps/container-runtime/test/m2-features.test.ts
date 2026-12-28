@@ -249,6 +249,7 @@ describe('Milestone M2: local_account auth, outcome ledger, release handoff, cat
         DATABASE_URL: db.databaseUrl,
         STORAGE_DIR: storageDir,
         BRIDGE_TOKEN: 'brg_outcome_secret',
+        ADMIN_TOKEN: 'adm_outcome_secret',
         AUTH_MODE: 'dev_header',
         CONTAINER_RECIPE: 'bid-delivery-v1',
       })
@@ -411,11 +412,21 @@ describe('Milestone M2: local_account auth, outcome ledger, release handoff, cat
       )
       expect(brokeRevRes.status).toBe(402)
 
-      // Grant credits via BRIDGE_TOKEN & submit paid revision -> atomic escrow hold!
-      const grantRes = await fetch(`${baseUrl}/api/container/v1/credits/grant`, {
+      // BRIDGE_TOKEN MUST be rejected (403) on /credits/grant; ADMIN_TOKEN succeeds -> atomic escrow hold!
+      const bridgeGrantDenied = await fetch(`${baseUrl}/api/container/v1/credits/grant`, {
         method: 'POST',
         headers: {
           Authorization: 'Bearer brg_outcome_secret',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ subject, amountCredits: 12_000, idempotencyKey: 'grant_rev_denied' }),
+      })
+      expect(bridgeGrantDenied.status).toBe(403)
+
+      const grantRes = await fetch(`${baseUrl}/api/container/v1/credits/grant`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer adm_outcome_secret',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ subject, amountCredits: 12_000, idempotencyKey: 'grant_rev_test' }),

@@ -269,12 +269,14 @@ describe('Unified Billing & Enterprise Team Quota Engine (3-Layer Waterfall, PAY
       cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
 
       const bridgeToken = 'brg_waterfall_secret'
+      const adminToken = 'adm_waterfall_secret'
       const runtime = await startContainerRuntime({
         HOST: '127.0.0.1',
         PORT: '0',
         DATABASE_URL: db.databaseUrl,
         STORAGE_DIR: storageDir,
         BRIDGE_TOKEN: bridgeToken,
+        ADMIN_TOKEN: adminToken,
         AUTH_MODE: 'dev_header',
         ALLOW_DEV_SELF_TOPUP: 'true',
         ALLOW_DEV_SIMULATED_PAYMENT: 'true',
@@ -323,7 +325,7 @@ describe('Unified Billing & Enterprise Team Quota Engine (3-Layer Waterfall, PAY
       // Seed 150 credits in personal wallet (enough for 1 overage unit, then drops to 50 < minCredits 100)
       await fetch(`${baseUrl}/api/container/v1/credits/grant`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
         body: JSON.stringify({ subject, amountCredits: 150 }),
       })
 

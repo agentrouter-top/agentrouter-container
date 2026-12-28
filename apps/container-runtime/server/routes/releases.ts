@@ -59,12 +59,13 @@ export async function tryRouteChangelogApi(
 }
 
 /**
- * Operator Bridge release management endpoints:
+ * Operator release management endpoints:
  *   - `GET  /api/bridge/v1/releases`
  *   - `POST /api/bridge/v1/releases`
  *   - `GET  /api/bridge/v1/releases/:id`
  *   - `PATCH /api/bridge/v1/releases/:id`
- * Protected by the same Admin/Bridge Bearer token auth as `/api/bridge/v1/signals/*`.
+ * Strictly protected by Operator/Admin token auth (`OPERATOR_TOKEN` or `ADMIN_TOKEN`;
+ * `BRIDGE_TOKEN` is explicitly rejected with `403 operator_forbidden`).
  */
 export async function tryRouteBridgeReleases(
   ctx: RouteContext,
@@ -81,7 +82,7 @@ export async function tryRouteBridgeReleases(
     return false
   }
 
-  ctx.auth.requireAdminOrBridgeAuth(req)
+  ctx.auth.requireOperatorAuth(req)
 
   if (isCollection) {
     if (method === 'GET') {

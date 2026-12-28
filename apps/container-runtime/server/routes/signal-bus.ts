@@ -413,7 +413,7 @@ async function resolveThreadCaller(
   ctx: RouteContext,
   req: IncomingMessage,
 ): Promise<ThreadCallerContext> {
-  if (ctx.auth.isAdminOrBridgeRequest(req)) {
+  if (ctx.auth.isOperatorOrAdminRequest(req) || ctx.auth.isAdminOrBridgeRequest(req)) {
     const agentId = headerStr(req, 'x-agent-id')?.trim() || 'platform_bridge'
     return {
       mode: 'bridge_admin',

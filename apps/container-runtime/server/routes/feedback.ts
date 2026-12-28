@@ -49,8 +49,8 @@ async function resolveCustomerAccess(ctx: RouteContext, req: IncomingMessage) {
 }
 
 async function requireFeedbackInboxAuth(ctx: RouteContext, req: IncomingMessage): Promise<void> {
-  // 1. Admin or Bridge Bearer/X-Admin-Token immediately authorized
-  if (ctx.auth.isAdminOrBridgeRequest(req)) {
+  // 1. Explicit Operator, Admin, or Bridge token immediately authorized
+  if (ctx.auth.isOperatorOrAdminRequest(req) || ctx.auth.isAdminOrBridgeRequest(req)) {
     return
   }
   // 2. Otherwise require authenticated customer identity and verify explicit operator allowlist

@@ -97,6 +97,7 @@ async function startTestRuntime(envOverrides: Record<string, string> = {}) {
     PORT: '0',
     AUTH_MODE: 'dev_header',
     BRIDGE_TOKEN: 'bridge-test-token-releases',
+    OPERATOR_TOKEN: 'operator-test-token-releases',
     ADMIN_TOKEN: 'admin-test-token-releases',
     OPERATOR_SUBJECTS: 'op_alice',
     SSE_POLL_INTERVAL_MS: '60000',
@@ -111,6 +112,7 @@ async function startTestRuntime(envOverrides: Record<string, string> = {}) {
     tmpDir,
     baseUrl: runtime.baseUrl,
     bridgeAuth: { Authorization: 'Bearer bridge-test-token-releases' },
+    operatorAuth: { Authorization: 'Bearer operator-test-token-releases' },
     adminHeaderAuth: { 'X-Admin-Token': 'admin-test-token-releases' },
   }
 }
@@ -325,13 +327,13 @@ describe('Standalone /changelog API, Boot-Time Manifest Sync & Static Page Servi
     'boot-time manifest upsert updates changed published copy idempotently while preserving operator rows, archived status, and signal_release_links',
     { timeout: 20_000 },
     async () => {
-      const { baseUrl, bridgeAuth, runtime } = await startTestRuntime()
+      const { baseUrl, operatorAuth, runtime } = await startTestRuntime()
       const pool = runtime.store.pool
 
       // 1. Insert a non-manifest operator release + link a customer signal to a manifest release
       const opRes = await fetch(`${baseUrl}/api/bridge/v1/releases`, {
         method: 'POST',
-        headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+        headers: { ...operatorAuth, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: 'rel_20261228_operator_custom',
           versionTag: 'v2026.12.28 · 10:00',
@@ -530,9 +532,9 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
     'enforces bridge auth, coalesces 3 overlapping signals for 1 user into strictly 1 release_ref message, is idempotent on re-run, and resolves signals',
     { timeout: 20_000 },
     async () => {
-    const { baseUrl, bridgeAuth, adminHeaderAuth, runtime } = await startTestRuntime()
+    const { baseUrl, bridgeAuth, operatorAuth, adminHeaderAuth, runtime } = await startTestRuntime()
 
-    // 1. Auth enforcement on /api/bridge/v1/releases*
+    // 1. Auth enforcement on /api/bridge/v1/releases* (P0 privilege separation: BRIDGE_TOKEN strictly rejected 403!)
     expect((await fetch(`${baseUrl}/api/bridge/v1/releases`, { method: 'POST' })).status).toBe(401)
     expect(
       (
@@ -543,6 +545,15 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
         })
       ).status,
     ).toBe(401)
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bridge/v1/releases`, {
+          method: 'POST',
+          headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+          body: '{}',
+        })
+      ).status,
+    ).toBe(403)
     expect(
       (await fetch(`${baseUrl}/api/bridge/v1/releases`, { headers: adminHeaderAuth })).status,
     ).toBe(200)
@@ -631,7 +642,7 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
     const pubRes1 = await fetch(`${baseUrl}/api/bridge/v1/releases`, {
       method: 'POST',
       headers: {
-        ...bridgeAuth,
+        ...operatorAuth,
         'Content-Type': 'application/json',
         'X-Agent-Id': 'release-captain',
       },
@@ -745,7 +756,7 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
     // 4. IDEMPOTENT RE-RUN of the exact same POST /api/bridge/v1/releases -> ZERO duplicates!
     const pubRes2 = await fetch(`${baseUrl}/api/bridge/v1/releases`, {
       method: 'POST',
-      headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+      headers: { ...operatorAuth, 'Content-Type': 'application/json' },
       body: JSON.stringify(publishPayload),
     })
     expect(pubRes2.status).toBe(200)
@@ -773,7 +784,7 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
     // 5. LIVE SSOT HYDRATION: PATCH /api/bridge/v1/releases/:id updates BOTH /api/changelog AND Comms Modal citations immediately!
     const patchRes = await fetch(`${baseUrl}/api/bridge/v1/releases/rel_20261226_pr83`, {
       method: 'PATCH',
-      headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+      headers: { ...operatorAuth, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         versionTag: 'v2026.12.26 · 21:35',
         title: '宽表拖拽缩放与全屏专注阅读（润色版）',
@@ -839,7 +850,7 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
     // PATCH on nonexistent release -> 404
     const patch404 = await fetch(`${baseUrl}/api/bridge/v1/releases/rel_does_not_exist`, {
       method: 'PATCH',
-      headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+      headers: { ...operatorAuth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'nope' }),
     })
     expect(patch404.status).toBe(404)
@@ -856,11 +867,11 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
     'hides draft releases from public /api/changelog until published via PATCH',
     { timeout: 20_000 },
     async () => {
-      const { baseUrl, bridgeAuth } = await startTestRuntime()
+      const { baseUrl, operatorAuth } = await startTestRuntime()
 
       const draftRes = await fetch(`${baseUrl}/api/bridge/v1/releases`, {
         method: 'POST',
-        headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+        headers: { ...operatorAuth, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: 'rel_20261226_pr84_draft',
           versionTag: 'v2026.12.26 · 22:00',
@@ -886,16 +897,16 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
       }
       expect(pubBefore.releases.some((r) => r.id === 'rel_20261226_pr84_draft')).toBe(false)
 
-      // Bridge GET /api/bridge/v1/releases?status=draft DOES see it
+      // Operator GET /api/bridge/v1/releases?status=draft DOES see it
       const bridgeDrafts = (await (
-        await fetch(`${baseUrl}/api/bridge/v1/releases?status=draft`, { headers: bridgeAuth })
+        await fetch(`${baseUrl}/api/bridge/v1/releases?status=draft`, { headers: operatorAuth })
       ).json()) as { releases: Array<{ id: string; status: string }> }
       expect(bridgeDrafts.releases.map((r) => r.id)).toEqual(['rel_20261226_pr84_draft'])
 
       // Publish via PATCH -> immediately visible on /api/changelog
       const pubPatch = await fetch(`${baseUrl}/api/bridge/v1/releases/rel_20261226_pr84_draft`, {
         method: 'PATCH',
-        headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+        headers: { ...operatorAuth, 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: 'published' }),
       })
       expect(pubPatch.status).toBe(200)
@@ -911,13 +922,13 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
     'attaches private per-user myMatchedAnchors & myLatestMatchedAnchors on GET /api/changelog with private no-store + Vary: Cookie and zero cross-user PII leaks',
     { timeout: 20_000 },
     async () => {
-      const { baseUrl, bridgeAuth } = await startTestRuntime()
+      const { baseUrl, operatorAuth } = await startTestRuntime()
 
       // Publish a newest release (PR #85) with signals linked ONLY to User A (`cust_user_a`)
       // and link an older Day-1 release (PR #81) to User A as well, while User B (`cust_user_b`) has ZERO links.
       const pubNewest = await fetch(`${baseUrl}/api/bridge/v1/releases`, {
         method: 'POST',
-        headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+        headers: { ...operatorAuth, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: 'rel_20261226_pr85',
           versionTag: 'v2026.12.28 · 22:15',
@@ -1153,10 +1164,19 @@ Release-Summary: 让日常整理项目文件与交付表格更顺手。
       )
       expect(Number((await pool.query(`SELECT COUNT(*)::int AS cnt FROM platform_releases`)).rows[0]!.cnt)).toBe(4)
 
+      // BRIDGE_TOKEN MUST be rejected (HTTP 403)
+      await expect(
+        publishManifestLive({
+          manifestPath: DEFAULT_MANIFEST_PATH,
+          bridgeUrl: baseUrl,
+          bridgeToken: 'bridge-test-token-releases',
+        }),
+      ).rejects.toThrow(/HTTP 403/)
+
       const firstRun = await publishManifestLive({
         manifestPath: DEFAULT_MANIFEST_PATH,
         bridgeUrl: baseUrl,
-        bridgeToken: 'bridge-test-token-releases',
+        bridgeToken: 'operator-test-token-releases',
       })
       expect(firstRun).toHaveLength(MANIFEST_RELEASES.length)
       expect(firstRun.filter((r: { created: boolean }) => r.created)).toHaveLength(MANIFEST_RELEASES.length - 4)
@@ -1165,7 +1185,7 @@ Release-Summary: 让日常整理项目文件与交付表格更顺手。
       const secondRun = await publishManifestLive({
         manifestPath: DEFAULT_MANIFEST_PATH,
         bridgeUrl: baseUrl,
-        bridgeToken: 'bridge-test-token-releases',
+        bridgeToken: 'operator-test-token-releases',
       })
       expect(secondRun.every((r: { created: boolean }) => !r.created)).toBe(true)
 
