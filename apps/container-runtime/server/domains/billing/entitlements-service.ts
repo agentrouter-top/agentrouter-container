@@ -478,7 +478,10 @@ export class EntitlementsService {
         billingAccountId = String(ctxRes.rows[0].id)
       } else {
         const personalRes = await queryable.query(
-          `SELECT id FROM billing_accounts WHERE type = 'personal' AND wallet_subject = $1 LIMIT 1`,
+          `SELECT id FROM billing_accounts
+           WHERE type = 'personal' AND (wallet_subject = $1 OR store_account_id = $1)
+           ORDER BY CASE WHEN wallet_subject = $1 THEN 0 ELSE 1 END
+           LIMIT 1`,
           [subject],
         )
         if (personalRes.rows[0]?.id) {

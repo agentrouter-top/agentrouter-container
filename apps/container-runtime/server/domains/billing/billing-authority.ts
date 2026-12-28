@@ -52,6 +52,10 @@ import { parseStoreTierMetersEnabledEnv } from './model-tier-metering.ts'
 import { parseBillingAuthorityMode } from './plan-catalog-repo.ts'
 import { loadSoft5hPaceConfig } from './soft-5h-pace.ts'
 import {
+  resolveStoreEntitlementWebhookConfig,
+  type StoreEntitlementWebhookConfig,
+} from './store-entitlement-receiver.ts'
+import {
   PlatformStoreClient,
   type StoreCheckoutLinks,
   type StoreResilienceWindow,
@@ -110,6 +114,7 @@ export interface BillingAuthority {
     topUpAmountYuan?: number | null
   }): StoreCheckoutLinks | null
   invalidateStoreAccountCache(account: string): void
+  getStoreEntitlementWebhookConfig(): StoreEntitlementWebhookConfig
   resolveStoreAccountId(subject: string, explicitStoreAccountId?: string | null, isGuest?: boolean): string | null
   prepareRemoteUsageDebitTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult>
   applyStandalonePointsUsageTx(client: PoolClient, input: PrepareRemoteUsageDebitInput): Promise<PrepareRemoteUsageDebitResult>
@@ -214,7 +219,13 @@ export class StandaloneBillingAuthority implements BillingAuthority {
       [subject],
     )
     if (ctx.rows[0]) return this.extractAccountMeta(ctx.rows[0])
-    const pers = await queryable.query(`SELECT * FROM billing_accounts WHERE type = 'personal' AND wallet_subject = $1 LIMIT 1`, [subject])
+    const pers = await queryable.query(
+      `SELECT * FROM billing_accounts
+       WHERE type = 'personal' AND (wallet_subject = $1 OR store_account_id = $1)
+       ORDER BY CASE WHEN wallet_subject = $1 THEN 0 ELSE 1 END
+       LIMIT 1`,
+      [subject],
+    )
     return this.extractAccountMeta(pers.rows[0])
   }
 
@@ -317,6 +328,9 @@ export class StandaloneBillingAuthority implements BillingAuthority {
 
   getCheckoutLinks(_input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null }): StoreCheckoutLinks | null { return null }
   invalidateStoreAccountCache(_account: string): void { /* standalone has no Store cache */ }
+  getStoreEntitlementWebhookConfig(): StoreEntitlementWebhookConfig {
+    return resolveStoreEntitlementWebhookConfig(this.env ?? process.env, this.appId)
+  }
   resolveStoreAccountId(_subject: string, explicitStoreAccountId?: string | null, _isGuest?: boolean): string | null {
     return explicitStoreAccountId && /^acc_.+$/.test(explicitStoreAccountId) ? explicitStoreAccountId : null
   }

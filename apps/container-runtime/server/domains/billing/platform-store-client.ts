@@ -99,6 +99,28 @@ export interface StoreCheckoutLinks {
   topUpUrl: string
 }
 
+export interface StoreEntitlementDeliveryResponse {
+  deliveryId: string
+  appId: string
+  orderId: string
+  idempotencyKey: string
+  subscriptionSeq: number
+  account: string
+  grantKind: 'subscription_grant' | 'subscription_extend' | 'topup_pack'
+  offerId: string
+  revision: string
+  status: 'pending' | 'delivered' | 'failed' | 'dead_letter'
+  attemptCount: number
+  maxAttempts: number
+  nextAttemptAt: string
+  lastHttpStatus: number | null
+  lastError: string | null
+  deliveredAt: string | null
+  createdAt: string
+  updatedAt: string
+  payload: Record<string, unknown>
+}
+
 export interface PlatformStoreClientOptions {
   baseUrl: string
   appId: string
@@ -288,6 +310,47 @@ export class PlatformStoreClient {
       this.invalidateAccount(request.account)
     }
     return receipt
+  }
+
+  async getEntitlementDelivery(
+    orderId: string,
+    options: { timeoutMs?: number; requestId?: string } = {},
+  ): Promise<StoreEntitlementDeliveryResponse | null> {
+    const cleanOrderId = orderId.trim()
+    if (!cleanOrderId) {
+      throw new PlatformStoreClientError({
+        message: 'orderId is required to fetch Store entitlement delivery',
+        status: 400,
+        code: 'INVALID_ORDER_ID',
+        retryable: false,
+      })
+    }
+    const url = `${this.baseUrl}/api/agentrouter/v1/metered-apps/${encodeURIComponent(this.appId)}/entitlement-deliveries/${encodeURIComponent(cleanOrderId)}`
+    const timeoutMs = Math.max(100, Math.floor(options.timeoutMs ?? this.snapshotTimeoutMs))
+    let res: Response
+    try {
+      res = await this.fetchImpl(url, {
+        method: 'GET',
+        headers: this.authHeaders(options.requestId ? { 'AgentRouter-Request-Id': options.requestId } : undefined),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (err) {
+      throw new PlatformStoreClientError({
+        message: redactStoreSecret(
+          `Store entitlement delivery fetch error: ${err instanceof Error ? err.message : String(err)}`,
+          this.appSecret,
+        ),
+        status: null,
+        code: 'STORE_DELIVERY_NETWORK_ERROR',
+        retryable: true,
+      })
+    }
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {})
+      return null
+    }
+    if (!res.ok) throw await this.parseStoreError(res, 'STORE_DELIVERY_FETCH_FAILED')
+    return (await res.json()) as StoreEntitlementDeliveryResponse
   }
 
   buildCheckoutLinks(input: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null } = {}): StoreCheckoutLinks {
