@@ -271,7 +271,10 @@ export class AgyWarmFrontdeskPool {
         ? (parsed.step_update as Record<string, unknown>)
         : null
     const rawEarlyConvId =
-      parsed.conversation_id ?? stepUpdateObj?.conversation_id ?? stepUpdateObj?.conversationId
+      parsed.conversation_id ??
+      parsed.conversationId ??
+      stepUpdateObj?.conversation_id ??
+      stepUpdateObj?.conversationId
     if (typeof rawEarlyConvId === 'string' && rawEarlyConvId.trim()) {
       const trimmedConv = rawEarlyConvId.trim()
       if (session.conversationId !== trimmedConv) {
@@ -304,9 +307,17 @@ export class AgyWarmFrontdeskPool {
         ? (parsed.result as Record<string, unknown>)
         : parsed
 
-    const rawConvId = resObj.conversation_id ?? resObj.conversationId ?? parsed.conversation_id
+    const rawConvId =
+      resObj.conversation_id ??
+      resObj.conversationId ??
+      parsed.conversation_id ??
+      parsed.conversationId
     if (typeof rawConvId === 'string' && rawConvId.trim()) {
-      session.conversationId = rawConvId.trim()
+      const trimmedConv = rawConvId.trim()
+      if (session.conversationId !== trimmedConv) {
+        session.conversationId = trimmedConv
+        session.activeTurn?.onConversationId?.(trimmedConv)
+      }
     }
 
     const turn = session.activeTurn

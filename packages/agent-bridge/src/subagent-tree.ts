@@ -64,6 +64,7 @@ export interface AgySubagentTreeUsageResult {
   treeSnapshot: SubagentTreeSnapshot
   foundRootFile: boolean
   idempotencyKey: string | null
+  hasRunningBillableStep: boolean
 }
 
 export interface CollectBaselineTreeCursorsOptions {
@@ -84,6 +85,29 @@ function sleep(ms: number): Promise<void> {
 function parseNonNegInt(val: unknown): number {
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0
   return Math.floor(val)
+}
+
+function hasPositiveTokenCount(obj: Record<string, unknown>): boolean {
+  return (
+    parseNonNegInt(obj.input_tokens) > 0 ||
+    parseNonNegInt(obj.cache_read_tokens) > 0 ||
+    parseNonNegInt(obj.output_tokens) > 0
+  )
+}
+
+/**
+ * Determine whether a transcript step is an LLM-producing / billable step whose token counts may
+ * still be streaming while `status === "RUNNING"`.
+ *
+ * Non-billable tool/lifecycle steps (`GENERIC`, `TOOL_RESULT`, `USER_INPUT`, `SYSTEM_MESSAGE`,
+ * `ERROR_MESSAGE`) with 0 tokens frequently remain `status: "RUNNING"` permanently in `agy`'s
+ * append-only `transcript.jsonl` when a command or background task is detached; they MUST NEVER
+ * freeze billing or clamp `maxCompletedStepIndex` for subsequent `PLANNER_RESPONSE` / `CHECKPOINT` steps.
+ */
+function isBillableStepCandidate(obj: Record<string, unknown>): boolean {
+  if (hasPositiveTokenCount(obj)) return true
+  const stepType = typeof obj.type === 'string' ? obj.type.trim().toUpperCase() : ''
+  return stepType === 'PLANNER_RESPONSE' || stepType === 'CHECKPOINT'
 }
 
 function parseOptionalIsoDate(val: unknown): string | undefined {
@@ -354,9 +378,13 @@ function parseTranscriptContent(
 ): Omit<ParsedTranscriptData, 'foundFile'> {
   const lines = raw.split(/\r?\n/)
   const parsedEntries: Array<{ stepIndex: number | null; obj: Record<string, unknown> }> = []
-  const latestStatusByStepIndex = new Map<number, string | undefined>()
+  const latestByStepIndex = new Map<
+    number,
+    { status: string | undefined; isBillableCandidate: boolean }
+  >()
 
   let sawError = false
+  let highestStepIndex = -1
 
   for (const line of lines) {
     const trimmed = line.trim()
@@ -378,10 +406,13 @@ function parseTranscriptContent(
         : null
 
     if (stepIndex !== null) {
-      latestStatusByStepIndex.set(
-        stepIndex,
-        typeof obj.status === 'string' ? obj.status : undefined,
-      )
+      latestByStepIndex.set(stepIndex, {
+        status: typeof obj.status === 'string' ? obj.status : undefined,
+        isBillableCandidate: isBillableStepCandidate(obj),
+      })
+      if (stepIndex > highestStepIndex) {
+        highestStepIndex = stepIndex
+      }
     }
     if (
       obj.status === 'ERROR' ||
@@ -396,23 +427,29 @@ function parseTranscriptContent(
   }
 
   let earliestRunningStepIndex: number | null = null
-  for (const [idx, st] of latestStatusByStepIndex.entries()) {
-    if (st === 'RUNNING' && (earliestRunningStepIndex === null || idx < earliestRunningStepIndex)) {
+  for (const [idx, info] of latestByStepIndex.entries()) {
+    if (
+      info.status === 'RUNNING' &&
+      info.isBillableCandidate &&
+      (earliestRunningStepIndex === null || idx < earliestRunningStepIndex)
+    ) {
       earliestRunningStepIndex = idx
     }
   }
+  const hasTrailingRunningStep =
+    highestStepIndex >= 0 && latestByStepIndex.get(highestStepIndex)?.status === 'RUNNING'
 
   const billedMap = new Map<number, UsageReportStep>()
+  const completedAllMap = new Map<
+    number,
+    { inputTokens: number; cacheReadTokens: number; outputTokens: number }
+  >()
   let maxCompletedStepIndex = afterStepIndex
 
   const byToolCallId = new Map<string, PendingToolCall>()
   const pendingToolCalls: PendingToolCall[] = []
   const discoveredChildrenMap = new Map<string, DiscoveredChildEdge>()
 
-  let allStepCount = 0
-  let allInputTokens = 0
-  let allCacheReadTokens = 0
-  let allOutputTokens = 0
   let primaryModel: string | undefined
 
   const toolNameSet = new Set<string>()
@@ -421,7 +458,7 @@ function parseTranscriptContent(
 
   for (const { stepIndex, obj } of parsedEntries) {
     const isBlockedByRunning =
-      obj.status === 'RUNNING' ||
+      (obj.status === 'RUNNING' && isBillableStepCandidate(obj)) ||
       (earliestRunningStepIndex !== null &&
         stepIndex !== null &&
         stepIndex >= earliestRunningStepIndex)
@@ -613,10 +650,7 @@ function parseTranscriptContent(
       continue
     }
 
-    allStepCount += 1
-    allInputTokens += inputTokens
-    allCacheReadTokens += cacheReadTokens
-    allOutputTokens += outputTokens
+    completedAllMap.set(stepIndex, { inputTokens, cacheReadTokens, outputTokens })
 
     if (stepIndex <= afterStepIndex) {
       continue
@@ -633,7 +667,7 @@ function parseTranscriptContent(
     })
   }
 
-  // Clamp maxCompletedStepIndex strictly below earliestRunningStepIndex
+  // Clamp maxCompletedStepIndex strictly below earliestRunningStepIndex (billable/LLM steps only)
   if (earliestRunningStepIndex !== null) {
     const runningClamp = earliestRunningStepIndex - 1
     if (maxCompletedStepIndex > runningClamp) {
@@ -641,9 +675,26 @@ function parseTranscriptContent(
     }
   }
 
-  const billedSteps = [...billedMap.values()].sort((a, b) => a.stepIndex - b.stepIndex)
+  let allStepCount = 0
+  let allInputTokens = 0
+  let allCacheReadTokens = 0
+  let allOutputTokens = 0
+  for (const totals of completedAllMap.values()) {
+    allStepCount += 1
+    allInputTokens += totals.inputTokens
+    allCacheReadTokens += totals.cacheReadTokens
+    allOutputTokens += totals.outputTokens
+  }
+
+  const billedSteps = [...billedMap.values()]
+    .sort((a, b) => a.stepIndex - b.stepIndex)
+    .map((step) => (!step.model && primaryModel ? { ...step, model: primaryModel } : step))
   const finalStatus: 'running' | 'done' | 'error' =
-    earliestRunningStepIndex !== null ? 'running' : sawError ? 'error' : 'done'
+    earliestRunningStepIndex !== null || hasTrailingRunningStep
+      ? 'running'
+      : sawError
+        ? 'error'
+        : 'done'
 
   return {
     earliestRunningStepIndex,
@@ -756,6 +807,61 @@ interface TraversalQueueItem {
   model?: string
 }
 
+async function readSwarmMemberChildren(
+  conversationId: string,
+  env?: Record<string, string | undefined>,
+): Promise<DiscoveredChildEdge[]> {
+  if (!isSafeConversationId(conversationId)) return []
+  const membersPath = path.join(
+    resolveAgyAppDataDir(env),
+    'brain',
+    conversationId.trim(),
+    '.system_generated',
+    'swarm',
+    'members.json',
+  )
+  try {
+    const raw = await readFile(membersPath, 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object') return []
+    const root = parsed as Record<string, unknown>
+    const rawMembers = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(root.members)
+        ? root.members
+        : root.members && typeof root.members === 'object'
+          ? Object.entries(root.members as Record<string, unknown>).map(([name, val]) =>
+              val && typeof val === 'object' && !Array.isArray(val)
+                ? { ...(val as Record<string, unknown>), _memberName: name }
+                : val,
+            )
+          : []
+    const out: DiscoveredChildEdge[] = []
+    for (const item of rawMembers) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const cid =
+        unwrapTranscriptArg(rec.conversation_id) ?? unwrapTranscriptArg(rec.conversationId)
+      if (!cid || !isSafeConversationId(cid) || cid === conversationId.trim()) continue
+      const role =
+        unwrapTranscriptArg(rec.role) ?? unwrapTranscriptArg(rec._memberName) ?? 'swarm_worker'
+      const model =
+        unwrapTranscriptArg(rec.applied_model) ??
+        unwrapTranscriptArg(rec.model) ??
+        unwrapTranscriptArg(rec.desired_model)
+      out.push({
+        conversationId: cid,
+        role,
+        typeName: 'swarm',
+        ...(model ? { model } : {}),
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
 /**
  * Recursively traverse an `agy` root conversation and all nested subagent `transcript.jsonl` files.
  * - Full-graph (`0..N`) discovery ensures earlier-turn subagents are always rediscovered in later turns.
@@ -790,12 +896,14 @@ export async function collectAgySubagentTreeUsage(
       },
       foundRootFile: false,
       idempotencyKey: null,
+      hasRunningBillableStep: false,
     }
   }
 
   const visited = new Set<string>([options.rootConversationId])
   let truncated = false
   let foundRootFile = false
+  let hasRunningBillableStep = false
 
   let currentWave: TraversalQueueItem[] = [
     {
@@ -834,15 +942,19 @@ export async function collectAgySubagentTreeUsage(
           return { item, foundFile: false, parsed: null }
         }
         const parsed = parseTranscriptContent(raw, prevCursor)
-        return { item, foundFile: true, parsed }
+        const swarmChildren = await readSwarmMemberChildren(item.conversationId, options.env)
+        return { item, foundFile: true, parsed, swarmChildren }
       },
     )
 
     const nextWave: TraversalQueueItem[] = []
 
-    for (const { item, foundFile, parsed } of waveResults) {
+    for (const { item, foundFile, parsed, swarmChildren } of waveResults) {
       if (item.depth === 0) {
         foundRootFile = foundFile
+      }
+      if (parsed?.earliestRunningStepIndex !== null && parsed?.earliestRunningStepIndex !== undefined) {
+        hasRunningBillableStep = true
       }
 
       const effectiveModel = parsed?.primaryModel ?? item.model
@@ -909,8 +1021,12 @@ export async function collectAgySubagentTreeUsage(
         }
       }
 
-      if (parsed) {
-        for (const child of parsed.children) {
+      const allChildren: DiscoveredChildEdge[] = [
+        ...(parsed ? parsed.children : []),
+        ...(swarmChildren ?? []),
+      ]
+      if (allChildren.length > 0) {
+        for (const child of allChildren) {
           if (!isSafeConversationId(child.conversationId)) {
             continue
           }
@@ -967,6 +1083,7 @@ export async function collectAgySubagentTreeUsage(
     },
     foundRootFile,
     idempotencyKey,
+    hasRunningBillableStep,
   }
 }
 

@@ -784,6 +784,120 @@ describe('subagent-tree: recursive transcript discovery, cycle/bounds, EBUSY ret
     expect(stats.byProject[project.id]!.bytesOut).toBeGreaterThan(0)
     expect(stats.byProject[project.id]!.bytesIn).toBeGreaterThan(0)
   })
+
+  it('never freezes billing on permanent GENERIC:RUNNING steps, attributes model-less CHECKPOINT + CANCELED/ERROR steps, and discovers native /swarm members.json workers', async () => {
+    const tmpAppDir = await mkdtemp(path.join(os.tmpdir(), 'ar-subtree-generic-run-'))
+    cleanups.push(() => rm(tmpAppDir, { recursive: true, force: true }))
+    const env = { AGY_APP_DATA_DIR: tmpAppDir }
+
+    const rootId = 'conv-14fed76c-unit'
+    const swarmWorkerId = 'conv-swarm-worker-1'
+    const rootPath = getAgyTranscriptPath(rootId, env)
+    const swarmWorkerPath = getAgyTranscriptPath(swarmWorkerId, env)
+    const swarmMembersPath = path.join(
+      tmpAppDir,
+      'brain',
+      rootId,
+      '.system_generated',
+      'swarm',
+      'members.json',
+    )
+    await mkdir(path.dirname(rootPath), { recursive: true })
+    await mkdir(path.dirname(swarmWorkerPath), { recursive: true })
+    await mkdir(path.dirname(swarmMembersPath), { recursive: true })
+
+    await writeFile(
+      rootPath,
+      [
+        { step_index: 0, type: 'USER_INPUT', status: 'DONE' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-high', input_tokens: 1000, cache_read_tokens: 5000, output_tokens: 200 },
+        // Permanent backgrounded command (0 tokens) — MUST NOT freeze billing!
+        { step_index: 2, type: 'GENERIC', status: 'RUNNING', content: 'Command backgrounded' },
+        { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-high', input_tokens: 2000, cache_read_tokens: 6000, output_tokens: 300 },
+        // Compaction checkpoint omits `model` — MUST inherit primaryModel!
+        { step_index: 4, type: 'CHECKPOINT', status: 'DONE', input_tokens: 3000, cache_read_tokens: 50000, output_tokens: 800 },
+        // Aborted/errored LLM calls with real tokens — MUST still be billed!
+        { step_index: 5, type: 'PLANNER_RESPONSE', status: 'CANCELED', model: 'gemini-4-neon-high', input_tokens: 400, cache_read_tokens: 1000, output_tokens: 50 },
+        { step_index: 6, type: 'PLANNER_RESPONSE', status: 'ERROR', model: 'gemini-4-neon-high', input_tokens: 500, cache_read_tokens: 2000, output_tokens: 60 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+      'utf8',
+    )
+
+    await writeFile(
+      swarmMembersPath,
+      JSON.stringify({
+        title: 'Test Swarm',
+        members: {
+          researcher: {
+            conversation_id: swarmWorkerId,
+            role: 'researcher',
+            applied_model: 'gemini-4-neon-xhigh',
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    await writeFile(
+      swarmWorkerPath,
+      `${JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', input_tokens: 700, cache_read_tokens: 3000, output_tokens: 120 })}\n`,
+      'utf8',
+    )
+
+    const res = await collectAgySubagentTreeUsage({
+      projectId: 'prj_generic_run',
+      rootConversationId: rootId,
+      cursors: { [rootId]: 1 },
+      env,
+      retryDelaysMs: [0],
+    })
+
+    expect(res.hasRunningBillableStep).toBe(false)
+    expect(res.nextCursors[rootId]).toBe(6)
+    expect(res.nextCursors[swarmWorkerId]).toBe(0)
+    expect(res.subagentRunsCount).toBe(1)
+
+    const rootConv = res.conversationSteps.find((c) => c.conversationId === rootId)
+    expect(rootConv?.steps.map((s) => s.stepIndex)).toEqual([3, 4, 5, 6])
+    // CHECKPOINT at step 4 inherited `gemini-4-neon-high`
+    expect(rootConv?.steps.find((s) => s.stepIndex === 4)?.model).toBe('gemini-4-neon-high')
+    expect(res.byModel['unknown']).toBeUndefined()
+    expect(res.byModel['gemini-4-neon-high']?.stepCount).toBe(4)
+    expect(res.byModel['gemini-4-neon-xhigh']?.stepCount).toBe(1)
+
+    expect(res.totals).toEqual({
+      inputTokens: 2000 + 3000 + 400 + 500 + 700,
+      cacheReadTokens: 6000 + 50000 + 1000 + 2000 + 3000,
+      outputTokens: 300 + 800 + 50 + 60 + 120,
+      totalSteps: 5,
+    })
+
+    // In-flight PLANNER_RESPONSE:RUNNING (even with 0 tokens so far) MUST still clamp!
+    await writeFile(
+      rootPath,
+      [
+        { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-high', input_tokens: 100, output_tokens: 10 },
+        { step_index: 1, type: 'GENERIC', status: 'RUNNING' },
+        { step_index: 2, type: 'PLANNER_RESPONSE', status: 'RUNNING', model: 'gemini-4-neon-high', input_tokens: 0, output_tokens: 0 },
+        { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-high', input_tokens: 200, output_tokens: 20 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+      'utf8',
+    )
+    const clamped = await collectAgySubagentTreeUsage({
+      projectId: 'prj_generic_run',
+      rootConversationId: rootId,
+      cursors: {},
+      env,
+      retryDelaysMs: [0],
+    })
+    expect(clamped.hasRunningBillableStep).toBe(true)
+    expect(clamped.nextCursors[rootId]).toBe(1)
+    expect(clamped.conversationSteps.find((c) => c.conversationId === rootId)?.steps.map((s) => s.stepIndex)).toEqual([0])
+  })
 })
 
 describe('StreamJsonTurnAccumulator & tools.ts MCP edge filtering', () => {
