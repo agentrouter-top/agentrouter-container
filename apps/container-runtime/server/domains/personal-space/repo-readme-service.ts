@@ -116,7 +116,7 @@ function findVisibleReadmeFile(visibleFiles: SandboxFile[]): SandboxFile | null 
     .sort((a, b) => {
       const rankDiff = areaRank[a.area] - areaRank[b.area]
       if (rankDiff !== 0) return rankDiff
-      return b.createdAt.localeCompare(a.createdAt)
+      return (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt)
     })
   if (rootMatches[0]) return rootMatches[0]
 
@@ -125,7 +125,7 @@ function findVisibleReadmeFile(visibleFiles: SandboxFile[]): SandboxFile | null 
     .sort((a, b) => {
       const rankDiff = areaRank[a.area] - areaRank[b.area]
       if (rankDiff !== 0) return rankDiff
-      return b.createdAt.localeCompare(a.createdAt)
+      return (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt)
     })
   return basenameMatches[0] ?? null
 }
@@ -157,7 +157,7 @@ function pickPrimaryDocFile(visibleFiles: SandboxFile[]): SandboxFile | null {
     const kindA = kindRank[classifyPreviewKind(a.filename, a.mimeType)] ?? 9
     const kindB = kindRank[classifyPreviewKind(b.filename, b.mimeType)] ?? 9
     if (kindA !== kindB) return kindA - kindB
-    return b.createdAt.localeCompare(a.createdAt)
+    return (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt)
   })
   return candidates[0] ?? null
 }
@@ -252,7 +252,7 @@ export function buildGeneratedFallbackReadme(input: {
     .sort((a, b) => {
       if (a.area === 'deliverables' && b.area !== 'deliverables') return -1
       if (b.area === 'deliverables' && a.area !== 'deliverables') return 1
-      return b.createdAt.localeCompare(a.createdAt)
+      return (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt)
     })
     .slice(0, 10)
 
@@ -441,7 +441,7 @@ export async function writeProjectReadme(
                sha256 = $4,
                version = $5,
                storage_rel_path = $6,
-               updated_at = NOW()
+               updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
            WHERE id = $1 AND project_id = $2
            RETURNING *`,
           [fileId, project.id, stored.bytes, stored.sha256, nextVersion, stored.storageRelPath],
@@ -520,10 +520,10 @@ export async function enrichProjectsForList(
   const projectById = new Map(projects.map((p) => [p.id, p]))
 
   const filesRes = await store.pool.query(
-    `SELECT id, project_id, subject, area, path, filename, mime_type, bytes, sha256, version, uploaded_by, created_at
+    `SELECT id, project_id, subject, area, path, filename, mime_type, bytes, sha256, version, uploaded_by, created_at, updated_at
      FROM sandbox_files
      WHERE project_id = ANY($1::text[]) AND purged_at IS NULL AND deleted_at IS NULL
-     ORDER BY created_at ASC`,
+     ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC`,
     [projectIds],
   )
   const versionsRes = await store.pool.query(
@@ -565,10 +565,7 @@ export async function enrichProjectsForList(
     const visibleFiles = visibleFilesByProject.get(proj.id) ?? []
     const readme = findVisibleReadmeFile(visibleFiles)
     const primaryDoc = pickPrimaryDocFile(visibleFiles)
-    const fileVersionFallback =
-      [...visibleFiles]
-        .reverse()
-        .find((f) => Boolean(f.version))?.version ?? null
+    const fileVersionFallback = visibleFiles.find((f) => Boolean(f.version))?.version ?? null
 
     return {
       ...proj,

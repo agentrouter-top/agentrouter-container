@@ -640,7 +640,7 @@ export function mapSandboxFile(row: Record<string, unknown>): SandboxFile & {
     ...(versionNum !== undefined && Number.isFinite(versionNum) && versionNum > 0
       ? { versionNum }
       : {}),
-    ...(row.updated_at ? { updatedAt: toIso(row.updated_at) } : {}),
+    updatedAt: toIso(row.updated_at ?? row.created_at),
     uploadedBy: row.uploaded_by as 'customer' | 'agent',
     createdAt: toIso(row.created_at),
   }

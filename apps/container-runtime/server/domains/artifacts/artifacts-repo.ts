@@ -30,6 +30,7 @@ import { resolveEffectiveBucket } from '../spaces/tree-taxonomy.ts'
 import {
   ARTIFACT_VIEW_SELECT_SQL,
   buildArtifactViewFromJoinedRow,
+  compareArtifactViews,
   computeArtifactCountsQuery,
   normalizeMetadata,
   notifyArtifactsArchivedForFilesQuery,
@@ -37,6 +38,7 @@ import {
   resolveArtifactRevisionBytesQuery,
   resolveAuthenticatedHtmlPreviewQuery,
   resolvePackEntriesForCustomerQuery,
+  shouldUpdateExistingPublishedArtifact,
   syncArtifactsOnFilesRenamedOrMovedQuery,
   touchArtifactsForFileVersionQuery,
   type PublishedDeliverableArtifactInput,
@@ -580,7 +582,7 @@ export class ArtifactsDomain {
     ssePayloads: ArtifactSseUpsertedPayload[]
   }> {
     const config = this.getConfig()
-    const touched: Array<{ id: string; reason: 'created' | 'version_bumped' }> = []
+    const entries: Array<{ id: string; emitReason: 'created' | 'version_bumped' | null }> = []
 
     for (const ref of input.files) {
       const fileRes = await client.query(
@@ -636,25 +638,33 @@ export class ArtifactsDomain {
             : ref.artifactKind && ref.artifactKind !== String(existing.kind)
               ? inferred.includeInPack
               : Boolean(existing.include_in_pack)
-        const nextMeta = normalizeMetadata(existing.metadata_json)
+        const prevMeta = normalizeMetadata(existing.metadata_json)
+        const nextMeta: Record<string, unknown> = { ...prevMeta }
         if (ref.artifactTitle !== undefined) nextMeta.titleCustom = ref.artifactTitle !== filename
 
-        await client.query(
-          `UPDATE project_artifacts
-           SET kind = $3, title = $4, summary = $5, include_in_pack = $6,
-               metadata_json = $7::jsonb, updated_at = NOW()
-           WHERE id = $1 AND project_id = $2`,
-          [
-            existingId,
-            input.projectId,
+        if (
+          shouldUpdateExistingPublishedArtifact({
+            existing,
+            fileRow,
             nextKind,
             nextTitle,
             nextSummary,
             nextIncludeInPack,
-            JSON.stringify(nextMeta),
-          ],
-        )
-        touched.push({ id: existingId, reason: 'version_bumped' })
+            nextTitleCustom: Boolean(nextMeta.titleCustom),
+          })
+        ) {
+          await client.query(
+            `UPDATE project_artifacts
+             SET kind = $3, title = $4, summary = $5, include_in_pack = $6,
+                 metadata_json = $7::jsonb,
+                 updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
+             WHERE id = $1 AND project_id = $2`,
+            [existingId, input.projectId, nextKind, nextTitle, nextSummary, nextIncludeInPack, JSON.stringify(nextMeta)],
+          )
+          entries.push({ id: existingId, emitReason: 'version_bumped' })
+        } else {
+          entries.push({ id: existingId, emitReason: null })
+        }
       } else {
         const artifactId = `art_${randomUUID().slice(0, 12)}`
         const title = ref.artifactTitle ?? filename
@@ -685,21 +695,26 @@ export class ArtifactsDomain {
             JSON.stringify(meta),
           ],
         )
-        touched.push({ id: artifactId, reason: 'created' })
+        entries.push({ id: artifactId, emitReason: 'created' })
       }
     }
 
-    if (touched.length === 0) return { artifacts: [], ssePayloads: [] }
+    if (entries.length === 0) return { artifacts: [], ssePayloads: [] }
 
-    const counts = await this.computeCounts(input.projectId, false, client)
+    const counts = entries.some((item) => item.emitReason !== null)
+      ? await this.computeCounts(input.projectId, false, client)
+      : null
     const artifacts: ProjectArtifactView[] = []
     const ssePayloads: ArtifactSseUpsertedPayload[] = []
-    for (const item of touched) {
+    for (const item of entries) {
       const view = await this.getArtifactViewById(input.projectId, item.id, false, client)
       if (!view) continue
       artifacts.push(view)
-      ssePayloads.push({ projectId: input.projectId, reason: item.reason, artifact: view, counts })
+      if (item.emitReason && counts) {
+        ssePayloads.push({ projectId: input.projectId, reason: item.emitReason, artifact: view, counts })
+      }
     }
+    artifacts.sort(compareArtifactViews)
     return { artifacts, ssePayloads }
   }
 

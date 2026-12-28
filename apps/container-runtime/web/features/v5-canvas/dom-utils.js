@@ -418,6 +418,9 @@ export function selectPrimaryRigidA4Doc(files, primaryDocFileId = null) {
     if (areaA !== areaB) return areaA - areaB
     const fmtDiff = primaryDocFormatRank(a) - primaryDocFormatRank(b)
     if (fmtDiff !== 0) return fmtDiff
+    const tsB = String(b.updatedAt || b.createdAt || '')
+    const tsA = String(a.updatedAt || a.createdAt || '')
+    if (tsB !== tsA) return tsB.localeCompare(tsA)
     return String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
   })
   return eligible[0] || null

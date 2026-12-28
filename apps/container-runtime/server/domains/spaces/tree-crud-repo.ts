@@ -69,10 +69,10 @@ export class TreeCrudDomain {
       hideWorking
         ? `SELECT * FROM sandbox_files
            WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working'
-           ORDER BY created_at ASC`
+           ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC`
         : `SELECT * FROM sandbox_files
            WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
-           ORDER BY created_at ASC`,
+           ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC`,
       [project.id],
     )
 
@@ -318,7 +318,7 @@ export class TreeCrudDomain {
                path = $4,
                lifecycle_bucket = COALESCE(lifecycle_bucket, $5),
                original_relative_path = COALESCE(original_relative_path, $6),
-               updated_at = NOW()
+               updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
            WHERE id = $1 AND project_id = $2
            RETURNING *`,
           [body.fileId, project.id, newName, newPath, effBucket, String(targetRow.path)],
@@ -482,7 +482,7 @@ export class TreeCrudDomain {
            SET path = $3,
                lifecycle_bucket = COALESCE(lifecycle_bucket, $4),
                original_relative_path = COALESCE(original_relative_path, $5),
-               updated_at = NOW()
+               updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
            WHERE id = $1 AND project_id = $2`,
           [String(fRow.id), project.id, nextPath, body.bucket, String(fRow.path)],
         )

@@ -629,7 +629,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             sha256: f.sha256,
             version: f.version ?? null,
             uploadedBy: f.uploadedBy,
-            updatedAt: f.createdAt,
+            updatedAt: f.updatedAt ?? f.createdAt,
           }))
           sharedCustomer = spaces.sharedCustomer.map((f) => ({
             fileId: f.id,
@@ -672,7 +672,7 @@ export function createBridgeTools(ctx: BridgeToolContext): BridgeToolDefinition[
             sha256: f.sha256,
             version: f.version ?? null,
             uploadedBy: f.uploadedBy,
-            updatedAt: f.createdAt,
+            updatedAt: f.updatedAt ?? f.createdAt,
           }))
           externalRefs = (sb.externalRefs ?? []).map(mapExternalRefEntry)
           rawDirectoryIndex = sb.directoryIndex ?? null

@@ -58,7 +58,7 @@ export async function findActiveFileAtExactPathTx(
     `SELECT * FROM sandbox_files
      WHERE project_id = $1 AND area = $2 AND path = $3
        AND purged_at IS NULL AND deleted_at IS NULL
-     ORDER BY created_at DESC
+     ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC
      LIMIT 1
      FOR UPDATE`,
     [projectId, area, relativePath],
@@ -211,7 +211,7 @@ export async function applyDeliverableInPlaceVersionTx(
          version = $8,
          version_num = $9,
          lifecycle_bucket = COALESCE($10, lifecycle_bucket),
-         updated_at = NOW()
+         updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
      WHERE id = $1 AND project_id = $2
      RETURNING *`,
     [
@@ -409,8 +409,8 @@ export async function commitUploadedProjectFileTx(
   const { rows } = await client.query(
     `INSERT INTO sandbox_files (
        id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
-       bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+       bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
      RETURNING *`,
     [
       input.fileId,

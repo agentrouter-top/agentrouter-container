@@ -511,7 +511,7 @@ export async function restoreProjectTrash(
              trash_batch_id = NULL,
              original_bucket = NULL,
              original_path = NULL,
-             updated_at = NOW()
+             updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
          WHERE id = $1 AND project_id = $2`,
         [String(fRow.id), project.id, bucket, finalPath, resolvedName],
       )

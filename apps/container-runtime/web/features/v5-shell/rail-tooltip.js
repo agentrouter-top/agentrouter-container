@@ -107,6 +107,10 @@ export function createRailHoverTooltipController({
     if (parentTrail) {
       tip.appendChild(h('div', { class: 'v5-rail-tip-path', text: parentTrail }, [], d))
     }
+    const updatedLabel = String(btn.dataset?.updatedLabel || '').trim()
+    if (updatedLabel) {
+      tip.appendChild(h('div', { class: 'v5-rail-tip-path', text: `更新于 ${updatedLabel}` }, [], d))
+    }
 
     tip.classList?.remove?.('is-hidden')
     tip.setAttribute?.('aria-hidden', 'false')

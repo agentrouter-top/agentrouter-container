@@ -249,16 +249,26 @@ function buildPersonalSpaceTree(files: PersonalSpaceFileItem[]): PersonalSpaceTr
     nodes: PersonalSpaceTreeNode[]
     fileCount: number
     totalBytes: number
+    latestUpdatedAt: string
   } => {
     const nodes: PersonalSpaceTreeNode[] = []
     let fileCount = 0
     let totalBytes = 0
+    let latestUpdatedAt = ''
 
-    const sortedDirs = [...dir.dirs.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
-    for (const sub of sortedDirs) {
-      const subRes = finalize(sub)
+    const resolvedDirs = [...dir.dirs.values()].map((sub) => ({
+      sub,
+      res: finalize(sub),
+    }))
+    resolvedDirs.sort(
+      (a, b) =>
+        b.res.latestUpdatedAt.localeCompare(a.res.latestUpdatedAt) ||
+        a.sub.name.localeCompare(b.sub.name, 'zh-CN'),
+    )
+    for (const { sub, res: subRes } of resolvedDirs) {
       fileCount += subRes.fileCount
       totalBytes += subRes.totalBytes
+      if (subRes.latestUpdatedAt > latestUpdatedAt) latestUpdatedAt = subRes.latestUpdatedAt
       nodes.push({
         kind: 'folder',
         name: sub.name,
@@ -269,10 +279,16 @@ function buildPersonalSpaceTree(files: PersonalSpaceFileItem[]): PersonalSpaceTr
       })
     }
 
-    const sortedFiles = [...dir.files].sort((a, b) => a.filename.localeCompare(b.filename, 'zh-CN'))
+    const sortedFiles = [...dir.files].sort(
+      (a, b) =>
+        (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt) ||
+        a.filename.localeCompare(b.filename, 'zh-CN'),
+    )
     for (const f of sortedFiles) {
       fileCount += 1
       totalBytes += f.bytes
+      const ts = f.updatedAt || f.createdAt
+      if (ts > latestUpdatedAt) latestUpdatedAt = ts
       nodes.push({
         kind: 'file',
         name: f.filename,
@@ -282,7 +298,7 @@ function buildPersonalSpaceTree(files: PersonalSpaceFileItem[]): PersonalSpaceTr
       })
     }
 
-    return { nodes, fileCount, totalBytes }
+    return { nodes, fileCount, totalBytes, latestUpdatedAt }
   }
 
   return finalize(root).nodes

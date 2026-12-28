@@ -334,7 +334,7 @@ export class CloudTextDomain {
                  sha256 = $6,
                  version = COALESCE($7, version),
                  storage_rel_path = $8,
-                 updated_at = NOW()
+                 updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
              WHERE id = $1 AND project_id = $2
              RETURNING *`,
             [
@@ -603,7 +603,8 @@ export class CloudTextDomain {
 
             const updatedRes = await client.query(
               `UPDATE sandbox_files
-               SET bytes = $3, sha256 = $4, storage_rel_path = $5, version = $6, updated_at = NOW()
+               SET bytes = $3, sha256 = $4, storage_rel_path = $5, version = $6,
+                   updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
                WHERE id = $1 AND project_id = $2
                RETURNING *`,
               [draftId, project.id, stored.bytes, stored.sha256, stored.storageRelPath, draftVersion],
@@ -702,7 +703,8 @@ export class CloudTextDomain {
           const updatedRes = await client.query(
             `UPDATE sandbox_files
              SET bytes = $3, sha256 = $4, storage_rel_path = $5,
-                 version = COALESCE($6, version), updated_at = NOW()
+                 version = COALESCE($6, version),
+                 updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
              WHERE id = $1 AND project_id = $2
              RETURNING *`,
             [
