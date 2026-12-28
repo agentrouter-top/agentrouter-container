@@ -213,11 +213,6 @@
   gap: 14px;
   background: #FFFFFF;
 }
-.v5-dg-body::-webkit-scrollbar { width: 7px; }
-.v5-dg-body::-webkit-scrollbar-thumb {
-  background: rgba(43, 37, 66, 0.16);
-  border-radius: 999px;
-}
 
 .v5-dg-foot {
   flex: 0 0 auto;
