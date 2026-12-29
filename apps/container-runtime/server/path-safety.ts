@@ -1,92 +1,29 @@
 // Strict sandbox path & filename safety utilities (cross-platform: Linux, macOS, Windows).
-// Mirrors packages/agent-bridge/src/path-safety.ts so server-side PVC storage enforces identical invariants.
+// Thin Node FS wrapper re-exporting pure protocol helpers from `@agentrouter-top/container-protocol`
+// and adding lexical + physical (`lstat` / `realpath`) root confinement with zero duplicated rules.
+import { lstat, realpath } from 'node:fs/promises'
 import path from 'node:path'
 
-const WINDOWS_RESERVED_NAMES = new Set([
-  'CON',
-  'PRN',
-  'AUX',
-  'NUL',
-  'COM1',
-  'COM2',
-  'COM3',
-  'COM4',
-  'COM5',
-  'COM6',
-  'COM7',
-  'COM8',
-  'COM9',
-  'LPT1',
-  'LPT2',
-  'LPT3',
-  'LPT4',
-  'LPT5',
-  'LPT6',
-  'LPT7',
-  'LPT8',
-  'LPT9',
-])
+export {
+  LIKELY_FILE_EXT_RE,
+  MAX_DELIVERABLE_REL_PATH_LEN,
+  MAX_SANDBOX_SEGMENT_LEN,
+  WINDOWS_RESERVED_NAMES,
+  extractSegmentExtname,
+  hasLikelyFileExtension,
+  normalizePosixRelativePath,
+  safeEntitySegment,
+  safeProjectDirName,
+  sanitizeDeliverableFilename,
+  sanitizeDeliverableRelativePath,
+  sanitizeRelativeSegments,
+  sanitizeSegment,
+} from '@agentrouter-top/container-protocol'
 
-const MAX_SEGMENT_LEN = 120
-
-export function sanitizeSegment(raw: string): string {
-  let cleaned = raw
-    .replace(/[\u0000-\u001f\u007f]/g, '_')
-    .replace(/[<>:"/\\|?*]/g, '_')
-    .trim()
-    .replace(/[. ]+$/g, '')
-
-  if (!cleaned || cleaned === '.' || cleaned === '..') {
-    cleaned = 'file'
-  }
-
-  const dotIdx = cleaned.indexOf('.')
-  const baseName = (dotIdx === -1 ? cleaned : cleaned.slice(0, dotIdx)).toUpperCase()
-  if (WINDOWS_RESERVED_NAMES.has(baseName)) {
-    cleaned = `_${cleaned}`
-  }
-
-  if (cleaned.length > MAX_SEGMENT_LEN) {
-    const ext = path.extname(cleaned)
-    if (ext && ext.length < 20) {
-      cleaned = `${cleaned.slice(0, MAX_SEGMENT_LEN - ext.length)}${ext}`
-    } else {
-      cleaned = cleaned.slice(0, MAX_SEGMENT_LEN)
-    }
-  }
-
-  return cleaned
-}
-
-export function safeEntitySegment(raw: string, fallback = 'unknown'): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 96)
-  if (!cleaned || cleaned === '.' || cleaned === '..') {
-    return fallback
-  }
-  return cleaned
-}
-
-export function sanitizeRelativeSegments(rawPath: string): string[] {
-  if (!rawPath || rawPath.includes('\0')) {
-    throw new Error(`Unsafe sandbox path: ${JSON.stringify(rawPath)}`)
-  }
-  if (/^[a-zA-Z]:/.test(rawPath) || rawPath.startsWith('/') || rawPath.startsWith('\\')) {
-    throw new Error(`Absolute sandbox path is not allowed: ${JSON.stringify(rawPath)}`)
-  }
-  const rawSegments = rawPath.split(/[\\/]+/).filter(Boolean)
-  if (rawSegments.length === 0) {
-    throw new Error(`Empty sandbox path: ${JSON.stringify(rawPath)}`)
-  }
-  const safeSegments: string[] = []
-  for (const seg of rawSegments) {
-    if (seg === '..' || seg === '.') {
-      throw new Error(`Path traversal segment "${seg}" is not allowed in: ${JSON.stringify(rawPath)}`)
-    }
-    safeSegments.push(sanitizeSegment(seg))
-  }
-  return safeSegments
-}
-
+/**
+ * Lexically resolves `segments` under `rootDir` and throws if the resolved path
+ * equals `rootDir` or escapes outside it.
+ */
 export function resolveContainedPath(rootDir: string, ...segments: string[]): string {
   const resolvedRoot = path.resolve(rootDir)
   const resolved = path.resolve(resolvedRoot, ...segments)
@@ -95,4 +32,62 @@ export function resolveContainedPath(rootDir: string, ...segments: string[]): st
     throw new Error(`Resolved path escaped storage root: ${resolved}`)
   }
   return resolved
+}
+
+/**
+ * Verifies that `candidatePath` is strictly contained inside `rootDir` BOTH lexically
+ * AND physically on disk — rejecting any symlink or Windows directory junction anywhere
+ * along the path inside `rootDir` and verifying `realpath` containment for existing ancestors.
+ */
+export async function isPathSafelyInsideRoot(
+  rootDir: string,
+  candidatePath: string,
+): Promise<boolean> {
+  const resolvedRoot = path.resolve(rootDir)
+  const resolvedTarget = path.resolve(candidatePath)
+  const rel = path.relative(resolvedRoot, resolvedTarget)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return false
+  }
+
+  const segments = rel.split(path.sep).filter(Boolean)
+  let cursor = resolvedRoot
+  let deepestExisting = resolvedRoot
+
+  for (const seg of segments) {
+    cursor = path.join(cursor, seg)
+    try {
+      const st = await lstat(cursor)
+      if (st.isSymbolicLink()) return false
+      deepestExisting = cursor
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT') break
+      return false
+    }
+  }
+
+  try {
+    const realRoot = await realpath(resolvedRoot)
+    const realExisting = await realpath(deepestExisting)
+    if (realExisting === realRoot) return true
+    const realRel = path.relative(realRoot, realExisting)
+    return Boolean(realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel))
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    // Root may not exist yet before initial mkdir; lexical + lstat checks above already passed.
+    return code === 'ENOENT'
+  }
+}
+
+/** Throws if `candidatePath` escapes `rootDir` lexically or via symlinks/junctions. */
+export async function assertPathSafelyInsideRoot(
+  rootDir: string,
+  candidatePath: string,
+): Promise<void> {
+  if (!(await isPathSafelyInsideRoot(rootDir, candidatePath))) {
+    throw new Error(
+      `Refusing symlink/junction or out-of-sandbox path outside ${rootDir}: ${candidatePath}`,
+    )
+  }
 }
