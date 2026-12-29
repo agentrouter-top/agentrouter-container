@@ -12,6 +12,7 @@ const OidcStartBodySchema = z.object({
   returnTo: z.string().max(1024).optional(),
   return_to: z.string().max(1024).optional(),
   fresh: z.boolean().optional(),
+  silent: z.boolean().optional(),
   prompt: z.enum(['none', 'login', 'consent', 'select_account']).optional(),
   maxAge: z.number().int().nonnegative().max(86_400 * 365).optional(),
   max_age: z.number().int().nonnegative().max(86_400 * 365).optional(),
@@ -78,6 +79,27 @@ export async function tryRouteOidcAuth(
 
   if (method === 'POST' && pathname === '/api/container/v1/auth/oidc/start') {
     const body = OidcStartBodySchema.parse(await readOptionalJsonObject(req))
+    if ((body.silent === true || body.prompt === 'none') && !auth.hasSharedSigninHint(req)) {
+      const signinInterfaceUrl = auth.getSigninInterfaceUrl()
+      if (!signinInterfaceUrl || !auth.oidc?.clientId) {
+        throw new HttpError(400, 'oidc_login_unavailable', 'OIDC sign-in interface is not configured')
+      }
+      sendJson(
+        res,
+        200,
+        {
+          skipped: true,
+          reason: 'no_signin_hint',
+          authRequest: null,
+          signinInterfaceUrl,
+        },
+        {
+          'Cache-Control': 'no-store',
+          Vary: 'Cookie',
+        },
+      )
+      return true
+    }
     const started = await auth.startOidcAuthRequest(req, {
       returnTo: body.returnTo ?? body.return_to,
       fresh: body.fresh,

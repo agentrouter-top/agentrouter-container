@@ -32,6 +32,7 @@ import type { EntitlementsService } from '../entitlements-service.ts'
 import { resolveEffectiveLaneQuotaPolicy, type LaneQuotaPolicyOverride } from '../lane-quota-policy.ts'
 import { parseStoreTierMetersEnabledEnv } from '../model-tier-metering.ts'
 import type { StoreCheckoutLinks, StoreSnapshotFreshness } from '../platform-store-client.ts'
+import type { MappedStoreCatalogResult } from '../store-catalog-mapper.ts'
 import { loadSoft5hPaceConfig } from '../soft-5h-pace.ts'
 import {
   resolveStoreEntitlementWebhookConfig,
@@ -168,6 +169,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
   }
 
   getCheckoutLinks(_input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null }): StoreCheckoutLinks | null { return null }
+  async getLiveStoreCatalog(_input?: { subject?: string | null; isGuest?: boolean; returnUrl?: string | null; creditsPerYuan?: number; bypassCache?: boolean }): Promise<MappedStoreCatalogResult | null> { return null }
   invalidateStoreAccountCache(_account: string): void { /* standalone has no Store cache */ }
   getStoreEntitlementWebhookConfig(): StoreEntitlementWebhookConfig {
     return resolveStoreEntitlementWebhookConfig(this.env ?? process.env, this.appId)

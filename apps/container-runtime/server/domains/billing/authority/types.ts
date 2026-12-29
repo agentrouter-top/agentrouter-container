@@ -25,6 +25,7 @@ import type {
   StoreResilienceWindow,
   StoreSnapshotFreshness,
 } from '../platform-store-client.ts'
+import type { MappedStoreCatalogResult } from '../store-catalog-mapper.ts'
 import type { StoreEntitlementWebhookConfig } from '../store-entitlement-receiver.ts'
 import type {
   ClaimTrialGrantInput,
@@ -91,6 +92,9 @@ export interface BillingAuthority {
   getCheckoutLinks(input?: {
     offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null
   }): StoreCheckoutLinks | null
+  getLiveStoreCatalog?(input?: {
+    subject?: string | null; isGuest?: boolean; returnUrl?: string | null; creditsPerYuan?: number; bypassCache?: boolean
+  }): Promise<MappedStoreCatalogResult | null>
   invalidateStoreAccountCache(account: string): void
   getStoreEntitlementWebhookConfig(): StoreEntitlementWebhookConfig
   resolveStoreAccountId(subject: string, explicitStoreAccountId?: string | null, isGuest?: boolean): string | null

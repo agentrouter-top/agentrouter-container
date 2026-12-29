@@ -203,6 +203,22 @@ describe('Shared signin.agentrouter.top OIDC Start, Hint, Callback, Back-Channel
     ).json()) as { auth: { signinHint: boolean } }
     expect(meWithHint.auth.signinHint).toBe(true)
 
+    // 1b. DESK-4: silent/prompt=none OIDC start without shared hint returns 200 skipped with ZERO outbound IdP authorize calls
+    const silentSkipRes = await fetch(`${baseUrl}/api/container/v1/auth/oidc/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ silent: true, returnTo: '/' }),
+    })
+    expect(silentSkipRes.status).toBe(200)
+    expect(await silentSkipRes.json()).toEqual({
+      skipped: true,
+      reason: 'no_signin_hint',
+      authRequest: null,
+      signinInterfaceUrl: 'https://signin.agentrouter.top',
+    })
+    expect(idp.getLastAuthorizeQuery()).toBeNull()
+    expect(extractCookies(silentSkipRes).get('ar_oidc_tx')).toBeUndefined()
+
     // 2. POST /auth/oidc/start fetches authorize URL (redirect: manual), extracts authRequest, sets signed HttpOnly tx cookie
     const startRes = await fetch(`${baseUrl}/api/container/v1/auth/oidc/start`, {
       method: 'POST',
