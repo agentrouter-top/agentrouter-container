@@ -10,6 +10,8 @@ import {
   loadStarterTemplateSeed,
 } from '../modules/templates-loader.js'
 import { isMiniprogramDevopsMode, openPlatformFeedbackModal } from '../modules/viewers/ops-canvas/miniprogram-ops-panel.js'
+import { resolveDefaultWorkModeId, resolveRecipeWorkModes } from '../modules/work-modes/model.js'
+import { renderWorkModeSelectorCards } from '../modules/work-modes/ui.js'
 import { stopActiveVoicePlayback } from '../modules/voice-bubble.js'
 import { el, loadRememberedProjectId, rememberActiveProjectId } from './shell-ui.js'
 
@@ -33,6 +35,41 @@ export function isDocStudioBlankProjectSupported() {
 }
 
 export function createWelcomeView(ctx) {
+  function resolveSelectedWorkModeId() {
+    const modes = resolveRecipeWorkModes(state.definition, state.me)
+    if (modes.length === 0) return undefined
+    const picked = String(state.selectedWorkModeId || '').trim()
+    if (picked && modes.some((m) => m.id === picked)) return picked
+    return resolveDefaultWorkModeId(modes, state.me) || undefined
+  }
+
+  function syncWelcomeWorkModeHost(hostId, parentEl, beforeEl = null, { compact = false, hidden = false } = {}) {
+    if (!parentEl) return
+    let host = el(hostId)
+    if (!host) {
+      host = document.createElement('div')
+      host.id = hostId
+      host.className = 'wm-welcome-host hidden'
+      if (beforeEl && beforeEl.parentNode === parentEl) {
+        parentEl.insertBefore(host, beforeEl)
+      } else {
+        parentEl.appendChild(host)
+      }
+    }
+    const modes = hidden ? [] : resolveRecipeWorkModes(state.definition, state.me)
+    renderWorkModeSelectorCards(host, {
+      doc: document,
+      modes,
+      selectedId: resolveSelectedWorkModeId(),
+      disabled: Boolean(state.launchingTemplateId),
+      compact,
+      onSelect: (mode) => {
+        state.selectedWorkModeId = mode.id
+        renderWelcomeTemplateGallery()
+      },
+    })
+  }
+
   function renderWelcomeTemplateGallery() {
     if (ctx.financeStorefront?.renderWelcomeView() || ctx.storefront?.renderWelcomeView?.()) {
       el('btn-wtg-new-blank')?.classList.add('hidden')
@@ -103,6 +140,10 @@ export function createWelcomeView(ctx) {
         el('btn-ops-new-project')?.classList.add('hidden')
         el('btn-ops-empty-feedback')?.classList.add('hidden')
       }
+      syncWelcomeWorkModeHost('ops-work-mode-host', emptyQueueEl, actionsEl, {
+        compact: false,
+        hidden: isOperatorShared,
+      })
       const needsOperatorLogin =
         isOperatorShared && (!state.me?.authenticated || Boolean(state.me?.isGuest) || !state.me?.isOperator)
       el('btn-ops-open-login')?.classList.toggle('hidden', !needsOperatorLogin)
@@ -134,6 +175,10 @@ export function createWelcomeView(ctx) {
     const filtersEl = el('wtg-filters')
     const gridEl = el('wtg-grid')
     if (!gridEl) return
+    syncWelcomeWorkModeHost('wtg-work-mode-host', templateGalleryEl, filtersEl || gridEl, {
+      compact: true,
+      hidden: false,
+    })
 
     const activeCategory = state.welcomeCategory || 'all'
 
@@ -361,6 +406,7 @@ export function createWelcomeView(ctx) {
           title: cleanTitle,
           workflowMode: 'direct',
           intakeData: { entry: 'devops_new_project' },
+          workModeId: resolveSelectedWorkModeId(),
         })
         const project = created.project
         ctx.closeAllDrawers()
@@ -378,6 +424,7 @@ export function createWelcomeView(ctx) {
         title: cleanTitle,
         workflowMode: 'direct',
         intakeData: { entry: 'blank_project' },
+        workModeId: resolveSelectedWorkModeId(),
       })
 
       mountCreatedWorkroomProject({ project: created.project, resetBlank: true })
@@ -420,6 +467,7 @@ export function createWelcomeView(ctx) {
         workflowMode: 'direct',
         intakeData: { entry: 'template_first' },
         starterTemplate,
+        workModeId: resolveSelectedWorkModeId(),
       })
 
       mountCreatedWorkroomProject({

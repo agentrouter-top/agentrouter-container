@@ -69,6 +69,8 @@ import { createTimelineRenderer } from './views/timeline-renderer.js'
 import { createWelcomeView, isDocStudioBlankProjectSupported } from './views/welcome-view.js'
 import { createWorkroomView } from './views/workroom-view.js'
 import { createQuickUploadView } from './views/quick-upload-view.js'
+import { resolveEffectiveWorkMode, resolveRecipeWorkModes } from './modules/work-modes/model.js'
+import { createWorkModeSwitcherController } from './modules/work-modes/ui.js'
 
 // Shared mutable runtime context wired across view modules (zero circular imports)
 const ctx = {
@@ -78,6 +80,7 @@ const ctx = {
   canvasRegistry: null,
   commerceKit: null,
   teamBoardKit: null,
+  workModeSwitcher: null,
   workspaceCanvas: null,
   globalDropController: null,
   v5Integration: null,
@@ -537,7 +540,105 @@ async function init() {
       state.collaborationMode = nextMode
     },
   })
+  const collabModeHost = el('composer-collab-mode-host')
+  let composerWorkModeHost = el('composer-work-mode-host')
+  if (!composerWorkModeHost && collabModeHost?.parentNode) {
+    composerWorkModeHost = document.createElement('div')
+    composerWorkModeHost.id = 'composer-work-mode-host'
+    composerWorkModeHost.className = 'composer-work-mode-host hidden'
+    collabModeHost.parentNode.insertBefore(composerWorkModeHost, collabModeHost.nextSibling)
+  }
+
+  ctx.syncWorkModeUi = () => {
+    ctx.workModeSwitcher?.sync?.()
+    ctx.v5Stream?.workModeSwitcher?.sync?.()
+  }
+
+  ctx.selectWorkMode = async (modeOrId) => {
+    const modes = resolveRecipeWorkModes(state.definition, state.me)
+    const targetId = typeof modeOrId === 'string' ? modeOrId : modeOrId?.id
+    const mode = modes.find((m) => m.id === targetId)
+    if (!mode) return null
+
+    state.selectedWorkModeId = mode.id
+    if (!state.activeProjectId || !state.activeProject) {
+      ctx.syncWorkModeUi()
+      return { changed: true, localOnly: true, activeWorkMode: mode.id, workMode: mode }
+    }
+
+    const projectId = state.activeProjectId
+    const prevModeId = state.activeProject.activeWorkMode ?? null
+    state.activeProject.activeWorkMode = mode.id
+    ctx.syncWorkModeUi()
+
+    try {
+      const res = await api.updateProjectWorkMode(projectId, mode.id)
+      const confirmedId = res?.activeWorkMode || res?.project?.activeWorkMode || mode.id
+      if (state.activeProject && state.activeProject.id === projectId) {
+        if (res?.project && typeof res.project === 'object') {
+          Object.assign(state.activeProject, res.project)
+        }
+        state.activeProject.activeWorkMode = confirmedId
+      }
+      state.selectedWorkModeId = confirmedId
+      if (Array.isArray(state.projects)) {
+        const hit = state.projects.find((p) => p && p.id === projectId)
+        if (hit) hit.activeWorkMode = confirmedId
+      }
+      if (res?.event) {
+        ctx.applyIncomingProjectEvent?.(res.event)
+        ctx.renderTimeline?.()
+      }
+      ctx.syncWorkModeUi()
+      ctx.v5Stream?.syncFromState?.({ skipDrain: true })
+      if (res?.changed !== false) {
+        ctx.showToast?.(`已切换工作模式：${mode.title}`, 'ok', 2800)
+      }
+      return res
+    } catch (err) {
+      if (state.activeProject && state.activeProject.id === projectId) {
+        state.activeProject.activeWorkMode = prevModeId
+      }
+      state.selectedWorkModeId = prevModeId
+      ctx.syncWorkModeUi()
+      ctx.showToast?.(err?.message || '切换工作模式失败，请重试', 'warn')
+      return null
+    }
+  }
+
+  ctx.workModeSwitcher = composerWorkModeHost
+    ? createWorkModeSwitcherController({
+        hostEl: composerWorkModeHost,
+        doc: document,
+        win: window,
+        idPrefix: 'composer',
+        getModes: () => {
+          const inWorkroom = state.viewMode === 'workroom' && Boolean(state.activeProject)
+          if (!inWorkroom) return []
+          const closed = Boolean(state.activeProject?.purgedAt) || isProjectClosed(state.activeProject)
+          if (closed) return []
+          return resolveRecipeWorkModes(state.definition, state.me)
+        },
+        getActiveModeId: () => {
+          const modes = resolveRecipeWorkModes(state.definition, state.me)
+          return (
+            resolveEffectiveWorkMode(modes, {
+              activeProject: state.activeProject,
+              selectedWorkModeId: state.selectedWorkModeId,
+            })?.id || null
+          )
+        },
+        isDisabled: () =>
+          !state.activeProject ||
+          Boolean(state.activeProject?.purgedAt) ||
+          isProjectClosed(state.activeProject) ||
+          isProjectQuotaBlocked(state.activeProject),
+        onSelectMode: (mode) => ctx.selectWorkMode(mode),
+      })
+    : null
+
   ctx.syncTeamBoardKit = (opts = {}) => {
+    ctx.syncWorkModeUi?.()
     if (!ctx.teamBoardKit) return null
     const inWorkroom = state.viewMode === 'workroom' && Boolean(state.activeProject)
     const closed = inWorkroom && (Boolean(state.activeProject?.purgedAt) || isProjectClosed(state.activeProject))

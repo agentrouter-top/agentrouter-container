@@ -73,6 +73,7 @@ export function createV5StreamDock({
   onFilesPicked = null,
   onRemoveFile = null,
   onCaptureClick = null,
+  onSelectWorkMode = null,
   onLowRatingSubmitted = null,
   onCanvasFocus = null,
   onReloadForUpdate = null,
@@ -215,6 +216,7 @@ export function createV5StreamDock({
   composerCluster = createStreamComposerCluster({
     composerMount, doc: d, win, state, draftStore, submitCtrl, r1Rating,
     transcribeVoice, onVoiceNotice, onCaptureClick, onFilesPicked, onRemoveFile,
+    onSelectWorkMode,
     isComposerDisabled, syncFromState: (opts) => syncFromState(opts),
   })
 
@@ -243,6 +245,7 @@ export function createV5StreamDock({
     r1Rating?.destroy()
     submitCtrl.regionCapture?.destroy()
     composerCluster.slashPalette?.destroy()
+    composerCluster.workModeSwitcher?.destroy()
     composerCluster.chatModeControl?.destroy()
     composerCluster.c3Composer?.destroy()
   }
@@ -252,6 +255,7 @@ export function createV5StreamDock({
     regionCapture: submitCtrl.regionCapture,
     slashPalette: composerCluster.slashPalette,
     chatModeControl: composerCluster.chatModeControl,
+    workModeSwitcher: composerCluster.workModeSwitcher,
     c3Composer: composerCluster.c3Composer,
     a3Console: a3Sync.a3Console,
     draftStore,

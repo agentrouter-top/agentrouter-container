@@ -19,6 +19,7 @@ export const state = {
   vaultProfiles: [],
   vaultItems: [],
   selectedVaultProfileId: '',
+  selectedWorkModeId: null,
   // Separation of persistent Chief Agent chat thread vs right-hand Canvas preview project:
   // activeProjectId stays synced with chatProjectId for legacy chat/composer/SSE callers.
   chatProjectId: null,

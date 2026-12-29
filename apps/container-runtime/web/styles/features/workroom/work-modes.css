@@ -1,0 +1,355 @@
+/* Recipe Work Mode Selector Cards & Mid-Chat Switcher Pill
+ * Pure solid porcelain surfaces, native scrollbars, mobile 390px safe.
+ */
+
+.wm-welcome-host {
+  width: 100%;
+  text-align: left;
+}
+
+.wm-welcome-host.hidden {
+  display: none;
+}
+
+.v5-empty-work-mode-host {
+  width: 100%;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(21, 19, 32, 0.08);
+  text-align: left;
+}
+
+.v5-empty-work-mode-host.hidden {
+  display: none;
+}
+
+.wm-selector {
+  width: 100%;
+  margin: 14px 0 12px;
+  text-align: left;
+}
+
+.wm-selector.is-compact {
+  margin: 12px 0 8px;
+}
+
+.wm-selector-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.wm-selector-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #151320;
+  letter-spacing: 0.01em;
+}
+
+.wm-selector-hint {
+  font-size: 11px;
+  color: #6B7280;
+}
+
+.wm-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.wm-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(21, 19, 32, 0.1);
+  background: #FFFFFF;
+  color: #151320;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.wm-card:hover:not(:disabled) {
+  border-color: rgba(79, 70, 229, 0.35);
+  background: #FAF9FF;
+}
+
+.wm-card.is-selected {
+  border-color: #4F46E5;
+  background: #F5F3FF;
+  box-shadow: 0 0 0 1px rgba(79, 70, 229, 0.18);
+}
+
+.wm-card:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.wm-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+
+.wm-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #151320;
+  min-width: 0;
+}
+
+.wm-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.wm-card-sub {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #5B586B;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.wm-cost-pill,
+.wm-policy-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.wm-cost-pill.is-light {
+  background: #ECFDF5;
+  color: #047857;
+}
+
+.wm-cost-pill.is-standard {
+  background: #F1F5F9;
+  color: #475569;
+}
+
+.wm-cost-pill.is-intensive {
+  background: #EEF2FF;
+  color: #4338CA;
+}
+
+.wm-policy-pill {
+  background: #FEF3C7;
+  color: #92400E;
+}
+
+/* Mid-chat compact switcher pill & upward porcelain popover */
+.composer-work-mode-host {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.v5-c3-work-mode-slot {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.v5-c3-work-mode-slot.hidden,
+.composer-work-mode-host.hidden {
+  display: none;
+}
+
+.wm-switcher {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.wm-switcher-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  max-width: 196px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(21, 19, 32, 0.12);
+  background: #FFFFFF;
+  color: #242134;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.wm-switcher-pill:hover:not(:disabled),
+.wm-switcher-pill.is-open {
+  border-color: rgba(79, 70, 229, 0.42);
+  background: #FAF9FF;
+}
+
+.wm-switcher-pill:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wm-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.wm-dot.is-light { background: #10B981; }
+.wm-dot.is-standard { background: #64748B; }
+.wm-dot.is-intensive { background: #4F46E5; }
+
+.wm-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wm-pill-policy {
+  font-size: 10px;
+  font-weight: 600;
+  color: #92400E;
+  background: #FEF3C7;
+  padding: 0 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.wm-pill-caret {
+  font-size: 10px;
+  color: #6B7280;
+  flex-shrink: 0;
+}
+
+.wm-switcher-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 95;
+  width: 312px;
+  max-width: calc(100vw - 24px);
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(21, 19, 32, 0.12);
+  background: #FFFFFF;
+  box-shadow: 0 12px 32px rgba(21, 19, 32, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wm-pop-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid rgba(21, 19, 32, 0.07);
+  margin-bottom: 2px;
+}
+
+.wm-pop-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #151320;
+}
+
+.wm-pop-sub {
+  font-size: 10.5px;
+  color: #6B7280;
+}
+
+.wm-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  width: 100%;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #151320;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wm-option:hover {
+  background: #F7F6F2;
+}
+
+.wm-option.is-active {
+  background: #F5F3FF;
+  border-color: rgba(79, 70, 229, 0.28);
+}
+
+.wm-opt-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+
+.wm-opt-title-wrap,
+.wm-opt-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.wm-opt-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #151320;
+}
+
+.wm-opt-check {
+  font-size: 12px;
+  font-weight: 700;
+  color: #4F46E5;
+}
+
+.wm-opt-sub {
+  font-size: 11px;
+  line-height: 1.38;
+  color: #5B586B;
+}
+
+@media (max-width: 640px) {
+  .wm-card-grid {
+    grid-template-columns: 1fr;
+  }
+
+  /* Keep #chat-input >= 214px wide on 390px mobile: stack work-mode pill above input row */
+  .composer-main-row .composer-work-mode-host {
+    order: -1;
+    flex: 1 0 100%;
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .wm-switcher-popover {
+    width: min(312px, calc(100vw - 24px));
+  }
+}

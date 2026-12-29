@@ -17,6 +17,7 @@ export async function createProject({
   intakeData = {},
   mountedVaultProfileId,
   starterTemplate,
+  workModeId,
 }) {
   return apiFetch('/api/container/v1/projects', {
     method: 'POST',
@@ -27,7 +28,16 @@ export async function createProject({
       intakeData,
       mountedVaultProfileId: mountedVaultProfileId || undefined,
       ...(starterTemplate ? { starterTemplate } : {}),
+      ...(workModeId ? { workModeId } : {}),
     }),
+  })
+}
+
+export async function updateProjectWorkMode(projectId, workModeId) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/work-mode`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workModeId }),
   })
 }
 

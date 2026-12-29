@@ -148,6 +148,7 @@ export function mountV5StreamDockWithFactory(createDock, ctx, opts = {}) {
         ? ctx.steerQueuedMessage(item)
         : ctx.handleSendTextMessage?.(item.body, { prioritySteer: true, quote: item.quote }),
     onStopGeneration: () => ctx.stopCurrentGeneration?.(),
+    onSelectWorkMode: (mode) => ctx.selectWorkMode?.(mode),
     onLowRatingSubmitted: ({ rating, projectId, ratingEventId }) => {
       if (!projectId || Number(rating) > 3) return
       void api

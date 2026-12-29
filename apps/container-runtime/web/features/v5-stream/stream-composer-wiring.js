@@ -1,6 +1,8 @@
 // C3 Composer, Chat-First Mode Control, Slash Palette & Draft Restore Wiring (`v5-stream`).
 
 import { getChatProjectId } from '../../modules/state.js'
+import { resolveEffectiveWorkMode, resolveRecipeWorkModes } from '../../modules/work-modes/model.js'
+import { createWorkModeSwitcherController } from '../../modules/work-modes/ui.js'
 import { createC3Composer } from './c3-composer.js'
 import { COLLABORATION_MODE_AUTONOMOUS, createChatModeControl } from './chat-mode-control.js'
 import { createSlashPalette } from './slash-palette.js'
@@ -19,12 +21,14 @@ export function createStreamComposerCluster({
   onCaptureClick,
   onFilesPicked,
   onRemoveFile,
+  onSelectWorkMode,
   isComposerDisabled,
   syncFromState,
 }) {
   let c3Composer = null
   let slashPalette = null
   let chatModeControl = null
+  let workModeSwitcher = null
   let lastComposerTone = 'project'
 
   function restoreDraftForProject(projectId) {
@@ -82,7 +86,13 @@ export function createStreamComposerCluster({
           }
           syncFromState()
         },
-        onEscape: () => Boolean(r1Rating?.handleEscape()),
+        onEscape: () => {
+          if (workModeSwitcher?.isOpen?.()) {
+            workModeSwitcher.close({ restoreFocus: true })
+            return true
+          }
+          return Boolean(r1Rating?.handleEscape())
+        },
         onCaptureClick: resolvedCaptureClick,
         onFilesPicked: (picked) => {
           onFilesPicked?.(picked)
@@ -113,6 +123,31 @@ export function createStreamComposerCluster({
         onSelectMode: (nextMode) => submitCtrl.handleCollaborationModeChange(nextMode),
         onConfirmAlign: () =>
           submitCtrl.handleCollaborationModeChange(COLLABORATION_MODE_AUTONOMOUS, { sendConfirmCue: true }),
+      })
+    : null
+
+  workModeSwitcher = c3Composer?.workModeBarSlotEl
+    ? createWorkModeSwitcherController({
+        hostEl: c3Composer.workModeBarSlotEl,
+        doc,
+        win,
+        idPrefix: 'v5',
+        getModes: () => {
+          const pid = getChatProjectId(state)
+          if (!pid || (c3Composer && c3Composer.getTone() !== 'project')) return []
+          return resolveRecipeWorkModes(state.definition, state.me)
+        },
+        getActiveModeId: () => {
+          const modes = resolveRecipeWorkModes(state.definition, state.me)
+          return (
+            resolveEffectiveWorkMode(modes, {
+              activeProject: state.activeProject,
+              selectedWorkModeId: state.selectedWorkModeId,
+            })?.id || null
+          )
+        },
+        isDisabled: () => isComposerDisabled() || !getChatProjectId(state),
+        onSelectMode: (mode) => onSelectWorkMode?.(mode),
       })
     : null
 
@@ -167,6 +202,7 @@ export function createStreamComposerCluster({
   return {
     c3Composer,
     chatModeControl,
+    workModeSwitcher,
     slashPalette,
     restoreDraftForProject,
     handleProjectSwitchCleanup,

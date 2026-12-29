@@ -6,6 +6,7 @@
 import * as api from '../../modules/api.js'
 import { getPreviewProjectId, state } from '../../modules/state.js'
 import { clearEl, h, resolveDoc, resolveWin } from './dom-utils.js'
+import { resolveDefaultWorkModeId, resolveRecipeWorkModes } from '../../modules/work-modes/model.js'
 import { renderEmptyWorkspaceSheet } from './empty-workspace-view.js'
 import { createPersonalDragVeilController } from './personal-space-drag-veil.js'
 import {
@@ -238,12 +239,22 @@ export function createPersonalSpaceViewController({
       dragVeil.renderDropVeil(targetEl)
       return
     }
+    const workModes = resolveRecipeWorkModes(state.definition, state.me)
+    const selectedWorkModeId =
+      (workModes.some((m) => m.id === state.selectedWorkModeId) ? state.selectedWorkModeId : null) ||
+      resolveDefaultWorkModeId(workModes, state.me)
     renderEmptyWorkspaceSheet(targetEl, {
       doc: getDoc(),
       uploading: uploadingInProgress,
       onPickFiles: () => triggerFilePicker({ directory: false }),
       onPickFolder: () => triggerFilePicker({ directory: true }),
       onStartZeroFile,
+      workModes,
+      selectedWorkModeId,
+      onSelectWorkMode: (mode) => {
+        state.selectedWorkModeId = mode.id
+        renderEmptyWorkspace(targetEl)
+      },
     })
   }
 

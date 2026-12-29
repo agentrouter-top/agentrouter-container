@@ -2,6 +2,7 @@
 // interactive card responses & payment checkout triggers.
 
 import * as api from '../modules/api.js'
+import { extractWorkModeIdFromEvent, resolveDefaultWorkModeId, resolveRecipeWorkModes } from '../modules/work-modes/model.js'
 import {
   extractProjectLimitInfo,
   isActiveProjectLimitError,
@@ -698,10 +699,17 @@ export function createProjectSession(ctx) {
   async function startNewPreviewProjectFromStrip() {
     try {
       await ctx.ensureGuestAuthenticated()
+      const modes = resolveRecipeWorkModes(state.definition, state.me)
+      const pickedWorkModeId = modes.length > 0
+        ? (modes.some((m) => m.id === state.selectedWorkModeId)
+            ? state.selectedWorkModeId
+            : resolveDefaultWorkModeId(modes, state.me))
+        : undefined
       const created = await api.createProject({
         title: '未命名工程',
         workflowMode: 'direct',
         intakeData: { entry: 'blank_project' },
+        ...(pickedWorkModeId ? { workModeId: pickedWorkModeId } : {}),
       })
       state.previewLimitError = null
       await ctx.refreshProjectsOnly()
@@ -724,10 +732,17 @@ export function createProjectSession(ctx) {
 
     const title = deriveConsultTitleFromText(seedText)
     const intakeData = { entry }
+    const modes = resolveRecipeWorkModes(state.definition, state.me)
+    const pickedWorkModeId = modes.length > 0
+      ? (modes.some((m) => m.id === state.selectedWorkModeId)
+          ? state.selectedWorkModeId
+          : resolveDefaultWorkModeId(modes, state.me))
+      : undefined
     const created = await api.createProject({
       title,
       workflowMode: 'direct',
       intakeData,
+      ...(pickedWorkModeId ? { workModeId: pickedWorkModeId } : {}),
     })
     return { project: created.project, isNewlyCreated: true }
   }
@@ -857,6 +872,12 @@ export function createProjectSession(ctx) {
     state.closeSse?.updateCursor?.(state.lastSeq)
 
     const kind = evt.payload?.kind
+    const nextWorkModeId = extractWorkModeIdFromEvent(evt)
+    if (nextWorkModeId && state.activeProject) {
+      state.activeProject.activeWorkMode = nextWorkModeId
+      state.selectedWorkModeId = nextWorkModeId
+      ctx.syncWorkModeUi?.()
+    }
     const hydrated = hydrateV5EventIntoState(evt)
     const fileUpdateExtra =
       kind === 'file_updated'

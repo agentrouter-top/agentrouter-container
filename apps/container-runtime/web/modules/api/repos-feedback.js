@@ -29,6 +29,7 @@ export async function createZeroFileProject(
     workflowMode = 'direct',
     intakeData = {},
     mountedVaultProfileId,
+    workModeId,
   } = {},
   opts = {},
 ) {
@@ -51,6 +52,7 @@ export async function createZeroFileProject(
         ...(intakeData && typeof intakeData === 'object' ? intakeData : {}),
       },
       ...(mountedVaultProfileId ? { mountedVaultProfileId } : {}),
+      ...(workModeId && String(workModeId).trim() ? { workModeId: String(workModeId).trim() } : {}),
     }),
     ...pickRetryOpts(opts),
   })

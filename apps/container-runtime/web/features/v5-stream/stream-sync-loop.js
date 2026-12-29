@@ -108,7 +108,7 @@ export function createStreamSyncLoop({
       layer2Mount.classList.toggle('is-quiet', !hasAnyLayer2)
     }
 
-    const { c3Composer, chatModeControl } = composerCluster
+    const { c3Composer, chatModeControl, workModeSwitcher } = composerCluster
     const activeCollaborationMode = submitCtrl.getActiveCollaborationMode()
     const composerDisabled = isComposerDisabled()
     const ratingHint = getActiveRatingHint()
@@ -129,6 +129,7 @@ export function createStreamSyncLoop({
       saving: submitCtrl.isSavingCollaborationMode(),
       visible: Boolean(pid) && (!c3Composer || c3Composer.getTone() === 'project'),
     })
+    workModeSwitcher?.sync()
 
     if (switchedProject) composerCluster.restoreDraftForProject(pid)
     a3Sync.syncA3Console()

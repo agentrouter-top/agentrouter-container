@@ -18,6 +18,7 @@ import {
   state,
   syncChatAndPreviewProject,
 } from '../../modules/state.js'
+import { resolveDefaultWorkModeId, resolveRecipeWorkModes } from '../../modules/work-modes/model.js'
 import { createConfirmPopoverController } from './confirm-popover.js'
 import { createDeliveryCloseoutController } from './delivery-closeout.js'
 import { clearEl, h, resolveDoc, resolveWin } from './dom-utils.js'
@@ -332,10 +333,17 @@ export function createV5ShellController(ctx = {}, opts = {}) {
         }
       }
       const cleanTitle = String(customTitle || '').trim() || '未命名项目'
+      const modes = resolveRecipeWorkModes(state.definition, state.me)
+      const pickedWorkModeId = modes.length > 0
+        ? (modes.some((m) => m.id === state.selectedWorkModeId)
+            ? state.selectedWorkModeId
+            : resolveDefaultWorkModeId(modes, state.me))
+        : undefined
       const created = await shellApi.createZeroFileProject({
         title: cleanTitle,
         workflowMode: 'direct',
         intakeData: { entry: 'zero_file' },
+        ...(pickedWorkModeId ? { workModeId: pickedWorkModeId } : {}),
       })
       const project = created?.project
       if (!project?.id) {

@@ -3,6 +3,7 @@
 // soft tactile drop band AND equal zero-file direct start path (`无资料直接开始项目 →`).
 // Safe DOM builders only, pure solid porcelain surfaces, zero hardcoded demo strings.
 
+import { renderWorkModeSelectorCards } from '../../modules/work-modes/ui.js'
 import {
   clearEl,
   createFileClusterMotifSvg,
@@ -29,6 +30,9 @@ export function renderEmptyWorkspaceSheet(
     onPickFiles = null,
     onPickFolder = null,
     onStartZeroFile = null,
+    workModes = [],
+    selectedWorkModeId = null,
+    onSelectWorkMode = null,
   } = {},
 ) {
   const d = resolveDoc(doc)
@@ -128,6 +132,19 @@ export function renderEmptyWorkspaceSheet(
     ],
     d,
   )
+
+  if (Array.isArray(workModes) && workModes.length > 0) {
+    const wmHost = h('div', { id: 'v5-empty-work-mode-host', class: 'v5-empty-work-mode-host' }, [], d)
+    renderWorkModeSelectorCards(wmHost, {
+      doc: d,
+      modes: workModes,
+      selectedId: selectedWorkModeId,
+      disabled: uploading,
+      compact: true,
+      onSelect: onSelectWorkMode,
+    })
+    sheet.appendChild(wmHost)
+  }
 
   const desk = h('div', { class: 'v5-cold-desk' }, [sheet], d)
   targetEl.appendChild(desk)

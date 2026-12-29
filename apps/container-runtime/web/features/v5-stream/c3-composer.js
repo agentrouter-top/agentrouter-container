@@ -95,6 +95,7 @@ export function createC3Composer({
   const chatModeBannerSlot = createEl(d, 'div', 'v5-c3-chat-mode-banner-slot')
   const anchor = createEl(d, 'div', 'v5-c3-anchor')
   const chatModeBarSlot = createEl(d, 'div', 'v5-c3-chat-mode-bar-slot')
+  const workModeBarSlot = createEl(d, 'div', 'v5-c3-work-mode-slot hidden')
 
   const pill = createEl(d, 'div', 'v5-c3-pill')
   const toneBar = createEl(d, 'div', 'v5-c3-tone-bar hidden')
@@ -181,7 +182,7 @@ export function createC3Composer({
   inner.append(quoteSlot, attStrip, row)
   pill.append(toneBar, inner)
   anchor.appendChild(pill)
-  mountEl.replaceChildren(whisperHost, chatModeBannerSlot, anchor, chatModeBarSlot)
+  mountEl.replaceChildren(whisperHost, chatModeBannerSlot, anchor, chatModeBarSlot, workModeBarSlot)
 
   let lastQuoteSig = '__none__'
   let hasRenderedFiles = false
@@ -766,6 +767,7 @@ export function createC3Composer({
     whisperHostEl: whisperHost,
     chatModeBannerSlotEl: chatModeBannerSlot,
     chatModeBarSlotEl: chatModeBarSlot,
+    workModeBarSlotEl: workModeBarSlot,
     inputEl: input,
     backdropEl: highlightBackdrop,
     captureBtnEl: captureBtn,
