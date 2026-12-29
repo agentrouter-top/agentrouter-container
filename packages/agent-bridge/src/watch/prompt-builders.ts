@@ -1,5 +1,5 @@
 // Thin Runtime Event Envelope builders for Watch single-lane, Frontdesk (Lane 1), and Studio Worker (Lane 2).
-// Static rules, skills, writing principles, and 51 MCP tool schemas are discovered natively by `agy` CLI
+// Static rules, skills, writing principles, and 64 MCP tool schemas are discovered natively by `agy` CLI
 // (`AGENTS.md`, `.agents/skills.json`, native MCP server) — NEVER re-stuffed into per-turn prompts.
 import path from 'node:path'
 import {
@@ -16,6 +16,7 @@ import {
 import { sanitizeSegment } from '../path-safety.ts'
 import {
   appendChatFirstAlignmentSection,
+  appendDynamicChatFirstNudgeSection,
   isChatFirstAlignmentActive,
 } from './chat-first-mode.ts'
 import {
@@ -73,6 +74,44 @@ import {
 } from './voice.ts'
 
 export { appendWorkspaceSpaceMapSection } from './prompt-space-map.ts'
+
+const BINARY_OFFICE_OR_PDF_EXT_RE = /\.(?:docx?|xlsx?|pptx?|pdf)$/i
+const BINARY_OFFICE_OR_PDF_MIME_RE =
+  /^(?:application\/pdf|application\/msword|application\/vnd\.ms-(?:excel|powerpoint)|application\/vnd\.openxmlformats-officedocument\.(?:wordprocessingml|spreadsheetml|presentationml)\.)/i
+
+export function hasBinaryOfficeOrPdfAttachment(
+  newCustomerEvents: readonly ProjectEvent[],
+  syncResult?: Pick<PromptSyncResult, 'downloaded'> | null,
+): boolean {
+  for (const evt of newCustomerEvents) {
+    if (evt.payload.kind === 'text') {
+      for (const att of evt.payload.attachments ?? []) {
+        if (
+          BINARY_OFFICE_OR_PDF_EXT_RE.test(att.filename) ||
+          BINARY_OFFICE_OR_PDF_MIME_RE.test(att.mimeType)
+        ) {
+          return true
+        }
+      }
+    } else if (evt.payload.kind === 'file_updated') {
+      if (BINARY_OFFICE_OR_PDF_EXT_RE.test(evt.payload.filename)) return true
+    }
+  }
+  for (const f of syncResult?.downloaded ?? []) {
+    if (BINARY_OFFICE_OR_PDF_EXT_RE.test(f.remotePath) || BINARY_OFFICE_OR_PDF_EXT_RE.test(f.localPath)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function buildBinaryOfficeToolHintLine(
+  newCustomerEvents: readonly ProjectEvent[],
+  syncResult?: Pick<PromptSyncResult, 'downloaded'> | null,
+): string | null {
+  if (!hasBinaryOfficeOrPdfAttachment(newCustomerEvents, syncResult)) return null
+  return '- **Native Document Tools**: Binary Office/PDF files attached — prefer `container_office_extract`, `container_docx_patch`, `container_xlsx_preserve_sheets`, `container_doc_build`, `container_doc_diff`, and `container_facts_ledger` over ad-hoc Python scripts.'
+}
 
 interface SharedTurnEnvelopeInput {
   container: ContainerDefinition | null
@@ -410,6 +449,9 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
 
   appendTurnHintsAndEnvelopes(lines, input, { isFrontdesk: false, collaborationMode, directive })
   appendChatFirstAlignmentSection(lines, input.project)
+  appendDynamicChatFirstNudgeSection(lines, input.project, input.newCustomerEvents)
+  const singleOfficeToolHint = buildBinaryOfficeToolHintLine(input.newCustomerEvents, input.syncResult)
+  if (singleOfficeToolHint) lines.push('', singleOfficeToolHint)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('', '## Operator Instructions', input.customInstructions.trim())
@@ -517,6 +559,9 @@ export function buildFrontdeskPrompt(
 
   appendTurnHintsAndEnvelopes(lines, input, { isFrontdesk: true, collaborationMode, directive })
   appendChatFirstAlignmentSection(lines, input.project)
+  appendDynamicChatFirstNudgeSection(lines, input.project, input.newCustomerEvents)
+  const frontdeskOfficeToolHint = buildBinaryOfficeToolHintLine(input.newCustomerEvents, input.syncResult)
+  if (frontdeskOfficeToolHint) lines.push('', frontdeskOfficeToolHint)
 
   const runtimeConstraints: string[] = []
   if (isConsultPrePayment) {
@@ -640,6 +685,8 @@ export function buildWorkerPrompt(input: {
       `- **Disjoint Scope**: Write outputs ONLY under \`${input.dispatch.targetScope}\` so parallel specialists never collide.`,
     )
   }
+  const workerOfficeToolHint = buildBinaryOfficeToolHintLine([], input.syncResult)
+  if (workerOfficeToolHint) workerRules.push(workerOfficeToolHint)
   workerRules.push(
     `- **Mid-Flight Notes & Exit**: Check \`${notesPath}\` if present; zero internal paths/IDs/role slugs${isMeteredBilling ? ' and no false free-trial claims' : ''}; exit immediately without calling \`container_wait_reply\`.`,
   )
