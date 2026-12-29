@@ -167,22 +167,28 @@ describe('StoreBusinessSyncReporter Resilience, Redaction & Chunking', () => {
 
     // In-flight fetch is cleanly aborted when close() is called mid-request
     let inFlightAborted = false
+    let markFetchStarted!: () => void
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve
+    })
     const inFlightReporter = new StoreBusinessSyncReporter(pool, cfg, {
       fetchImpl: (_input, init) =>
         new Promise((_resolve, reject) => {
-          init?.signal?.addEventListener(
-            'abort',
-            () => {
-              inFlightAborted = true
-              reject(new Error('stopped_in_flight'))
-            },
-            { once: true },
-          )
+          markFetchStarted()
+          const onAbort = () => {
+            inFlightAborted = true
+            reject(new Error('stopped_in_flight'))
+          }
+          if (init?.signal?.aborted) {
+            onAbort()
+            return
+          }
+          init?.signal?.addEventListener('abort', onAbort, { once: true })
         }),
       timeoutMs: 10_000,
     })
     const pending = inFlightReporter.syncNow({ syncMode: 'incremental' })
-    await new Promise((r) => setTimeout(r, 30))
+    await fetchStarted
     inFlightReporter.close()
     const stoppedRes = await pending
     expect(inFlightAborted).toBe(true)
