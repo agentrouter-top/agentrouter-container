@@ -13,11 +13,11 @@ import type {
 export const FENCE_RE = /^\s*(```|~~~)/
 export const HEADING_RE = /^\s*(#{1,6})\s+(.*)$/
 export const DEFAULT_PLACEHOLDER_RE =
-  /(?:\{\{[^}\r\n]{1,80}\}\}|(?<![A-Za-z0-9_])(?:TODO|TBD|FIXME|XXX)(?![A-Za-z0-9_])|\[待补充\]|【待补充】|\[TBD\])/g
+  /(?:\{\{[^}\r\n]{1,80}\}\}|\[(?:TBD|TODO|FIXME)\]|【(?:TBD|TODO|FIXME)】|(?<![A-Za-z0-9_])(?:TODO|TBD|FIXME|XXX)(?![A-Za-z0-9_])|\[(?:待(?:替换|确认|补充|完善|核实|填写?|定|提供|明确|更新|核定|录入)|请(?:填写?|补充|替换|确认)|此处(?:填写?|补充))[^\]\r\n]{0,80}\](?!\()|【(?:待(?:替换|确认|补充|完善|核实|填写?|定|提供|明确|更新|核定|录入)|请(?:填写?|补充|替换|确认)|此处(?:填写?|补充))[^】\r\n]{0,80}】|(?<![A-Za-z0-9_])(?:[Xx]{4}年[Xx]{1,2}月(?:[Xx]{1,2}[日号])?|[Xx]{4}-[Xx]{2}-[Xx]{2})|(?<![A-Za-z0-9_])[Xx]{2,4}\s*(?:万元|亿元|人民币元|元|%|个?工作日|自然日|个月|年|月|日|号|天|小时|分钟|人|名|台|套|个|项|家|座|辆|条|次|份|页|(?:GB|TB|MB|Mbps|Gbps)(?![A-Za-z0-9_])|公司|集团|单位|部门|省|市|区|县|银行|医院|学校|园区|项目|系统|平台))/g
 export const NORM_KEEP_RE = /[\u4e00-\u9fffA-Za-z0-9]+/g
 export const MD_LINK_RE = /\[([^\]]+)\]\([^)]+\)/g
 export const NUMERIC_ASSERTION_RE =
-  /([\u4e00-\u9fffA-Za-z][A-Za-z0-9_\-\u4e00-\u9fff]{1,24})\s*[:：=为是]\s*(\d+(?:,\d{3})*(?:\.\d+)?\s*(?:万元|亿元|元|%|个|台|套|项|天|小时|ms|s|GB|TB|MB|Mbps|Gbps|年|月|人)?)/g
+  /([\u4e00-\u9fffA-Za-z][A-Za-z0-9_\-\u4e00-\u9fff]{1,24})(?:\s*[（(]([^）)\r\n]{1,20})[）)])?\s*[:：=为是]\s*(\d+(?:,\d{3})*(?:\.\d+)?\s*(?:万元|亿元|人民币元|元|%|个?工作日|自然日|个月|个|台|套|项|天|小时|ms|s|GB|TB|MB|Mbps|Gbps|年|月|人)?)/g
 
 export interface NormalizedDocCiDocument {
   label: string
@@ -29,6 +29,12 @@ export interface NormalizedDocCiDocument {
 export interface DocCiRuleContext {
   locale: DocCiLocale
   includeSuggestions: boolean
+}
+
+export interface ParsedNumericQuantity {
+  dimension: 'currency_cny' | 'ratio' | 'unit' | 'bare'
+  value: number
+  unit?: string
 }
 
 export function normalizeDocCiDocument(doc: DocCiDocument): NormalizedDocCiDocument {
@@ -67,6 +73,28 @@ export function normalizeBlockText(text: string): string {
   return matches ? matches.join('').toLowerCase() : ''
 }
 
+export function stripPlaceholderTokens(text: string): string {
+  return text.replace(DEFAULT_PLACEHOLDER_RE, ' ')
+}
+
+/** Strip Markdown inline formatting (**bold**, __bold__, `code`, *italic*, links) while preserving snake_case `_`. */
+export function stripMarkdownInlineForScan(text: string): string {
+  return text
+    .replace(MD_LINK_RE, '$1')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/\*([^*\r\n]+)\*/g, '$1')
+}
+
+export function extractUnitHintFromLabel(label: string): string | null {
+  const paren = label.match(
+    /[（(]\s*(?:单位\s*[:：]\s*)?(亿元|万元|人民币元|元|%|个?工作日|自然日|天|小时|个月|年|月|人|台|套|项|GB|TB|MB|Mbps|Gbps)\s*[）)]/i,
+  )
+  if (paren?.[1]) return paren[1] === '人民币元' ? '元' : paren[1]
+  const colon = label.match(/单位\s*[:：]\s*(亿元|万元|人民币元|元|%)/i)
+  if (colon?.[1]) return colon[1] === '人民币元' ? '元' : colon[1]
+  return null
+}
+
 export function charNgrams(norm: string, n: number): Set<string> {
   const out = new Set<string>()
   for (let i = 0; i <= norm.length - n; i += 1) {
@@ -82,8 +110,96 @@ export function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number 
   return inter / (a.size + b.size - inter)
 }
 
+function compactNumericRaw(raw: string): string {
+  return raw
+    .replace(/￥/g, '¥')
+    .replace(/,/g, '')
+    .replace(/\s+/g, '')
+    .replace(/人民币元/g, '元')
+    .trim()
+}
+
+export function parseNormalizedQuantity(raw: string): ParsedNumericQuantity | null {
+  const compact = compactNumericRaw(raw)
+  if (!compact) return null
+
+  const cnySuffix = compact.match(/^(?:(?:rmb|cny|¥))?(-?\d+(?:\.\d+)?)(亿元|万元|元)$/i)
+  if (cnySuffix) {
+    const num = Number(cnySuffix[1])
+    if (!Number.isFinite(num)) return null
+    const unit = cnySuffix[2]!
+    const mult = unit === '亿元' ? 1e8 : unit === '万元' ? 1e4 : 1
+    return { dimension: 'currency_cny', value: num * mult }
+  }
+
+  const cnyPrefix = compact.match(/^(?:rmb|cny|¥)(-?\d+(?:\.\d+)?)(亿|万)?$/i)
+  if (cnyPrefix) {
+    const num = Number(cnyPrefix[1])
+    if (!Number.isFinite(num)) return null
+    const mult = cnyPrefix[2] === '亿' ? 1e8 : cnyPrefix[2] === '万' ? 1e4 : 1
+    return { dimension: 'currency_cny', value: num * mult }
+  }
+
+  const pct = compact.match(/^(-?\d+(?:\.\d+)?)%$/)
+  if (pct) {
+    const num = Number(pct[1])
+    if (!Number.isFinite(num)) return null
+    return { dimension: 'ratio', value: num * 0.01 }
+  }
+
+  const bare = compact.match(/^(-?\d+(?:\.\d+)?)$/)
+  if (bare) {
+    const num = Number(bare[1])
+    if (!Number.isFinite(num)) return null
+    return { dimension: 'bare', value: num }
+  }
+
+  const withUnit = compact.match(/^(-?\d+(?:\.\d+)?)([^\d.,\-/:]+)$/)
+  if (withUnit) {
+    const num = Number(withUnit[1])
+    if (!Number.isFinite(num)) return null
+    return { dimension: 'unit', value: num, unit: withUnit[2]!.toLowerCase() }
+  }
+
+  return null
+}
+
+function numbersNearlyEqual(a: number, b: number): boolean {
+  const scale = Math.max(1, Math.abs(a), Math.abs(b))
+  return Math.abs(a - b) <= 1e-11 * scale
+}
+
 export function normalizeNumericValue(raw: string): string {
-  return raw.replace(/,/g, '').replace(/\s+/g, '').trim()
+  const q = parseNormalizedQuantity(raw)
+  if (!q) return compactNumericRaw(raw).toLowerCase()
+  const canonNum = Number(q.value.toPrecision(12))
+  if (q.dimension === 'currency_cny') return `cny:${canonNum}`
+  if (q.dimension === 'ratio') return `ratio:${canonNum}`
+  if (q.dimension === 'unit') return `${canonNum}${q.unit ?? ''}`
+  return `${canonNum}`
+}
+
+/** Compare two metric/numeric strings with Chinese currency (亿元/万元/元) & percent (% <-> decimal) normalization. */
+export function numericValuesEqual(a: string, b: string): boolean {
+  const compactA = compactNumericRaw(a).toLowerCase()
+  const compactB = compactNumericRaw(b).toLowerCase()
+  if (compactA === compactB) return true
+
+  const qa = parseNormalizedQuantity(a)
+  const qb = parseNormalizedQuantity(b)
+  if (!qa || !qb) return false
+
+  if (qa.dimension === qb.dimension) {
+    if (qa.dimension === 'unit' && qa.unit !== qb.unit) return false
+    return numbersNearlyEqual(qa.value, qb.value)
+  }
+  if (
+    (qa.dimension === 'ratio' && qb.dimension === 'bare') ||
+    (qa.dimension === 'bare' && qb.dimension === 'ratio')
+  ) {
+    return numbersNearlyEqual(qa.value, qb.value)
+  }
+  return false
 }
 
 export function synthesizeLegacyDocCiRules(cfg: DocCiFileConfig): DocCiRuleConfig[] {

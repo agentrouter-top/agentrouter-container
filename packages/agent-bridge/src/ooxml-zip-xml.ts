@@ -1,129 +1,17 @@
-// Pure-Node ZIP & XML DOM helpers for OOXML (.xlsx) manipulation (zero external deps).
-// Uses Node built-ins `node:zlib` (`crc32`, `deflateRawSync`, `inflateRawSync`).
-import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib'
+// Pure-Node ZIP & XML DOM helpers for OOXML (.xlsx/.docx/.pptx) manipulation (zero external deps).
+export {
+  MAX_TOTAL_ZIP_BYTES,
+  MAX_ZIP_ENTRIES,
+  MAX_ZIP_ENTRY_BYTES,
+  readZipEntries,
+  writeZipEntries,
+  type ZipEntry,
+} from './ooxml-zip.ts'
 
-const MAX_ZIP_ENTRY_BYTES = 128 * 1024 * 1024
-
-export interface ZipEntry {
-  name: string
-  data: Buffer
-}
-
-export function readZipEntries(buf: Buffer): ZipEntry[] {
-  const minOffset = Math.max(0, buf.length - 22 - 65_535)
-  let eocdOffset = -1
-  for (let pos = buf.length - 22; pos >= minOffset; pos -= 1) {
-    if (buf.readUInt32LE(pos) === 0x06054b50) {
-      eocdOffset = pos
-      break
-    }
-  }
-  if (eocdOffset === -1) {
-    throw new Error('Invalid .xlsx/.zip archive: End of Central Directory record not found')
-  }
-
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10)
-  const cdOffset = buf.readUInt32LE(eocdOffset + 16)
-  const entries: ZipEntry[] = []
-
-  let cursor = cdOffset
-  for (let i = 0; i < totalEntries; i += 1) {
-    if (cursor + 46 > buf.length || buf.readUInt32LE(cursor) !== 0x02014b50) {
-      throw new Error(`Invalid ZIP Central Directory header at offset ${cursor}`)
-    }
-    const method = buf.readUInt16LE(cursor + 10)
-    const compressedSize = buf.readUInt32LE(cursor + 20)
-    const uncompressedSize = buf.readUInt32LE(cursor + 24)
-    const nameLen = buf.readUInt16LE(cursor + 28)
-    const extraLen = buf.readUInt16LE(cursor + 30)
-    const commentLen = buf.readUInt16LE(cursor + 32)
-    const localHeaderOffset = buf.readUInt32LE(cursor + 42)
-    const name = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8')
-    cursor += 46 + nameLen + extraLen + commentLen
-
-    if (name.endsWith('/')) continue
-    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
-      throw new Error(`Invalid ZIP Local File Header for '${name}' at offset ${localHeaderOffset}`)
-    }
-    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26)
-    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28)
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
-    const compressedSlice = buf.subarray(dataStart, dataStart + compressedSize)
-
-    if (uncompressedSize > MAX_ZIP_ENTRY_BYTES) {
-      throw new Error(`ZIP entry '${name}' exceeds maximum safe size (${uncompressedSize} bytes)`)
-    }
-
-    let data: Buffer
-    if (method === 0) {
-      data = Buffer.from(compressedSlice)
-    } else if (method === 8) {
-      data = inflateRawSync(compressedSlice, { maxOutputLength: MAX_ZIP_ENTRY_BYTES })
-    } else {
-      throw new Error(`Unsupported ZIP compression method ${method} for '${name}'`)
-    }
-    entries.push({ name, data })
-  }
-
-  return entries
-}
-
-export function writeZipEntries(entries: readonly ZipEntry[]): Buffer {
-  const localParts: Buffer[] = []
-  const centralParts: Buffer[] = []
-  let offset = 0
-
-  for (const entry of entries) {
-    const nameBuf = Buffer.from(entry.name, 'utf8')
-    const raw = entry.data
-    const checksum = crc32(raw) >>> 0
-    const lower = entry.name.toLowerCase()
-    const skipCompress =
-      raw.length === 0 || lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')
-    const method = skipCompress ? 0 : 8
-    const payload = skipCompress ? raw : deflateRawSync(raw, { level: 6 })
-
-    const localHdr = Buffer.alloc(30)
-    localHdr.writeUInt32LE(0x04034b50, 0)
-    localHdr.writeUInt16LE(20, 4)
-    localHdr.writeUInt16LE(0x0800, 6)
-    localHdr.writeUInt16LE(method, 8)
-    localHdr.writeUInt32LE(checksum, 14)
-    localHdr.writeUInt32LE(payload.length, 18)
-    localHdr.writeUInt32LE(raw.length, 22)
-    localHdr.writeUInt16LE(nameBuf.length, 26)
-    localParts.push(localHdr, nameBuf, payload)
-
-    const cdHdr = Buffer.alloc(46)
-    cdHdr.writeUInt32LE(0x02014b50, 0)
-    cdHdr.writeUInt16LE(20, 4)
-    cdHdr.writeUInt16LE(20, 6)
-    cdHdr.writeUInt16LE(0x0800, 8)
-    cdHdr.writeUInt16LE(method, 10)
-    cdHdr.writeUInt32LE(checksum, 16)
-    cdHdr.writeUInt32LE(payload.length, 20)
-    cdHdr.writeUInt32LE(raw.length, 24)
-    cdHdr.writeUInt16LE(nameBuf.length, 28)
-    cdHdr.writeUInt32LE(offset, 42)
-    centralParts.push(cdHdr, nameBuf)
-
-    offset += localHdr.length + nameBuf.length + payload.length
-  }
-
-  const cdBuf = Buffer.concat(centralParts)
-  const eocd = Buffer.alloc(22)
-  eocd.writeUInt32LE(0x06054b50, 0)
-  eocd.writeUInt16LE(entries.length, 8)
-  eocd.writeUInt16LE(entries.length, 10)
-  eocd.writeUInt32LE(cdBuf.length, 12)
-  eocd.writeUInt32LE(offset, 16)
-
-  return Buffer.concat([...localParts, cdBuf, eocd])
-}
-
-// ---------------------------------------------------------------------------
-// Minimal Spec-Compliant XML DOM Parser & Serializer
-// ---------------------------------------------------------------------------
+// XML 1.0 illegal control characters (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F, 0xFFFE, 0xFFFF) + lone UTF-16 surrogates
+const ILLEGAL_XML_10_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g
+const LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
 
 export interface XmlElement {
   kind: 'element'
@@ -139,28 +27,37 @@ export interface XmlText {
 
 export type XmlNode = XmlElement | XmlText
 
-function decodeXmlEntities(raw: string): string {
-  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_m, ent: string) => {
+export function stripIllegalXml10Chars(raw: string): string {
+  return raw.replace(ILLEGAL_XML_10_RE, '').replace(LONE_SURROGATE_RE, '')
+}
+
+export function decodeXmlEntities(raw: string): string {
+  return raw.replace(/&(#[xX][0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (match, ent: string) => {
     if (ent === 'amp') return '&'
     if (ent === 'lt') return '<'
     if (ent === 'gt') return '>'
     if (ent === 'quot') return '"'
     if (ent === 'apos') return "'"
-    if (ent.startsWith('#x') || ent.startsWith('#X')) {
-      return String.fromCodePoint(parseInt(ent.slice(2), 16))
-    }
     if (ent.startsWith('#')) {
-      return String.fromCodePoint(parseInt(ent.slice(1), 10))
+      const isHex = ent[1] === 'x' || ent[1] === 'X'
+      const cp = Number.parseInt(ent.slice(isHex ? 2 : 1), isHex ? 16 : 10)
+      if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        return match
+      }
+      return String.fromCodePoint(cp)
     }
-    return `&${ent};`
+    return match
   })
 }
 
-function escapeXmlText(raw: string): string {
-  return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+export function escapeXmlText(raw: string): string {
+  return stripIllegalXml10Chars(raw)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
 }
 
-function escapeXmlAttr(raw: string): string {
+export function escapeXmlAttr(raw: string): string {
   return escapeXmlText(raw).replace(/"/g, '&quot;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;')
 }
 
