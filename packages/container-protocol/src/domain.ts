@@ -713,6 +713,7 @@ export const ProjectSchema = z.object({
   status: ProjectStatusSchema,
   workflowMode: WorkflowModeSchema.default('direct'),
   collaborationMode: ProjectCollaborationModeSchema.optional(),
+  activeWorkMode: z.string().min(1).max(64).nullable().optional(),
   deliveryReleaseMode: DeliveryReleaseModeSchema.optional(),
   paymentStatus: PaymentStatusSchema.default('unpaid'),
   uploadUnlocked: z.boolean().default(true),
@@ -783,6 +784,7 @@ export const CreateProjectInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
   workflowMode: WorkflowModeSchema.default('direct'),
   collaborationMode: ProjectCollaborationModeSchema.optional(),
+  workModeId: z.string().trim().min(1).max(64).optional(),
   deliveryReleaseMode: DeliveryReleaseModeSchema.optional(),
   intakeData: z.record(z.string(), z.unknown()).default({}),
   mountedVaultProfileId: z.string().min(1).nullable().optional(),
@@ -799,6 +801,11 @@ export const UpdateCollaborationModeInputSchema = z.object({
   mode: ProjectCollaborationModeSchema,
 })
 export type UpdateCollaborationModeInput = z.infer<typeof UpdateCollaborationModeInputSchema>
+
+export const UpdateWorkModeInputSchema = z.object({
+  workModeId: z.string().trim().min(1).max(64),
+})
+export type UpdateWorkModeInput = z.infer<typeof UpdateWorkModeInputSchema>
 
 export const UpdateReleaseModeInputSchema = z.object({
   deliveryReleaseMode: DeliveryReleaseModeSchema,

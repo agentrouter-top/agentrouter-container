@@ -8,6 +8,7 @@ import type {
   ProjectQuotaSummary,
   ProjectStatus,
   SandboxFile,
+  WorkModeManifest,
 } from '@agentrouter-top/container-protocol'
 import { EntitlementsService } from '../billing/entitlements-service.ts'
 import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
@@ -22,6 +23,7 @@ import {
   listProjectsForBridge,
   updateProjectCollaborationMode,
   updateProjectTitle,
+  updateProjectWorkMode,
 } from './repo/queries-and-mutations.ts'
 import { computeSubjectProjectQuota } from './repo/quota-and-locks.ts'
 
@@ -60,6 +62,20 @@ export class ProjectsDomain {
     rawBody: unknown,
   ): Promise<{ project: Project; collaborationMode: ProjectCollaborationMode }> {
     return updateProjectCollaborationMode(this.ctx, projectId, expectedAccess, rawBody)
+  }
+
+  async updateProjectWorkMode(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+    rawBody: unknown,
+  ): Promise<{
+    project: Project
+    activeWorkMode: string
+    workMode: WorkModeManifest
+    changed: boolean
+    event: ProjectEvent | null
+  }> {
+    return updateProjectWorkMode(this.ctx, projectId, expectedAccess, rawBody)
   }
 
   async listProjectsForAccess(access: ProjectAccessContext): Promise<Project[]> {

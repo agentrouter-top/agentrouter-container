@@ -312,6 +312,12 @@ export const BID_DELIVERY_RECIPE_V1: ContainerDefinition = ContainerDefinitionSc
     maxFileBytes: 104_857_600,
     allowedFileExtensions: ['.pdf', '.docx', '.doc', '.xlsx', '.pptx', '.md', '.txt', '.zip', '.png', '.jpg'],
   },
+  workModes: [
+    { id: 'progressive-alignment', title: '渐进对齐', subtitle: '先对齐目标与结构大纲，确认后再分步成稿', skillName: 'progressive-alignment', defaultCollabMode: 'teamwork', costTier: 'standard', isDefault: true },
+    { id: 'multi-draft-batch', title: '多方案赛马', subtitle: '并行产出多套差异化思路/初稿，择优定稿', skillName: 'multi-draft-batch', defaultCollabMode: 'swarm', costTier: 'intensive' },
+    { id: 'red-blue-review', title: '红蓝对抗审稿', subtitle: '独立红队挑刺质检 + 蓝队闭环整改与对照单', skillName: 'red-blue-review', defaultCollabMode: 'swarm', costTier: 'intensive' },
+    { id: 'swarm-delivery', title: '蜂群模式', subtitle: '多专员自主并行拆解、互审互检与持续交付，适合大型标书与复杂全案', skillName: 'swarm-delivery', defaultCollabMode: 'swarm', costTier: 'intensive', policyHint: 'default' },
+  ],
   metadata: {
     recipeFamily: 'document_delivery',
     recipeIndex: 1,

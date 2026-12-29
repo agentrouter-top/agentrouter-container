@@ -58,6 +58,7 @@ export async function tryRouteProjectEarlyEndpoints(
       project,
       executorOnlineCount,
       collaborationMode: project.collaborationMode ?? 'autonomous',
+      activeWorkMode: project.activeWorkMode ?? null,
       files, folders, externalRefs, trashCount,
       artifacts: artifactListing.artifacts,
       artifactCounts: artifactListing.counts,
@@ -157,6 +158,11 @@ export async function tryRouteProjectLifecycleTail(
 
   if (method === 'PATCH' && rest === '/collaboration-mode') {
     sendJson(res, 200, await store.updateProjectCollaborationMode(projectId, access, await readJsonBody(req)))
+    return true
+  }
+
+  if (method === 'PATCH' && rest === '/work-mode') {
+    sendJson(res, 200, await store.updateProjectWorkMode(projectId, access, await readJsonBody(req)))
     return true
   }
 

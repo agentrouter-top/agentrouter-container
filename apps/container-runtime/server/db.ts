@@ -607,6 +607,7 @@ const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS handoff_summary TEXT`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS handoff_summary_seq BIGINT NOT NULL DEFAULT 0`,
   `ALTER TABLE projects ADD COLUMN IF NOT EXISTS session_epoch INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS active_work_mode TEXT`,
 
   `CREATE TABLE IF NOT EXISTS bridge_executors (
     executor_id TEXT PRIMARY KEY,

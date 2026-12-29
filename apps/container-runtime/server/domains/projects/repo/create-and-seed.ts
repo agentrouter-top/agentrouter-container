@@ -4,6 +4,8 @@
 import { randomUUID } from 'node:crypto'
 import {
   CreateProjectInputSchema,
+  findWorkModeById,
+  resolveDefaultWorkMode,
   type DeliveryReleaseMode,
   type PaymentStatus,
   type Project,
@@ -59,6 +61,18 @@ export async function createProject(
 }> {
   const subject = ctx.assertOperatorWorkspaceCreateAccess(subjectOrAccess)
   const body = CreateProjectInputSchema.parse(rawBody)
+  let resolvedWorkModeId: string | null = resolveDefaultWorkMode(ctx.container)?.id ?? null
+  if (body.workModeId !== undefined) {
+    const matched = findWorkModeById(ctx.container, body.workModeId)
+    if (!matched) {
+      throw new HttpError(400, 'invalid_work_mode', `Unknown workModeId "${body.workModeId}" for recipe "${ctx.container.id}"`, {
+        workModeId: body.workModeId,
+        recipeId: ctx.container.id,
+        allowedWorkModes: (ctx.container.workModes ?? []).map((m) => m.id),
+      })
+    }
+    resolvedWorkModeId = matched.id
+  }
   if (body.mountedVaultProfileId) {
     const vpRes = await ctx.pool.query(`SELECT subject FROM vault_profiles WHERE id = $1`, [
       body.mountedVaultProfileId,
@@ -221,19 +235,19 @@ export async function createProject(
       const { rows } = await client.query(
         `INSERT INTO projects (
            id, container_id, subject, billing_account_id, title, status, workflow_mode,
-           collaboration_mode, delivery_release_mode, payment_status, upload_unlocked, studio_status, quota_status,
+           collaboration_mode, active_work_mode, delivery_release_mode, payment_status, upload_unlocked, studio_status, quota_status,
            usage_monthly_pass_tokens, current_stage_id, intake_data,
            mounted_vault_profile_id, last_event_seq, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, 'open', $6,
-           $7, $8, $9, $10, NULL, $11,
-           0, $12, $13::jsonb,
-           $14, 0, NOW(), NOW()
+           $7, $8, $9, $10, $11, NULL, $12,
+           0, $13, $14::jsonb,
+           $15, 0, NOW(), NOW()
          )
          RETURNING *`,
         [
           id, ctx.container.id, subject, billingAccount.id, body.title, workflowMode,
-          collaborationMode, deliveryReleaseMode, paymentStatus, uploadUnlocked,
+          collaborationMode, resolvedWorkModeId, deliveryReleaseMode, paymentStatus, uploadUnlocked,
           initialQuotaStatus, initialStage, JSON.stringify(mergedIntakeData),
           body.mountedVaultProfileId ?? null,
         ],

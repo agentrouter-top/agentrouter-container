@@ -332,6 +332,10 @@ export function mapProject(
     collaborationMode: (row.collaboration_mode === 'chat_first'
       ? 'chat_first'
       : 'autonomous') as ProjectCollaborationMode,
+    activeWorkMode:
+      typeof row.active_work_mode === 'string' && row.active_work_mode.trim()
+        ? row.active_work_mode.trim()
+        : (overlay.defaultWorkModeId ?? null),
     deliveryReleaseMode: resolveProjectEffectiveReleaseMode(
       row.delivery_release_mode as string | null | undefined,
       String(row.subject),
@@ -370,11 +374,12 @@ export async function enrichProjectRowsQuery(params: {
   billingMode: BillingMode
   balanceOverrides?: Map<string, number>
   autoReleaseSubjects?: ReadonlySet<string>
+  defaultWorkModeId?: string | null
   laneQuotaEnvOverride?: LaneQuotaPolicyOverride | null
   remoteSnapshotsByKey?: ReadonlyMap<string, import('@agentrouter-top/container-protocol').BillingSnapshot>
   loadActiveLeasesByWallet?: (queryable: Pool | PoolClient, walletSubjects: readonly string[]) => Promise<Map<string, WalletActiveLeaseTotals>>
 }): Promise<Project[]> {
-  const { rows, queryable, policy, billingMode, balanceOverrides, autoReleaseSubjects, laneQuotaEnvOverride, remoteSnapshotsByKey, loadActiveLeasesByWallet } = params
+  const { rows, queryable, policy, billingMode, balanceOverrides, autoReleaseSubjects, defaultWorkModeId, laneQuotaEnvOverride, remoteSnapshotsByKey, loadActiveLeasesByWallet } = params
   if (rows.length === 0) return []
   const periodKey = currentBillingPeriodKey()
 
@@ -518,6 +523,7 @@ export async function enrichProjectRowsQuery(params: {
     return mapProject(row, policy, {
       ...overlay, laneQuotaPolicy: resolvedLane.policy, laneQuotaSource: resolvedLane.source, activeLeases: activeLeasesByWallet.get(walletSubject),
       ...(effectiveAutoReleaseSubjects ? { autoReleaseSubjects: effectiveAutoReleaseSubjects } : {}),
+      ...(defaultWorkModeId !== undefined ? { defaultWorkModeId } : {}),
       ...(liveBalance !== undefined ? { availableBalanceCredits: liveBalance } : {}),
     })
   })

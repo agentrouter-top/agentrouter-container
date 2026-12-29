@@ -4,6 +4,7 @@ import {
   ABP_PROTOCOL_VERSION,
   ModelTokenRequestSchema,
   estimateContainerPricing,
+  resolveDefaultWorkMode,
 } from '@agentrouter-top/container-protocol'
 import { isAuthorizedOperator, type CustomerIdentity } from '../auth.ts'
 import { tryRouteOidcAuth } from './auth-oidc.ts'
@@ -152,6 +153,9 @@ export async function tryRoutePublicAuth(
         wechatBindEligible,
         wechatVaultConfigured,
         executorOnlineCount,
+        recipeId: config.container.id,
+        workModes: config.container.workModes ?? [],
+        defaultWorkModeId: resolveDefaultWorkMode(config.container)?.id ?? null,
         deliveryReleaseMode: effectiveDeliveryReleaseMode,
         maxUploadBytes: config.maxUploadBytes,
         maxProjectStorageBytes: config.maxProjectStorageBytes,

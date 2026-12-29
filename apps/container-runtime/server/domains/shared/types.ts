@@ -131,6 +131,7 @@ export interface ProjectBillingOverlay {
   memberMonthlyTokensUsed?: number
   availableBalanceCredits?: number
   allowWalletDraw?: boolean
+  defaultWorkModeId?: string | null
   pools?: LaneQuotaAccountSnapshot['pools']
   autoReleaseSubjects?: ReadonlySet<string>
   laneQuotaOverride?: unknown

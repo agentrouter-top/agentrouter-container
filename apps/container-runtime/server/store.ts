@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events'
 import type { Pool, PoolClient } from 'pg'
 import {
   DEFAULT_FALLBACK_ANNOTATION_PRESETS,
+  resolveDefaultWorkMode,
   type AnnotationPreset,
   type BillingAuthorityMode,
   type BillingMode,
@@ -614,7 +615,7 @@ export class ContainerStore {
   }
 
   private mapProjectRow(row: Record<string, unknown>, availableBalanceCredits?: number, overlay?: ProjectBillingOverlay): Project {
-    return mapProject(row, this.getUsageQuotaPolicy(), { billingMode: this.getBillingMode(), autoReleaseSubjects: this.autoReleaseSubjects, ...(overlay ?? {}), ...(availableBalanceCredits !== undefined ? { availableBalanceCredits } : {}) })
+    return mapProject(row, this.getUsageQuotaPolicy(), { billingMode: this.getBillingMode(), autoReleaseSubjects: this.autoReleaseSubjects, defaultWorkModeId: resolveDefaultWorkMode(this.container)?.id ?? null, ...(overlay ?? {}), ...(availableBalanceCredits !== undefined ? { availableBalanceCredits } : {}) })
   }
 
   private async enrichProjectRows(rows: Record<string, unknown>[], queryable: Pool | PoolClient = this.pool, balanceOverrides?: Map<string, number>): Promise<Project[]> {
@@ -623,7 +624,7 @@ export class ContainerStore {
       : undefined
     const projects = await enrichProjectRowsQuery({
       rows, queryable, policy: this.getUsageQuotaPolicy(), billingMode: this.getBillingMode(), balanceOverrides,
-      autoReleaseSubjects: this.autoReleaseSubjects, laneQuotaEnvOverride: this.laneQuotaEnvOverride, remoteSnapshotsByKey,
+      autoReleaseSubjects: this.autoReleaseSubjects, defaultWorkModeId: resolveDefaultWorkMode(this.container)?.id ?? null, laneQuotaEnvOverride: this.laneQuotaEnvOverride, remoteSnapshotsByKey,
       loadActiveLeasesByWallet: (q, ws) => this.dualPoolLeasesDomain.getActiveLeaseTotalsByWalletTx(q, ws),
     })
     const activePlanOverridesByKey = remoteSnapshotsByKey
@@ -718,6 +719,7 @@ export class ContainerStore {
   }
   updateProjectTitle: ProjectsDomain['updateProjectTitle'] = (...a) => this.projectsDomain.updateProjectTitle(...a)
   updateProjectCollaborationMode: ProjectsDomain['updateProjectCollaborationMode'] = (...a) => this.projectsDomain.updateProjectCollaborationMode(...a)
+  updateProjectWorkMode: ProjectsDomain['updateProjectWorkMode'] = (...a) => this.projectsDomain.updateProjectWorkMode(...a)
   updateProjectReleaseMode: OperatorReleaseDomain['updateProjectReleaseMode'] = (...a) => this.operatorReleaseDomain.updateProjectReleaseMode(...a)
   publishOperatorRelease: OperatorReleaseDomain['publishOperatorRelease'] = (...a) => this.operatorReleaseDomain.publishOperatorRelease(...a)
   cloneProjectInputsForOperator: OperatorReleaseDomain['cloneProjectInputs'] = (...a) => this.operatorReleaseDomain.cloneProjectInputs(...a)

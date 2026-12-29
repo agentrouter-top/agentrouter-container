@@ -3,9 +3,14 @@
 import {
   UpdateCollaborationModeInputSchema,
   UpdateProjectInputSchema,
+  UpdateWorkModeInputSchema,
+  findWorkModeById,
+  resolveDefaultWorkMode,
   type Project,
   type ProjectCollaborationMode,
+  type ProjectEvent,
   type ProjectStatus,
+  type WorkModeManifest,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../../db.ts'
 import { HttpError } from '../../../errors.ts'
@@ -145,5 +150,99 @@ export async function updateProjectCollaborationMode(
   return {
     project,
     collaborationMode: project.collaborationMode ?? body.mode,
+  }
+}
+
+export async function updateProjectWorkMode(
+  ctx: StoreDomainContext,
+  projectId: string,
+  expectedAccess: string | ProjectAccessContext,
+  rawBody: unknown,
+): Promise<{
+  project: Project
+  activeWorkMode: string
+  workMode: WorkModeManifest
+  changed: boolean
+  event: ProjectEvent | null
+}> {
+  const body = UpdateWorkModeInputSchema.parse(rawBody)
+  const targetMode = findWorkModeById(ctx.container, body.workModeId)
+  if (!targetMode) {
+    throw new HttpError(
+      400,
+      'invalid_work_mode',
+      `Unknown workModeId "${body.workModeId}" for recipe "${ctx.container.id}"`,
+      {
+        workModeId: body.workModeId,
+        recipeId: ctx.container.id,
+        allowedWorkModes: (ctx.container.workModes ?? []).map((m) => m.id),
+      },
+    )
+  }
+
+  const outcome = await withTransaction(ctx.pool, async (client) => {
+    const projRes = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
+      projectId,
+    ])
+    if (!projRes.rows[0]) {
+      throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+    }
+    const row = projRes.rows[0]
+    const existing = ctx.mapProjectRow(row)
+    ctx.requireProjectAccess(existing, expectedAccess)
+    if (row.purged_at) {
+      throw new HttpError(409, 'project_purged', `Project ${existing.id} has been purged`)
+    }
+
+    const storedMode = typeof row.active_work_mode === 'string' && row.active_work_mode.trim()
+      ? row.active_work_mode.trim()
+      : null
+    const previousModeId = storedMode ?? resolveDefaultWorkMode(ctx.container)?.id ?? null
+    if (storedMode === targetMode.id) {
+      return { row, changed: false, event: null as ProjectEvent | null }
+    }
+
+    await client.query(
+      `UPDATE projects SET active_work_mode = $2, updated_at = NOW() WHERE id = $1`,
+      [projectId, targetMode.id],
+    )
+    const previousMode = findWorkModeById(ctx.container, previousModeId)
+    const summary =
+      previousMode && previousMode.id !== targetMode.id
+        ? `工作模式已从「${previousMode.title}」切换为「${targetMode.title}」。`
+        : `工作模式已切换为「${targetMode.title}」。`
+    const { event } = await ctx.appendEventTx(
+      client,
+      projectId,
+      { role: 'system', id: 'work-mode' },
+      {
+        kind: 'milestone',
+        stageId: 'work_mode.switched',
+        label: `已切换工作模式：${targetMode.title}`,
+        status: 'completed',
+        summary,
+        lane: 'system',
+        meta: {
+          eventType: 'mode_switched',
+          workModeId: targetMode.id,
+          previousWorkModeId: previousModeId,
+          skillName: targetMode.skillName,
+          costTier: targetMode.costTier,
+          policyHint: targetMode.policyHint ?? 'default',
+        },
+      },
+    )
+    const updatedRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [projectId])
+    return { row: updatedRes.rows[0]!, changed: true, event }
+  })
+
+  const enriched = await ctx.enrichProjectRows([outcome.row])
+  const project = enriched[0]!
+  return {
+    project,
+    activeWorkMode: project.activeWorkMode ?? targetMode.id,
+    workMode: targetMode,
+    changed: outcome.changed,
+    event: outcome.event,
   }
 }

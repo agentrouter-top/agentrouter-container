@@ -724,6 +724,41 @@ export const AgentTeamProfileSchema = z.object({
 })
 export type AgentTeamProfile = z.infer<typeof AgentTeamProfileSchema>
 
+export const WorkModeCostTierSchema = z.enum(['light', 'standard', 'intensive'])
+export type WorkModeCostTier = z.infer<typeof WorkModeCostTierSchema>
+
+export const WorkModePolicyHintSchema = z.enum(['default', 'readonly_first', 'approval_gated'])
+export type WorkModePolicyHint = z.infer<typeof WorkModePolicyHintSchema>
+
+export const WorkModeManifestSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9-]{1,63}$/),
+  title: z.string().min(1).max(80),
+  subtitle: z.string().min(1).max(200),
+  skillName: z.string().regex(/^[a-z][a-z0-9-]{1,63}$/),
+  defaultCollabMode: z.enum(['teamwork', 'swarm']).optional(),
+  costTier: WorkModeCostTierSchema,
+  policyHint: WorkModePolicyHintSchema.optional(),
+  isDefault: z.boolean().optional(),
+})
+export type WorkModeManifest = z.infer<typeof WorkModeManifestSchema>
+
+export function resolveDefaultWorkMode(
+  container: { workModes?: readonly WorkModeManifest[] } | null | undefined,
+): WorkModeManifest | null {
+  const list = container?.workModes
+  if (!Array.isArray(list) || list.length === 0) return null
+  return list.find((m) => m.isDefault === true) ?? list[0] ?? null
+}
+
+export function findWorkModeById(
+  container: { workModes?: readonly WorkModeManifest[] } | null | undefined,
+  workModeId: string | null | undefined,
+): WorkModeManifest | null {
+  const clean = typeof workModeId === 'string' ? workModeId.trim() : ''
+  if (!clean) return null
+  return (container?.workModes ?? []).find((m) => m.id === clean) ?? null
+}
+
 export const ContainerDefinitionSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9-]{2,63}$/),
   version: z.string().min(1),
@@ -738,6 +773,7 @@ export const ContainerDefinitionSchema = z.object({
   audioIngest: AudioIngestSubstrateConfigSchema.optional(),
   gatePolicy: GatePolicySchema.optional(),
   agentProfile: AgentTeamProfileSchema.optional(),
+  workModes: z.array(WorkModeManifestSchema).max(16).optional(),
   primitives: z.array(PrimitiveSelectionSchema).min(1),
   intake: z.object({
     fields: z.array(IntakeFieldSchema).default([]),
@@ -896,6 +932,19 @@ export function validateContainerManifest(
         errors.push(`Duplicate agentProfile specialist id: ${specialist.id}`)
       }
       specialistIds.add(specialist.id)
+    }
+  }
+
+  if (def.workModes && def.workModes.length > 0) {
+    const modeIds = new Set<string>()
+    let defaultCount = 0
+    for (const mode of def.workModes) {
+      if (modeIds.has(mode.id)) errors.push(`Duplicate workMode id: ${mode.id}`)
+      modeIds.add(mode.id)
+      if (mode.isDefault) defaultCount += 1
+    }
+    if (defaultCount > 1) {
+      errors.push(`ContainerDefinition.workModes may declare at most one isDefault=true mode (got ${defaultCount})`)
     }
   }
 

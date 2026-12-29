@@ -65,6 +65,7 @@ export const MilestoneEventBodySchema = z.object({
   progress: z.number().int().min(0).max(100).optional(),
   summary: z.string().optional(),
   lane: EventLaneSchema.optional(),
+  meta: z.record(z.string(), z.unknown()).optional(),
 })
 export type MilestoneEventBody = z.infer<typeof MilestoneEventBodySchema>
 
