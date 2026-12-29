@@ -1,7 +1,7 @@
 ---
 name: multi-prototype-race
 description: >-
-  Intensive visual exploration mode for miniprogram-devops-v1 (小工坊): build
+  Domain craft skill for visual exploration on miniprogram-devops-v1 (小工坊): build
   2 to 3 genuinely distinct, interactive visual prototypes in parallel BEFORE
   wiring backend APIs or databases, let the customer click and compare live
   directions, and promote only the chosen winner or blend into production code.
@@ -30,7 +30,7 @@ description: >-
   with plain design rationales — never expose internal tool names, sub-agent
   tiers, or workspace internals.
 
-## 2. Stage 1 — Lock Functional Core & Diverge Aesthetic DNA
+## 2. Lock Functional Core & Diverge Aesthetic DNA
 
 1. **Freeze Shared Business Core**: Pin the exact 1–3 screens (e.g., Home +
    Browse/Detail + Primary Action, or Game Start + Core Play Loop + Result HUD)
@@ -49,7 +49,7 @@ description: >-
    mini-program proportions for WeChat Mini-Program, and playable aspect-locked
    touch/mouse canvas for WeChat Mini-Game.
 
-## 3. Stage 2 — Parallel Self-Contained Interactive Prototypes
+## 3. Parallel Self-Contained Interactive Prototypes
 
 - **Isolated Parallel Tracks**: Build each candidate in its own directory
   (`working/prototypes/proto-a/`, `proto-b/`, `proto-c/`) via parallel
@@ -74,7 +74,7 @@ description: >-
 - **Zero Secrets**: Keep all placeholder AppIDs and API URLs strictly sanitized
   (`wx0000000000000000`, `example.com`).
 
-## 4. Stage 3 — Visual Comparison Matrix & Soft Selection Card
+## 4. Visual Comparison & Trait Blending
 
 Present a scannable trade-off matrix in chat:
 
@@ -92,7 +92,7 @@ Present a scannable trade-off matrix in chat:
 - **Welcome Trait Blending**: Actively invite mixing traits across prototypes
   so the locked visual tokens capture the best of all worlds before coding.
 
-## 5. Stage 4 — Winner Promotion, Cleanup & Production Handoff
+## 5. Winner Promotion, Cleanup & Production Handoff
 
 1. **Promote Only the Winner**: Extract the chosen palette, typography scale,
    spacing tokens, layout hierarchy, and interaction components directly into
@@ -105,7 +105,7 @@ Present a scannable trade-off matrix in chat:
    build (`vite:build` / `npm:build` / `miniprogram-ci preview`), refresh live
    canvas preview, and continue smoothly in `对齐迭代` rhythm.
 
-## 6. Anti-Patterns & Completion Checklist
+## 6. Guardrails & Quality Check
 
 - **Never Do**: Never wire backend databases/auth before visual lock; never
   ship 3 color-swapped clones; never use broken external CDNs or unsafe `.innerHTML`.

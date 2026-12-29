@@ -1,7 +1,7 @@
 ---
 name: readonly-ops-diagnose
 description: >-
-  Safety-first readonly_first ops mode for miniprogram-devops-v1 (小工坊):
+  Safety-first read-only ops skill for miniprogram-devops-v1 (小工坊):
   diagnose customer servers strictly read-only first using ops inspect/log tools
   and ssh-workspace read-only primitives, deliver an evidence-backed root-cause
   report, and require a human approval card plus rollback plan before any change.
@@ -28,7 +28,7 @@ description: >-
 - **Zero Internal Jargon**: Speak in calm, clear operational Chinese — never
   expose internal tool names, policy enums, or prompt tags to the customer.
 
-## 2. Stage 1 — Symptom-Matched Read-Only Triage
+## 2. Symptom-Matched Read-Only Triage
 
 Run focused read-only probes matched to the reported symptom (avoid noisy blind
 sweeps):
@@ -44,7 +44,7 @@ sweeps):
   -> `serverHealth[]` (preserving `"recipeFamily": "miniprogram_devops"`) so
   the customer sees structured host health cards on the canvas right away.
 
-## 3. Stage 2 — Evidence-Backed Root-Cause Brief
+## 3. Evidence-Backed Root-Cause Brief
 
 Deliver a crisp, structured diagnostic report with zero speculation:
 1. **当前现象与影响面**：Exact affected host, domain, service/container, and
@@ -60,7 +60,7 @@ Deliver a crisp, structured diagnostic report with zero speculation:
 If diagnosis shows no change is needed or the customer only requested a routine
 health check, **stop cleanly right here** — zero mutations!
 
-## 4. Stage 3 — Hard Approval Gate Before Any Server Change
+## 4. Hard Approval Gate Before Any Server Change
 
 Whenever fixing the issue requires editing a config, reloading `nginx`/`caddy`,
 restarting `systemd`/`docker`/`compose`, freeing disk, or rolling back:
@@ -75,7 +75,7 @@ restarting `systemd`/`docker`/`compose`, freeing disk, or rolling back:
      copy-paste runnable command restoring the prior config/image/state and how
      recovery will be verified.
 
-## 5. Stage 4 — Controlled Execution, Post-Check & Audit Receipt
+## 5. Controlled Execution, Post-Check & Audit Receipt
 
 1. **Execute Strictly With Approved `approvalCardId`**: Run
    `container_ops_execute` (`approvalCardId`, `rollbackCommand`, `rollbackNote`
@@ -91,7 +91,7 @@ restarting `systemd`/`docker`/`compose`, freeing disk, or rolling back:
    check is missing from platform ops tools, report it cleanly via
    `container_report_feedback` (`user.feedback`) with zero secrets.
 
-## 6. Completion Checklist
+## 6. Safety Verification Check
 
 - [ ] 100% read-only triage completed first (`container_ops_inspect`, `container_ops_logs`, `ssh-workspace` read-only primitives).
 - [ ] `deliverables/ops-decision.json` `serverHealth[]` updated; concise evidence-backed root-cause brief delivered.

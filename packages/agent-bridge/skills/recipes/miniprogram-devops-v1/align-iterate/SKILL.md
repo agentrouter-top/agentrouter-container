@@ -1,7 +1,7 @@
 ---
 name: align-iterate
 description: >-
-  Default work mode for miniprogram-devops-v1 (小工坊): align target mix across
+  Domain craft skill for miniprogram-devops-v1 (小工坊): align target mix across
   Web/H5, WeChat Mini-Program, WeChat Mini-Game, and Backend/Server Ops, build
   verifiable vertical slices, keep canvas previews live (webPreviews and
   previewQr), and enforce read-only inspect versus approval-gated release rules.
@@ -14,7 +14,7 @@ description: >-
 > milestone, and protect every upload or server mutation behind human approval
 > and a runnable rollback command.
 
-## 1. Stage 1 — Soft Target-Mix Alignment (Inherit If Already Settled)
+## 1. Natural Target-Mix Alignment (Inherit If Already Settled)
 
 - **Inspect Existing Workspace First**: Read `working/README.md`,
   `working/ops/targets.example.json`, `deliverables/ops-decision.json`, and
@@ -49,7 +49,7 @@ allowlisted (`shell: false`) presets:
 | 微信小游戏 | `working/minigame/` | `container_mp_preview` (`projectType: 'miniGame'`) | `previewQr` (`projectType: 'miniGame'`) |
 | 服务器与接口 | `working/ops/` | `container_ops_inspect`, `container_ops_logs`, approval-gated `container_ops_execute` | `serverHealth[]` & `deployReceipts[]` |
 
-## 3. Stage 2 — Vertical-Slice Engineering & Local Verification
+## 3. Vertical-Slice Engineering & Local Verification
 
 - **Sketch Module Blueprints Before Heavy Wiring**: On multi-target or multi-module apps, outline crisp module boundaries and API contracts (`working/modules/` or `working/README.md`) first so Web, Mini-Program/Mini-Game, and Backend slices stay cleanly decoupled.
 - **Deliver Runnable Vertical Slices**: Ship one cohesive, testable user slice
@@ -63,7 +63,7 @@ allowlisted (`shell: false`) presets:
   checks, and log scanning; reserve heavy reasoning for architecture, tricky
   state bugs, and cross-target contracts.
 
-## 4. Stage 3 — Live Canvas Preview Sync (`deliverables/ops-decision.json`)
+## 4. Live Canvas Preview Sync (`deliverables/ops-decision.json`)
 
 Always keep `deliverables/ops-decision.json` valid JSON preserving
 `"recipeFamily": "miniprogram_devops"`:
@@ -80,7 +80,7 @@ Always keep `deliverables/ops-decision.json` valid JSON preserving
   show the plain-Chinese setup checklist calmly while continuing full local
   coding and Web/mock verification.
 
-## 5. Stage 4 — Read-Only Inspect vs Approval-Gated Release + Feedback Loop
+## 5. Read-Only Inspect vs Approval-Gated Release & Feedback Loop
 
 - **Read-Only Ops Anytime**: `container_ops_inspect` (`uptime`, `df_h`,
   `free_m`, `docker_ps`, `systemctl_status`, `nginx_test`, `http_health`,
@@ -104,11 +104,10 @@ Always keep `deliverables/ops-decision.json` valid JSON preserving
   `container_report_feedback` (`user.feedback`) with concise context and zero
   secrets.
 
-## 6. Natural Mode Handoffs & Completion Checklist
+## 6. Natural Collaborations & Quality Check
 
-- Suggest `多原型视觉赛马` when visual direction is open-ended; suggest
-  `红蓝上线审计` before formal launch; switch to `只读诊断与审批运维` for live
-  production troubleshooting.
+- Offer `multi-prototype-race` when visual direction is open-ended, `red-blue-release-audit`
+  before formal launch, and `readonly-ops-diagnose` for live server troubleshooting.
 - [ ] Target mix & stack aligned (or inherited cleanly); vertical slice built and tested.
 - [ ] `deliverables/ops-decision.json` updated with valid `"recipeFamily": "miniprogram_devops"` and refreshed previews.
 - [ ] Zero secrets in files/chat; all uploads and server mutations strictly gated behind approval + rollback.

@@ -1,7 +1,7 @@
 ---
 name: red-blue-release-audit
 description: >-
-  Intensive pre-launch QA mode for miniprogram-devops-v1 (小工坊): run an
+  Domain QA skill for pre-launch audit on miniprogram-devops-v1 (小工坊): run an
   independent Red Team security, black-box UX, and infra readiness critique,
   drive Blue Team fixes to 0 P0 and 0 P1 with regression verification, and gate
   actual release behind an explicit human approval card and rollback command.
@@ -14,7 +14,7 @@ description: >-
 > proof, and **never** execute an upload or server deployment without an
 > approved human gate and a concrete rollback command.
 
-## 1. Stage 1 — Freeze Release Scope & Read-Only Pre-Flight
+## 1. Freeze Release Scope & Read-Only Pre-Flight
 
 1. **Inventory Exact Release Targets**: Pin every artifact shipping in this
    release — Web/H5 static/SSR bundle, WeChat Mini-Program or Mini-Game package
@@ -32,7 +32,7 @@ description: >-
    cards in crisp plain Chinese — never expose internal tool IDs, prompt tags,
    or skill paths.
 
-## 2. Stage 2 — Independent Red Team Audit (5-Domain Adversarial Rubric)
+## 2. Independent Red Team Audit (5-Domain Adversarial Rubric)
 
 Dispatch an **uninvolved Red Team reviewer** (fresh isolated context with
 `heavy`/`inherit` reasoning — never letting the feature author self-certify)
@@ -70,7 +70,7 @@ black-box repro steps) — zero vague complaints:
 | `P2` | 非阻断体验打磨或次要边缘加固建议 | 透明记录，不阻断发布 |
 | `待客户侧处理` | 客户自有域名 DNS、备案、微信后台合法域名白名单或外部证书续签 | 单列说明，避免无效死循环 |
 
-## 4. Stage 3 — Blue Team Closure to `0 P0 / 0 P1` (Max 2 Rounds)
+## 4. Blue Team Closure to `0 P0 / 0 P1` (Max 2 Rounds)
 
 1. **Fix With Regression Proof**: Blue Team patches **100% of author-fixable
    `P0` and `P1` defects**, re-runs typecheck/tests/builds, and refreshes
@@ -83,7 +83,7 @@ black-box repro steps) — zero vague complaints:
    execution while any author-fixable `P0` or `P1` remains open (`0 P0 / 0 P1`
    mandatory!).
 
-## 5. Stage 4 — Approval Gate Card & Controlled Execution
+## 5. Approval Gate Card & Controlled Execution
 
 1. **Present Concise Audit Scorecard**: Show `P0 / P1 / P2` found vs closed
    (`0 P0 / 0 P1`), key security/UX fixes verified, any residual `P2` /
@@ -103,7 +103,7 @@ black-box repro steps) — zero vague complaints:
      `deployReceipts[]` (`"recipeFamily": "miniprogram_devops"`) and confirm
      live post-release health.
 
-## 6. Completion Checklist
+## 6. Release Readiness Check
 
 - [ ] Read-only baseline & independent 5-domain Red Team audit completed with concrete proof.
 - [ ] All author-fixable `P0` & `P1` findings closed (`0 P0 / 0 P1`) and independently verified.

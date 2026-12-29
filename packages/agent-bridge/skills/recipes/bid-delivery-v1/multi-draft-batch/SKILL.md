@@ -1,7 +1,7 @@
 ---
 name: multi-draft-batch
 description: >-
-  Intensive parallel-racing work mode for bid-delivery-v1 (小书桌): generate
+  Domain craft skill for bid-delivery-v1 (小书桌): generate
   2 to 3 genuinely differentiated strategic or structural candidate drafts in
   parallel, present a clear comparison matrix for selection or trait crossover,
   and converge full drafting depth onto the single winning synthesis.
@@ -30,7 +30,7 @@ description: >-
   (`方案 A / B / C`、核心主张、评委视角适配度、取舍对比) — never expose
   internal tool names, model tiers, workspace paths, or skill identifiers.
 
-## 2. Stage 1 — Lock Shared Facts & Define True Divergence Axes
+## 2. Lock Shared Facts & Define True Divergence Axes
 
 1. **Single Fact & Contract Baseline (`modular-doc-engineering` Floor)**:
    - Extract raw specs (`container_office_extract`), Vault proof points
@@ -52,7 +52,7 @@ description: >-
    sharp question first; otherwise launch the parallel race directly with
    clearly contrasted themes.
 
-## 3. Stage 2 — Parallel Candidate Generation & Isolation
+## 3. Parallel Candidate Generation & Isolation
 
 - **Isolated Candidate Tracks**: Dispatch independent parallel workers
   (`container_dispatch_specialist` / `invoke_subagent` / `swarm` isolated
@@ -73,7 +73,7 @@ description: >-
   locked facts ledger and tag unverified assumptions `[待确认]` — never invent
   flattering figures to make one variant look artificially stronger.
 
-## 4. Stage 3 — Comparison Matrix & Soft Selection / Crossover
+## 4. Side-by-Side Comparison & Trait Crossover
 
 Present a compact side-by-side table in chat so the customer decides quickly:
 
@@ -90,7 +90,7 @@ Present a compact side-by-side table in chat so the customer decides quickly:
 - **Encourage Trait Crossover**: Blending traits ("保留 A 的合规响应骨架，吸收
   B 的架构图解与案例开篇") often beats any single draft — welcome crossover!
 
-## 5. Stage 4 — Single-Winner Convergence & Official Pack Hygiene
+## 5. Single-Winner Convergence & Official Pack Hygiene
 
 1. **Commit Production Depth to Winner Only**: Once selected or blended, update
    `working/doc-contract.md` with the winning thesis and allocate full
@@ -104,9 +104,9 @@ Present a compact side-by-side table in chat so the customer decides quickly:
    (plus `container_office_render_verify` on complex layouts); refresh
    `deliverables/README.md` with the chosen direction and `[待确认]` items.
 
-## 6. Mid-Chat Switch & Completion Checklist
+## 6. Mid-Conversation Entry & Quality Check
 
-- **Mid-Chat Entry**: Preserve the existing draft as **Baseline A** and race
+- **Building on an Existing Draft**: Preserve the customer's current draft as **Baseline A** and race
   **1–2 bold contrasting directions (B / C)** against it rather than throwing
   away prior customer work.
 - **Never Do**: Never race 3 synonym clones; never expand all 3 into full

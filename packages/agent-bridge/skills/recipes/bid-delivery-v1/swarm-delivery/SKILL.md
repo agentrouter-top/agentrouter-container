@@ -1,7 +1,7 @@
 ---
 name: swarm-delivery
 description: >-
-  Intensive multi-agent autonomous Swarm delivery mode for bid-delivery-v1
+  Domain craft skill for multi-agent parallel delivery on bid-delivery-v1
   (小书桌): lock a shared working/doc-contract.md via modular-doc-engineering,
   decompose large bids or full-case packages into exclusive non-overlapping
   modules, run parallel specialists with an independent verifier loop, and
@@ -15,20 +15,20 @@ description: >-
 > into strictly non-overlapping modules, pair parallel authors with an
 > independent verifier loop, and converge into one seamless, verified package.
 
-## 1. When Swarm Mode Shines (and Proportional Discipline)
+## 1. When Parallel Swarm Delivery Shines
 
 - **Best Fit**: Multi-chapter tenders (30–200+ pages), multi-deliverable packs
   (Technical Proposal + Commercial Table + Architecture Slides + SLA Matrix),
   or tight-deadline full-case projects where parallel specialization multiplies
   throughput and depth.
-- **Avoid Overkill on Trivial Tasks**: If the user switches to `蜂群模式` on a
-  tiny 1-page note or typo fix, handle it cleanly without spawning idle workers.
+- **Avoid Overkill on Trivial Tasks**: For tiny 1-page notes or localized edits,
+  execute directly without spawning idle parallel workers.
 - **Zero Internal Jargon**: Report swarm progress to the customer in calm,
   plain business milestones (审标拆解已完成、核心技术与实施章节并行编制中、
   独立质检核验已通过) — never expose internal agent IDs, prompt tags, tool
   names, or board mechanics.
 
-## 2. Stage 1 — Lock Shared Contract First (`modular-doc-engineering` Floor)
+## 2. Lock Shared Contract First (`modular-doc-engineering` Floor)
 
 Never unleash parallel specialists before locking the shared ground truth!
 Activate `modular-doc-engineering` first:
@@ -50,7 +50,7 @@ Activate `modular-doc-engineering` first:
    parallel drafting; if requirements are complete, proceed immediately and
    stream milestone updates.
 
-## 3. Stage 2 — Exclusive Non-Overlapping Module Partitioning
+## 3. Exclusive Non-Overlapping Module Partitioning
 
 Partition the work cleanly (inheriting any locked `working/modules/<name>.md` blueprints built during `skeleton-blueprint` when present) so **no two specialists ever edit the same file**:
 
@@ -68,7 +68,7 @@ Partition the work cleanly (inheriting any locked `working/modules/<name>.md` bl
   (`container_dispatch_specialist` / `invoke_subagent`) while staying free in
   chat to answer customer questions or absorb mid-flight feedback.
 
-## 4. Stage 3 — Autonomous Parallel Drafting + Independent Verifier Loop
+## 4. Parallel Drafting & Independent Verifier Loop
 
 1. **Wave Execution**: Run independent chapter/artifact specialists in parallel
    against the locked contract. Every specialist cites source evidence or
@@ -87,7 +87,7 @@ Partition the work cleanly (inheriting any locked `working/modules/<name>.md` bl
    Escalate genuine client-only decisions or missing stamped originals cleanly
    rather than guessing.
 
-## 5. Stage 4 — Integrated Build, Export & Clean Executive Summary
+## 5. Integrated Build, Export & Clean Executive Summary
 
 1. **Deterministic Integration Gate**: Stitch sources via
    `container_doc_assemble`, run `container_doc_lint` and `container_doc_ci_run`
@@ -103,7 +103,7 @@ Partition the work cleanly (inheriting any locked `working/modules/<name>.md` bl
    deliverables produced, scoring/veto coverage status, verifier issues caught
    and closed, explicit `待客户补件 / 待确认清单`, and recommended next step.
 
-## 6. Completion Checklist
+## 6. Quality Check
 
 - [ ] `working/doc-contract.md` and `container_facts_ledger` locked before parallel fan-out.
 - [ ] All modules partitioned with strict exclusive file ownership; zero overwrite collisions.

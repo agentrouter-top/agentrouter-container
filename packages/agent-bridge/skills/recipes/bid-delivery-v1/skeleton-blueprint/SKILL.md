@@ -1,7 +1,7 @@
 ---
 name: skeleton-blueprint
 description: >-
-  Default work mode for bid-delivery-v1 (小书桌): actively build concrete module
+  Domain craft skill for bid-delivery-v1 (小书桌): actively build concrete module
   design blueprints in the workspace while chatting (working/doc-contract.md and
   working/modules/<name>.md with explicit scope, inputs/outputs, and boundaries)
   instead of vague Q&A, preparing crisp handoff into swarm-delivery or drafting.
@@ -30,7 +30,7 @@ bound Audience/Evaluator Personas (`container_persona_bindings`) first:
   terms (统一口径表、模块设计稿、章节边界、评分点覆盖、待确认项) — never
   expose internal tool names, workspace file paths, IDs, or skill names.
 
-## 2. Stage 1 — Establish Shared Contract & Live Blueprint Skeleton
+## 2. Build the Shared Contract & Live Module Blueprints
 
 On Turn 1, do **not** ask 6 open-ended questions empty-handed! Immediately draft
 concrete working artifacts paired with `modular-doc-engineering`:
@@ -54,7 +54,7 @@ concrete working artifacts paired with `modular-doc-engineering`:
      points to be produced during full drafting.
    - **Open `[待确认]` Slots**: Concrete client-only inputs still needed.
 
-## 3. Stage 2 — Shape the Skeleton Live With Visual Options (Not Vague Q&A)
+## 3. Shape the Skeleton Live With Concrete Options (Not Vague Q&A)
 
 - **Show Concrete Design Options at Each Decision Point**: Whenever a module's
   framing, emphasis, or layout has meaningful trade-offs, present 2–3 concrete
@@ -72,18 +72,18 @@ concrete working artifacts paired with `modular-doc-engineering`:
   points, and key tables first — only expand a module into full prose once its
   blueprint is confirmed (or when the user says "骨架定了，按推荐开始写").
 
-## 4. Stage 3 — Clean 1-Click Handoff Into Execution Modes
+## 4. Natural Transition Into Drafting & Parallel Execution
 
 Once `working/doc-contract.md` and `working/modules/*.md` have clean,
 non-overlapping boundaries, surface a crisp **Skeleton Readiness Summary**
 (module list, rubric coverage status, remaining `[待确认]` items) and offer a
 smooth next step via `container_post_card`:
 
-- **Switch to `蜂群模式` (`swarm-delivery`)**: Recommended for large multi-
+- **Parallel Swarm Drafting (`swarm-delivery`)**: Ideal for large multi-
   chapter bids or full-case packs — parallel specialists consume each locked
   `working/modules/<name>.md` blueprint directly with zero overlap and an
   independent verifier loop.
-- **Switch to `多方案赛马` (`multi-draft-batch`)**: Recommended when 2–3
+- **Multi-Draft Comparison (`multi-draft-batch`)**: Ideal when 2–3
   competing visual or strategic narratives for key modules should be raced
   side by side before locking the final direction.
 - **Continue Incrementally in Place**: If the user prefers drafting one
@@ -93,7 +93,7 @@ smooth next step via `container_post_card`:
   `container_doc_ci_run` + `container_doc_build`, and keep `deliverables/README.md`
   current at versionless paths.
 
-## 5. Anti-Patterns & Completion Checklist
+## 5. Quality Guardrails & Reference Check
 
 - **Never Do**: Never ask vague open-ended questionnaires without putting a
   concrete draft skeleton on disk; never rush into full unaligned prose; never
@@ -101,4 +101,4 @@ smooth next step via `container_post_card`:
 - [ ] `working/doc-contract.md` and `container_facts_ledger` established with RFP traceability map.
 - [ ] Per-module blueprints (`working/modules/<name>.md`) written with clear scope, inputs/outputs, and boundaries.
 - [ ] Customer shaped the skeleton via concrete options/drafts rather than abstract Q&A.
-- [ ] Blueprint boundaries clean and ready for 1-click handoff into `swarm-delivery`, `multi-draft-batch`, or incremental drafting.
+- [ ] Blueprint boundaries clean and ready to flow naturally into `swarm-delivery`, `multi-draft-batch`, or incremental drafting.
