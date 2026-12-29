@@ -16,15 +16,48 @@ import { AGENT_MESH_SCHEMA_STATEMENTS } from './domains/signals/agent-mesh-schem
 import { TREE_CRUD_SCHEMA_STATEMENTS } from './domains/spaces/tree-crud-schemas.ts'
 import { WATCH_LEASES_SCHEMA_STATEMENTS } from './domains/handoff/watch-leases-schema.ts'
 
-export function createDatabasePool(databaseUrl: string): Pool {
+export function sanitizeDatabaseErrorMessage(err: unknown): string {
+  const rawMessage = err instanceof Error ? err.message : String(err)
+  const rawCode =
+    err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : ""
+  const prefix = rawCode && !rawMessage.includes(rawCode) ? `[${rawCode}] ` : ""
+  return (prefix + rawMessage)
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\b((?:postgres(?:ql)?|https?):\/\/)([^@\s/]+)@/gi, "$1[REDACTED]@")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+    .replace(
+      /(["']?\b(?:password|passwd|pwd|secret|token|api[_-]?key|authorization)\b["']?\s*[:=]\s*["']?)(?!Bearer\b|Basic\b|\[REDACTED\])([^"'\s&;,}]+)/gi,
+      "$1[REDACTED]",
+    )
+    .slice(0, 300)
+}
+
+export function createDatabasePool(
+  databaseUrl: string,
+  options?: { onPoolError?: (sanitizedMessage: string, err: Error) => void },
+): Pool {
   const envMax = Number(process.env.PG_POOL_MAX)
   const max = Number.isInteger(envMax) && envMax > 0 ? envMax : 16
-  return new Pool({
+  const pool = new Pool({
     connectionString: databaseUrl,
     max,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
   })
+  pool.on("error", (err) => {
+    const safeMsg = sanitizeDatabaseErrorMessage(err)
+    if (options?.onPoolError) {
+      options.onPoolError(safeMsg, err)
+      return
+    }
+    // Guard against uncaught EventEmitter "error" crashes when idle PG/PgBouncer sockets drop.
+    console.error(`[db] idle pool client error: ${safeMsg}`)
+  })
+  return pool
 }
 
 const SCHEMA_STATEMENTS: string[] = [
@@ -780,7 +813,6 @@ const SCHEMA_STATEMENTS: string[] = [
   ...DUAL_POOL_SCHEMA_STATEMENTS,
   ...UNIFIED_PLAN_SCHEMA_STATEMENTS,
   ...OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS,
-  ...ARTIFACTS_SCHEMA_STATEMENTS,
 ]
 
 // Stable 2x int32 Postgres advisory lock keys ('arct', 'sche') to serialize concurrent
@@ -1027,7 +1059,7 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
     await client.query('COMMIT')
     seededReleasePools.add(pool)
   } catch (err) {
-    await client.query('ROLLBACK')
+    await client.query('ROLLBACK').catch(() => {})
     throw err
   } finally {
     client.release()
