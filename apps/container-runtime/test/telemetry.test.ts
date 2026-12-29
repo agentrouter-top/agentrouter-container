@@ -38,6 +38,10 @@ async function createTestDatabase(): Promise<TestDatabase> {
     }
   }
 
+  // PGLiteSocketServer defaults to maxConnections=1; pin PG_POOL_MAX=1 so pg.Pool queues
+  // concurrent queries instead of opening a second socket that PGlite rejects with ECONNRESET.
+  const prevPoolMax = process.env.PG_POOL_MAX
+  process.env.PG_POOL_MAX = '1'
   const pglite = new PGlite()
   await pglite.waitReady
   const socketServer = new PGLiteSocketServer({ db: pglite, host: '127.0.0.1', port: 0 })
@@ -45,14 +49,21 @@ async function createTestDatabase(): Promise<TestDatabase> {
   const rawConn = socketServer.getServerConn()
   const portMatch = rawConn.match(/:(\d+)$/)
   if (!portMatch) {
+    if (prevPoolMax === undefined) delete process.env.PG_POOL_MAX
+    else process.env.PG_POOL_MAX = prevPoolMax
     throw new Error(`Unexpected PGLiteSocketServer conn: ${rawConn}`)
   }
   const databaseUrl = `postgres://postgres@127.0.0.1:${portMatch[1]}/postgres`
   return {
     databaseUrl,
     close: async () => {
-      await socketServer.stop()
-      await pglite.close()
+      try {
+        await socketServer.stop()
+        await pglite.close()
+      } finally {
+        if (prevPoolMax === undefined) delete process.env.PG_POOL_MAX
+        else process.env.PG_POOL_MAX = prevPoolMax
+      }
     },
   }
 }
