@@ -136,29 +136,42 @@ export function renderBillingSettingsPanel(
 
   const rows = []
   if (billingOn) {
-    const packDesc =
-      quota.packCount > 0
-        ? `当前可用余额 ${quota.balanceText} · 已启用 ${quota.packCount} 个项目加量包，额度平滑衔接。`
-        : `当前可用余额 ${quota.balanceText} · 支持按需充值或增购项目加量包`
-    rows.push(
-      h('div', { class: 'v5-sc-kv-row' }, [
-        h('div', { class: 'v5-sc-kv-copy' }, [
-          h('div', { class: 'v5-sc-kv-title', text: '账户余额与透明账单' }, [], d),
-          h('div', { id: 'v5-sc-billing-balance-sub', class: 'v5-sc-kv-sub', text: packDesc }, [], d),
+    if (quota.monthlyPassOnly) {
+      rows.push(
+        h('div', { class: 'v5-sc-kv-row' }, [
+          h('div', { class: 'v5-sc-kv-copy' }, [
+            h('div', { class: 'v5-sc-kv-title', text: '月卡专享计费保护' }, [], d),
+            h('div', { id: 'v5-sc-billing-balance-sub', class: 'v5-sc-kv-sub', text: '仅消耗免费体验额度与月卡池 · 绝不扣除按量钱包' }, [], d),
+          ], d),
         ], d),
-        h('button', {
-          id: 'v5-sc-btn-open-wallet',
-          type: 'button',
-          class: 'v5-sc-btn-soft',
-          text: '查看完整账单与充值 ↗',
-          on: {
-            click: () => {
-              onClose?.()
-              onOpenBillingModal?.('wallet')
+      )
+    } else {
+      const packDesc =
+        quota.packCount > 0
+          ? `当前可用余额 ${quota.balanceText} · 已启用 ${quota.packCount} 个项目加量包，额度平滑衔接。`
+          : `当前可用余额 ${quota.balanceText} · 支持按需充值或增购项目加量包`
+      rows.push(
+        h('div', { class: 'v5-sc-kv-row' }, [
+          h('div', { class: 'v5-sc-kv-copy' }, [
+            h('div', { class: 'v5-sc-kv-title', text: '账户余额与透明账单' }, [], d),
+            h('div', { id: 'v5-sc-billing-balance-sub', class: 'v5-sc-kv-sub', text: packDesc }, [], d),
+          ], d),
+          h('button', {
+            id: 'v5-sc-btn-open-wallet',
+            type: 'button',
+            class: 'v5-sc-btn-soft',
+            text: '查看完整账单与充值 ↗',
+            on: {
+              click: () => {
+                onClose?.()
+                onOpenBillingModal?.('wallet')
+              },
             },
-          },
-        }, [], d),
-      ], d),
+          }, [], d),
+        ], d),
+      )
+    }
+    rows.push(
       h('div', { class: 'v5-sc-kv-row' }, [
         h('div', { class: 'v5-sc-kv-copy' }, [
           h('div', { class: 'v5-sc-kv-title', text: '套餐档位与协同模式' }, [], d),

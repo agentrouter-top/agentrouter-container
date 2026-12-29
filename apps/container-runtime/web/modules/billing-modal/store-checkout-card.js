@@ -129,7 +129,14 @@ export function createSafeExternalCtaLink({ href, label, className, dataset = {}
 
 export function renderStoreCheckoutCard(container, { billing, activeAccount, isOrg = false }) {
   const authorityMode = resolveBillingAuthorityMode(billing)
-  const { checkoutUrl, topUpUrl } = extractStoreCheckoutUrls(billing)
+  const passOnly = Boolean(
+    billing?.monthlyPassOnly === true ||
+    billing?.allowWalletDraw === false ||
+    billing?.billingSnapshot?.wallet?.allowWalletDraw === false ||
+    billing?.topupConfig?.allowWalletDraw === false,
+  )
+  const { checkoutUrl, topUpUrl: rawTopUpUrl } = extractStoreCheckoutUrls(billing)
+  const topUpUrl = passOnly ? null : rawTopUpUrl
   const card = makeEl('section', 'drawer-studio-card billing-topup-card billing-store-checkout-card')
   card.dataset.billingAuthorityMode = authorityMode
 
@@ -148,7 +155,7 @@ export function renderStoreCheckoutCard(container, { billing, activeAccount, isO
     makeEl(
       'p',
       'muted small',
-      '套餐升级与余额充值由 AgentRouter 官方账单中心统一受理；支付完成后额度将自动同步至本工作台，暂停项目也会立即恢复。',
+      passOnly ? '月卡开通与升级由 AgentRouter 官方账单中心统一受理；仅使用免费体验额度与月卡池，绝不扣除按量钱包。' : '套餐升级与余额充值由 AgentRouter 官方账单中心统一受理；支付完成后额度将自动同步至本工作台，暂停项目也会立即恢复。',
     ),
   )
 

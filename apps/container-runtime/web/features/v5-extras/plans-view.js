@@ -119,6 +119,8 @@ export function createPlansViewController({
       workerQuotaState: lqState,
       laneQuota: config.laneQuota,
       billingAuthorityMode: config.billingAuthorityMode,
+      allowWalletDraw: config.allowWalletDraw !== false,
+      monthlyPassOnly: Boolean(config.monthlyPassOnly),
       storeCheckout: config.storeCheckout,
     }, getWin())
   }
@@ -163,7 +165,7 @@ export function createPlansViewController({
       notifyConfigUpdated()
     } catch (err) {
       const storeUrl = buildTierStoreCheckoutUrl(config, tier.offerId || tier.id)
-      const openPortal = () => { if (config.localPaymentAvailable || !storeUrl) onOpenBillingPortal?.({ tierId: tier.id, billingCycle: config.billingCycle, storeCheckoutUrl: storeUrl || undefined }) }
+      const openPortal = () => { if (!config.monthlyPassOnly && (config.localPaymentAvailable || !storeUrl)) onOpenBillingPortal?.({ tierId: tier.id, billingCycle: config.billingCycle, storeCheckoutUrl: storeUrl || undefined }) }
       if (err?.status === 402 || err?.code === 'insufficient_credits') { emitToast(`余额不足，请充值后再升级「${tier.name}」`, 'warn'); openPortal() }
       else if (err?.status === 401 && state.me && !state.me.authenticated && getWin()?.__v5Shell?.openIdentityDialog) openAuth()
       else if (err?.status === 401 || err?.status === 403 || err?.status === 404) { emitToast(`请前往 AgentRouter 商店完成「${tier.name}」升级`, 'info'); openPortal() }

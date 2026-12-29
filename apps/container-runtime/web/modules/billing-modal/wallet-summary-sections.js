@@ -101,7 +101,7 @@ export function renderActivePayerBar(container, { activeAccount, accounts, isOrg
   container.appendChild(payerCard)
 }
 
-export function renderActivePassHero(container, sub) {
+export function renderActivePassHero(container, sub, passOnly = false) {
   if (!sub || Number(sub.monthlyTokensTotal || 0) <= 0) return
   const total = Number(sub.monthlyTokensTotal)
   const used = Number(sub.monthlyTokensUsed || 0)
@@ -135,7 +135,7 @@ export function renderActivePassHero(container, sub) {
   const passNote = makeEl(
     'p',
     'billing-pass-note',
-    '优先消耗月卡算力（钱包 0 扣费），免单次基础费且支持材料直传；月卡用尽后自动无缝衔接统一钱包按量计费。',
+    passOnly ? '仅消耗免费体验额度与月卡池 · 绝不扣除按量钱包。' : '优先消耗月卡算力（钱包 0 扣费），免单次基础费且支持材料直传；月卡用尽后自动无缝衔接统一钱包按量计费。',
   )
   passHero.append(passHead, track, passMeta, passNote)
   container.appendChild(passHero)
@@ -145,12 +145,22 @@ export function renderWalletMetricsAndPools(container, { billing, wallet, isOrg,
   const metricsGrid = makeEl('div', 'card-metrics-grid billing-metrics-grid')
   const unitCredits = billing?.usageQuotaPolicy?.overageCreditsPerUnit || 100
   const unitTokens = billing?.usageQuotaPolicy?.overageUnitTokens || 10_000
+  const passOnly = Boolean(
+    billing?.monthlyPassOnly === true ||
+    billing?.allowWalletDraw === false ||
+    billing?.billingSnapshot?.wallet?.allowWalletDraw === false,
+  )
   const tiles = zeroCost
     ? [
         { label: '当前计费', value: '¥0', sub: '内测体验期免费' },
         { label: '可用余额', value: formatYuan(wallet.balanceCredits, cpy), sub: '无需充值' },
       ]
-    : [
+    : passOnly
+      ? [
+          { label: '当前计费模式', value: '月卡专享', sub: '仅用免费体验与月卡池' },
+          { label: '钱包保护', value: '绝不扣按量钱包', sub: '开通或升级月卡继续使用' },
+        ]
+      : [
         {
           label: isOrg ? '企业统一余额' : '个人可用余额',
           value: formatYuan(wallet.balanceCredits, cpy),

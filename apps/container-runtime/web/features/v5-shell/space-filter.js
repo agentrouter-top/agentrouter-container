@@ -247,14 +247,32 @@ export function filterPersonalSpaceData(query, s = state) {
 }
 
 export function resolveRailQuotaU1Snapshot() {
-  const activeAcc = state.billing?.activeAccount || null
-  const cpy = Number(state.billing?.creditsPerYuan || state.credits?.account?.creditsPerYuan || 100) || 100
+  const billing = state.billing || null
+  const activeAcc = billing?.activeAccount || null
+  const cpy = Number(billing?.creditsPerYuan || state.credits?.account?.creditsPerYuan || 100) || 100
   const sub = activeAcc?.activeSubscription || null
   const balanceCredits = activeAcc?.balanceCredits ?? state.credits?.account?.balanceCredits
   const snap = state.v5QuotaStatus || null
+  const pools = Array.isArray(billing?.billingSnapshot?.pools) ? billing.billingSnapshot.pools : []
+  const primaryPool = pools.find((p) => Number(p?.totalAmount || 0) > 0) || pools[0] || null
+  const passOnly = Boolean(
+    billing?.monthlyPassOnly === true ||
+    billing?.allowWalletDraw === false ||
+    billing?.laneQuota?.monthlyPassOnly === true ||
+    billing?.laneQuota?.allowWalletDraw === false ||
+    billing?.billingSnapshot?.wallet?.allowWalletDraw === false ||
+    snap?.monthlyPassOnly === true ||
+    snap?.allowWalletDraw === false,
+  )
 
   let remainPct = null
-  if (sub && Number(sub.monthlyTokensTotal || 0) > 0) {
+  if (primaryPool && Number(primaryPool.totalAmount || 0) > 0) {
+    const total = Number(primaryPool.totalAmount)
+    const remaining = primaryPool.remainingAmount !== undefined
+      ? Math.max(0, Number(primaryPool.remainingAmount))
+      : Math.max(0, total - Math.max(0, Number(primaryPool.usedAmount || 0)))
+    remainPct = Math.max(0, Math.min(100, Math.round((remaining / total) * 100)))
+  } else if (sub && Number(sub.monthlyTokensTotal || 0) > 0) {
     const total = Number(sub.monthlyTokensTotal)
     const used = Math.max(0, Number(sub.monthlyTokensUsed || 0))
     remainPct = Math.max(0, Math.min(100, Math.round(((total - used) / total) * 100)))
@@ -273,8 +291,10 @@ export function resolveRailQuotaU1Snapshot() {
     }
   }
 
-  const balanceCny =
-    balanceCredits !== undefined && balanceCredits !== null
+  const isTrialPool = primaryPool?.planKind === 'trial_welcome' || primaryPool?.planKind === 'referral_trial'
+  const balanceCny = passOnly
+    ? null
+    : balanceCredits !== undefined && balanceCredits !== null
       ? `¥${(Math.max(0, Number(balanceCredits)) / cpy).toFixed(2)}`
       : snap?.sharedBalanceCny !== undefined && snap?.sharedBalanceCny !== null
         ? `¥${Math.max(0, Number(snap.sharedBalanceCny) || 0).toFixed(2)}`
@@ -283,11 +303,13 @@ export function resolveRailQuotaU1Snapshot() {
   const isZero =
     snap?.state === 'exhausted' ||
     remainPct === 0 ||
-    (remainPct === null && balanceCredits !== undefined && Number(balanceCredits) <= 0)
+    (remainPct === null && (passOnly || (balanceCredits !== undefined && Number(balanceCredits) <= 0)))
   const isLow = !isZero && (snap?.state === 'low' || (remainPct !== null && remainPct <= 10))
-  const fillPct = remainPct !== null ? remainPct : Number(balanceCredits || 0) > 0 ? 100 : 0
-  const valText =
-    balanceCny && remainPct !== null
+  const fillPct = remainPct !== null ? remainPct : (!passOnly && Number(balanceCredits || 0) > 0) ? 100 : 0
+  const label = isTrialPool ? '免费体验额度' : passOnly ? '月卡额度' : '剩余额度'
+  const valText = passOnly
+    ? (isZero ? '开通月卡' : remainPct !== null ? `剩 ${remainPct}%` : '查看月卡')
+    : balanceCny && remainPct !== null
       ? `${balanceCny} · ${remainPct}%`
       : balanceCny
         ? balanceCny
@@ -295,5 +317,5 @@ export function resolveRailQuotaU1Snapshot() {
           ? `${remainPct}%`
           : '查看明细'
   const tone = isZero ? 'zero' : isLow ? 'low' : 'ok'
-  return { label: '剩余额度', valText, fillPct, remainPct, tone }
+  return { label, valText, fillPct, remainPct, tone, monthlyPassOnly: passOnly }
 }
