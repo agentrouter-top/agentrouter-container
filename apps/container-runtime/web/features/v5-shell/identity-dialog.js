@@ -29,6 +29,7 @@ export function createIdentityDialogController({
   let passwordValue = ''
   let confirmPasswordValue = ''
   let scrimEl = null
+  let renderedAuthKey = ''
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -51,8 +52,19 @@ export function createIdentityDialogController({
     }
   }
 
+  function computeAuthRenderKey() {
+    const authMode = state.me?.authMode || 'local_account'
+    const oidcUrl = typeof state.me?.oidcLoginUrl === 'string' ? state.me.oidcLoginUrl : ''
+    return `${authMode}|${oidcUrl}|${allowSelfSignup() ? '1' : '0'}`
+  }
+
   function handleStateSync() {
-    if (openState && !submitting) render()
+    if (!openState || submitting) return
+    if (state.me?.authenticated && !state.me?.isGuest) {
+      close({ silent: true })
+      return
+    }
+    if (computeAuthRenderKey() !== renderedAuthKey) render()
   }
 
   function updateErrorNode() {
@@ -70,8 +82,10 @@ export function createIdentityDialogController({
     clearEl(host)
     if (!openState) {
       scrimEl = null
+      renderedAuthKey = ''
       return
     }
+    renderedAuthKey = computeAuthRenderKey()
 
     const authMode = state.me?.authMode || 'local_account'
     const isOidc = authMode === 'oidc'

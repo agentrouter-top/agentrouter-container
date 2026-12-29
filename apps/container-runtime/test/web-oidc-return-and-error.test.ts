@@ -178,6 +178,38 @@ describe('Frontend OIDC returnTo & auth_error Recovery + Account Drawer Split', 
     dialog.destroy()
   })
 
+  it('3b. identity-dialog preserves DOM/focus across unrelated v5-state-sync events and auto-closes when authenticated non-guest hydrates', () => {
+    // P1-A: unrelated state-sync in local_account mode must NOT tear down input node (preserves typing focus)
+    state.me = { authenticated: false, authMode: 'local_account' }
+    const { doc, mount } = createMiniDoc()
+    const win = createMockWin('https://xuzhang.agentrouter.top/projects/p1')
+    const dialog = createIdentityDialogController({ mountEl: mount, doc, win, authApi: { isSafeRedirectUrl: () => true } })
+    dialog.open('login')
+    const inputBefore = mount.queryById('v5-ar-in-user')
+    expect(inputBefore).not.toBeNull()
+    win.dispatchEvent({ type: 'xuzhang:v5-state-sync' })
+    expect(mount.queryById('v5-ar-in-user')).toBe(inputBefore)
+
+    // Auth mode transition (null/local -> oidc) DOES re-render cleanly to OIDC button
+    state.me = { authenticated: false, authMode: 'oidc', oidcLoginUrl: '/api/container/v1/auth/oidc/login' }
+    win.dispatchEvent({ type: 'xuzhang:v5-state-sync' })
+    expect(mount.queryById('v5-ar-oidc-submit')).not.toBeNull()
+    dialog.destroy()
+
+    // P1-B: boot auth_error before /me resolves -> auto-closes silently once authenticated non-guest hydrates
+    state.me = null
+    const env2 = createMiniDoc()
+    const win2 = createMockWin('https://xuzhang.agentrouter.top/?auth_error=oidc_state_expired')
+    const onClose = vi.fn()
+    const bootDialog = createIdentityDialogController({ mountEl: env2.mount, doc: env2.doc, win: win2, onClose, authApi: { isSafeRedirectUrl: () => true } })
+    expect(bootDialog.isOpen()).toBe(true)
+    state.me = { authenticated: true, isGuest: false, authMode: 'oidc', subject: 'usr_1' }
+    win2.dispatchEvent({ type: 'xuzhang:v5-state-sync' })
+    expect(bootDialog.isOpen()).toBe(false)
+    expect(onClose).not.toHaveBeenCalled()
+    bootDialog.destroy()
+  })
+
   it('4. account-drawer preserves all 6 exports and wires buildOidcLoginHref + auth_error banner', () => {
     for (const fn of ['renderProjectSwitcher', 'renderQuickUploadView', 'renderAccountSection', 'renderCreditsModalContent', 'renderVaultContent', 'describeSelectedFiles']) {
       expect(typeof (accountDrawerMod as Record<string, unknown>)[fn]).toBe('function')
