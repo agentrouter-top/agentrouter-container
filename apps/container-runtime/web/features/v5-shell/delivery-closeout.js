@@ -1,21 +1,32 @@
 // Calm Porcelain Delivery Close-Out Sheet (`交付终稿`, `supp-06-delivery-closeout.png`).
-// Computes real pre-delivery checklist & real export/download links from active Engineering Repo state.
+// Computes real pre-delivery checklist (incl. non-blocking Doc-CI & Governance pre-flight strip)
+// and real export/download links from active Engineering Repo state.
 // Fires `CustomEvent('xuzhang:trigger-inline-rating', { detail: { trigger: 'delivery_closeout' } })`
 // so FE-4's R1 inline 1-5 rating prompt appears cleanly above C3 without polluting S2-D!
 
-import * as api from '../../modules/api.js'
 import {
-  formatBytes,
   getPreviewAnnotations,
   getPreviewFiles,
   getPreviewProject,
   setInlineRatingState,
   state,
 } from '../../modules/state.js'
+import {
+  buildDeliveryExportRows,
+  buildDeliveryFooter,
+  triggerCompileMasterDoc,
+  triggerReadmeDownload,
+} from './delivery-closeout-exports.js'
+import {
+  createDeliveryGovernanceHelper,
+  deriveGovernanceChecklistRows,
+  dispatchOpenDocGovernance,
+  renderGovernanceChecklistRow,
+} from './delivery-closeout-governance.js'
 import { clearEl, h, resolveDoc, resolveWin } from './dom-utils.js'
 import { computeLatestDeliverableState, downloadLatestDeliverablesBundle } from './latest-bundle-helper.js'
 
-function deriveChecklistItems(project, files, annotations, readme) {
+export function deriveChecklistItems(project, files, annotations, readme) {
   const deliverables = files.filter((f) => f && f.area === 'deliverables')
   const inputs = files.filter((f) => f && f.area === 'inputs')
   const openAnns = annotations.filter(
@@ -66,8 +77,7 @@ function deriveChecklistItems(project, files, annotations, readme) {
   ]
 
   const greenCount = items.filter((it) => it.ok).length
-  const warnCount = items.length - greenCount
-  return { items, greenCount, warnCount, versionLabel }
+  return { items, greenCount, warnCount: items.length - greenCount, versionLabel }
 }
 
 function findPendingDeliveryCardId(events = []) {
@@ -89,6 +99,7 @@ export function createDeliveryCloseoutController({
   viewportMountEl = null,
   doc = null,
   win = null,
+  fetchImpl = null,
   onBackToBrief = null,
   onConfirmRespondCard = null,
   onShowToast = null,
@@ -97,14 +108,23 @@ export function createDeliveryCloseoutController({
   const confirmedByProject = new Map()
   let busy = false
   let packingBundle = false
+  let lastTargetEl = viewportMountEl
 
-  function getDoc() {
-    return resolveDoc(doc)
-  }
+  const getDoc = () => resolveDoc(doc)
+  const getWin = () => resolveWin(win)
 
-  function getWin() {
-    return resolveWin(win)
-  }
+  const governance = createDeliveryGovernanceHelper({
+    getWin,
+    fetchImpl,
+    onShowToast,
+    onUpdated: (pid) => {
+      const active = getPreviewProject() || state.activeProject
+      const currentTarget = lastTargetEl || viewportMountEl
+      if (active?.id === pid && currentTarget?.querySelector?.('#v5-delivery-closeout-sheet')) {
+        render(currentTarget, { skipGovernanceFetch: true })
+      }
+    },
+  })
 
   function dispatchInlineRatingTrigger({ projectId, version, confirmed }) {
     const w = getWin()
@@ -129,40 +149,8 @@ export function createDeliveryCloseoutController({
 
   function isProjectConfirmed(project) {
     if (!project?.id) return false
-    if (confirmedByProject.has(project.id)) {
-      return Boolean(confirmedByProject.get(project.id))
-    }
+    if (confirmedByProject.has(project.id)) return Boolean(confirmedByProject.get(project.id))
     return project.status === 'completed' || project.status === 'delivered'
-  }
-
-  async function triggerCompileMasterDoc(projectId) {
-    try {
-      const compiled = await api.compileProjectMasterDoc(projectId)
-      const blobUrl = URL.createObjectURL(compiled.blob)
-      const d = getDoc()
-      const a = h('a', { href: blobUrl, download: compiled.filename || 'master-doc.docx' }, [], d)
-      d?.body?.appendChild?.(a)
-      a?.click?.()
-      a?.remove?.()
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 2500)
-      onShowToast?.(`开始下载 ${compiled.filename}`, 'ok', 2800)
-    } catch (err) {
-      onShowToast?.(err?.message || '导出 Word 失败，请重试', 'warn', 3600)
-    }
-  }
-
-  function triggerReadmeDownload(project, readme) {
-    const md = readme?.markdown
-    if (!md) return
-    const filename = `${String(project?.title || '项目简报').replace(/[/\\:*?"<>|]+/g, '_')}_README.md`
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
-    const blobUrl = URL.createObjectURL(blob)
-    const d = getDoc()
-    const a = h('a', { href: blobUrl, download: filename }, [], d)
-    d?.body?.appendChild?.(a)
-    a?.click?.()
-    a?.remove?.()
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 2500)
   }
 
   async function confirmDelivery(project, versionLabel) {
@@ -188,9 +176,10 @@ export function createDeliveryCloseoutController({
     }
   }
 
-  function render(targetEl = viewportMountEl) {
+  function render(targetEl = viewportMountEl, { skipGovernanceFetch = false } = {}) {
     const d = getDoc()
     if (!d || !targetEl) return
+    lastTargetEl = targetEl
     clearEl(targetEl)
 
     const project = getPreviewProject() || state.activeProject
@@ -199,421 +188,141 @@ export function createDeliveryCloseoutController({
     const files = getPreviewFiles()
     const annotations = getPreviewAnnotations()
     const readme = state.activeReadme
-    const { items, greenCount, warnCount, versionLabel } = deriveChecklistItems(
-      project,
-      files,
-      annotations,
-      readme,
-    )
+    const baseChecklist = deriveChecklistItems(project, files, annotations, readme)
+    const { items, versionLabel } = baseChecklist
     const confirmed = isProjectConfirmed(project)
+
+    if (!skipGovernanceFetch) {
+      void governance.ensureLoaded(project.id)
+    }
+    const govState = governance.getState(project.id)
+    const govItems = deriveGovernanceChecklistRows(govState.snapshot, {
+      loading: govState.loading,
+      runningCi: govState.runningCi,
+    })
+
+    const totalChecklistCount = items.length + govItems.length
+    const greenCount = items.filter((it) => it.ok).length + govItems.filter((it) => it.ok).length
+    const warnCount = totalChecklistCount - greenCount
 
     const deliverableFiles = files.filter((f) => f && f.area === 'deliverables')
     const latestState = computeLatestDeliverableState(files, state.previewArtifacts)
-    const exportRows = []
 
-    if (state.previewMasterDoc?.available) {
-      exportRows.push(
-        h(
-          'div',
-          { class: 'v5-del-file-row' },
-          [
-            h(
-              'div',
-              { class: 'v5-del-file-l' },
-              [
-                h(
-                  'span',
-                  {
-                    class: 'v5-del-file-name',
-                    text: `${project.title || '主文档'}_${versionLabel}.docx`,
-                  },
-                  [],
-                  d,
-                ),
-                h(
-                  'span',
-                  { class: 'v5-del-file-meta', text: 'Word 可编辑定稿 · 实时合稿导出' },
-                  [],
-                  d,
-                ),
-              ],
-              d,
-            ),
-            h(
-              'button',
-              {
-                id: 'v5-del-dl-master-docx',
-                type: 'button',
-                class: 'v5-del-dl-btn',
-                text: '导出 .docx ↓',
-                on: { click: () => void triggerCompileMasterDoc(project.id) },
-              },
-              [],
-              d,
-            ),
-          ],
-          d,
-        ),
-      )
-    }
-
-    for (const file of deliverableFiles) {
-      const fname = file.filename || file.path || file.id
-      const isMd = /\.md$/i.test(fname)
-      const isLatestOfficial = latestState.latestFileIds.has(file.id)
-      const isSuperseded = !isLatestOfficial && latestState.supersededFileIds.has(file.id)
-      const dlHref = api.buildFileDownloadUrl(project.id, file.id)
-      const docxHref = isMd ? api.buildFileExportUrl(project.id, file.id, 'docx') : null
-
-      const actionLinks = []
-      if (docxHref) {
-        actionLinks.push(
-          h(
-            'a',
-            {
-              class: 'v5-del-dl-btn',
-              href: docxHref,
-              download: fname.replace(/\.md$/i, '.docx'),
-              text: '下载 .docx ↓',
-            },
-            [],
-            d,
-          ),
-        )
-      }
-      actionLinks.push(
-        h(
-          'a',
-          {
-            class: 'v5-del-dl-btn',
-            href: dlHref,
-            download: fname,
-            text: isMd ? '下载 .md ↓' : '下载文件 ↓',
-          },
-          [],
-          d,
-        ),
-      )
-
-      exportRows.push(
-        h(
-          'div',
-          { class: `v5-del-file-row${isSuperseded ? ' is-superseded-history' : ''}`, dataset: { fileId: file.id } },
-          [
-            h(
-              'div',
-              { class: 'v5-del-file-l' },
-              [
-                h('div', { class: 'v5-del-file-title-row' }, [
-                  h('span', { class: 'v5-del-file-name', text: fname }, [], d),
-                  isLatestOfficial ? h('span', { class: 'v5-tree-latest-pill', text: '最新定稿' }, [], d) : null,
-                  isSuperseded ? h('span', { class: 'v5-tree-old-pill', text: '旧版' }, [], d) : null,
-                ], d),
-                h(
-                  'span',
-                  {
-                    class: 'v5-del-file-meta',
-                    text: [
-                      file.version ? `版本 ${file.version}` : '交付成稿',
-                      file.bytes ? formatBytes(file.bytes) : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · '),
-                  },
-                  [],
-                  d,
-                ),
-              ],
-              d,
-            ),
-            h('div', { class: 'v5-del-file-actions' }, actionLinks, d),
-          ],
-          d,
-        ),
-      )
-    }
-
-    if (readme?.markdown) {
-      exportRows.push(
-        h(
-          'div',
-          { class: 'v5-del-file-row' },
-          [
-            h(
-              'div',
-              { class: 'v5-del-file-l' },
-              [
-                h('span', { class: 'v5-del-file-name', text: 'README.md' }, [], d),
-                h('span', { class: 'v5-del-file-meta', text: `项目简报与版本说明 · ${versionLabel}` }, [], d),
-              ],
-              d,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'v5-del-dl-btn',
-                text: '下载 .md ↓',
-                on: { click: () => triggerReadmeDownload(project, readme) },
-              },
-              [],
-              d,
-            ),
-          ],
-          d,
-        ),
-      )
-    }
-
-    if (exportRows.length === 0) {
-      exportRows.push(
-        h(
-          'div',
-          { class: 'v5-del-empty-files', text: '当前工程尚未产出交付件，可在右侧主对话指示 Agent 生成正式成稿后再导出。' },
-          [],
-          d,
-        ),
-      )
-    }
-
-    const checklistRows = items.map((item) =>
-      h(
-        'div',
-        { class: 'v5-del-chk-row' },
-        [
-          h(
-            'span',
-            { class: 'v5-del-chk-l' },
-            [
-              item.ok
-                ? h('span', { class: 'v5-chk-ok', 'aria-hidden': 'true', text: '✓' }, [], d)
-                : h('span', { class: 'v5-chk-warn', 'aria-hidden': 'true' }, [], d),
-              h('span', { text: item.label }, [], d),
-            ],
-            d,
-          ),
-          h(
-            'span',
-            { class: `v5-del-chk-r${item.ok ? '' : ' is-warn'}`, text: item.meta },
-            [],
-            d,
-          ),
-        ],
-        d,
+    const checklistRows = [
+      ...items.map((item) =>
+        h('div', { class: 'v5-del-chk-row' }, [
+          h('span', { class: 'v5-del-chk-l' }, [
+            item.ok
+              ? h('span', { class: 'v5-chk-ok', 'aria-hidden': 'true', text: '✓' }, [], d)
+              : h('span', { class: 'v5-chk-warn', 'aria-hidden': 'true', text: '!' }, [], d),
+            h('span', { text: item.label }, [], d),
+          ], d),
+          h('span', { class: `v5-del-chk-r${item.ok ? '' : ' is-warn'}`, text: item.meta }, [], d),
+        ], d),
       ),
-    )
+      ...govItems.map((row) =>
+        renderGovernanceChecklistRow(d, row, {
+          runningCi: govState.runningCi,
+          onRunQuickCi: () => void governance.runQuickCheck(project.id),
+          onOpenGovernance: (tab) => dispatchOpenDocGovernance(getWin(), project.id, tab),
+        }),
+      ),
+    ]
 
-    const primaryDownload = deliverableFiles[0] || null
-    const footEl = confirmed
-      ? h(
-          'div',
-          { class: 'v5-del-foot' },
-          [
-            h(
-              'div',
-              { class: 'v5-del-status-ok' },
-              [
-                h('span', { text: `✓ 已归档终稿 ${versionLabel}` }, [], d),
-                h('span', { class: 'v5-del-status-sub', text: '· 右侧已唤醒体验评分' }, [], d),
-              ],
-              d,
-            ),
-            h(
-              'div',
-              { class: 'v5-del-foot-actions' },
-              [
-                h(
-                  'button',
-                  {
-                    id: 'v5-del-recheck',
-                    type: 'button',
-                    class: 'v5-del-whisper-btn',
-                    text: '重新核检',
-                    on: {
-                      click: () => {
-                        confirmedByProject.set(project.id, false)
-                        render()
-                      },
-                    },
-                  },
-                  [],
-                  d,
-                ),
-                primaryDownload
-                  ? h(
-                      'a',
-                      {
-                        class: 'v5-del-confirm-btn v5-del-confirm-link',
-                        href: api.buildFileDownloadUrl(project.id, primaryDownload.id),
-                        download: primaryDownload.filename || 'deliverable',
-                        text: '下载主交付件',
-                      },
-                      [],
-                      d,
-                    )
-                  : state.previewMasterDoc?.available
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          class: 'v5-del-confirm-btn',
-                          text: '导出 Word 定稿',
-                          on: { click: () => void triggerCompileMasterDoc(project.id) },
-                        },
-                        [],
-                        d,
-                      )
-                    : null,
-              ],
-              d,
-            ),
-          ],
-          d,
-        )
-      : h(
-          'div',
-          { class: 'v5-del-foot' },
-          [
-            h(
-              'button',
-              {
-                id: 'v5-del-cancel',
-                type: 'button',
-                class: 'v5-del-whisper-btn',
-                text: '暂不结项，继续修改',
-                on: { click: () => onBackToBrief?.() },
-              },
-              [],
-              d,
-            ),
-            h(
-              'button',
-              {
-                id: 'v5-del-confirm-btn',
-                type: 'button',
-                class: 'v5-del-confirm-btn',
-                disabled: busy,
-                text: busy ? '正在归档…' : '确认交付并归档',
-                on: { click: () => void confirmDelivery(project, versionLabel) },
-              },
-              [],
-              d,
-            ),
-          ],
-          d,
-        )
+    const exportRows = buildDeliveryExportRows({
+      doc: d,
+      project,
+      deliverableFiles,
+      latestState,
+      readme,
+      versionLabel,
+      previewMasterDocAvailable: Boolean(state.previewMasterDoc?.available),
+      onCompileMasterDoc: (pid) => triggerCompileMasterDoc(pid, { doc: d, onShowToast }),
+      onDownloadReadme: (proj, rm) => triggerReadmeDownload(proj, rm, { doc: d }),
+    })
 
-    const sheet = h(
-      'article',
-      { id: 'v5-delivery-closeout-sheet', class: 'v5-delivery-sheet' },
-      [
-        h(
-          'div',
-          { class: 'v5-del-head-top' },
-          [
-            h(
-              'span',
-              { class: 'v5-del-head-kicker' },
-              [
-                h('span', { class: 'v5-del-k-dot', 'aria-hidden': 'true' }, [], d),
-                h('span', { text: `DELIVERY CLOSE-OUT · ${versionLabel}` }, [], d),
-              ],
-              d,
-            ),
-            h(
-              'button',
-              {
-                id: 'v5-del-back-link',
-                type: 'button',
-                class: 'v5-del-back-link',
-                text: '← 返回项目简报',
-                on: { click: () => onBackToBrief?.() },
+    const footEl = buildDeliveryFooter({
+      doc: d,
+      project,
+      versionLabel,
+      confirmed,
+      busy,
+      deliverableFiles,
+      previewMasterDocAvailable: Boolean(state.previewMasterDoc?.available),
+      onBackToBrief,
+      onConfirmDelivery: confirmDelivery,
+      onRecheck: (pid) => {
+        confirmedByProject.set(pid, false)
+        render()
+      },
+      onCompileMasterDoc: (pid) => triggerCompileMasterDoc(pid, { doc: d, onShowToast }),
+    })
+
+    const sheet = h('article', { id: 'v5-delivery-closeout-sheet', class: 'v5-delivery-sheet' }, [
+      h('div', { class: 'v5-del-head-top' }, [
+        h('span', { class: 'v5-del-head-kicker' }, [
+          h('span', { class: 'v5-del-k-dot', 'aria-hidden': 'true' }, [], d),
+          h('span', { text: `DELIVERY CLOSE-OUT · ${versionLabel}` }, [], d),
+        ], d),
+        h('button', {
+          id: 'v5-del-back-link',
+          type: 'button',
+          class: 'v5-del-back-link',
+          text: '← 返回项目简报',
+          on: { click: () => onBackToBrief?.() },
+        }, [], d),
+      ], d),
+      h('h1', { class: 'v5-del-title', text: '终稿交付确认单' }, [], d),
+      h('p', {
+        class: 'v5-del-sub',
+        text: `${project.title || '当前工程'} — 核验交付清单并导出可归档的定版成稿文件。`,
+      }, [], d),
+      h('div', { class: 'v5-del-sec-head' }, [
+        h('span', { text: '交付核检清单' }, [], d),
+        h('span', {
+          class: 'v5-del-sec-meta',
+          text: warnCount > 0
+            ? `${greenCount} / ${totalChecklistCount} 就绪 · ${warnCount} 项温和提示`
+            : `${greenCount} / ${totalChecklistCount} 全部就绪`,
+        }, [], d),
+      ], d),
+      h('div', { class: 'v5-del-checklist' }, checklistRows, d),
+      h('div', { class: 'v5-del-sec-head' }, [
+        h('span', { text: '交付文件包' }, [], d),
+        latestState.latestFiles.length > 0
+          ? h('button', {
+              id: 'v5-del-latest-bundle-btn',
+              type: 'button',
+              class: 'v5-del-bundle-zip-btn',
+              disabled: packingBundle,
+              dataset: { action: 'download-latest-bundle' },
+              text: packingBundle
+                ? '正在打包最新送审包…'
+                : `一键打包下载最新送审包 (${latestState.latestFiles.length})`,
+              on: {
+                click: () => {
+                  if (packingBundle) return
+                  packingBundle = true
+                  render(targetEl)
+                  void downloadLatestDeliverablesBundle(project.id, {
+                    doc: d,
+                    win: getWin(),
+                    onShowToast,
+                    fallbackFilename: `${project.title || '项目交付'}-最新正式送审包.zip`,
+                  })
+                    .catch(() => {})
+                    .finally(() => {
+                      packingBundle = false
+                      render(targetEl)
+                    })
+                },
               },
-              [],
-              d,
-            ),
-          ],
-          d,
-        ),
-        h('h1', { class: 'v5-del-title', text: '终稿交付确认单' }, [], d),
-        h(
-          'p',
-          {
-            class: 'v5-del-sub',
-            text: `${project.title || '当前工程'} — 核验交付清单并导出可归档的定版成稿文件。`,
-          },
-          [],
-          d,
-        ),
-        h(
-          'div',
-          { class: 'v5-del-sec-head' },
-          [
-            h('span', { text: '交付核检清单' }, [], d),
-            h(
-              'span',
-              {
-                class: 'v5-del-sec-meta',
-                text:
-                  warnCount > 0
-                    ? `${greenCount} / ${items.length} 就绪 · ${warnCount} 项温和提示`
-                    : `${greenCount} / ${items.length} 全部就绪`,
-              },
-              [],
-              d,
-            ),
-          ],
-          d,
-        ),
-        h('div', { class: 'v5-del-checklist' }, checklistRows, d),
-        h(
-          'div',
-          { class: 'v5-del-sec-head' },
-          [
-            h('span', { text: '交付文件包' }, [], d),
-            latestState.latestFiles.length > 0
-              ? h(
-                  'button',
-                  {
-                    id: 'v5-del-latest-bundle-btn',
-                    type: 'button',
-                    class: 'v5-del-bundle-zip-btn',
-                    disabled: packingBundle,
-                    dataset: { action: 'download-latest-bundle' },
-                    text: packingBundle
-                      ? '正在打包最新送审包…'
-                      : `一键打包下载最新送审包 (${latestState.latestFiles.length})`,
-                    on: {
-                      click: () => {
-                        if (packingBundle) return
-                        packingBundle = true
-                        render(targetEl)
-                        void downloadLatestDeliverablesBundle(project.id, {
-                          doc: d,
-                          win: getWin(),
-                          onShowToast,
-                          fallbackFilename: `${project.title || '项目交付'}-最新正式送审包.zip`,
-                        })
-                          .catch(() => {})
-                          .finally(() => {
-                            packingBundle = false
-                            render(targetEl)
-                          })
-                      },
-                    },
-                  },
-                  [],
-                  d,
-                )
-              : h('span', { class: 'v5-del-sec-meta', text: '点击单文件即刻下载' }, [], d),
-          ],
-          d,
-        ),
-        h('div', { class: 'v5-del-files' }, exportRows, d),
-        footEl,
-      ],
-      d,
-    )
+            }, [], d)
+          : h('span', { class: 'v5-del-sec-meta', text: '点击单文件即刻下载' }, [], d),
+      ], d),
+      h('div', { class: 'v5-del-files' }, exportRows, d),
+      footEl,
+    ], d)
 
     targetEl.appendChild(h('div', { class: 'v5-editorial-desk' }, [sheet], d))
   }
@@ -632,10 +341,5 @@ export function createDeliveryCloseoutController({
     })
   }
 
-  return {
-    open,
-    render,
-    confirmDelivery,
-    isProjectConfirmed,
-  }
+  return { open, render, confirmDelivery, isProjectConfirmed }
 }
