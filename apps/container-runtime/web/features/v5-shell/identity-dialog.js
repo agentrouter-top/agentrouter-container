@@ -13,10 +13,10 @@ import { buildForgotPasswordStep, buildResetPasswordStep, buildVerifyEmailStep }
 
 const TITLES = { register: '创建 AgentRouter 账号', verify_email: '验证邮箱', forgot: '找回密码', reset_password: '设置新密码', login: '登录 AgentRouter' }
 const DESCS = {
-  register: '创建统一账号，跨工作台自动同步登录状态。',
-  verify_email: '输入发送至邮箱的 6 位验证码完成登录。',
-  forgot: '输入注册邮箱或账号接收重置邮件。',
-  reset_password: '使用重置码设置新密码并登录。',
+  register: '创建统一账号，跨工作台同步登录。',
+  verify_email: '输入邮箱 6 位验证码完成登录。',
+  forgot: '输入邮箱或账号接收重置邮件。',
+  reset_password: '输入重置码设置新密码。',
   login: '使用邮箱或账号登录。',
 }
 
@@ -53,7 +53,8 @@ export function createIdentityDialogController({
     const cfg = getCfg(), isLegacyOidc = cfg.isOidc && !cfg.enabled, isReg = mode === 'register' && allowSignup() && !isLegacyOidc
     const key = isLegacyOidc ? 'login' : (isReg ? 'register' : (TITLES[mode] ? mode : 'login'))
     const brand = resolveRecipeBranding(state.definition).shortBrand || '序章'
-    const back = () => { mode = 'login'; errorText = ''; infoText = ''; resetMailSent = false; render() }
+    const resetPass = () => { passwordValue = ''; confirmPasswordValue = ''; showPassword = false; errorText = ''; infoText = '' }
+    const back = () => { mode = 'login'; resetPass(); resetMailSent = false; render() }
 
     const closeBtn = h('button', { id: 'v5-ar-close', type: 'button', class: 'v5-ar-close', 'aria-label': '关闭登录弹窗', on: { click: () => { if (!submitting) close() } } }, [createCloseSvg('v5-ar-close-ico', d)], d)
     const header = h('div', { class: 'v5-ar-header' }, [
@@ -82,7 +83,7 @@ export function createIdentityDialogController({
         onTogglePassword: () => { showPassword = !showPassword; return showPassword },
         onToggleForgotNotice: () => { if (cfg.enabled) { mode = 'forgot'; errorText = ''; infoText = ''; resetMailSent = false; render() } else { forgotNoticeVisible = !forgotNoticeVisible; render() } },
         onSubmit: () => { void handleSubmit() },
-        onSwitchMode: () => { mode = isReg ? 'login' : 'register'; errorText = ''; infoText = ''; forgotNoticeVisible = false; confirmPasswordValue = ''; render() },
+        onSwitchMode: () => { mode = isReg ? 'login' : 'register'; resetPass(); forgotNoticeVisible = false; render() },
       }))
     }
 
@@ -157,7 +158,7 @@ export function createIdentityDialogController({
     if (typeof opts?.code === 'string') verifyCodeValue = opts.code
     const rec = readUrlErr()
     errorText = typeof opts?.error === 'string' && opts.error ? opts.error : rec?.message || ''
-    pendingOidcError = null; forgotNoticeVisible = false; resetMailSent = false; showPassword = false; openState = true
+    pendingOidcError = null; forgotNoticeVisible = false; resetMailSent = false; passwordValue = ''; confirmPasswordValue = ''; showPassword = false; openState = true
     getDoc()?.addEventListener?.('keydown', onKey, true)
     getWin()?.addEventListener?.('xuzhang:v5-state-sync', onSync)
     render()

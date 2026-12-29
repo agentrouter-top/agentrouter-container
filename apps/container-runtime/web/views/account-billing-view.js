@@ -375,16 +375,16 @@ export function createAccountBillingView(ctx) {
       if (state.me?.authMode === 'oidc') {
         ctx.enterWorkroomLayer()
         ctx.setViewMode('oidc-gate')
-        throw new Error('请先完成统一身份认证登录')
+        throw new Error('请先登录')
       }
       ctx.openOperatorAuthModal()
-      throw new Error('请先登录操作员账号')
+      throw new Error('请先登录操作员')
     }
     if (state.me?.authenticated) return state.me
     if (state.me?.authMode === 'oidc') {
-      ctx.enterWorkroomLayer()
-      ctx.setViewMode('oidc-gate')
-      throw new Error('请先完成统一身份认证登录')
+      if (typeof ctx.openIdentityDialog === 'function') ctx.openIdentityDialog('login')
+      else { ctx.enterWorkroomLayer(); ctx.setViewMode('oidc-gate') }
+      throw new Error('请先登录')
     }
     await api.ensureGuestSession()
     await refreshSessionData()
@@ -478,7 +478,7 @@ export function createAccountBillingView(ctx) {
         try {
           await api.switchBillingContext(billingAccountId)
           await refreshCreditsAndSync()
-          ctx.showToast('已切换当前付费账户，新建项目将自动使用该账户结算')
+          ctx.showToast('已切换当前付费账户')
         } catch (err) {
           ctx.showToast(err.message || '切换账户失败', 'warn')
         }
@@ -509,7 +509,7 @@ export function createAccountBillingView(ctx) {
           }
           await refreshCreditsAndSync()
           await ctx.refreshActiveProjectMeta({ syncEvents: true })
-          ctx.showToast(`充值成功（+${formatYuanShort(amountCredits)}），余额已入账`)
+          ctx.showToast(`充值成功（+${formatYuanShort(amountCredits)}）`)
         } catch (err) {
           ctx.showToast(err.message || '充值失败', 'warn')
         }
@@ -517,7 +517,7 @@ export function createAccountBillingView(ctx) {
       onEpayTopUp: async ({ amountYuan, paymentType }) => {
         const res = await api.createTopUpOrder({ amountYuan, paymentType })
         if (!api.isSafeRedirectUrl(res.checkoutUrl)) {
-          throw new Error('支付网关返回了无效的跳转地址')
+          throw new Error('支付跳转地址无效')
         }
         window.location.assign(res.checkoutUrl)
       },
@@ -527,7 +527,7 @@ export function createAccountBillingView(ctx) {
         await refreshCreditsAndSync()
         state.orgUsage = await api.getOrganizationUsage(res.organization.id).catch(() => null)
         renderCreditsModal()
-        ctx.showToast(`企业统一付费账户「${res.organization.name}」已创建并设为当前付费账户`)
+        ctx.showToast(`已创建企业账户「${res.organization.name}」`)
       },
       onSelectOrg: async (orgId) => {
         state.selectedOrgId = orgId
@@ -568,7 +568,7 @@ export function createAccountBillingView(ctx) {
           state.orgUsage = await api.getOrganizationUsage(orgId).catch(() => null)
           await ctx.refreshActiveProjectMeta({ syncEvents: true })
           renderCreditsModal()
-          ctx.showToast(`企业统一钱包充值成功（+${formatYuanShort(amountCredits)}）`)
+          ctx.showToast(`企业充值成功（+${formatYuanShort(amountCredits)}）`)
         } catch (err) {
           ctx.showToast(err.message || '企业充值失败', 'warn')
         }

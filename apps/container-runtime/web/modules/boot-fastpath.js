@@ -573,13 +573,12 @@ export async function routeInitialBootView({
       await ctx.enterWorkroomSmart()
     }
     markBootReady('workspace', doc)
-  } else if (params.get('view') === 'new') {
+  } else if (params.get('view') === 'new' && (state.me?.authenticated || state.me?.authMode !== 'oidc')) {
     await ctx.startFreshConsultationView()
     markBootReady('workspace', doc)
   } else if (
-    params.get('view') === 'workroom' ||
-    params.get('topupOrder') ||
-    win?.location?.hash === '#workroom'
+    (params.get('view') === 'workroom' || params.get('topupOrder') || win?.location?.hash === '#workroom') &&
+    (state.me?.authenticated || state.me?.authMode !== 'oidc')
   ) {
     await ctx.enterWorkroomSmart()
     if (restoreSnap && state.activeProjectId) {
@@ -587,7 +586,7 @@ export async function routeInitialBootView({
     }
     await ctx.checkReturningTopupOrder()
     markBootReady('workspace', doc)
-  } else if (isManualDropDefault) {
+  } else if (isManualDropDefault && (state.me?.authenticated || state.me?.authMode !== 'oidc')) {
     await ctx.openDropIntakeView()
     markBootReady('workspace', doc)
   } else {
@@ -596,6 +595,9 @@ export async function routeInitialBootView({
     renderStorefrontNavCta()
     sf.showStorefront({ preserveScroll: true })
     markBootReady('home', doc)
+    if (!state.me?.authenticated && state.me?.authMode === 'oidc' && (params.get('view') === 'new' || params.get('view') === 'workroom' || params.get('topupOrder') || win?.location?.hash === '#workroom')) {
+      ctx.openIdentityDialog?.('login')
+    }
   }
 }
 

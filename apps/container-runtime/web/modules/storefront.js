@@ -15,6 +15,7 @@ import {
   isProjectClosed,
   state,
 } from './state.js'
+import { applyStorefrontBrandDom } from './oidc-link-helper.js'
 import { STARTER_TEMPLATE_CATALOG } from './templates/catalog.js'
 
 function createLazyHero3DController(stageEl, opts) {
@@ -43,11 +44,7 @@ function createLazyHero3DController(stageEl, opts) {
         }
         return instance
       })
-      .catch((err) => {
-        loadPromise = null
-        console.warn('3D studio lazy load failed:', err)
-        return null
-      })
+      .catch(() => { loadPromise = null; return null })
     return loadPromise
   }
 
@@ -103,19 +100,19 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
     surfaceStyle: 'editorial',
   },
   brand: {
-    name: '序章',
+    name: '小书桌',
     wordmark: '智能协作交付空间',
-    ariaLabel: '序章 · 智能协作交付空间 首页',
+    ariaLabel: '小书桌 · 智能协作交付空间 首页',
     navAnchorLabel: '交付案例',
     backLabel: '案例展厅',
   },
   hero: {
     eyebrow: '最高 12 个专业 Agent 实时协同 · 专属独立工作环境 · 按成果交付',
     titleLines: ['让专业的 Agent 团队，', '为你完成文书工作'],
-    stageAriaLabel: '序章 · 智能协作交付空间，四位专业 Agent 实时协同',
+    stageAriaLabel: '小书桌 · 智能协作交付空间，四位专业 Agent 实时协同',
     stagePill: '专属专业工作环境 · 多 Agent 实时协同',
     fallbackTitle: '专属智能协作交付空间',
-    fallbackDescription: '审标拆解、合规复检、专业修订与成稿交付，协同有序。',
+    fallbackDescription: '审标拆解、合规质检、并行修订与成稿交付。',
     enable3DStage: true,
     beatDurationMs: 4800,
   },
@@ -124,21 +121,21 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
       id: 'vp-decomp',
       badge: '审标拆解',
       title: '评分点与废标项逐条映射',
-      description: '零整理投料自动归类，精准拆解商务与技术实质性条款及资质缺口。',
+      description: '自动归类原始资料，精准拆解评分条款与资质缺口。',
       metric: '100% 评分项覆盖追踪',
     },
     {
       id: 'vp-qa',
       badge: '合规质检',
       title: '多专才交叉核验与打回重写',
-      description: '合规质检独立审查参数偏离、响应冲突与驻场承诺，拦截废标风险。',
+      description: '独立复检参数偏离与响应冲突，提前拦截废标风险。',
       metric: '双层质检放行机制',
     },
     {
       id: 'vp-delivery',
       badge: '按成果交付',
       title: '出版级 Word 与版本演进归档',
-      description: '从 v0.1 范本到定稿全流程留痕，支持批注定向精修与一键导出交付包。',
+      description: '全流程版本留痕，支持批注精修与一键导出交付包。',
       metric: '支持 .docx / .xlsx 导出',
     },
   ],
@@ -151,17 +148,17 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
       { id: 'deliver', index: '04', label: '成稿交付', description: '全稿合稿定稿并发布可下载成稿包' },
     ],
     beats: [
-      { role: '审标拆解员', tag: '审标拆解员', text: '第 14 页评分项 4.2 缺 15 人驻场承诺', tone: 'indigo' },
-      { role: '合规质检', tag: '合规质检 · 拦截偏离', text: '检测到响应时限与招标要求不一致，已定向打回修订', tone: 'reject' },
-      { role: '技术主笔', tag: '技术主笔 · 并行修订', text: '正在补齐 SLA 响应矩阵、驻场人员配置与偏离表…', tone: 'writing' },
-      { role: '交付统筹', tag: '交付统筹 · 成稿就绪', text: '全套技术标与评分响应索引已合稿通过复检 ✓', tone: 'verified' },
+      { role: '审标拆解员', tag: '审标拆解员', text: '评分项 4.2 缺驻场承诺', tone: 'indigo' },
+      { role: '合规质检', tag: '合规质检 · 拦截偏离', text: '响应时限存在偏离，已打回修订', tone: 'reject' },
+      { role: '技术主笔', tag: '技术主笔 · 并行修订', text: '正在补齐 SLA 响应矩阵与偏离表…', tone: 'writing' },
+      { role: '交付统筹', tag: '交付统筹 · 成稿就绪', text: '全套文书已合稿通过复检 ✓', tone: 'verified' },
     ],
   },
   showcaseCards: {
     mode: 'gallery',
     kicker: 'Selected Deliverables · 2026',
     title: '真实交付案例',
-    subtitle: '精选多行业复杂标书与咨询文书成稿，点击浏览目录、节选与多 Agent 协作实录。',
+    subtitle: '精选多行业复杂文书成稿，点击浏览目录与协作实录。',
     hideFilters: false,
     categories: [
       { key: 'all', label: '全部案例' },
@@ -179,8 +176,7 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
       itemAriaPrefix: '查看案例：',
       imageAltSuffix: ' 成稿封面',
       modalUseCta: '以此范本开始定制',
-      modalFooterTemplate:
-        '点击后右侧立即展开《{filename}》（{versionLabel}），专属顾问直接引导你补齐信息并逐章替换为正式稿。',
+      modalFooterTemplate: '点击后展开《{filename}》（{versionLabel}），顾问将引导你补齐信息并生成正式稿。',
       modalStatLabels: [
         ['agents', '协同规模'],
         ['caught', '质检拦截'],
@@ -206,9 +202,9 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
     resumeCardTitlePrefix: '继续项目：',
     resumeCardCta: '继续 →',
     resumeFallbackTitle: '最近项目',
-    footerBrand: '序章',
+    footerBrand: '小书桌',
     footerNote: '智能协作交付空间 · 专属独立工作环境 · 按成果交付',
-    footerLegal: '© 2026 序章 · 所有案例均已脱敏处理，仅用于展示交付标准',
+    footerLegal: '© 2026 小书桌 · 所有案例均已脱敏处理，仅用于展示交付标准',
     footerCta: '发起新的项目委托 →',
   },
   entryModes: {
@@ -292,11 +288,9 @@ export function createStorefrontController({
     return loginBtn
   }
 
-  function handleEnterWorkroomWithAuth() {
-    if (!state.me?.authenticated && openLandingIdentityDialog('login')) {
-      return
-    }
-    onEnterWorkroom?.()
+  const gateAuth = (fn, always = false) => (...a) => {
+    if (!state.me?.authenticated && (always || state.me?.authMode === 'oidc') && openLandingIdentityDialog('login')) return
+    return fn?.(...a)
   }
 
   const engine = createStorefrontEngine({
@@ -313,27 +307,21 @@ export function createStorefrontController({
       isProjectClosed,
     },
     callbacks: {
-      onStartProject,
-      onEnterWorkroom: handleEnterWorkroomWithAuth,
-      onResumeProject,
-      onUseCaseTemplate,
+      onStartProject: gateAuth(onStartProject),
+      onEnterWorkroom: gateAuth(onEnterWorkroom, true),
+      onResumeProject: gateAuth(onResumeProject),
+      onUseCaseTemplate: gateAuth(onUseCaseTemplate),
     },
   })
 
   ensureLandingLoginButton(state.me)
 
   return {
-    showStorefront: (showOpts) => {
-      ensureLandingLoginButton(state.me)
-      return engine.showStorefront(showOpts)
-    },
+    showStorefront: (o) => { ensureLandingLoginButton(state.me); const r = engine.showStorefront(o); applyStorefrontBrandDom(typeof document !== 'undefined' ? document : null, state.definition); return r },
     showWorkroom: engine.showWorkroom,
     openCaseModal: engine.openCaseModal,
     closeCaseModal: engine.closeCaseModal,
-    updateReturningUserView: (viewArgs = {}) => {
-      ensureLandingLoginButton(viewArgs?.me || state.me)
-      return engine.updateReturningUserView(viewArgs)
-    },
+    updateReturningUserView: (v = {}) => { ensureLandingLoginButton(v?.me || state.me); const r = engine.updateReturningUserView(v); applyStorefrontBrandDom(typeof document !== 'undefined' ? document : null, state.definition); return r },
     openIdentityDialog: openLandingIdentityDialog,
     renderWelcomeView: engine.renderWelcomeView,
     getViewModel: engine.getViewModel,

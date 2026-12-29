@@ -283,9 +283,11 @@ export async function fetchAccountEntitlements(opts = {}) {
 
 export async function fetchBillingAndEntitlementsSnapshot(opts = {}) {
   const billingPromise =
-    opts?.cachedBilling && typeof opts.cachedBilling === 'object'
-      ? Promise.resolve(opts.cachedBilling)
-      : fetchBillingMe(opts)
+    opts?.skipSummaryFetch === true
+      ? Promise.resolve(null)
+      : opts?.cachedBilling && typeof opts.cachedBilling === 'object'
+        ? Promise.resolve(opts.cachedBilling)
+        : fetchBillingMe(opts)
   const entitlementsPromise =
     opts?.skipPlansFetch === true
       ? Promise.resolve(null)
