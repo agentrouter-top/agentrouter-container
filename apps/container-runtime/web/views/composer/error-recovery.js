@@ -24,6 +24,7 @@ export function clearComposerInputFields(ctx) {
     input.value = ''
     input.style.height = 'auto'
   }
+  ctx.clearLegacyComposerDraft?.()
   ctx.v5Stream?.c3Composer?.setValue?.('')
 }
 
@@ -31,6 +32,7 @@ export function restoreComposerDraft(ctx, body, activeQuote) {
   if (body) {
     const input = el('chat-input')
     if (input) input.value = body
+    ctx.saveLegacyComposerDraft?.(body)
     ctx.v5Stream?.c3Composer?.setValue?.(body)
   }
   if (activeQuote) ctx.setComposerQuote?.(activeQuote)

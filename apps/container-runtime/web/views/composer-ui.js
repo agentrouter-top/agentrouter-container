@@ -14,6 +14,7 @@ import {
   isZeroCostContainer,
   state,
 } from '../modules/state.js'
+import { createC3DraftStore } from '../features/v5-stream/c3-draft-store.js'
 import { mountV5StreamDock } from '../features/v5-stream/index.js'
 import { el } from './shell-ui.js'
 
@@ -60,6 +61,47 @@ export function buildQuotedMessageBody(userText, quote, { isVoice = false } = {}
 }
 
 export function createComposerUi(ctx) {
+  const legacyDraftStore = createC3DraftStore({
+    resolveStorage: () => {
+      try {
+        return typeof window !== 'undefined' ? window.localStorage || null : null
+      } catch {
+        return null
+      }
+    },
+    doc: typeof document !== 'undefined' ? document : null,
+    win: typeof window !== 'undefined' ? window : null,
+    debounceMs: 200,
+  })
+  let lastRestoredDraftKey = null
+  const getLegacyDraftKey = () => state.chatProjectId || state.activeProjectId || '__new__'
+
+  function saveLegacyComposerDraft(text) {
+    const key = getLegacyDraftKey()
+    lastRestoredDraftKey = key
+    legacyDraftStore.scheduleSave(key, String(text ?? ''), 'project')
+  }
+
+  function clearLegacyComposerDraft() {
+    const key = getLegacyDraftKey()
+    lastRestoredDraftKey = key
+    legacyDraftStore.clear(key, 'project')
+  }
+
+  function restoreLegacyComposerDraft(force = false) {
+    const input = el('chat-input')
+    if (!input || input.disabled) return false
+    const key = getLegacyDraftKey()
+    if (!force && lastRestoredDraftKey === key) return false
+    lastRestoredDraftKey = key
+    if (String(input.value || '').trim()) return false
+    const saved = legacyDraftStore.read(key, 'project')
+    if (!saved) return false
+    input.value = saved
+    input.style.height = 'auto'
+    if (input.scrollHeight) input.style.height = `${Math.min(120, input.scrollHeight)}px`
+    return true
+  }
   function setComposerMode(mode) {
     state.composerMode = mode === 'voice' ? 'voice' : 'text'
     const isVoice = state.composerMode === 'voice'
@@ -120,6 +162,7 @@ export function createComposerUi(ctx) {
             : '本项目当前额度已暂停，暂无法发送新消息（历史与成稿下载不受影响）'
         : '输入消息或补充要求…'
     }
+    restoreLegacyComposerDraft()
     const hasDraft = Boolean(
       el('chat-input')?.value?.trim() ||
         (Array.isArray(state.composerPendingFiles) && state.composerPendingFiles.length > 0),
@@ -556,9 +599,11 @@ export function createComposerUi(ctx) {
     })
 
     const chatInput = el('chat-input')
+    restoreLegacyComposerDraft()
     chatInput?.addEventListener('input', () => {
       chatInput.style.height = 'auto'
       chatInput.style.height = `${Math.min(120, chatInput.scrollHeight)}px`
+      saveLegacyComposerDraft(chatInput.value)
       if (state.definition?.canvasPluginId === 'ops-canvas') {
         updateComposerLockAndDisabled()
       }
@@ -592,6 +637,9 @@ export function createComposerUi(ctx) {
     renderComposerRetryBar,
     recordFailedMessage,
     discardFailedMessage,
+    saveLegacyComposerDraft,
+    clearLegacyComposerDraft,
+    restoreLegacyComposerDraft,
     bindComposerUiListeners,
   }
 }

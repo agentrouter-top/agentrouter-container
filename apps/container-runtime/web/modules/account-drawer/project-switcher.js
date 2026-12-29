@@ -6,6 +6,7 @@ import {
   isBillingEnabled,
   state,
 } from '../state.js'
+import { isMiniprogramDevopsMode, openPlatformFeedbackModal } from '../viewers/ops-canvas/miniprogram-ops-panel.js'
 
 function matchesProjectStatusFilter(proj, filterKey, isOpsNonBilling) {
   if (!filterKey || filterKey === 'all') return true
@@ -54,6 +55,7 @@ export function renderProjectSwitcher(containerEl, {
     definition?.canvasPluginId !== 'sheet' &&
     typeof onNewBlankProject === 'function'
   const intakeEnabled = Boolean(definition?.eventCatalog?.intakeEnabled)
+  const isSelfServiceDevops = isMiniprogramDevopsMode(definition)
   const isExplicitOperator = Boolean(me?.isExplicitOperator)
   const effectiveTab = isExplicitOperator && activeTab === 'inbox' ? 'inbox' : 'mine'
   const isOpsNonBilling = !isBillingEnabled(definition)
@@ -148,13 +150,24 @@ export function renderProjectSwitcher(containerEl, {
 
       actions.append(newConsultBtn, quickUploadBtn)
     }
-  } else if (typeof onRefreshProjects === 'function') {
-    const refreshBtn = document.createElement('button')
-    refreshBtn.type = 'button'
-    refreshBtn.className = 'btn btn-secondary btn-touch full-width'
-    refreshBtn.textContent = '刷新工单队列'
-    refreshBtn.addEventListener('click', () => onRefreshProjects?.())
-    actions.appendChild(refreshBtn)
+  } else {
+    if (isSelfServiceDevops && typeof onNewBlankProject === 'function') {
+      const newBtn = document.createElement('button')
+      newBtn.type = 'button'
+      newBtn.id = 'btn-drawer-new-project'
+      newBtn.className = 'btn btn-primary btn-touch full-width'
+      newBtn.textContent = '+ 新建项目'
+      newBtn.addEventListener('click', () => onNewBlankProject?.())
+      actions.appendChild(newBtn)
+    }
+    if (typeof onRefreshProjects === 'function') {
+      const refreshBtn = document.createElement('button')
+      refreshBtn.type = 'button'
+      refreshBtn.className = 'btn btn-secondary btn-touch full-width'
+      refreshBtn.textContent = isSelfServiceDevops ? '刷新项目列表' : '刷新工单队列'
+      refreshBtn.addEventListener('click', () => onRefreshProjects?.())
+      actions.appendChild(refreshBtn)
+    }
   }
 
   if (
@@ -168,6 +181,17 @@ export function renderProjectSwitcher(containerEl, {
     sharedSpaceBtn.textContent = sharedCount > 0 ? `共享空间资料 (${sharedCount})` : '共享空间资料'
     sharedSpaceBtn.addEventListener('click', () => onOpenSharedSpace?.())
     actions.appendChild(sharedSpaceBtn)
+  }
+
+  if (effectiveTab !== 'inbox' && isSelfServiceDevops) {
+    const fbBtn = document.createElement('button')
+    fbBtn.type = 'button'
+    fbBtn.id = 'btn-drawer-platform-feedback'
+    fbBtn.className = 'btn btn-ghost btn-touch full-width'
+    fbBtn.dataset.testid = 'btn-platform-feedback'
+    fbBtn.textContent = '平台联络与反馈'
+    fbBtn.addEventListener('click', () => openPlatformFeedbackModal('projects_drawer'))
+    actions.appendChild(fbBtn)
   }
 
   if (actions.childNodes.length > 0) {
@@ -206,6 +230,8 @@ export function renderProjectSwitcher(containerEl, {
       empty.textContent =
         effectiveTab === 'inbox'
           ? '暂无客户提交的项目，客户登录上传材料后将实时出现在此收件箱。'
+          : isSelfServiceDevops
+            ? '还没有项目，点击上方「+ 新建项目」即可开始多端研发或服务器运维。'
           : intakeEnabled && !storefrontEnabled
             ? '等待外部告警信号接入，收到信号后将自动生成处理工单。'
             : '您还没有历史委托，随时可以直接打字或发语音开始咨询。'
