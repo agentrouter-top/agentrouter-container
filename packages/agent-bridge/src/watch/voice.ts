@@ -1,10 +1,13 @@
 import { spawn } from 'node:child_process'
-import { mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { copyFile, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import type { ProjectEvent } from '@agentrouter-top/container-protocol'
 import { resolveSafeSandboxPath, sanitizeSegment } from '../path-safety.ts'
 import type { SyncSandboxResult, SyncStateFileEntry } from '../sandbox.ts'
 import { shouldUseShellForBinary } from './runner-command.ts'
+import { isSafeWin32PathArg } from './win32-command-safety.ts'
 import {
   FFMPEG_PROBE_TIMEOUT_MS,
   FFMPEG_TRANSCODE_TIMEOUT_MS,
@@ -58,9 +61,13 @@ async function probeFfmpegCandidate(candidate: string): Promise<boolean> {
       return false
     }
   }
+  const useShell = shouldUseShellForBinary(candidate)
+  if (useShell && !isSafeWin32PathArg(candidate)) {
+    return false
+  }
   return new Promise<boolean>((resolve) => {
     const child = spawn(candidate, ['-version'], {
-      shell: shouldUseShellForBinary(candidate),
+      shell: useShell,
       stdio: 'ignore',
       windowsHide: true,
     })
@@ -111,52 +118,70 @@ export async function runFfmpegTranscodeToMp3(
   ffmpegBin: string,
   inputPath: string,
   outputPath: string,
+  opts?: { platform?: NodeJS.Platform; tmpDir?: string },
 ): Promise<boolean> {
-  const tmpPath = `${outputPath}.tmp.${process.pid}.${Date.now()}.mp3`
-  const exitCode = await new Promise<number | null>((resolve) => {
-    const child = spawn(
-      ffmpegBin,
-      ['-y', '-i', inputPath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', tmpPath],
-      {
-        shell: shouldUseShellForBinary(ffmpegBin),
-        stdio: 'ignore',
-        windowsHide: true,
-      },
-    )
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL')
-      } catch {
-        // ignore
-      }
-      resolve(null)
-    }, FFMPEG_TRANSCODE_TIMEOUT_MS)
-    timer.unref()
-    child.once('error', () => {
-      clearTimeout(timer)
-      resolve(null)
-    })
-    child.once('close', (code) => {
-      clearTimeout(timer)
-      resolve(code)
-    })
-  })
-
-  if (exitCode !== 0) {
-    await rm(tmpPath, { force: true }).catch(() => {})
+  const platform = opts?.platform ?? process.platform
+  const useShell = shouldUseShellForBinary(ffmpegBin, platform)
+  if (useShell && !isSafeWin32PathArg(ffmpegBin)) {
     return false
   }
+
+  // Stage customer audio to a clean UUID path under os.tmpdir() so untrusted filenames
+  // can never reach ffmpeg argv or a Windows .cmd/.bat shell.
+  const stageDir = opts?.tmpDir ?? os.tmpdir()
+  const rawExt = path.extname(inputPath).toLowerCase()
+  const safeExt = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ''
+  const stageId = randomUUID()
+  const stagedInputPath = path.join(stageDir, `ar-ffmpeg-in-${stageId}${safeExt}`)
+  const stagedOutputPath = path.join(stageDir, `ar-ffmpeg-out-${stageId}.mp3`)
+  if (useShell && (!isSafeWin32PathArg(stagedInputPath) || !isSafeWin32PathArg(stagedOutputPath))) {
+    return false
+  }
+
+  const destTmpPath = `${outputPath}.tmp.${process.pid}.${stageId}.mp3`
   try {
-    const info = await stat(tmpPath)
-    if (!info.isFile() || info.size <= 0) {
-      await rm(tmpPath, { force: true }).catch(() => {})
-      return false
-    }
-    await rename(tmpPath, outputPath)
+    await copyFile(inputPath, stagedInputPath)
+    const exitCode = await new Promise<number | null>((resolve) => {
+      const child = spawn(
+        ffmpegBin,
+        ['-y', '-i', stagedInputPath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', stagedOutputPath],
+        {
+          shell: useShell,
+          stdio: 'ignore',
+          windowsHide: true,
+        },
+      )
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+        resolve(null)
+      }, FFMPEG_TRANSCODE_TIMEOUT_MS)
+      timer.unref()
+      child.once('error', () => {
+        clearTimeout(timer)
+        resolve(null)
+      })
+      child.once('close', (code) => {
+        clearTimeout(timer)
+        resolve(code)
+      })
+    })
+
+    if (exitCode !== 0) return false
+    const info = await stat(stagedOutputPath)
+    if (!info.isFile() || info.size <= 0) return false
+    await copyFile(stagedOutputPath, destTmpPath)
+    await rename(destTmpPath, outputPath)
     return true
   } catch {
-    await rm(tmpPath, { force: true }).catch(() => {})
+    await rm(destTmpPath, { force: true }).catch(() => {})
     return false
+  } finally {
+    await rm(stagedInputPath, { force: true }).catch(() => {})
+    await rm(stagedOutputPath, { force: true }).catch(() => {})
   }
 }
 

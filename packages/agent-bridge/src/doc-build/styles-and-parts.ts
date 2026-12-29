@@ -199,9 +199,13 @@ export function buildSettingsXml(opts: { hasToc: boolean }): string {
 
 export function buildHeaderXml(preset: DocBuildPreset, headerText: string): string {
   const t = getPresetStyleTokens(preset)
+  const borderXml =
+    preset === 'gov_formal'
+      ? ''
+      : `<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="${t.tableBorderColor}"/></w:pBdr>`
   return (
     `${XML_HEADER}<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
-    `  <w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="${t.tableBorderColor}"/></w:pBdr><w:spacing w:after="0"/><w:jc w:val="right"/></w:pPr>` +
+    `  <w:p><w:pPr>${borderXml}<w:spacing w:after="0"/><w:jc w:val="right"/></w:pPr>` +
     `<w:r><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}<w:color w:val="${t.mutedColor}"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">${escapeXml(headerText)}</w:t></w:r></w:p>\n` +
     `</w:hdr>\n`
   )

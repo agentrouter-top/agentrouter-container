@@ -1,4 +1,5 @@
 // Remote sandboxd execution runtime (fail-closed in strict mode, local fallback only when non-strict).
+import path from 'node:path'
 import { redactSecrets } from '../edge-filter.ts'
 import type { RunnerExecHooks, WatchDaemonContext } from './daemon-context.ts'
 import { StreamJsonTurnAccumulator, buildRunnerCommand } from './runner-command.ts'
@@ -8,7 +9,24 @@ import {
   formatCommandForSandboxd,
   resolveWorkspaceRootForSandboxd,
 } from './sandboxd-client.ts'
-import type { RunnerTurnRequest, RunnerTurnResult } from './types.ts'
+import { MAX_INLINE_PROMPT_CHARS, type RunnerTurnRequest, type RunnerTurnResult } from './types.ts'
+
+function buildSingleLineSandboxdPromptPointer(req: RunnerTurnRequest): string {
+  const sanitizeInline = (value: string, fallback: string) =>
+    String(value ?? '')
+      .replace(/[\0\r\n]+/g, ' ')
+      .trim() || fallback
+  const safeReason = sanitizeInline(req.reason, 'turn')
+  const safeProjectId = sanitizeInline(req.project.id, 'project')
+  const relPrompt = req.promptFile
+    ? path.relative(req.sandboxDir, req.promptFile).replace(/\\/g, '/')
+    : ''
+  const promptRef =
+    relPrompt && !relPrompt.startsWith('..') && !path.isAbsolute(relPrompt)
+      ? sanitizeInline(relPrompt, '.ar-prompt.txt')
+      : sanitizeInline(path.basename(req.promptFile || '.ar-prompt.txt'), '.ar-prompt.txt')
+  return `Process turn (${safeReason}) for project ${safeProjectId}. Read full turn instructions from ${promptRef} in the workspace and exit without calling container_wait_reply.`
+}
 
 /**
  * Dispatch command execution through `sandboxd` when `AGENTROUTER_SANDBOXD_ENABLED=1`.
@@ -79,16 +97,8 @@ export async function tryExecuteViaSandboxd(
     return null
   }
 
-  const built = buildRunnerCommand(ctx.config, req, { platform: 'linux' })
-  const commandStr = formatCommandForSandboxd(built.command, built.args)
-  const workspaceRoot = resolveWorkspaceRootForSandboxd(
-    req.sandboxDir,
-    ctx.config.workDir,
-    sandboxdCfg.sandboxRoot,
-  )
   const effectiveTimeoutMs =
     timeoutMs > 0 ? timeoutMs : sandboxdCfg.defaultTimeoutMs
-  const safeEnv = filterSafeSandboxdEnv(built.env)
   const accumulator = new StreamJsonTurnAccumulator({
     onConversationId: hooks?.onConversationId,
     onStepActivity: hooks?.onStepActivity,
@@ -96,6 +106,19 @@ export async function tryExecuteViaSandboxd(
   let stderrAcc = ''
 
   try {
+    // Keep multiline or oversized prompts off remote argv; sandbox already has req.promptFile on disk.
+    const sandboxdReq: RunnerTurnRequest =
+      /[\0\r\n]/.test(req.promptText) || req.promptText.length > MAX_INLINE_PROMPT_CHARS
+        ? { ...req, promptText: buildSingleLineSandboxdPromptPointer(req) }
+        : req
+    const built = buildRunnerCommand(ctx.config, sandboxdReq, { platform: 'linux' })
+    const commandStr = formatCommandForSandboxd(built.command, built.args, 'linux')
+    const workspaceRoot = resolveWorkspaceRootForSandboxd(
+      req.sandboxDir,
+      ctx.config.workDir,
+      sandboxdCfg.sandboxRoot,
+    )
+    const safeEnv = filterSafeSandboxdEnv(built.env)
     const execResult = await client.exec({
       projectId: req.project.id,
       workspaceRoot,

@@ -155,10 +155,14 @@ export function signSandboxdExecToken(
 }
 
 const UNSAFE_CMD_CONTROL_RE = /[\0\r\n]/
+const WIN32_CMD_META_RE = /[&|<>^%!'"`$;]/
+const SAFE_POSIX_UNQUOTED_RE = /^[a-zA-Z0-9_./:@%+=,-]+$/
+const SAFE_WIN32_UNQUOTED_RE = /^[a-zA-Z0-9_./:@+=,\\-]+$/
 
 /**
  * Quote a command + argv list into a single shell command line safe for `sandboxd` (`sh -c` / `cmd.exe`).
- * Rejects NUL (`\0`) and CR/LF (`\r`/`\n`) control characters to prevent command-line splitting/injection.
+ * Rejects NUL (`\0`) and CR/LF (`\r`/`\n`) control characters on all platforms, and rejects `cmd.exe`
+ * shell metacharacters (`&|<>^%!'"`$;`) on `'win32'` to prevent command injection.
  */
 export function formatCommandForSandboxd(
   command: string,
@@ -172,6 +176,13 @@ export function formatCommandForSandboxd(
       { retryable: false },
     )
   }
+  if (platform === 'win32' && WIN32_CMD_META_RE.test(command)) {
+    throw new SandboxdClientError(
+      'SANDBOXD_EXEC_ERROR',
+      'Refusing sandboxd win32 command containing cmd.exe metacharacters.',
+      { retryable: false },
+    )
+  }
   for (const arg of args) {
     if (UNSAFE_CMD_CONTROL_RE.test(arg)) {
       throw new SandboxdClientError(
@@ -180,13 +191,23 @@ export function formatCommandForSandboxd(
         { retryable: false },
       )
     }
+    if (platform === 'win32' && WIN32_CMD_META_RE.test(arg)) {
+      throw new SandboxdClientError(
+        'SANDBOXD_EXEC_ERROR',
+        'Refusing sandboxd win32 argument containing cmd.exe metacharacters.',
+        { retryable: false },
+      )
+    }
   }
-  if (args.length === 0) return command
   const quoteArg = (raw: string): string => {
-    if (/^[a-zA-Z0-9_./:@%+=,-]+$/.test(raw)) return raw
-    if (platform === 'win32') return `"${raw.replace(/(["\\])/g, '\\$1')}"`
+    if (platform === 'win32') {
+      if (SAFE_WIN32_UNQUOTED_RE.test(raw)) return raw
+      return `"${raw.replace(/\\+$/, (m) => m + m)}"`
+    }
+    if (SAFE_POSIX_UNQUOTED_RE.test(raw)) return raw
     return `'${raw.replace(/'/g, "'\\''")}'`
   }
+  if (args.length === 0) return platform === 'win32' ? quoteArg(command) : command
   return [quoteArg(command), ...args.map(quoteArg)].join(' ')
 }
 

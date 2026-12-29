@@ -269,9 +269,13 @@ describe('Zero-Python Deterministic Markdown + SVG -> Enterprise .docx Compiler 
       expect(extracted.tables[0]!.headers).toEqual(['指标维度', '当前基线', '目标值', '验收方式'])
       expect(extracted.tables[0]!.rows[0]).toEqual(['接口可用率', '99.5%', '99.99%', '压测报告'])
 
-      // Running headers & footers extracted cleanly
+      // Running headers & footers extracted cleanly (GB/T 9704 gov_formal omits forced default header)
       const hfJoined = extracted.headersFooters.map((h) => h.text).join('\n')
-      expect(hfJoined).toContain('智慧政务云平台升级建设方案')
+      if (preset === 'gov_formal') {
+        expect(entryMap.has('word/header1.xml')).toBe(false)
+      } else {
+        expect(hfJoined).toContain('智慧政务云平台升级建设方案')
+      }
       expect(hfJoined).toContain('机密等级：内部公开')
 
       // Embedded SVG + PNG fallback + monitor PNG present in word/media/

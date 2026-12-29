@@ -33,10 +33,10 @@ const MAX_SEGMENT_LEN = 120
 
 /** Sanitize a single filename or directory segment safely across Windows, macOS, and Linux. */
 export function sanitizeSegment(raw: string): string {
-  // Replace control characters, null bytes, and Windows-illegal characters.
+  // Replace control characters, null bytes, Windows-illegal characters, and cmd.exe metacharacters.
   let cleaned = raw
     .replace(/[\u0000-\u001f\u007f]/g, '_')
-    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/[<>:"/\\|?*&^%!]/g, '_')
     .trim()
     .replace(/[. ]+$/g, '')
 
