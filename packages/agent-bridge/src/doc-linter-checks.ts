@@ -13,6 +13,9 @@ export interface DocLintIssue {
     | 'adjacent-entity-overlap'
     | 'file-not-found'
     | 'file-skipped'
+    | 'requirement-coverage-gap'
+    | 'fact-contradiction'
+    | 'unresolved-data-link'
   severity: 'error' | 'warning'
   message: string
   matched?: string

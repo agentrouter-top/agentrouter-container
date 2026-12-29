@@ -12,7 +12,10 @@ import type {
   EvaluateDocCiInput,
   VaultLinkEntry,
 } from './types.ts'
+import { DEFAULT_REQUIREMENTS_LEDGER_PATH } from './data-types.ts'
 import { docCiMessages as msg } from './messages.ts'
+import { scanUnresolvedDataLinks } from './data-table-core.ts'
+import { evaluateRequirementCoveragePure } from './requirements-core.ts'
 import {
   normalizeDocCiDocument,
   pushDocCiFinding,
@@ -141,6 +144,50 @@ export function evaluateDocCi(input: EvaluateDocCiInput): DocCiResult {
       case 'custom_regex':
         runCustomRegex(ruleId, sev, rule.options, normalizedDocs, findings, ctx)
         break
+      case 'requirement_coverage': {
+        const reqs = input.requirements ?? []
+        if (reqs.length > 0) {
+          const cov = evaluateRequirementCoveragePure({
+            requirements: reqs,
+            documents: normalizedDocs.map((d) => ({ label: d.label, content: d.content })),
+            fileExistsMap: input.fileExistsMap,
+            fileContentMap: input.fileContentMap,
+            failOnNonMandatoryGaps:
+              input.failOnNonMandatoryGaps ?? Boolean(rule.options.failOnNonMandatoryGaps),
+          })
+          for (const g of cov.gaps) {
+            pushDocCiFinding(findings, ctx, {
+              ruleId,
+              rule: 'requirement_coverage',
+              severity: sev === 'warn' && !g.mandatory ? 'warn' : g.severity,
+              file: g.ownerModule ?? input.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH,
+              line: 1,
+              matched: g.reqId,
+              message: g.message,
+              suggestion: '补齐对应章节响应与佐证引用，并更新 working/data/requirements.json 后重新执行检查。',
+            })
+          }
+        }
+        break
+      }
+      case 'data_link_integrity': {
+        for (const doc of normalizedDocs) {
+          for (const hit of scanUnresolvedDataLinks(doc.content)) {
+            pushDocCiFinding(findings, ctx, {
+              ruleId,
+              rule: 'data_link_integrity',
+              severity: sev,
+              file: doc.label,
+              fileId: doc.fileId,
+              line: hit.line,
+              matched: hit.token,
+              message: `Unresolved ${hit.kind} link "${hit.token}"`,
+              suggestion: '核对 working/data/* 或 facts 台账并重新编译主文档。',
+            })
+          }
+        }
+        break
+      }
     }
   }
 

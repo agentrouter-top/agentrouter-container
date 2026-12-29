@@ -8,6 +8,7 @@
 // ZERO Node-FS / Node-only dependencies — runs identically in Container Runtime, Agent Bridge CLI,
 // browser environments, and PGlite tests.
 import { z } from 'zod'
+import { DocDataSourceSchema, type DocAssembleDataSourceRecord, type RequirementRecord } from './data-types.ts'
 
 export const VAULT_LINKS_FILENAME = 'vault-links.json'
 export const DOC_PROJECT_FILENAME = 'doc-project.json'
@@ -135,6 +136,9 @@ export const DocProjectFileSchema = z.object({
   personaPath: SafeDocRelPathSchema.optional(),
   facts: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
   factsFiles: z.array(SafeDocRelPathSchema).max(50).default([]),
+  requirementsPath: SafeDocRelPathSchema.optional(),
+  dataFiles: z.array(SafeDocRelPathSchema).max(50).default([]),
+  dataSources: z.array(DocDataSourceSchema).max(30).default([]),
   audiencePersona: AudiencePersonaCardSchema.optional(),
   sources: z.array(DocSourceEntrySchema).max(200).optional(),
 })
@@ -225,6 +229,9 @@ export interface DocAssembleManifest {
     error: string
   }>
   unresolvedFacts: Array<{ key: string; file: string; line: number }>
+  dataSources?: DocAssembleDataSourceRecord[]
+  unresolvedDataRefs?: Array<{ token: string; file: string; line: number }>
+  complianceMatrixEmbedded?: boolean
   audiencePersona?: {
     name?: string
     targetAudience: string
@@ -259,6 +266,8 @@ export const DocCiRuleTypeSchema = z.enum([
   'vault_ref_integrity',
   'audience_persona_check',
   'custom_regex',
+  'requirement_coverage',
+  'data_link_integrity',
 ])
 export type DocCiRuleType = z.infer<typeof DocCiRuleTypeSchema>
 
@@ -373,6 +382,11 @@ export interface EvaluateDocCiInput {
   documents: readonly DocCiDocument[]
   missingTargets?: readonly string[]
   skippedTargets?: ReadonlyArray<{ label: string; bytes?: number; maxBytes?: number; detail?: string }>
+  requirements?: readonly RequirementRecord[]
+  requirementsPath?: string
+  fileExistsMap?: ReadonlyMap<string, boolean>
+  fileContentMap?: ReadonlyMap<string, string>
+  failOnNonMandatoryGaps?: boolean
   startedAtMs?: number
 }
 

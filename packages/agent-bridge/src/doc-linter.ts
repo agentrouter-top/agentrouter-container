@@ -17,6 +17,13 @@ import {
   type GlossaryTermEntry,
   type ProjectDocCiConfig,
 } from './doc-linter-config.ts'
+import { scanUnresolvedDataLinks } from './doc-data-sources.ts'
+import { scanFactsConflicts } from './facts-ledger/conflict-scanner.ts'
+import {
+  evaluateRequirementCoverage,
+  type RequirementCoverageCheckResult,
+} from './facts-ledger/requirements-gate.ts'
+import { DEFAULT_FACTS_LEDGER_PATH, loadFactsLedger } from './facts-ledger/store.ts'
 import { assertPathSafelyInsideRoot, isPathSafelyInsideRoot } from './path-safety.ts'
 
 export {
@@ -49,6 +56,13 @@ export interface DocLintOptions {
   entityOverlapMin?: number
   checkPlaceholders?: boolean
   strict?: boolean
+  checkRequirements?: boolean
+  requirementsPath?: string
+  failOnNonMandatoryGaps?: boolean
+  checkFactsConflicts?: boolean
+  ledgerPath?: string
+  emitComplianceMatrix?: boolean
+  complianceMatrixOutputPath?: string
 }
 
 export interface DocLintResult {
@@ -58,6 +72,7 @@ export interface DocLintResult {
   filesChecked: string[]
   summary: { errors: number; warnings: number; total: number }
   issues: DocLintIssue[]
+  requirementCoverage?: RequirementCoverageCheckResult
 }
 
 function assertCleanRelativePath(raw: string): string {
@@ -175,6 +190,7 @@ export async function runSandboxDocLint(options: DocLintOptions): Promise<DocLin
   }
 
   const filesChecked: string[] = []
+  const checkedDocs: Array<{ label: string; content: string }> = []
   for (const absFile of targetFiles) {
     const relLabel = path.relative(sandboxRoot, absFile).replace(/\\/g, '/')
     const st = await lstat(absFile)
@@ -189,10 +205,22 @@ export async function runSandboxDocLint(options: DocLintOptions): Promise<DocLin
       continue
     }
     filesChecked.push(relLabel)
+    const content = await readFile(absFile, 'utf8')
+    checkedDocs.push({ label: relLabel, content })
+    for (const hit of scanUnresolvedDataLinks(content)) {
+      issues.push({
+        file: relLabel,
+        line: hit.line,
+        rule: 'unresolved-data-link',
+        severity: 'error',
+        matched: hit.token,
+        message: `Unresolved ${hit.kind} link "${hit.token}" — refresh working/data/* or facts ledger and re-run container_doc_assemble.`,
+      })
+    }
     issues.push(
       ...lintMarkdownText({
         fileLabel: relLabel,
-        content: await readFile(absFile, 'utf8'),
+        content,
         forbiddenTerms,
         glossaryAliasMap,
         forbiddenVariants,
@@ -204,6 +232,52 @@ export async function runSandboxDocLint(options: DocLintOptions): Promise<DocLin
     )
   }
 
+  let requirementCoverage: RequirementCoverageCheckResult | undefined
+  if (options.checkRequirements !== false) {
+    const reqRes = await evaluateRequirementCoverage({
+      sandboxDir: sandboxRoot,
+      requirementsPath: options.requirementsPath,
+      documents: checkedDocs,
+      targetPaths: filesChecked,
+      failOnNonMandatoryGaps: options.failOnNonMandatoryGaps,
+      emitComplianceMatrix: options.emitComplianceMatrix,
+      complianceMatrixOutputPath: options.complianceMatrixOutputPath,
+    })
+    if (reqRes.exists || options.checkRequirements === true) {
+      requirementCoverage = reqRes
+      for (const g of reqRes.gaps) {
+        issues.push({
+          file: g.ownerModule ?? reqRes.requirementsPath,
+          line: 1,
+          rule: 'requirement-coverage-gap',
+          severity: g.severity === 'warn' ? 'warning' : 'error',
+          matched: g.reqId,
+          message: g.message,
+        })
+      }
+    }
+  }
+  if (options.checkFactsConflicts !== false && filesChecked.length > 0) {
+    const loadedLedger = await loadFactsLedger(
+      sandboxRoot,
+      options.ledgerPath ?? DEFAULT_FACTS_LEDGER_PATH,
+    ).catch(() => null)
+    if (loadedLedger?.exists && loadedLedger.ledger.facts.length > 0) {
+      const conflictRes = await scanFactsConflicts(sandboxRoot, filesChecked, loadedLedger.ledger.facts).catch(() => null)
+      for (const c of conflictRes?.conflicts ?? []) {
+        issues.push({
+          file: c.path,
+          line: Number(c.locator.match(/^L(\d+)/)?.[1] ?? 1),
+          rule: 'fact-contradiction',
+          severity: c.severity === 'warn' ? 'warning' : 'error',
+          matched: c.foundValue,
+          snippet: c.snippet,
+          message: `Fact contradiction for "${c.matchedName}" (${c.key}): found "${c.foundValue}" vs canonical "${c.canonicalValue}" [${c.authority}].`,
+        })
+      }
+    }
+  }
+
   const errors = issues.filter((i) => i.severity === 'error').length
   const warnings = issues.filter((i) => i.severity === 'warning').length
   return {
@@ -213,5 +287,6 @@ export async function runSandboxDocLint(options: DocLintOptions): Promise<DocLin
     filesChecked,
     summary: { errors, warnings, total: issues.length },
     issues,
+    ...(requirementCoverage ? { requirementCoverage } : {}),
   }
 }

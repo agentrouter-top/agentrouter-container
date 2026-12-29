@@ -1,6 +1,7 @@
 // Safe sandbox file loaders, BOM/frontmatter/nested-fence helpers, diagram embed resolution,
 // and formatting utilities shared by `doc-assembler.ts`.
 import { createHash, randomUUID } from 'node:crypto'
+import { interpolateJsonDataTokens } from './doc-data-sources.ts'
 import { lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -238,6 +239,8 @@ export async function resolveOrRenderDiagramEmbed(opts: {
   citedInFile: string
   resolvedOutputRel: string
   diagramCache: Map<string, DocAssembleDiagramRecord>
+  facts?: ReadonlyMap<string, string>
+  dataScalars?: ReadonlyMap<string, string>
 }): Promise<{ markdown: string; record: DocAssembleDiagramRecord }> {
   const { cleanRel: specRel, absPath: specAbs } = await resolveSafeSandboxFile(opts.sandboxRoot, opts.specRelPath)
   const existing = opts.diagramCache.get(specRel)
@@ -258,8 +261,15 @@ export async function resolveOrRenderDiagramEmbed(opts: {
   }
 
   const rawBuf = await readFile(specAbs)
-  const specSha256 = sha256Hex(rawBuf)
-  const parsedSpec = DiagramSpecSchema.parse(JSON.parse(rawBuf.toString('utf8').replace(/^\uFEFF/, '')) as unknown)
+  const rawJson = JSON.parse(rawBuf.toString('utf8').replace(/^\uFEFF/, '')) as unknown
+  const interpolated =
+    opts.facts || opts.dataScalars
+      ? interpolateJsonDataTokens(rawJson, opts.facts ?? new Map(), opts.dataScalars ?? new Map())
+      : { value: rawJson, changed: false }
+  const specSha256 = interpolated.changed
+    ? sha256Hex(JSON.stringify(interpolated.value))
+    : sha256Hex(rawBuf)
+  const parsedSpec = DiagramSpecSchema.parse(interpolated.value)
   const derived = deriveDiagramOutputPaths({ specPath: specRel, title: parsedSpec.title, writeMermaid: true })
   const { cleanRel: svgRel, absPath: svgAbs } = await resolveSafeSandboxFile(opts.sandboxRoot, derived.svgPath)
   const mermaidResolved = derived.mermaidPath
@@ -276,7 +286,8 @@ export async function resolveOrRenderDiagramEmbed(opts: {
             .then((ms) => !ms.isSymbolicLink())
             .catch(() => false)
         : true
-      if (mermaidExists && isRenderedSvgFresh(existingSvg, specSha256)) {
+      const expectedSha = interpolated.changed ? sha256Hex(JSON.stringify(parsedSpec)) : specSha256
+      if (mermaidExists && (isRenderedSvgFresh(existingSvg, specSha256) || isRenderedSvgFresh(existingSvg, expectedSha))) {
         const meta = parseSvgHeaderMeta(existingSvg)
         if (meta) {
           record = {
@@ -303,7 +314,7 @@ export async function resolveOrRenderDiagramEmbed(opts: {
   if (!record) {
     const rendered = await runSandboxDocDiagram({
       sandboxDir: opts.sandboxRoot,
-      specPath: specRel,
+      ...(interpolated.changed ? { spec: interpolated.value } : { specPath: specRel }),
       outputSvgPath: svgRel,
       outputMermaidPath: mermaidResolved?.cleanRel,
       writeMermaid: true,

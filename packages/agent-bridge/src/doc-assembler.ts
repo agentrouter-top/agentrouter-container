@@ -13,11 +13,26 @@ import {
   type DocAssembleManifest,
   type DocAssembleResult,
   type DocAssembleSourceLineage,
+  type DocDataSource,
   type DocAssembleVaultRefRecord,
   type DocCitationStyle,
   type DocSourceEntry,
   type VaultLinkEntry,
 } from './doc-engineering-types.ts'
+import {
+  COMPLIANCE_MATRIX_TOKEN_RE,
+  DATA_TABLE_TOKEN_RE,
+  DATA_TOKEN_RE,
+  loadMasterDocYamlAsProjectConfig,
+  loadSandboxDataBindings,
+  renderMarkdownDataTable,
+} from './doc-data-sources.ts'
+import {
+  DEFAULT_REQUIREMENTS_LEDGER_PATH,
+  loadRequirementsLedger,
+  renderComplianceMatrixMarkdown,
+} from './facts-ledger/requirements.ts'
+import { DEFAULT_FACTS_LEDGER_PATH, loadFactsLedger } from './facts-ledger/store.ts'
 import { isPathSafelyInsideRoot } from './path-safety.ts'
 import {
   assertCleanRelativePath,
@@ -67,11 +82,20 @@ export interface DocAssembleOptions {
   failOnDraftVaultRef?: boolean
   failOnUnresolvedFact?: boolean
   failOnMissingDiagram?: boolean
+  failOnUnresolvedData?: boolean
+  dataFiles?: readonly string[]
+  dataSources?: readonly DocDataSource[]
+  requirementsPath?: string
+  complianceMatrixOutputPath?: string
 }
 
 export async function runSandboxDocAssemble(options: DocAssembleOptions): Promise<DocAssembleResult> {
   const sandboxRoot = path.resolve(options.sandboxDir)
-  const loadedProject = await loadDocProjectConfig(sandboxRoot, options.projectConfigPath)
+  const isYamlCfg = Boolean(options.projectConfigPath && /\.ya?ml$/i.test(options.projectConfigPath))
+  const loadedProject = isYamlCfg
+    ? await loadMasterDocYamlAsProjectConfig(sandboxRoot, options.projectConfigPath)
+    : (await loadDocProjectConfig(sandboxRoot, options.projectConfigPath)) ??
+      (options.projectConfigPath ? null : await loadMasterDocYamlAsProjectConfig(sandboxRoot))
   const projectConfig = loadedProject?.config ?? null
 
   const effectiveSources: DocSourceEntry[] =
@@ -102,11 +126,24 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
   const vaultById = loadedVault?.byId ?? new Map<string, VaultLinkEntry>()
 
   const facts = new Map<string, string>()
+  const loadedFactsLedger = await loadFactsLedger(sandboxRoot, DEFAULT_FACTS_LEDGER_PATH).catch(() => null)
+  if (loadedFactsLedger?.exists) {
+    for (const f of loadedFactsLedger.ledger.facts) facts.set(f.key, f.value)
+  }
   if (projectConfig) {
     flattenFactObject(projectConfig.facts, '', facts)
     for (const fPath of projectConfig.factsFiles) await loadFactsFromFile(sandboxRoot, fPath, facts)
   }
   if (options.extraFacts) flattenFactObject(options.extraFacts, '', facts)
+  const dataBindings = await loadSandboxDataBindings({
+    sandboxRoot,
+    dataFiles: [...(projectConfig?.dataFiles ?? []), ...(options.dataFiles ?? [])],
+    dataSources: [...(projectConfig?.dataSources ?? []), ...(options.dataSources ?? [])],
+  })
+  const loadedReqs = await loadRequirementsLedger(
+    sandboxRoot,
+    options.requirementsPath ?? projectConfig?.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH,
+  ).catch(() => null)
 
   const citationStyle: DocCitationStyle = options.citationStyle ?? 'inline'
   const docTitle = options.title ?? projectConfig?.title ?? null
@@ -115,6 +152,8 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
   const missingVaultRefs: Array<{ uri: string; id: string; file: string; line: number }> = []
   const draftAuthorityWarnings: Array<{ uri: string; id: string; title: string; file: string; line: number }> = []
   const unresolvedFacts: Array<{ key: string; file: string; line: number }> = []
+  const unresolvedDataRefs: Array<{ token: string; file: string; line: number }> = []
+  let complianceMatrixEmbedded = false
   const missingDiagrams: Array<{ token: string; path: string; file: string; line: number; error: string }> = []
   const resolvedVaultMap = new Map<string, DocAssembleVaultRefRecord>()
   const resolvedDiagramMap = new Map<string, DocAssembleDiagramRecord>()
@@ -164,6 +203,8 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
           citedInFile: cleanRel,
           resolvedOutputRel,
           diagramCache: resolvedDiagramMap,
+          facts,
+          dataScalars: dataBindings.scalars,
         })
         processedLines.push(embedded.markdown)
       } catch (err) {
@@ -189,6 +230,39 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
           unresolvedFacts.push({ key, file: cleanRel, line: srcLineNo })
           return full
         })
+        nextLine = nextLine.replace(new RegExp(DATA_TOKEN_RE.source, DATA_TOKEN_RE.flags), (full, key: string) => {
+          if (dataBindings.scalars.has(key)) return dataBindings.scalars.get(key)!
+          if (facts.has(key)) return facts.get(key)!
+          unresolvedDataRefs.push({ token: full, file: cleanRel, line: srcLineNo })
+          return full
+        })
+        nextLine = nextLine.replace(
+          new RegExp(DATA_TABLE_TOKEN_RE.source, DATA_TABLE_TOKEN_RE.flags),
+          (full, name: string, colsRaw?: string) => {
+            const tbl = dataBindings.tables.get(name)
+            if (!tbl) {
+              unresolvedDataRefs.push({ token: full, file: cleanRel, line: srcLineNo })
+              return full
+            }
+            const cols = colsRaw ? colsRaw.split(",").map((c) => c.trim()).filter(Boolean) : undefined
+            return renderMarkdownDataTable(tbl, cols)
+          },
+        )
+        nextLine = nextLine.replace(
+          new RegExp(COMPLIANCE_MATRIX_TOKEN_RE.source, COMPLIANCE_MATRIX_TOKEN_RE.flags),
+          (full, argRaw?: string) => {
+            if (!loadedReqs?.exists) {
+              unresolvedDataRefs.push({ token: full, file: cleanRel, line: srcLineNo })
+              return full
+            }
+            const arg = (argRaw ?? "").trim()
+            complianceMatrixEmbedded = true
+            return renderComplianceMatrixMarkdown(loadedReqs.ledger.requirements, {
+              mandatoryOnly: arg === "mandatory",
+              category: arg.startsWith("category=") ? arg.slice("category=".length).trim() : undefined,
+            }).trimEnd()
+          },
+        )
 
         const diagramMatches = [...nextLine.matchAll(DIAGRAM_EMBED_TOKEN_RE)]
         if (diagramMatches.length > 0) {
@@ -206,6 +280,8 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
                 citedInFile: cleanRel,
                 resolvedOutputRel,
                 diagramCache: resolvedDiagramMap,
+                facts,
+                dataScalars: dataBindings.scalars,
               })
               rebuilt += embedded.markdown
             } catch (err) {
@@ -346,6 +422,9 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
     ...(resolvedDiagrams.length > 0 ? { diagrams: resolvedDiagrams } : {}),
     ...(missingDiagrams.length > 0 ? { missingDiagrams } : {}),
     unresolvedFacts,
+    ...(dataBindings.sources.length > 0 ? { dataSources: dataBindings.sources } : {}),
+    ...(unresolvedDataRefs.length > 0 ? { unresolvedDataRefs } : {}),
+    ...(complianceMatrixEmbedded ? { complianceMatrixEmbedded: true } : {}),
     ...(personaSummary ? { audiencePersona: personaSummary } : {}),
   }
 

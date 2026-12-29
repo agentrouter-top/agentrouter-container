@@ -6,6 +6,10 @@
 import path from 'node:path'
 import {
   CHECKABLE_DOC_EXTENSIONS,
+  DEFAULT_REQUIREMENTS_LEDGER_PATH,
+  RequirementRecordSchema,
+  RequirementsLedgerFileSchema,
+  type RequirementRecord,
   MAX_DOC_CI_FILES,
   MAX_DOC_CI_FILE_BYTES,
   resolveEffectiveDocCiRules,
@@ -277,13 +281,47 @@ export async function runProjectDocCi(
     }
   }
 
+  // Auto-load Cloud Requirement Ledger (working/data/requirements.json) for 0-gap governance gate
+  let cloudRequirements: RequirementRecord[] = []
+  const reqRow = findRowByCandidatePaths(loaded.rows, [DEFAULT_REQUIREMENTS_LEDGER_PATH])
+  if (reqRow) {
+    try {
+      const rawReq = JSON.parse((await readRowTextUtf8(store, reqRow)).replace(/^\uFEFF+/, "")) as unknown
+      cloudRequirements = Array.isArray(rawReq)
+        ? rawReq.map((item) => RequirementRecordSchema.parse(item))
+        : RequirementsLedgerFileSchema.parse(rawReq).requirements
+    } catch {
+      // Ignore malformed ledger here; reported if explicitly invoked
+    }
+  }
+  const fileExistsMap = new Map<string, boolean>()
+  const fileContentMap = new Map<string, string>()
+  for (const r of loaded.rows) {
+    fileExistsMap.set(canonicalAreaPath(r.area, r.path), true)
+    fileExistsMap.set(stripAreaPrefix(r.path), true)
+  }
+  for (const doc of documents) fileContentMap.set(doc.label, doc.content)
+  // Auto-inject requirement_coverage & data_link_integrity when requirements.json exists and not explicitly disabled
+  const effectiveRulesOverride =
+    cloudRequirements.length > 0 && !body.rulesOverride
+      ? [
+          ...(effectiveConfig.rules ?? []),
+          ...((effectiveConfig.rules ?? []).some((r) => r.type === "requirement_coverage")
+            ? []
+            : [{ id: "requirement-coverage", type: "requirement_coverage" as const, severity: "error" as const, enabled: true, options: {} }]),
+          ...((effectiveConfig.rules ?? []).some((r) => r.type === "data_link_integrity")
+            ? []
+            : [{ id: "data-link-integrity", type: "data_link_integrity" as const, severity: "error" as const, enabled: true, options: {} }]),
+        ]
+      : body.rulesOverride
+
   const result = runInMemoryDocCi({
     configLoaded: loaded.docCi !== null,
     configPath: loaded.docCiRow
       ? canonicalAreaPath(loaded.docCiRow.area, loaded.docCiRow.path)
       : null,
     config: effectiveConfig,
-    rulesOverride: body.rulesOverride,
+    rulesOverride: effectiveRulesOverride,
     failOnWarn: body.failOnWarn,
     projectFacts: loaded.docProject?.facts ?? {},
     audiencePersona: loaded.audiencePersona,
@@ -295,6 +333,7 @@ export async function runProjectDocCi(
     documents,
     missingTargets,
     skippedTargets,
+    ...(cloudRequirements.length > 0 ? { requirements: cloudRequirements, requirementsPath: DEFAULT_REQUIREMENTS_LEDGER_PATH, fileExistsMap, fileContentMap } : {}),
   })
 
   await writeLastCiRunCache(store, project.subject, project.id, result)
