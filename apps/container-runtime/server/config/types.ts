@@ -103,6 +103,8 @@ export interface StoreBillingConfig {
   appSecret: string | null
   webhookSecret: string | null
   webhookReplayWindowSeconds: number
+  entitlementWebhookSecret?: string | null
+  entitlementWebhookMaxSkewSeconds?: number
   snapshotCacheTtlMs: number
   debitTimeoutMs: number
   snapshotTimeoutMs: number

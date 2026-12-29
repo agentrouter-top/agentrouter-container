@@ -147,6 +147,59 @@ function loadPersonaStoreConfig(
   }
 }
 
+
+export interface ValidatedStoreEntitlementWebhookEnv {
+  entitlementWebhookSecret: string | null
+  entitlementWebhookMaxSkewSeconds: number
+  warnings: string[]
+}
+
+const MIN_RECOMMENDED_WEBHOOK_SECRET_LEN = 16
+
+/**
+ * Load and validate `STORE_ENTITLEMENT_WEBHOOK_SECRET` and `STORE_ENTITLEMENT_WEBHOOK_MAX_SKEW_SECONDS`.
+ * - Never falls back to `STORE_BILLING_WEBHOOK_SECRET` (distinct trust boundary; fails closed 503 if unset).
+ * - Emits a loud startup warning in `platform_shared` / `hybrid` mode when the secret is missing or weak.
+ * - Throws immediately on malformed `STORE_ENTITLEMENT_WEBHOOK_MAX_SKEW_SECONDS`.
+ */
+export function validateStoreEntitlementWebhookEnv(
+  env: EnvMap,
+  billingAuthorityMode: BillingAuthorityMode,
+  warn: (msg: string) => void = console.warn,
+): ValidatedStoreEntitlementWebhookEnv {
+  const entitlementWebhookSecret = env.STORE_ENTITLEMENT_WEBHOOK_SECRET?.trim() || null
+  const rawMaxSkew = env.STORE_ENTITLEMENT_WEBHOOK_MAX_SKEW_SECONDS?.trim()
+  let entitlementWebhookMaxSkewSeconds = 300
+  if (rawMaxSkew !== undefined && rawMaxSkew.length > 0) {
+    const parsed = Number(rawMaxSkew)
+    if (!Number.isInteger(parsed) || parsed < 10 || parsed > 86_400) {
+      throw new Error(
+        `Invalid STORE_ENTITLEMENT_WEBHOOK_MAX_SKEW_SECONDS="${rawMaxSkew}": expected integer 10..86400`,
+      )
+    }
+    entitlementWebhookMaxSkewSeconds = parsed
+  }
+
+  const warnings: string[] = []
+  if (billingAuthorityMode !== 'standalone') {
+    if (!entitlementWebhookSecret) {
+      const msg = `[billing-config] WARNING: STORE_ENTITLEMENT_WEBHOOK_SECRET is unset while BILLING_AUTHORITY_MODE="${billingAuthorityMode}". Store entitlement webhooks will fail closed with 503 (STORE_BILLING_WEBHOOK_SECRET is intentionally not reused).`
+      warnings.push(msg)
+      warn(msg)
+    } else if (entitlementWebhookSecret.length < MIN_RECOMMENDED_WEBHOOK_SECRET_LEN) {
+      const msg = `[billing-config] WARNING: STORE_ENTITLEMENT_WEBHOOK_SECRET is shorter than ${MIN_RECOMMENDED_WEBHOOK_SECRET_LEN} characters in BILLING_AUTHORITY_MODE="${billingAuthorityMode}". Use a >=32-byte random secret in production.`
+      warnings.push(msg)
+      warn(msg)
+    }
+  }
+
+  return {
+    entitlementWebhookSecret,
+    entitlementWebhookMaxSkewSeconds,
+    warnings,
+  }
+}
+
 export function loadBillingAndStoreConfig(
   env: EnvMap,
   ctx: {
@@ -198,11 +251,15 @@ export function loadBillingAndStoreConfig(
     }
   }
 
+  const entitlementWebhookEnv = validateStoreEntitlementWebhookEnv(env, billingAuthorityMode)
+
   const storeBilling: StoreBillingConfig = {
     baseUrl: rawStoreBillingBaseUrl,
     appId: env.STORE_BILLING_APP_ID?.trim() || containerAppId,
     appSecret: env.STORE_BILLING_APP_SECRET?.trim() || null,
     webhookSecret: env.STORE_BILLING_WEBHOOK_SECRET?.trim() || null,
+    entitlementWebhookSecret: entitlementWebhookEnv.entitlementWebhookSecret,
+    entitlementWebhookMaxSkewSeconds: entitlementWebhookEnv.entitlementWebhookMaxSkewSeconds,
     webhookReplayWindowSeconds: Math.max(
       10,
       Math.min(
