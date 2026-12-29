@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { getProjectSpaceHygiene } from '../domains/spaces/space-hygiene-service.ts'
 import { HttpError } from '../errors.ts'
 import {
   decodePathParam,
@@ -154,6 +155,16 @@ export async function tryRouteCustomerSpacesAndVault(
         maxFileBytes: config.maxUploadBytes,
       })
       sendJson(res, 201, { file })
+      return true
+    }
+
+    const projectHygieneMatch = pathname.match(
+      /^\/api\/(?:container\/v1\/)?projects\/([^/]+)\/space\/hygiene$/,
+    )
+    if (method === 'GET' && projectHygieneMatch) {
+      const projectId = decodePathParam(projectHygieneMatch[1]!)
+      const hygiene = await getProjectSpaceHygiene(store, projectId, customer.access)
+      sendJson(res, 200, hygiene)
       return true
     }
 
