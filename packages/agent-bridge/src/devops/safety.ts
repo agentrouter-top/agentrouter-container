@@ -1,4 +1,4 @@
-// Shared fail-closed safety guards, protected-branch enforcement, URL/SSRF validation,
+// Shared fail-closed safety guards, protected-branch enforcement, URL/SSRF/registry validation,
 // AgentRouter-Request-Id validation, and secret redaction for Phase 2 DevOps MCP tools.
 import { randomUUID } from 'node:crypto'
 import { redactOpsSecrets } from '../miniprogram-ops/safety-and-redaction.ts'
@@ -16,6 +16,7 @@ export type DevopsSafetyErrorCode =
   | 'invalid_request_id'
   | 'rollback_image_required'
   | 'invalid_subdir'
+  | 'invalid_deploy_option'
 
 export class DevopsSafetyError extends Error {
   readonly code: DevopsSafetyErrorCode
@@ -33,6 +34,7 @@ const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
 const SAFE_SUBDIR_RE = /^[A-Za-z0-9._/-]{1,256}$/
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g
+const SENSITIVE_ENV_KEY_RE = /secret|token|key|pass|auth|dsn|pwd|cred|cookie|priv/i
 
 export function normalizeBranchShortName(raw: string): string {
   return raw
@@ -101,14 +103,34 @@ export function assertNotProtectedBranch(
   }
 }
 
-export function assertSafeRelativeSubdir(raw: string | undefined, label = 'repoSubdir'): string | undefined {
-  if (raw === undefined) return undefined
-  const trimmed = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')
-  if (!trimmed || trimmed === '.') return undefined
-  if (!SAFE_SUBDIR_RE.test(trimmed) || trimmed.split('/').some((seg) => seg === '..' || seg === '.')) {
+export function assertSafeRelativePathEntry(raw: string, label = 'path'): string {
+  const trimmed = raw.trim()
+  if (
+    !trimmed ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /^[A-Za-z]:/.test(trimmed) ||
+    trimmed.includes('\0')
+  ) {
+    throw new DevopsSafetyError('invalid_subdir', `Unsafe ${label}: must be a relative path inside the workspace.`)
+  }
+  const normalized = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (
+    !normalized ||
+    normalized === '.' ||
+    !SAFE_SUBDIR_RE.test(normalized) ||
+    normalized.split('/').some((seg) => seg === '..' || seg === '.' || seg === '')
+  ) {
     throw new DevopsSafetyError('invalid_subdir', `Unsafe ${label}: ${JSON.stringify(raw.slice(0, 80))}`)
   }
-  return trimmed
+  return normalized
+}
+
+export function assertSafeRelativeSubdir(raw: string | undefined, label = 'repoSubdir'): string | undefined {
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  return assertSafeRelativePathEntry(trimmed, label)
 }
 
 export function isPrivateOrLoopbackHost(rawHost: string): boolean {
@@ -147,6 +169,43 @@ export function isPrivateOrLoopbackHost(rawHost: string): boolean {
   return false
 }
 
+export function assertSafeRegistryAddress(raw: string, label = 'registry.address'): string {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 253 || /[\s/?#@\r\n\0]/.test(trimmed)) {
+    throw new DevopsSafetyError('invalid_image_ref', `Invalid ${label}: ${JSON.stringify(raw.slice(0, 80))}`)
+  }
+  let hostOnly = ''
+  let portStr: string | undefined
+  if (trimmed.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed)
+    if (!m) {
+      throw new DevopsSafetyError('invalid_image_ref', `Malformed bracketed IPv6 ${label}: ${JSON.stringify(raw.slice(0, 80))}`)
+    }
+    hostOnly = m[1]!
+    portStr = m[2]
+  } else {
+    const parts = trimmed.split(':')
+    if (parts.length > 2) {
+      throw new DevopsSafetyError('invalid_image_ref', `Invalid ${label}: ${JSON.stringify(raw.slice(0, 80))}`)
+    }
+    hostOnly = parts[0]!
+    portStr = parts[1]
+  }
+  if (portStr !== undefined) {
+    const p = Number(portStr)
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      throw new DevopsSafetyError('invalid_image_ref', `Invalid port in ${label}: ${portStr}`)
+    }
+  }
+  if (!hostOnly || isPrivateOrLoopbackHost(hostOnly)) {
+    throw new DevopsSafetyError(
+      'invalid_image_ref',
+      `${label} cannot target localhost or private address: ${trimmed}`,
+    )
+  }
+  return trimmed.toLowerCase()
+}
+
 export function assertSafeAgentDeployBaseUrl(
   rawUrl: string,
   options: { allowLoopbackForTests?: boolean } = {},
@@ -165,7 +224,8 @@ export function assertSafeAgentDeployBaseUrl(
     throw new DevopsSafetyError('invalid_provider_url', 'providerBaseUrl must not contain credentials, query, or fragment.')
   }
   const allowDevHttp = options.allowLoopbackForTests === true || process.env.AR_AGENTDEPLOY_ALLOW_DEV_HTTP === '1'
-  const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+  const normHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  const isLoopback = normHost === '127.0.0.1' || normHost === 'localhost' || normHost === '::1'
   if (parsed.protocol === 'http:') {
     if (!(allowDevHttp && isLoopback)) {
       throw new DevopsSafetyError('invalid_provider_url', 'AgentDeploy providerBaseUrl must use https://.')
@@ -173,7 +233,7 @@ export function assertSafeAgentDeployBaseUrl(
   } else if (parsed.protocol !== 'https:') {
     throw new DevopsSafetyError('invalid_provider_url', `Unsupported providerBaseUrl scheme: ${parsed.protocol}`)
   }
-  if (!allowDevHttp && isPrivateOrLoopbackHost(parsed.hostname)) {
+  if (isPrivateOrLoopbackHost(parsed.hostname) && !(allowDevHttp && isLoopback)) {
     throw new DevopsSafetyError(
       'invalid_provider_url',
       `AgentDeploy providerBaseUrl cannot target private/loopback host: ${parsed.hostname}`,
@@ -190,18 +250,44 @@ export function assertSafeContainerImageRef(raw: string, label = 'image'): strin
   const firstSlash = trimmed.indexOf('/')
   if (firstSlash > 0) {
     const firstSeg = trimmed.slice(0, firstSlash)
-    if (firstSeg.includes('.') || firstSeg.includes(':') || firstSeg.toLowerCase() === 'localhost') {
-      const hostOnly = firstSeg.split(':')[0]!.toLowerCase()
-      if (isPrivateOrLoopbackHost(hostOnly)) {
-        throw new DevopsSafetyError(
-          'invalid_image_ref',
-          `Container ${label} registry host cannot be localhost or private address: ${firstSeg}`,
-        )
-      }
-      return `${firstSeg.toLowerCase()}${trimmed.slice(firstSlash)}`
+    if (firstSeg.includes('.') || firstSeg.includes(':') || firstSeg.startsWith('[') || firstSeg.toLowerCase() === 'localhost') {
+      const normalizedRegistry = assertSafeRegistryAddress(firstSeg, `Container ${label} registry host`)
+      return `${normalizedRegistry}${trimmed.slice(firstSlash)}`
     }
   }
   return trimmed
+}
+
+export function assertSafeHealthPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('/') || /[\s\r\n\0]/.test(trimmed) || trimmed.length > 256) {
+    throw new DevopsSafetyError('invalid_deploy_option', `Invalid health path (must start with "/"): ${JSON.stringify(raw.slice(0, 80))}`)
+  }
+  return trimmed
+}
+
+export function assertSafeVolumePath(raw: string): string {
+  const trimmed = raw.trim()
+  if (
+    !trimmed.startsWith('/') ||
+    /[\s\r\n\0\\]/.test(trimmed) ||
+    trimmed.length > 256 ||
+    trimmed.split('/').some((seg) => seg === '..')
+  ) {
+    throw new DevopsSafetyError('invalid_deploy_option', `Invalid volume mount path (must be absolute POSIX without ".."): ${JSON.stringify(raw.slice(0, 80))}`)
+  }
+  return trimmed
+}
+
+export function extractSensitiveEnvSecrets(env: Record<string, string> | undefined): string[] {
+  if (!env) return []
+  const out: string[] = []
+  for (const [k, v] of Object.entries(env)) {
+    if (SENSITIVE_ENV_KEY_RE.test(k) && typeof v === 'string' && v.length >= 6) {
+      out.push(v)
+    }
+  }
+  return out
 }
 
 export function assertOrCreateAgentRouterRequestId(raw?: string): string {

@@ -18,6 +18,7 @@ import {
   DevopsSafetyError,
   assertNotProtectedBranch,
   assertSafeGitBranchName,
+  assertSafeRelativePathEntry,
   assertSafeRelativeSubdir,
   normalizeProtectedBranches,
   redactDevopsSecrets,
@@ -116,6 +117,15 @@ export async function runContainerGitWorkspace(
   const defaultBranch = assertSafeGitBranchName(gitTarget.config.defaultBranch || 'main', 'defaultBranch')
   const workPrefix = gitTarget.config.workBranchPrefix || 'xgf/'
   const pat = gitTarget.secret?.token
+  if (
+    (gitTarget.config.authKind === 'ssh_key' || Boolean(gitTarget.secret?.sshPrivateKey)) &&
+    !pat &&
+    (input.action === 'clone_or_sync' || input.action === 'push_branch' || input.action === 'create_pr')
+  ) {
+    throw new Error(
+      `Bound git_repo target "${gitTarget.id}" uses authKind="ssh_key" without a PAT; configure a PAT (authKind="pat") or pre-configured host SSH agent before running ${input.action}.`,
+    )
+  }
   const auth = buildGitAuthEnv(pat, gitTarget.secret?.username)
   const extraSecrets = [...collectSecretsForRedaction(gitTarget.secret), ...auth.extraSecrets]
   const timeoutMs = Math.max(5_000, Math.min(input.timeoutMs ?? 90_000, 300_000))
@@ -218,7 +228,7 @@ export async function runContainerGitWorkspace(
   if (input.action === 'diff') {
     const argv = ['diff', ...(input.staged ? ['--cached'] : [])]
     if (input.paths && input.paths.length > 0) {
-      argv.push('--', ...input.paths.map((p) => assertSafeRelativeSubdir(p, 'path')!))
+      argv.push('--', ...input.paths.map((p) => assertSafeRelativePathEntry(p, 'path')))
     }
     const df = await runner.run(argv)
     assertGitOk(df, 'diff', extraSecrets)
@@ -228,8 +238,8 @@ export async function runContainerGitWorkspace(
 
   if (input.action === 'commit') {
     const msg = input.commitMessage?.trim() ?? ''
-    if (msg.length < 3 || /[\r\n\0]/.test(msg.split('\n')[0] ?? '')) {
-      throw new Error('`commitMessage` (at least 3 chars) is required for action="commit".')
+    if (msg.length < 3 || msg.includes('\0') || (msg.split(/\r?\n/)[0] ?? '').trim().length < 3) {
+      throw new Error('`commitMessage` (at least 3 chars, no NUL bytes) is required for action="commit".')
     }
     const curRes = await runner.run(['rev-parse', '--abbrev-ref', 'HEAD'])
     assertGitOk(curRes, 'rev-parse', extraSecrets)
@@ -239,15 +249,23 @@ export async function runContainerGitWorkspace(
     }
     assertNotProtectedBranch(currentBranch, protectedSet, 'git commit')
     if (input.paths && input.paths.length > 0) {
-      const addRes = await runner.run(['add', '--', ...input.paths.map((p) => assertSafeRelativeSubdir(p, 'path')!)])
+      const addRes = await runner.run(['add', '--', ...input.paths.map((p) => assertSafeRelativePathEntry(p, 'path'))])
       assertGitOk(addRes, 'add', extraSecrets)
     } else if (input.stageAll !== false) {
       const addRes = await runner.run(['add', '-A'])
       assertGitOk(addRes, 'add', extraSecrets)
     }
     const commitArgv: string[] = []
-    if (input.authorName?.trim()) commitArgv.push('-c', `user.name=${input.authorName.trim()}`)
-    if (input.authorEmail?.trim()) commitArgv.push('-c', `user.email=${input.authorEmail.trim()}`)
+    if (input.authorName !== undefined) {
+      const cleanAuthor = input.authorName.trim()
+      if (/[\r\n\0]/.test(cleanAuthor)) throw new Error('`authorName` cannot contain newlines or NUL bytes.')
+      if (cleanAuthor) commitArgv.push('-c', `user.name=${cleanAuthor}`)
+    }
+    if (input.authorEmail !== undefined) {
+      const cleanEmail = input.authorEmail.trim()
+      if (/[\r\n\0]/.test(cleanEmail)) throw new Error('`authorEmail` cannot contain newlines or NUL bytes.')
+      if (cleanEmail) commitArgv.push('-c', `user.email=${cleanEmail}`)
+    }
     commitArgv.push('commit', '-m', msg.slice(0, 1000))
     const cm = await runner.run(commitArgv)
     assertGitOk(cm, 'commit', extraSecrets)

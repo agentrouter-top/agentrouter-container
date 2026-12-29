@@ -12,6 +12,10 @@ import {
   assertOrCreateAgentRouterRequestId,
   assertSafeAgentDeployBaseUrl,
   assertSafeContainerImageRef,
+  assertSafeHealthPath,
+  assertSafeRegistryAddress,
+  assertSafeVolumePath,
+  extractSensitiveEnvSecrets,
   redactDevopsSecrets,
 } from './safety.ts'
 import {
@@ -114,7 +118,7 @@ export async function runContainerWebDeploy(
   const extraSecrets = [
     ...collectSecretsForRedaction(sec),
     ...(input.registry?.password ? [input.registry.password] : []),
-    ...Object.values(input.environment ?? {}).filter((v) => typeof v === 'string' && v.length >= 6),
+    ...extractSensitiveEnvSecrets(input.environment),
   ]
   const fetchFn = hooks.fetchImpl ?? globalThis.fetch
   const appId = cfg.appId.trim()
@@ -219,23 +223,26 @@ export async function runContainerWebDeploy(
 
   // Strict `PUT /apps/:id/deployment` payload per `guide.md` §2 (ZERO unknown fields).
   const deployBody: Record<string, unknown> = { image: safeImage, port }
-  const healthPath = input.health !== undefined ? input.health.trim() : cfg.healthPath?.trim()
+  const rawHealth = input.health !== undefined ? input.health.trim() : cfg.healthPath?.trim()
+  const healthPath = rawHealth ? assertSafeHealthPath(rawHealth) : undefined
   if (healthPath) deployBody.health = healthPath
   if (input.command && input.command.length > 0) deployBody.command = input.command
   if (input.args && input.args.length > 0) deployBody.args = input.args
   if (input.environment !== undefined) deployBody.environment = input.environment
-  if (input.volume !== undefined && input.volume !== null) deployBody.volume = { path: input.volume.path }
+  if (input.volume !== undefined && input.volume !== null) {
+    deployBody.volume = { path: assertSafeVolumePath(input.volume.path) }
+  }
   if (input.expectedDeployment !== undefined) deployBody.expectedDeployment = input.expectedDeployment
 
   let registryAddressUsed: string | null = null
   if (input.registry === null) {
     deployBody.registry = null
   } else if (input.registry) {
-    const addr = input.registry.address.trim().toLowerCase()
+    const addr = assertSafeRegistryAddress(input.registry.address, 'registry.address')
     deployBody.registry = { address: addr, username: input.registry.username, password: input.registry.password }
     registryAddressUsed = addr
   } else if (input.useBoundRegistrySecret !== false && cfg.registryAddress && sec?.registryUsername && sec?.registryPassword) {
-    const addr = cfg.registryAddress.trim().toLowerCase()
+    const addr = assertSafeRegistryAddress(cfg.registryAddress, 'config.registryAddress')
     deployBody.registry = { address: addr, username: sec.registryUsername, password: sec.registryPassword }
     registryAddressUsed = addr
   }

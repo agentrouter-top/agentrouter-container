@@ -86,8 +86,10 @@ export interface SshWorkspaceToolHooks {
   allowInsecureHostKeyForTests?: boolean
 }
 
-function createDefaultDevopsSshDriver(): SshTransportDriver {
-  const inner = createOpenSshMuxTransportDriver()
+export function createDefaultDevopsSshDriver(
+  innerDriver?: SshTransportDriver,
+): SshTransportDriver {
+  const inner = innerDriver ?? createOpenSshMuxTransportDriver()
   return {
     name: inner.name,
     async connect(target, targetKey) {
@@ -103,23 +105,32 @@ function createDefaultDevopsSshDriver(): SshTransportDriver {
           ? target.privateKey.toString('utf8')
           : target.privateKey
         const normalizedKey = rawKey.endsWith('\n') ? rawKey : `${rawKey}\n`
+        let cleaned = false
+        const cleanupKeyDir = async () => {
+          if (cleaned) return
+          cleaned = true
+          await rm(keyDir, { recursive: true, force: true }).catch(() => {})
+        }
         try {
           await writeFile(keyFile, normalizedKey, { mode: 0o600 })
           const session = await inner.connect(
             { ...target, privateKey: undefined, privateKeyPath: keyFile },
             targetKey,
           )
+          session.onClose(() => {
+            void cleanupKeyDir()
+          })
           const origClose = session.close.bind(session)
           session.close = async () => {
             try {
               await origClose()
             } finally {
-              await rm(keyDir, { recursive: true, force: true }).catch(() => {})
+              await cleanupKeyDir()
             }
           }
           return session
         } catch (err) {
-          await rm(keyDir, { recursive: true, force: true }).catch(() => {})
+          await cleanupKeyDir()
           throw err
         }
       }
