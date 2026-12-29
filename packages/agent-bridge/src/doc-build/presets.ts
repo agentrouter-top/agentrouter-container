@@ -201,11 +201,12 @@ export function getPresetStyleTokens(preset: DocBuildPreset): PresetStyleTokens 
   return PRESET_TOKENS[preset]
 }
 
-// Strip XML 1.0 illegal control characters (preserve \t, \n, \r) before XML entity escaping.
+// Strip XML 1.0 illegal control characters (preserve \t, \n, \r) and unpaired UTF-16 surrogates.
 const XML10_ILLEGAL_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g
+const LONE_SURROGATE_RE = /(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g
 
 export function stripXmlControlChars(raw: string): string {
-  return raw.replace(XML10_ILLEGAL_CTRL_RE, '')
+  return raw.replace(XML10_ILLEGAL_CTRL_RE, '').replace(LONE_SURROGATE_RE, '')
 }
 
 export function escapeXml(raw: string): string {

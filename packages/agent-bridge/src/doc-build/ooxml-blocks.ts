@@ -1,7 +1,7 @@
 // OOXML Block Helpers: inline run rendering (with real `<w:br/>` breaks), native TOC field +
 // preview, and CJK-proportioned styled GFM tables (`tblHeader`, `cantSplit`, zebra shading).
 import { escapeXml, escapeXmlAttr, rFontsXml, type PresetStyleTokens } from './presets.ts'
-import { computeTableColWidthsTwips } from './table-layout.ts'
+import { computeTableColWidthsTwips, getTableCellMarginHorizontalTwips } from './table-layout.ts'
 import type { InlineRun, MarkdownHeadingBlock, MarkdownTableBlock, TableAlign } from './types.ts'
 
 export interface InlineRunRenderOverride {
@@ -40,7 +40,6 @@ export function renderInlineRunsXml(
     }
 
     if (run.kind === 'link') {
-      const rId = registerHyperlink(run.url)
       const rPrParts: string[] = ['<w:rStyle w:val="Hyperlink"/>']
       if (ov?.fontAscii && ov?.fontEastAsia) rPrParts.push(rFontsXml(ov.fontAscii, ov.fontEastAsia))
       if (run.bold || ov?.bold) rPrParts.push('<w:b/><w:bCs/>')
@@ -48,8 +47,11 @@ export function renderInlineRunsXml(
       if (run.strike) rPrParts.push('<w:strike/>')
       if (ov?.sizeHalfPt) rPrParts.push(`<w:sz w:val="${ov.sizeHalfPt}"/><w:szCs w:val="${ov.sizeHalfPt}"/>`)
       if (rawExtra) rPrParts.push(rawExtra)
+      const linkAttr = run.url.startsWith('#')
+        ? `w:anchor="${escapeXmlAttr(run.url.slice(1))}"`
+        : `r:id="${escapeXmlAttr(registerHyperlink(run.url))}"`
       out.push(
-        `<w:hyperlink r:id="${escapeXmlAttr(rId)}"><w:r><w:rPr>${rPrParts.join('')}</w:rPr>${textTagXml(run.text)}</w:r></w:hyperlink>`,
+        `<w:hyperlink ${linkAttr}><w:r><w:rPr>${rPrParts.join('')}</w:rPr>${textTagXml(run.text)}</w:r></w:hyperlink>`,
       )
       continue
     }
@@ -125,11 +127,20 @@ export function renderTableXml(
   contentWidthTwips: number,
   registerHyperlink: (url: string) => string,
 ): string {
-  const colWidths = computeTableColWidthsTwips(table, contentWidthTwips, tokens.bodySizeHalfPt)
+  const tableFontHalfPt = tokens.preset === 'gov_formal' ? 21 : 20
+  const colWidths = computeTableColWidthsTwips(table, contentWidthTwips, tableFontHalfPt)
+  const cellMarginH = getTableCellMarginHorizontalTwips(colWidths.length)
   const bColor = tokens.tableBorderColor
   const topBotSz = tokens.preset === 'gov_formal' ? '12' : '6'
   const gridCols = colWidths.map((w) => `<w:gridCol w:w="${w}"/>`).join('')
-  const headerOverride: InlineRunRenderOverride = { bold: true, color: tokens.tableHeaderText }
+  const headerOverride: InlineRunRenderOverride = {
+    bold: true,
+    color: tokens.tableHeaderText,
+    sizeHalfPt: tableFontHalfPt,
+    fontAscii: tokens.headingAscii,
+    fontEastAsia: tokens.headingEastAsia,
+  }
+  const bodyOverride: InlineRunRenderOverride = { sizeHalfPt: tableFontHalfPt }
   const vBorder = tokens.preset === 'clean_modern' ? 'none' : 'single'
   const headerBottomSz = tokens.preset === 'gov_formal' ? '8' : '10'
 
@@ -148,7 +159,7 @@ export function renderTableXml(
         cells[c] ?? [],
         tokens,
         registerHyperlink,
-        isHeader ? headerOverride : undefined,
+        isHeader ? headerOverride : bodyOverride,
       )
       const tcBorders = isHeader
         ? `<w:tcBorders><w:bottom w:val="single" w:sz="${headerBottomSz}" w:space="0" w:color="${tokens.tableHeaderBottomBorder}"/></w:tcBorders>`
@@ -177,7 +188,7 @@ export function renderTableXml(
     `<w:insideH w:val="single" w:sz="4" w:space="0" w:color="${bColor}"/>` +
     `<w:insideV w:val="${vBorder}" w:sz="4" w:space="0" w:color="${bColor}"/>` +
     `</w:tblBorders>` +
-    `<w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="130" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="130" w:type="dxa"/></w:tblCellMar>` +
+    `<w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="${cellMarginH}" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="${cellMarginH}" w:type="dxa"/></w:tblCellMar>` +
     `</w:tblPr><w:tblGrid>${gridCols}</w:tblGrid>${rowsXml}</w:tbl>`
   )
 }

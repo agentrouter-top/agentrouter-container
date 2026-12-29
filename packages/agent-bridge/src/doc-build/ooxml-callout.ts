@@ -207,7 +207,9 @@ export function renderCalloutXml(
   const palette = getCalloutPalette(tokens.preset, block.calloutType)
   const frameXml = buildCalloutBorderAndShadeXml(palette)
   const hasBody = block.paragraphs.length > 0
-  const headerSize = tokens.bodySizeHalfPt + 1
+  const bodySize = tokens.preset === 'gov_formal' ? 24 : tokens.bodySizeHalfPt
+  const headerSize = tokens.preset === 'gov_formal' ? 26 : tokens.bodySizeHalfPt + 1
+  const keepCompactBody = block.paragraphs.length <= 3
   const out: string[] = []
 
   const headerKeepNext = hasBody ? '<w:keepNext/>' : ''
@@ -251,10 +253,11 @@ export function renderCalloutXml(
 
   for (let idx = 0; idx < block.paragraphs.length; idx += 1) {
     const isLast = idx === block.paragraphs.length - 1
-    const keepNext = isLast ? '' : '<w:keepNext/>'
+    const keepNext = !isLast && keepCompactBody ? '<w:keepNext/>' : ''
     const after = isLast ? '140' : '60'
     const runsXml = renderInlineRunsXml(block.paragraphs[idx]!, tokens, registerHyperlink, {
       color: palette.bodyColor,
+      sizeHalfPt: bodySize,
       fontAscii: tokens.bodyAscii,
       fontEastAsia: tokens.quoteEastAsia,
     })

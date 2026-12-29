@@ -2,6 +2,7 @@
 // Orchestrates boardroom cover page, TOC, H1..H4 headings, rich paragraphs, CJK-proportioned
 // tables, multi-level lists, blockquotes, executive callout cards, visual section dividers,
 // shaded monospace code blocks, page breaks, and embedded SVG/PNG/JPEG drawings.
+import { runsToPlainText } from './markdown-inline.ts'
 import { buildInlineImageDrawingXml, type SupportedImageFormat } from './media-embed.ts'
 import {
   renderInlineRunsXml,
@@ -134,10 +135,14 @@ export async function renderDocumentXml(opts: RenderDocumentOptions): Promise<Re
       case 'list': {
         stats.lists += 1
         const numId = block.ordered ? String(++orderedListCount + 1) : '1'
-        for (const item of block.items) {
+        for (let idx = 0; idx < block.items.length; idx += 1) {
+          const item = block.items[idx]!
+          const nextItem = block.items[idx + 1]
+          const keepNext = nextItem && nextItem.level > item.level ? '<w:keepNext/>' : ''
+          const keepLines = runsToPlainText(item.runs).length <= 120 ? '<w:keepLines/>' : ''
           const runsXml = renderInlineRunsXml(item.runs, tokens, opts.registerHyperlink)
           bodyParts.push(
-            `<w:p><w:pPr><w:widowControl/><w:numPr><w:ilvl w:val="${item.level}"/><w:numId w:val="${numId}"/></w:numPr><w:spacing w:after="60"/></w:pPr>${runsXml}</w:p>`,
+            `<w:p><w:pPr>${keepNext}${keepLines}<w:widowControl/><w:numPr><w:ilvl w:val="${item.level}"/><w:numId w:val="${numId}"/></w:numPr><w:spacing w:after="60"/></w:pPr>${runsXml}</w:p>`,
           )
         }
         break

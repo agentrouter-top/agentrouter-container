@@ -6,7 +6,9 @@
 import { runsToPlainText } from './markdown-inline.ts'
 import type { InlineRun, MarkdownTableBlock } from './types.ts'
 
-const CELL_HORIZONTAL_PAD_TWIPS = 300 // 130L + 130R cell margins + 40 safety slack
+export function getTableCellMarginHorizontalTwips(colCount: number): number {
+  return colCount >= 7 ? 80 : 130
+}
 const ID_HEADER_RE = /^(?:id|no\.?|#|序号|编号|行号|项次|序)$/i
 const ATOMIC_VALUE_RE =
   /^(?:[+-]?[#vV]?\d[\d.,:%/\-_+~]*(?:\s*[a-zA-Z%万亿元天周月年秒分时]{1,4})?|[<>]=?\s*\d[\d.,]*\s*[a-zA-Z%万亿元天周月年秒分时]*|\d{4}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?|\d{4}[-/\s]?Q[1-4]|[¥$€£]\s*\d[\d.,]*[万亿kKmMbB]?|[A-Za-z]{1,4}[-_]?\d{1,5}|P[0-4]|T[0-9]|S[0-9]|OK|N\/A|TBD|PASS|FAIL|高|中|低|是|否|已完成|进行中|待启动)$/i
@@ -85,6 +87,7 @@ function analyzeColumn(
   colCells: readonly (readonly InlineRun[])[],
   contentWidthTwips: number,
   halfEmTwips: number,
+  cellPadTwips: number,
 ): ColumnMetrics {
   const headerText = runsToPlainText(headerRuns).trim()
   const headerUnits = Math.max(2.0, measureCellVisualUnits(headerRuns, 1.08))
@@ -123,9 +126,9 @@ function analyzeColumn(
     peakUnits <= 16 &&
     headerUnits <= 14
 
-  const headerNoWrap = Math.ceil(CELL_HORIZONTAL_PAD_TWIPS + headerUnits * halfEmTwips)
-  const maxDataNoWrap = Math.ceil(CELL_HORIZONTAL_PAD_TWIPS + maxCellUnits * halfEmTwips)
-  const naturalTwips = Math.ceil(CELL_HORIZONTAL_PAD_TWIPS + effectiveUnits * halfEmTwips)
+  const headerNoWrap = Math.ceil(cellPadTwips + headerUnits * halfEmTwips)
+  const maxDataNoWrap = Math.ceil(cellPadTwips + maxCellUnits * halfEmTwips)
+  const naturalTwips = Math.ceil(cellPadTwips + effectiveUnits * halfEmTwips)
 
   let minTwips: number
   if (isCompactId) {
@@ -219,30 +222,46 @@ export function computeTableColWidthsTwips(
   if (colCount === 1) return [contentWidthTwips]
 
   const halfEmTwips = Math.max(96, bodySizeHalfPt * 5.45)
+  const cellPadTwips = getTableCellMarginHorizontalTwips(colCount) * 2 + 30
   const sampleRows = table.rows.slice(0, 60)
   const metrics: ColumnMetrics[] = []
   for (let c = 0; c < colCount; c += 1) {
     const colCells = sampleRows.map((row) => row[c] ?? [])
-    metrics.push(analyzeColumn(table.headers[c] ?? [], colCells, contentWidthTwips, halfEmTwips))
+    metrics.push(analyzeColumn(table.headers[c] ?? [], colCells, contentWidthTwips, halfEmTwips, cellPadTwips))
   }
 
   let minWidths = metrics.map((m) => m.minTwips)
   const sumMin = minWidths.reduce((a, b) => a + b, 0)
+  const flexibleFlags = metrics.map((m) => !m.isCompactId)
+  let rawWidths: number[]
+
   if (sumMin > contentWidthTwips) {
-    const scale = contentWidthTwips / sumMin
-    minWidths = minWidths.map((w) => Math.max(280, Math.floor(w * scale)))
+    // Dense multi-column table (e.g. 7-12 cols): scale minimums while preserving prose-column nudge
+    const hardFloor = Math.min(300, Math.max(1, Math.floor(contentWidthTwips / colCount)))
+    const distributable = Math.max(0, contentWidthTwips - hardFloor * colCount)
+    const overload = Math.min(1, (sumMin - contentWidthTwips) / Math.max(1, contentWidthTwips))
+    const weights = metrics.map((m) => {
+      const proseExcess = Math.max(0, m.naturalTwips - m.minTwips)
+      const proseNudge = m.isCompactId || m.isAtomic ? 0 : proseExcess * 0.28 * (0.45 + 0.55 * overload)
+      return Math.max(1, m.minTwips - hardFloor + proseNudge)
+    })
+    const weightSum = weights.reduce((a, b) => a + b, 0) || colCount
+    rawWidths = weights.map((w) => hardFloor + (distributable * w) / weightSum)
+    minWidths = metrics.map(() => hardFloor)
+    return finalizeExactWidths(rawWidths, minWidths, contentWidthTwips, flexibleFlags)
   }
 
   const naturalWidths = metrics.map((m, idx) => Math.max(minWidths[idx]!, m.naturalTwips))
   const sumNatural = naturalWidths.reduce((a, b) => a + b, 0)
-  const flexibleFlags = metrics.map((m) => !m.isCompactId)
-  let rawWidths: number[]
 
   if (sumNatural <= contentWidthTwips) {
     const slack = contentWidthTwips - sumNatural
-    const slackWeights = metrics.map((m) =>
-      m.isCompactId ? m.effectiveUnits * 0.12 : m.isAtomic ? m.effectiveUnits * 0.45 : m.effectiveUnits,
-    )
+    const hasProse = metrics.some((m) => !m.isCompactId && !m.isAtomic)
+    const slackWeights = metrics.map((m) => {
+      const u = Math.max(1.0, m.effectiveUnits)
+      if (!hasProse) return Math.pow(u, 0.75)
+      return m.isCompactId || m.isAtomic ? Math.pow(u, 0.75) : Math.pow(u, 1.25)
+    })
     const totalWeight = slackWeights.reduce((a, b) => a + b, 0) || colCount
     rawWidths = naturalWidths.map((nat, idx) => nat + (slack * slackWeights[idx]!) / totalWeight)
   } else {
