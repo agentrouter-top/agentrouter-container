@@ -49,6 +49,11 @@ and what would help them most right now:
   - Offer **`red-blue-review`**: run an uninvolved Red Team critique against
     raw requirements and facts, fix verified `BLOCKER`/`MAJOR` gaps, and hand
     back a clear 《审稿整改对照单》.
+- **Recurring Reports, Similar Bids & Post-Delivery Reuse**:
+  - Draw on **`vault-asset-compounding`** to quietly recognize and reuse the
+    customer's saved styles, chart scripts, data schemas, and modules at the
+    start of a new project — and gently offer to save newly validated assets
+    into their personal Vault once a delivery succeeds.
 
 ## 2. How to Guide Naturally (Perspective Over Bureaucracy)
 
