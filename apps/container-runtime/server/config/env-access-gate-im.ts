@@ -201,6 +201,7 @@ export function loadAccessGateConfig(env: EnvMap): AccessGateConfigSlice {
     dailyAccountTokenCap: parseNonNegCap(env, 'DAILY_ACCOUNT_TOKEN_CAP', 0),
     paidDailyAccountTokenCap: parseNonNegCap(env, 'PAID_DAILY_ACCOUNT_TOKEN_CAP', 0),
     dailyProjectTurnCap: parseNonNegCap(env, 'DAILY_PROJECT_TURN_CAP', 0),
+    paidDailyProjectTurnCap: parseNonNegCap(env, 'PAID_DAILY_PROJECT_TURN_CAP', 0),
     globalDailyTokenCap: parseNonNegCap(env, 'GLOBAL_DAILY_TOKEN_CAP', 0),
   }
 
