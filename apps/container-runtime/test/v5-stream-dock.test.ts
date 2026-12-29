@@ -1755,7 +1755,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
     }
   })
 
-  it('13. renders 0ms pure-animation live anchor with local rotating phases, in-place rising effort stats (1 -> 52 steps) with zero duplicate spinners, and clean disappearance on settle', () => {
+  it('13. renders 0ms honest live anchor (zero fake 4.5s rotating phrases), in-place rising effort stats (1 -> 52 steps) with zero duplicate spinners, and clean disappearance on settle', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-26T15:00:00.000Z'))
     const env = installV5DomEnv()
@@ -1781,7 +1781,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
 
       const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
 
-      // Stage 1 (t = 0ms): ZERO backend turn_trace yet -> immediate pure-animation live anchor!
+      // Stage 1 (t = 0ms): ZERO backend turn_trace yet -> honest static waiting copy (ZERO fake rotating phrases!)
       const anchorEl0 = dock.s2dStream!.getLiveAnchorElement()!
       expect(anchorEl0).toBeTruthy()
       expect(anchorEl0.classList.contains('v5-p-row')).toBe(true)
@@ -1789,16 +1789,17 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(anchorEl0.classList.contains('v5-p-live-anchor')).toBe(true)
       expect(env.streamMount.queryByClass('v5-spin-svg')).toHaveLength(1)
       expect(anchorEl0.textContent).toContain('正在推进')
-      expect(anchorEl0.textContent).toContain(LIVE_ANCHOR_PHASES[0])
+      expect(anchorEl0.textContent).toContain('等待服务端进展…')
       expect(anchorEl0.querySelector('[data-live-timer="true"]')?.textContent).toBe('0.0s')
       expect(dock.heartbeat!.isRunning()).toBe(true)
-      expect(dock.heartbeat!.el.textContent).toContain('正在思考…')
+      expect(dock.heartbeat!.el.textContent).toContain('等待服务端进展…')
       expect(dock.heartbeat!.el.textContent).not.toContain('正在核对项目资料与脉络')
 
-      // Advance 4.6s during total backend silence -> timer ticks continuously & calm phase rotates locally!
+      // Advance 4.6s during total backend silence -> timer ticks continuously & stays honest (NO fake carousel!)
       vi.advanceTimersByTime(4600)
       expect(anchorEl0.querySelector('[data-live-timer="true"]')?.textContent).toBe('4.6s')
-      expect(anchorEl0.textContent).toContain(LIVE_ANCHOR_PHASES[1])
+      expect(anchorEl0.textContent).toContain('等待服务端进展…')
+      expect(anchorEl0.textContent).not.toContain('正在组织思路…')
 
       // Stage 2 (t = +1s = 5.6s): backend turn_trace arrives with 1 completed step + running gap
       vi.advanceTimersByTime(1000)
@@ -2562,16 +2563,12 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
     vi.setSystemTime(new Date('2026-12-26T16:00:00.000Z'))
     const env = installV5DomEnv()
     try {
-      // Honest domain-neutral live anchor phases: ZERO fabricated file-reading claims!
-      expect(LIVE_ANCHOR_PHASES).toEqual([
-        '正在思考…',
-        '正在组织思路…',
-        '正在准备回复…',
-        '正在处理请求…',
-      ])
+      // Honest static live anchor label: ZERO fake 4.5s rotating phrases & ZERO fabricated file-reading claims!
+      expect(LIVE_ANCHOR_PHASES).toEqual(['等待服务端进展…'])
       for (const phrase of LIVE_ANCHOR_PHASES) {
         expect(phrase).not.toContain('正在核对项目资料与脉络')
         expect(phrase).not.toContain('正在推演分析与执行路径')
+        expect(phrase).not.toContain('正在组织思路')
       }
 
       state.activeProjectId = 'prj_fbk_isolation'
@@ -2664,9 +2661,9 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(turn3FeedbackRows).toHaveLength(1)
       expect(turn3FeedbackRows[0]!.dataset.eventId).toBe('fbk_turn_3')
 
-      // Live anchor on Turn 3 uses neutral phase copy (never fabricated file-reading claims)
+      // Live anchor on Turn 3 uses honest static waiting copy (never fabricated phrases)
       const anchor = dock.s2dStream!.getLiveAnchorElement()!
-      expect(anchor.textContent).toContain('正在思考…')
+      expect(anchor.textContent).toContain('等待服务端进展…')
       expect(anchor.textContent).not.toContain('正在核对项目资料与脉络')
 
       // Verify Turn 1 and Turn 2 each remained isolated (compact summary with 1 step, never leaked into Turn 3)

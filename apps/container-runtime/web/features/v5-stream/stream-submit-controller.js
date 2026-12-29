@@ -26,8 +26,10 @@ export function createStreamSubmitController({
   getSlashPalette,
   getDraftStore,
   isEngineRunning,
+  isTurnStalled = () => false,
   isComposerDisabled,
   setUserStopped,
+  onSend = null,
   onSendMessage,
   onStopGeneration,
   updateCollaborationMode,
@@ -100,11 +102,25 @@ export function createStreamSubmitController({
 
     setUserStopped(false)
     const activeQuote = state.activeQuote ? { ...state.activeQuote } : null
+    const replyToSeq =
+      activeQuote?.replyToSeq != null &&
+      Number.isFinite(Number(activeQuote.replyToSeq)) &&
+      Number(activeQuote.replyToSeq) > 0
+        ? Number(activeQuote.replyToSeq)
+        : null
+    const replyToExcerpt = String(activeQuote?.replyToExcerpt || '').trim() || null
 
-    // 2) Running engine -> Enqueue cleanly into Q3 (persisted in localStorage via state.js!)
-    if (isEngineRunning() && trimmed && pendingFiles.length === 0) {
+    // 2) Running & healthy engine -> Enqueue cleanly into Q3 (persisted in localStorage via state.js!)
+    //    When the current turn is stalled/offline, keep composer unlocked for direct send!
+    if (isEngineRunning() && !isTurnStalled() && trimmed && pendingFiles.length === 0) {
       const entry = enqueueQueuedMessage(
-        { projectId: pid, body: trimmed, quote: activeQuote },
+        {
+          projectId: pid,
+          body: trimmed,
+          quote: activeQuote,
+          ...(replyToSeq !== null ? { replyToSeq } : {}),
+          ...(replyToExcerpt ? { replyToExcerpt } : {}),
+        },
         storageOverride,
         state,
       )
@@ -115,16 +131,33 @@ export function createStreamSubmitController({
       return { queued: true, entry }
     }
 
-    // 3) Idle -> dispatch immediately via real send handler (including active quote & slashCommand!)
+    // 3) Idle or stalled -> dispatch immediately via clean send callbacks (including replyToSeq/Excerpt!)
     state.activeQuote = null
     clearComposerInput(false)
     draftStore?.clear(pid, tone)
-    await onSendMessage?.(trimmed, {
+    const sendMeta = {
       quote: activeQuote,
+      ...(replyToSeq !== null ? { replyToSeq } : {}),
+      ...(replyToExcerpt ? { replyToExcerpt } : {}),
       ...(slashCommand ? { slashCommand } : {}),
-    })
+    }
+    if (typeof onSend === 'function') {
+      await onSend({
+        text: trimmed,
+        replyToSeq,
+        replyToExcerpt,
+        quote: activeQuote,
+        ...(slashCommand ? { slashCommand } : {}),
+      })
+    }
+    await onSendMessage?.(trimmed, sendMeta)
     syncFromState()
-    return { sent: true, ...(slashCommand ? { slashCommand } : {}) }
+    return {
+      sent: true,
+      ...(replyToSeq !== null ? { replyToSeq } : {}),
+      ...(replyToExcerpt ? { replyToExcerpt } : {}),
+      ...(slashCommand ? { slashCommand } : {}),
+    }
   }
 
   function handleStopRequest() {

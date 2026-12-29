@@ -6,6 +6,14 @@ import { formatBytes, formatTime } from '../../modules/state.js'
 import { appendInlineAudioBars, isInlineAudioAttachment } from '../../modules/inline-audio-bar.js'
 import { isVoiceAttachment } from '../../modules/voice-bubble.js'
 import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
+import {
+  buildArtifactCardElement,
+  buildHoverActionsBar,
+  buildQuoteReferenceBar,
+  buildTrustReceiptElement,
+  createAssistantBadge,
+  extractTurnArtifactsAndReceipts,
+} from './v6-message-widgets.js'
 
 function isSafeHref(rawHref) {
   const href = String(rawHref || '').trim()
@@ -149,13 +157,34 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
   }
 }
 
-export function buildUserTurnElement(evt, { doc, projectId }) {
+export function buildUserTurnElement(
+  evt,
+  {
+    doc,
+    projectId,
+    replyToSeq = null,
+    replyToExcerpt = '',
+    onJumpToSeq = null,
+    onQuoteMessage = null,
+    onCopyMessage = null,
+  } = {},
+) {
   const payload = evt.payload || evt
-  const row = createEl(doc, 'div', 'v5-s2d-user')
+  const rawBody = String(payload.body || '').trim()
+  const row = createEl(doc, 'div', 'v5-s2d-user v6-msg-item v6-user-msg')
   if (evt.seq != null) row.dataset.eventSeq = String(evt.seq)
 
-  const col = createEl(doc, 'div', 'v5-s2d-user-col')
-  const txt = createEl(doc, 'p', 'v5-s2d-txt', String(payload.body || '').trim())
+  const col = createEl(doc, 'div', 'v5-s2d-user-col v6-user-bubble')
+  const quoteEl = buildQuoteReferenceBar({
+    doc,
+    replyToSeq: replyToSeq ?? payload.replyToSeq ?? null,
+    replyToExcerpt: replyToExcerpt || payload.replyToExcerpt || '',
+    variant: 'user',
+    onJumpToSeq,
+  })
+  if (quoteEl) col.appendChild(quoteEl)
+
+  const txt = createEl(doc, 'p', 'v5-s2d-txt', rawBody)
   col.appendChild(txt)
 
   // Render `↳` attachment sub-line ONLY when the turn actually has attachments (ZERO workspace file-count noise!)
@@ -188,15 +217,108 @@ export function buildUserTurnElement(evt, { doc, projectId }) {
 
   const timeText = formatTime(evt.createdAt)
   const timeEl = createEl(doc, 'span', 'v5-s2d-time', timeText)
-  row.append(col, timeEl)
+  const actionsEl = buildHoverActionsBar({
+    doc,
+    seq: evt.seq ?? null,
+    role: 'customer',
+    senderLabel: String(evt.actor?.name || '我'),
+    getCopyText: () => rawBody,
+    onQuoteMessage,
+    onCopyMessage,
+  })
+  row.append(actionsEl, col, timeEl)
   return row
 }
 
-export function buildAgentAnswerElement(evt, cleanBody, { doc, projectId }) {
-  // Pure #FFFFFF editorial Markdown prose — ZERO bubble/card wrapper, ZERO fake `定位/下载` file cards!
-  const ansEl = createEl(doc, 'div', 'v5-open-ans')
+function resolveAgentSenderLabel(evt) {
+  const raw = String(evt?.actor?.agentLabel || evt?.actor?.name || '').trim()
+  if (!raw || raw === 'agent' || raw === 'assistant' || raw === 'frontdesk') return '主助理'
+  return raw
+}
+
+export function buildAgentAnswerElement(
+  evt,
+  cleanBody,
+  {
+    doc,
+    projectId,
+    projectTitle = '',
+    replyToSeq = null,
+    replyToExcerpt = '',
+    turnFileEvents = [],
+    onJumpToSeq = null,
+    onQuoteMessage = null,
+    onCopyMessage = null,
+    onOpenPreviewDrawer = null,
+  } = {},
+) {
+  // Pure #FFFFFF V6 editorial response: charcoal geometric A emblem + crisp byline +
+  // optional clickable quote reference + borderless Markdown + compact Artifact Card + quiet receipt.
+  const ansEl = createEl(doc, 'div', 'v5-open-ans v6-msg-item v6-agent-msg')
   if (evt.seq != null) ansEl.dataset.eventSeq = String(evt.seq)
-  if (cleanBody) renderEditorialMarkdown(ansEl, cleanBody, doc)
-  appendInlineAudioBars(ansEl, (evt.payload || evt)?.attachments, { projectId, doc })
+
+  const badgeEl = createAssistantBadge(doc)
+  const bodyCol = createEl(doc, 'div', 'v6-reply-body')
+
+  const senderLabel = resolveAgentSenderLabel(evt)
+  const byline = createEl(doc, 'div', 'v6-byline')
+  const senderEl = createEl(doc, 'span', 'v6-byline-name', senderLabel)
+  const timeStr = formatTime(evt.createdAt)
+  const actionsEl = buildHoverActionsBar({
+    doc,
+    seq: evt.seq ?? null,
+    role: 'agent',
+    senderLabel,
+    getCopyText: () => cleanBody || String((evt.payload || evt)?.body || '').trim(),
+    onQuoteMessage,
+    onCopyMessage,
+  })
+  byline.appendChild(senderEl)
+  if (timeStr) {
+    byline.appendChild(createEl(doc, 'span', 'v6-byline-time', timeStr))
+  }
+  byline.appendChild(actionsEl)
+  bodyCol.appendChild(byline)
+
+  const payload = evt.payload || evt
+  const quoteEl = buildQuoteReferenceBar({
+    doc,
+    replyToSeq: replyToSeq ?? payload?.replyToSeq ?? null,
+    replyToExcerpt: replyToExcerpt || payload?.replyToExcerpt || '',
+    variant: 'agent',
+    onJumpToSeq,
+  })
+  if (quoteEl) bodyCol.appendChild(quoteEl)
+
+  const contentWrap = createEl(doc, 'div', 'v6-ans-content')
+  if (cleanBody) renderEditorialMarkdown(contentWrap, cleanBody, doc)
+  appendInlineAudioBars(contentWrap, payload?.attachments, { projectId, doc })
+  bodyCol.appendChild(contentWrap)
+
+  const { artifacts, receipts } = extractTurnArtifactsAndReceipts(evt, turnFileEvents)
+  if (artifacts.length > 0) {
+    const cardsWrap = createEl(doc, 'div', 'v6-artifact-list')
+    for (const art of artifacts) {
+      const cardEl = buildArtifactCardElement({
+        doc,
+        artifact: art,
+        projectId,
+        onOpenPreviewDrawer,
+      })
+      if (cardEl) cardsWrap.appendChild(cardEl)
+    }
+    if (cardsWrap.childNodes.length > 0) bodyCol.appendChild(cardsWrap)
+  }
+
+  const receiptEl = buildTrustReceiptElement({
+    doc,
+    receipts,
+    projectId,
+    projectTitle,
+    onOpenPreviewDrawer,
+  })
+  if (receiptEl) bodyCol.appendChild(receiptEl)
+
+  ansEl.append(badgeEl, bodyCol)
   return ansEl
 }

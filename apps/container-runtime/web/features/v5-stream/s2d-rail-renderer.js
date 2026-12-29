@@ -190,6 +190,7 @@ export function createRailRenderer({
     activeStats,
     trailingTraceStats,
     activeHeadline,
+    turnHealth = null,
     nowMs,
     markBeforeDomMutation,
     reconcileTracked,
@@ -322,6 +323,9 @@ export function createRailRenderer({
           activeStep: foldedActiveStep,
           activeStats: resolvedStats,
           activeHeadline,
+          lastServerHeartbeatAtMs: turnHealth?.lastServerHeartbeatAtMs ?? null,
+          executorOnline: turnHealth ? turnHealth.executorOnline !== false : true,
+          lastConfirmedStep: turnHealth?.lastConfirmedStep || '',
           nowMs,
         })
         desiredRowEls.push(anchorEl)

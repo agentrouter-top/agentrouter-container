@@ -12,6 +12,7 @@ export const MANUAL_RELEASE_WAIT_TEXT =
 export const R1_AUTO_COOLDOWN_MS = 86_400_000
 export const R1_COOLDOWN_STORAGE_KEY = 'xuzhang.v5.r1AutoCooldownAt.v1'
 export const RATED_MILESTONE_STORAGE_KEY = 'xuzhang.v5.ratedMilestones.v1'
+export const HONEST_WAITING_LABEL = '等待服务端进展…'
 
 export function resolveDeliveryMilestoneKey(projectId, project, events) {
   const pid = String(projectId || project?.id || '')
@@ -313,7 +314,7 @@ export function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurn
     return `${prefixVerb} · ${effortSummary}`
   }
 
-  if (activeRow) {
+  if (activeRow && !isGapRunningRow(activeRow)) {
     const ctx = activeRow.summary || activeRow.target || ''
     if (ctx) return `${activeRow.verb || '正在处理'} · ${ctx}`
     if (activeRow.verb) return `${activeRow.verb}…`
@@ -321,7 +322,7 @@ export function deriveHeartbeatMessage(s = state, activeStats = deriveActiveTurn
   if (isStudioStatusFrontdeskRunning(s) && s.studioStatus?.currentTaskSummary) {
     return String(s.studioStatus.currentTaskSummary)
   }
-  return '正在思考…'
+  return HONEST_WAITING_LABEL
 }
 
 export function deriveHeartbeatStartTime(s = state) {

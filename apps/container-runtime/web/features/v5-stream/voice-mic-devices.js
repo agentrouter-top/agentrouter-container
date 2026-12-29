@@ -18,19 +18,14 @@ export function formatHumSuspectedToast(deviceLabel = '') {
 
 export function createMicIconSvg(doc) {
   const svg = doc.createElementNS(SVG_NS, 'svg')
-  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('viewBox', '0 0 24 24')
   svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor')
-  svg.setAttribute('stroke-width', '1.45'); svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-width', '1.8'); svg.setAttribute('stroke-linecap', 'round')
   svg.setAttribute('stroke-linejoin', 'round'); svg.setAttribute('aria-hidden', 'true')
   svg.setAttribute('class', 'v5-voice-mic-ico')
-  const capsule = doc.createElementNS(SVG_NS, 'rect')
-  capsule.setAttribute('x', '5.6'); capsule.setAttribute('y', '2.1')
-  capsule.setAttribute('width', '4.8'); capsule.setAttribute('height', '7.2'); capsule.setAttribute('rx', '2.4')
-  const arc = doc.createElementNS(SVG_NS, 'path')
-  arc.setAttribute('d', 'M3.6 7.6a4.4 4.4 0 0 0 8.8 0')
-  const stem = doc.createElementNS(SVG_NS, 'path')
-  stem.setAttribute('d', 'M8 12v2.1M5.8 14.1h4.4')
-  svg.append(capsule, arc, stem)
+  const wave = doc.createElementNS(SVG_NS, 'path')
+  wave.setAttribute('d', 'M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 9v6')
+  svg.appendChild(wave)
   return svg
 }
 

@@ -29,6 +29,12 @@ export function createTurnReconciler({
     activeHeadline,
     nowMs,
     currentProjectId,
+    projectTitle = '',
+    turnHealth = null,
+    onJumpToSeq = null,
+    onQuoteMessage = null,
+    onCopyMessage = null,
+    onOpenPreviewDrawer = null,
     decisionRenderer,
     railRenderer,
     markBeforeDomMutation,
@@ -65,7 +71,15 @@ export function createTurnReconciler({
         if (seg.type === 'user') {
           let userEl = userNodesByKey.get(seg.key)
           if (!userEl) {
-            userEl = buildUserTurnElement(seg.evt, { doc, projectId: currentProjectId })
+            userEl = buildUserTurnElement(seg.evt, {
+              doc,
+              projectId: currentProjectId,
+              replyToSeq: seg.replyToSeq ?? null,
+              replyToExcerpt: seg.replyToExcerpt || '',
+              onJumpToSeq,
+              onQuoteMessage,
+              onCopyMessage,
+            })
             userNodesByKey.set(seg.key, userEl)
           }
           desiredTurnChildren.push(userEl)
@@ -76,6 +90,14 @@ export function createTurnReconciler({
             ansEl = buildAgentAnswerElement(seg.evt, seg.cleanBody, {
               doc,
               projectId: currentProjectId,
+              projectTitle,
+              replyToSeq: seg.replyToSeq ?? null,
+              replyToExcerpt: seg.replyToExcerpt || '',
+              turnFileEvents: seg.turnFileEvents || [],
+              onJumpToSeq,
+              onQuoteMessage,
+              onCopyMessage,
+              onOpenPreviewDrawer,
             })
             agentNodesByKey.set(seg.key, ansEl)
           }
@@ -110,6 +132,7 @@ export function createTurnReconciler({
             activeStats,
             trailingTraceStats,
             activeHeadline,
+            turnHealth,
             nowMs,
             markBeforeDomMutation,
             reconcileTracked,

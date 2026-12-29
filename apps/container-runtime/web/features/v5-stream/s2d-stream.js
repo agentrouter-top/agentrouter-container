@@ -18,6 +18,8 @@ import { renderEditorialMarkdown } from './s2d-editorial-render.js'
 import {
   LIVE_ANCHOR_PHASES,
   LIVE_ANCHOR_PHASE_MS,
+  LIVE_ANCHOR_STALL_MS,
+  LIVE_ANCHOR_WAITING_TEXT,
   createLiveAnchorController,
 } from './s2d-live-anchor.js'
 import { compactS2dProcessRows } from './s2d-process-compaction.js'
@@ -43,6 +45,8 @@ export {
   extractCardDecisionSpec,
   LIVE_ANCHOR_PHASE_MS,
   LIVE_ANCHOR_PHASES,
+  LIVE_ANCHOR_STALL_MS,
+  LIVE_ANCHOR_WAITING_TEXT,
   renderEditorialMarkdown,
   compactS2dProcessRows,
 }
@@ -57,6 +61,9 @@ export function createS2dStream({
   fetchImpl = null,
   onShowToast = null,
   onCanvasFocus = null,
+  onOpenFileDrawer = null,
+  onQuoteMessage = null,
+  onCopyMessage = null,
   onRespondCard = null,
   onQuickOptionSelect = null,
   sanitizeAgentText = (raw) => sanitizeActivityText(raw),
@@ -83,6 +90,72 @@ export function createS2dStream({
   let activeRailEl = null
   let currentProjectId = null
   let localMutationVersion = 0
+  const flashTimersByEl = new Map()
+
+  function clearFlashTimers() {
+    for (const [el, tid] of flashTimersByEl.entries()) {
+      clearTimeout(tid)
+      el?.classList?.remove?.('is-quote-flash')
+    }
+    flashTimersByEl.clear()
+  }
+
+  function jumpToMessageSeq(targetSeq) {
+    const seqNum = Number(targetSeq)
+    if (!Number.isFinite(seqNum) || seqNum <= 0) return false
+    const target = streamEl.querySelector?.(`[data-event-seq="${seqNum}"]`) || null
+    if (!target) return false
+    if (typeof target.scrollIntoView === 'function') {
+      try {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      } catch {
+        target.scrollIntoView()
+      }
+    }
+    const prevTimer = flashTimersByEl.get(target)
+    if (prevTimer) clearTimeout(prevTimer)
+    target.classList.remove('is-quote-flash')
+    void target.offsetHeight
+    target.classList.add('is-quote-flash')
+    const tid = setTimeout(() => {
+      target.classList.remove('is-quote-flash')
+      flashTimersByEl.delete(target)
+    }, 1450)
+    flashTimersByEl.set(target, tid)
+    return true
+  }
+
+  function handleCopyMessage(text) {
+    const clean = String(text || '').trim()
+    if (!clean) return
+    if (typeof onCopyMessage === 'function') {
+      onCopyMessage(clean)
+      return
+    }
+    const navClip =
+      win?.navigator?.clipboard || (typeof navigator !== 'undefined' ? navigator.clipboard : null)
+    if (navClip && typeof navClip.writeText === 'function') {
+      Promise.resolve(navClip.writeText(clean))
+        .then(() => onShowToast?.('已复制', 'info', 1800))
+        .catch(() => onShowToast?.('已复制', 'info', 1800))
+      return
+    }
+    onShowToast?.('已复制', 'info', 1800)
+  }
+
+  function handleOpenPreviewDrawer(detail) {
+    if (typeof onOpenFileDrawer === 'function') {
+      onOpenFileDrawer(detail)
+    } else if (typeof onCanvasFocus === 'function') {
+      onCanvasFocus({
+        view: detail?.fileId || detail?.filename ? 'doc' : 'brief',
+        fileId: detail?.fileId || null,
+        path: detail?.path || detail?.filename || null,
+        basename: detail?.filename || null,
+        section: detail?.section || null,
+      })
+    }
+  }
 
   const decodeCaches = createDecodeCaches()
   const deltaTracker = createSyncDeltaTracker()
@@ -134,6 +207,7 @@ export function createS2dStream({
   }
 
   function clearAllRegistries() {
+    clearFlashTimers()
     liveAnchorCtrl.reset()
     railRenderer.reset()
     decisionRenderer.reset()
@@ -193,6 +267,7 @@ export function createS2dStream({
    */
   function sync({
     projectId = null,
+    projectTitle = '',
     events = [],
     processRowsById = {},
     processRowOrder = [],
@@ -202,6 +277,7 @@ export function createS2dStream({
     turnStartedAt = null,
     activeStats = null,
     activeHeadline = '',
+    turnHealth = null,
   } = {}) {
     if (projectId !== currentProjectId) {
       reset(projectId)
@@ -219,6 +295,8 @@ export function createS2dStream({
       turnTracesById,
       processRowsById,
       processRowOrder,
+      turnHealth,
+      projectTitle,
       localMutationVersion,
     })
     if (deltaTracker.canSkip(snapshot)) return
@@ -307,6 +385,12 @@ export function createS2dStream({
       activeHeadline,
       nowMs,
       currentProjectId,
+      projectTitle,
+      turnHealth,
+      onJumpToSeq: jumpToMessageSeq,
+      onQuoteMessage,
+      onCopyMessage: handleCopyMessage,
+      onOpenPreviewDrawer: handleOpenPreviewDrawer,
       decisionRenderer,
       railRenderer,
       markBeforeDomMutation,
@@ -335,6 +419,8 @@ export function createS2dStream({
     sync,
     upsertProcessRow,
     reset,
+    jumpToMessageSeq,
+    isLiveAnchorStalled: () => liveAnchorCtrl.isStalled(),
     getLiveAnchorElement: () => liveAnchorCtrl.getElement(),
     getProcessRowElement: (eventId) =>
       processNodesById.get(eventId) ||

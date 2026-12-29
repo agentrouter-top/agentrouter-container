@@ -23,9 +23,93 @@ export function createStreamA3AndSync({
   isEngineRunning,
   syncIslandHeader,
   onCanvasFocus,
+  onOpenFileDrawer = null,
+  onQuoteMessage = null,
   syncFromState,
 }) {
   let a3Console = null
+  let emittingOwnQuoteEvent = false
+
+  function emitOpenFileDrawer(drawerPayload) {
+    const projectId = drawerPayload?.projectId || getChatProjectId(state)
+    const detail = {
+      projectId,
+      fileId: drawerPayload?.fileId || null,
+      filename: drawerPayload?.filename || drawerPayload?.basename || null,
+      path: drawerPayload?.path || drawerPayload?.filename || drawerPayload?.basename || null,
+      section: drawerPayload?.section || null,
+      mode: drawerPayload?.mode || 'diff',
+      receipts: Array.isArray(drawerPayload?.receipts) ? drawerPayload.receipts : null,
+      source: drawerPayload?.source || 'stream',
+      issuedAt: new Date(nowFn()).toISOString(),
+    }
+    dispatchXuZhangEvent(win, 'ar:open-preview-drawer', detail)
+    onOpenFileDrawer?.(detail)
+    emitCanvasFocus({
+      projectId,
+      view: detail.fileId || detail.filename ? 'doc' : 'brief',
+      fileId: detail.fileId,
+      path: detail.path,
+      basename: detail.filename,
+      section: detail.section,
+    })
+  }
+
+  function applyQuotedMessageToComposer(detail, { emitEvent = false } = {}) {
+    if (!detail || typeof detail !== 'object') return
+    const rawSeq = detail.replyToSeq ?? detail.seq ?? null
+    const replyToSeq =
+      rawSeq != null && Number.isFinite(Number(rawSeq)) && Number(rawSeq) > 0
+        ? Number(rawSeq)
+        : null
+    const replyToExcerpt = String(
+      detail.replyToExcerpt || detail.excerpt || detail.selectedText || '',
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 240)
+    if (!replyToSeq && !replyToExcerpt) return
+
+    const projectId = detail.projectId || getChatProjectId(state)
+    const senderLabel = String(detail.senderLabel || '').trim()
+    state.activeQuote = {
+      replyToSeq,
+      replyToExcerpt,
+      selectedText: replyToExcerpt,
+      ...(senderLabel ? { senderLabel } : {}),
+      ...(detail.role ? { sourceRole: String(detail.role) } : {}),
+    }
+
+    if (emitEvent) {
+      const eventDetail = {
+        projectId,
+        seq: replyToSeq,
+        excerpt: replyToExcerpt,
+        replyToSeq,
+        replyToExcerpt,
+        role: detail.role || null,
+        senderLabel: senderLabel || null,
+      }
+      emittingOwnQuoteEvent = true
+      try {
+        dispatchXuZhangEvent(win, 'ar:quote-message', eventDetail)
+      } finally {
+        emittingOwnQuoteEvent = false
+      }
+      onQuoteMessage?.(eventDetail)
+    }
+
+    syncFromState()
+    if (streamMount && Number.isFinite(streamMount.scrollHeight)) {
+      const dist = streamMount.scrollHeight - streamMount.scrollTop - streamMount.clientHeight
+      if (dist <= 180) streamMount.scrollTop = streamMount.scrollHeight
+    }
+    getComposer()?.focus()
+  }
+
+  function emitQuoteMessage(detail) {
+    applyQuotedMessageToComposer(detail, { emitEvent: true })
+  }
 
   function emitCanvasFocus(focusPayload) {
     const projectId = focusPayload?.projectId || getChatProjectId(state)
@@ -130,6 +214,11 @@ export function createStreamA3AndSync({
     getComposer()?.focus()
   }
 
+  const handleExternalQuoteMessage = (evt) => {
+    if (emittingOwnQuoteEvent) return
+    applyQuotedMessageToComposer(evt?.detail, { emitEvent: false })
+  }
+
   const handleSseStatusForHeader = () => {
     const pid = getChatProjectId(state)
     const queued = getQueuedMessagesForProject(pid, state.queuedMessages)
@@ -144,6 +233,7 @@ export function createStreamA3AndSync({
   win?.addEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
   win?.addEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)
   win?.addEventListener?.('xuzhang:quote-to-chat', handleQuoteToChat)
+  win?.addEventListener?.('ar:quote-message', handleExternalQuoteMessage)
   win?.addEventListener?.('xuzhang:sse-status', handleSseStatusForHeader)
 
   function syncA3Console() {
@@ -161,6 +251,7 @@ export function createStreamA3AndSync({
     win?.removeEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
     win?.removeEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)
     win?.removeEventListener?.('xuzhang:quote-to-chat', handleQuoteToChat)
+    win?.removeEventListener?.('ar:quote-message', handleExternalQuoteMessage)
     win?.removeEventListener?.('xuzhang:sse-status', handleSseStatusForHeader)
     a3Console?.destroy()
   }
@@ -168,6 +259,8 @@ export function createStreamA3AndSync({
   return {
     a3Console,
     emitCanvasFocus,
+    emitOpenFileDrawer,
+    emitQuoteMessage,
     cancelPendingStateSync,
     syncA3Console,
     destroy,
