@@ -11,6 +11,7 @@ import {
   type TrackedFile,
 } from '../css-bundler.ts'
 import {
+  createLazyBundlePlugins,
   createLazyHostBridgePlugin,
   HOST_BRIDGE_NAMESPACE,
   LAZY_BUNDLE_SPECS,
@@ -149,6 +150,7 @@ export async function tryBuildJsBundleSetOnDemand(
     try {
       const entryStat = await stat(entryPath)
       if (!entryStat.isFile()) continue
+      const bundlePlugins = createLazyBundlePlugins(realWebDir, spec, hostBridgePlugin, vendorDigests)
       const res = await esbuild.build({
         entryPoints: [entryPath],
         bundle: true,
@@ -160,7 +162,7 @@ export async function tryBuildJsBundleSetOnDemand(
         legalComments: 'none',
         write: false,
         metafile: true,
-        ...(spec.useHostBridge ? { plugins: [hostBridgePlugin] } : {}),
+        ...(bundlePlugins.length > 0 ? { plugins: bundlePlugins } : {}),
       })
       const output = res.outputFiles[0]
       if (!output) continue

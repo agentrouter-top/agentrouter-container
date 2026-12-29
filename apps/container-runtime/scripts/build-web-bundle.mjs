@@ -7,6 +7,7 @@
 //   - web/.dist/app.bundle.js               (eager ES modules; heavy viewers, 3D hero, templates, meetings & doc-governance stay lazy)
 //   - web/.dist/hero-3d-studio.bundle.js    (lazy 3D Storefront Hero + Three.js)
 //   - web/.dist/starter-templates.bundle.js (lazy Starter Templates gallery)
+//   - web/.dist/sheet-canvas-viewer.bundle.js (lazy Sheet & Financial Reconciliation Canvas Viewer)
 //   - web/.dist/v5-meetings.bundle.js       (lazy M3-B Meeting Capture studio deck + 60m PCM audio engine + IDB spool)
 //   - web/.dist/v5-doc-governance.bundle.js (lazy 3-Tab Document Governance & CI drawer)
 //   - web/.dist/manifest.json               (content hashes, byte sizes, and source input lists for server/http.ts)
@@ -71,6 +72,15 @@ const HOST_BRIDGE_MODULES = {
 const LAZY_BUNDLE_SPECS = [
   { bundleName: 'hero-3d-studio.bundle.js', entryRel: 'modules/hero-3d-studio.js', useHostBridge: false },
   { bundleName: 'starter-templates.bundle.js', entryRel: 'modules/templates.js', useHostBridge: false },
+  {
+    bundleName: 'sheet-canvas-viewer.bundle.js',
+    entryRel: 'sheet-canvas-viewer.js',
+    useHostBridge: false,
+    externalizeVendor: true,
+    moduleRedirects: {
+      'modules/workspace-canvas.js': 'modules/workspace-canvas/canvas-registry-core.js',
+    },
+  },
   { bundleName: 'v5-meetings.bundle.js', entryRel: 'features/v5-meetings/index.js', useHostBridge: true },
   { bundleName: 'v5-doc-governance.bundle.js', entryRel: 'features/v5-doc-governance/index.js', useHostBridge: true },
 ]
@@ -83,6 +93,48 @@ function formatSize(bytes) {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function createLazyModuleRedirectPlugin(resolvedWebDir, redirects) {
+  return {
+    name: 'xuzhang-lazy-module-redirect',
+    setup(b) {
+      b.onResolve({ filter: /^./ }, (args) => {
+        if (!args.resolveDir) return null
+        const candidate = path.resolve(args.resolveDir, args.path)
+        const rel = path.relative(resolvedWebDir, candidate).replace(/\\/g, '/')
+        if (!Object.prototype.hasOwnProperty.call(redirects, rel)) return null
+        return { path: path.join(resolvedWebDir, ...redirects[rel].split('/')) }
+      })
+    },
+  }
+}
+
+function createLazyVendorExternalPlugin(resolvedWebDir, vendorDigests) {
+  return {
+    name: 'xuzhang-lazy-vendor-externals',
+    setup(b) {
+      b.onResolve({ filter: /^./ }, (args) => {
+        if (!args.resolveDir) return null
+        const candidate = path.resolve(args.resolveDir, args.path)
+        const rel = path.relative(resolvedWebDir, candidate).replace(/\\/g, '/')
+        if (!rel.startsWith('vendor/')) return null
+        const vendorDigest = vendorDigests.get(rel)
+        const suffix = vendorDigest ? `?v=${vendorDigest.slice(0, 16)}` : ''
+        return { path: `/${rel}${suffix}`, external: true }
+      })
+    },
+  }
+}
+
+function createLazyBundlePlugins(resolvedWebDir, spec, hostBridgePlugin, vendorDigests) {
+  const plugins = []
+  if (spec.useHostBridge) plugins.push(hostBridgePlugin)
+  if (spec.externalizeVendor) plugins.push(createLazyVendorExternalPlugin(resolvedWebDir, vendorDigests))
+  if (spec.moduleRedirects && Object.keys(spec.moduleRedirects).length > 0) {
+    plugins.push(createLazyModuleRedirectPlugin(resolvedWebDir, spec.moduleRedirects))
+  }
+  return plugins
 }
 
 function createLazyHostBridgePlugin(resolvedWebDir) {
@@ -179,6 +231,7 @@ export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
   for (const spec of LAZY_BUNDLE_SPECS) {
     const entryPath = path.join(resolvedWebDir, ...spec.entryRel.split('/'))
     if (!existsSync(entryPath)) continue
+    const bundlePlugins = createLazyBundlePlugins(resolvedWebDir, spec, hostBridgePlugin, vendorDigests)
     const res = await build({
       entryPoints: [entryPath],
       bundle: true,
@@ -190,7 +243,7 @@ export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
       legalComments: 'none',
       write: false,
       metafile: true,
-      ...(spec.useHostBridge ? { plugins: [hostBridgePlugin] } : {}),
+      ...(bundlePlugins.length > 0 ? { plugins: bundlePlugins } : {}),
     })
     const buf = Buffer.from(res.outputFiles[0].contents)
     const gz = gzipSync(buf, { level: 6 })
