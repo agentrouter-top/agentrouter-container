@@ -1,6 +1,7 @@
 // Protocol frame & studioStatus ingestor powering `deriveTeamBoardModel`.
 
-import { decodeCliActivity, INTERNAL_TELEMETRY_TASK_TYPES } from '../elements/cli-activity-stream.js'
+import { INTERNAL_TELEMETRY_TASK_TYPES } from '../elements/cli-activity/sanitize-and-format.js'
+import { decodeCliActivity } from '../elements/cli-activity-stream.js'
 import { MAX_SUMMARY_CHARS } from './constants-and-labels.js'
 import {
   normalizeDirectBoardPost,

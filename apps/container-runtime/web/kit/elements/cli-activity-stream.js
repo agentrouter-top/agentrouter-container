@@ -7,7 +7,6 @@ export {
   formatProcessDuration,
   formatProcessTimerTenths,
   formatSettledTurnCompactSummary,
-  INTERNAL_TELEMETRY_TASK_TYPES,
   normalizeTurnTraceStats,
   sanitizeActivityText,
   V5_PROCESS_KINDS,

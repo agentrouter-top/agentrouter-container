@@ -1,9 +1,5 @@
-import {
-  createCliDisclosure,
-  decodeCliActivity,
-  groupCliActivity,
-  INTERNAL_TELEMETRY_TASK_TYPES,
-} from './cli-activity-stream.js'
+import { INTERNAL_TELEMETRY_TASK_TYPES } from './cli-activity/sanitize-and-format.js'
+import { createCliDisclosure, decodeCliActivity, groupCliActivity } from './cli-activity-stream.js'
 
 // Atomic Design-System Element: Reusable Borderless CLI Waterfall Stream (`web/kit/elements/waterfall-feed.js`).
 // 100% pure-data, framework-free, recipe-agnostic, strictly createElement / textContent ONLY
