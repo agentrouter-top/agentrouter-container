@@ -17,10 +17,17 @@ const ENVELOPE_VERSION = 1
 const ENVELOPE_ALG = 'aes-256-gcm'
 const HEX_64_RE = /^[a-f0-9]{64}$/i
 
+export type DevopsTargetVaultKind =
+  | 'devops_git_repo'
+  | 'devops_ssh_host'
+  | 'devops_agentdeploy_app'
+
+export type CredentialVaultKind = ExternalEndpointKind | DevopsTargetVaultKind
+
 export interface CredentialVaultAadContext {
   endpointId: string
   ownerSubject: string
-  kind: ExternalEndpointKind
+  kind: CredentialVaultKind
 }
 
 export interface EncryptedCredentialEnvelope {

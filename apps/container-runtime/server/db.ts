@@ -810,6 +810,21 @@ const SCHEMA_STATEMENTS: string[] = [
      ON signal_release_links (signal_id)`,
   `CREATE INDEX IF NOT EXISTS idx_signal_release_links_thread
      ON signal_release_links (thread_id) WHERE thread_id IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS project_devops_targets (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    owner_subject TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('git_repo', 'ssh_host', 'agentdeploy_app')),
+    label TEXT NOT NULL,
+    config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    encrypted_secret_json TEXT,
+    secret_hint TEXT,
+    secret_updated_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_project_devops_targets_project_kind
+     ON project_devops_targets (project_id, kind, updated_at DESC)`,
   ...DUAL_POOL_SCHEMA_STATEMENTS,
   ...UNIFIED_PLAN_SCHEMA_STATEMENTS,
   ...OPERATOR_CONTROL_PLANE_SCHEMA_STATEMENTS,
