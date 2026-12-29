@@ -2,6 +2,17 @@
 // Bypasses fragile Windows MediaFoundation AAC / container bugs across Chrome, Edge, Quark, 360,
 // Safari, and Firefox, while providing honest real-time mic metering & calibrated silence detection.
 
+import {
+  analyzeSpeechVsHumSignal,
+  buildVoiceAudioConstraints,
+  createMicIconSvg,
+  formatHumSuspectedToast,
+  HUM_SUSPECTED_TOAST,
+  resolveActiveTrackDeviceInfo,
+} from './voice-mic-devices.js'
+
+export { createMicIconSvg, formatHumSuspectedToast, HUM_SUSPECTED_TOAST }
+
 export const PCM_TARGET_SAMPLE_RATE = 16_000
 // Calibrated between -60 dB muted-mic noise floor (~0.00016-0.0004) and soft -45 dB
 // laptop speech (~0.0009+) so quiet normal speech passes while genuinely muted mics are caught.
@@ -25,6 +36,9 @@ export function classifyVoiceCapturePrecheck(wav, { minPeakRms = SILENT_MIC_PEAK
   }
   if (wav.trustedMeter && wav.peakRms < minPeakRms) {
     return { ok: false, reason: 'mic_silent', toast: SILENT_MIC_TOAST }
+  }
+  if (wav.humSuspected && wav.trustedMeter !== false) {
+    return { ok: false, reason: 'mic_hum', toast: formatHumSuspectedToast(wav.deviceLabel) }
   }
   return { ok: true, reason: null, toast: null }
 }
@@ -61,36 +75,6 @@ export function stopMediaStreamTracks(session) {
   } catch {
     // ignore stream error
   }
-}
-
-const SVG_NS = 'http://www.w3.org/2000/svg'
-
-export function createMicIconSvg(doc) {
-  const svg = doc.createElementNS(SVG_NS, 'svg')
-  svg.setAttribute('viewBox', '0 0 16 16')
-  svg.setAttribute('fill', 'none')
-  svg.setAttribute('stroke', 'currentColor')
-  svg.setAttribute('stroke-width', '1.45')
-  svg.setAttribute('stroke-linecap', 'round')
-  svg.setAttribute('stroke-linejoin', 'round')
-  svg.setAttribute('aria-hidden', 'true')
-  svg.setAttribute('class', 'v5-voice-mic-ico')
-
-  const capsule = doc.createElementNS(SVG_NS, 'rect')
-  capsule.setAttribute('x', '5.6')
-  capsule.setAttribute('y', '2.1')
-  capsule.setAttribute('width', '4.8')
-  capsule.setAttribute('height', '7.2')
-  capsule.setAttribute('rx', '2.4')
-
-  const arc = doc.createElementNS(SVG_NS, 'path')
-  arc.setAttribute('d', 'M3.6 7.6a4.4 4.4 0 0 0 8.8 0')
-
-  const stem = doc.createElementNS(SVG_NS, 'path')
-  stem.setAttribute('d', 'M8 12v2.1M5.8 14.1h4.4')
-
-  svg.append(capsule, arc, stem)
-  return svg
 }
 
 export function formatVoiceTimer(ms) {
@@ -144,33 +128,28 @@ export const PREFERRED_AUDIO_CONSTRAINTS = Object.freeze({
 })
 
 const TERMINAL_MIC_ERROR_NAMES = new Set([
-  'NotAllowedError',
-  'PermissionDeniedError',
-  'SecurityError',
-  'NotFoundError',
-  'DevicesNotFoundError',
-  'NotReadableError',
-  'TrackStartError',
+  'NotAllowedError', 'PermissionDeniedError', 'SecurityError',
+  'NotFoundError', 'DevicesNotFoundError', 'NotReadableError', 'TrackStartError',
 ])
+const DEVICE_FALLBACK_ERRORS = new Set(['OverconstrainedError', 'NotFoundError', 'DevicesNotFoundError'])
 
-export async function acquireVoiceMediaStream(mediaDevices) {
+export async function acquireVoiceMediaStream(mediaDevices, options = {}) {
   if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
     throw Object.assign(new Error('Microphone API unavailable'), { name: 'NotFoundError' })
   }
-  try {
-    return await mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: { ideal: 1 },
-      },
-    })
-  } catch (err) {
-    const name = String(err?.name || '')
-    if (TERMINAL_MIC_ERROR_NAMES.has(name)) {
-      throw err
+  const preferredId = String(options?.deviceId || '').trim()
+  if (preferredId && preferredId !== 'default') {
+    try {
+      return await mediaDevices.getUserMedia({ audio: buildVoiceAudioConstraints(preferredId) })
+    } catch (err) {
+      const name = String(err?.name || '')
+      if (!DEVICE_FALLBACK_ERRORS.has(name) && TERMINAL_MIC_ERROR_NAMES.has(name)) throw err
     }
+  }
+  try {
+    return await mediaDevices.getUserMedia({ audio: buildVoiceAudioConstraints('') })
+  } catch (err) {
+    if (TERMINAL_MIC_ERROR_NAMES.has(String(err?.name || ''))) throw err
     return await mediaDevices.getUserMedia({ audio: true })
   }
 }
@@ -410,6 +389,7 @@ export function createVoiceAudioMonitorAndCapture({
   const sampleRate = Number(ctx.sampleRate) > 0 ? Number(ctx.sampleRate) : 48_000
   const maxStoredSamples = Math.ceil(((maxDurationMs + 2_000) / 1000) * sampleRate)
   const audioTrack = typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks()[0] || null : null
+  const initialDeviceInfo = resolveActiveTrackDeviceInfo(stream)
 
   try {
     try {
@@ -582,6 +562,9 @@ export function createVoiceAudioMonitorAndCapture({
     pcmChunks = []
     const trackMuted = Boolean(audioTrack?.muted)
     const trackEnded = Boolean(audioTrack && audioTrack.readyState === 'ended')
+    const liveDev = resolveActiveTrackDeviceInfo(stream)
+    const deviceId = liveDev.deviceId || initialDeviceInfo.deviceId
+    const deviceLabel = liveDev.deviceLabel || initialDeviceInfo.deviceLabel
 
     if (pcmSampleCount > 0) {
       // Exact bit-for-bit 0.0 across every sample on an unmuted live track signals a broken
@@ -602,21 +585,21 @@ export function createVoiceAudioMonitorAndCapture({
           appliedGain: 1,
           trustedMeter: false,
           allZeroPcm: true,
-          pcmSampleCount,
-          trackMuted,
-          trackEnded,
+          pcmSampleCount, trackMuted, trackEnded,
+          deviceId, deviceLabel, humSuspected: false, zcrPerSec: 0,
         }
       }
       const encoded = encodePcmWav16kMono(chunks, sampleRate)
+      const humAnalysis = analyzeSpeechVsHumSignal(chunks, sampleRate)
       return {
         ...encoded,
         peakRms: Math.max(pcmPeakRms, encoded.peakRms),
         peakAbs: Math.max(peakAbs, encoded.peakAbs),
         trustedMeter: Boolean(wasRunning),
-        allZeroPcm,
-        pcmSampleCount,
-        trackMuted,
-        trackEnded,
+        allZeroPcm, pcmSampleCount, trackMuted, trackEnded,
+        deviceId, deviceLabel,
+        humSuspected: humAnalysis.humSuspected,
+        zcrPerSec: humAnalysis.zcrPerSec,
       }
     }
 
@@ -638,9 +621,8 @@ export function createVoiceAudioMonitorAndCapture({
       appliedGain: 1,
       trustedMeter: trustedFloatAnalyser,
       allZeroPcm: false,
-      pcmSampleCount: 0,
-      trackMuted,
-      trackEnded,
+      pcmSampleCount: 0, trackMuted, trackEnded,
+      deviceId, deviceLabel, humSuspected: false, zcrPerSec: 0,
     }
   }
 
@@ -664,6 +646,8 @@ export function createVoiceAudioMonitorAndCapture({
       peakRms: pcmSampleCount > 0 ? pcmPeakRms : floatAnalyserPeakRms,
       peakAbs,
       trackMuted: Boolean(audioTrack?.muted),
+      deviceId: resolveActiveTrackDeviceInfo(stream).deviceId || initialDeviceInfo.deviceId,
+      deviceLabel: resolveActiveTrackDeviceInfo(stream).deviceLabel || initialDeviceInfo.deviceLabel,
     }),
   }
 }

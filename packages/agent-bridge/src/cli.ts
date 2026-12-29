@@ -42,6 +42,7 @@ import {
   isSidecarSinkKind,
   isSignalWaitSource,
   resolveSignalSpoolDir,
+  resolveSignalWaitSource,
   waitForSignals,
   type PlatformSignalSeverity,
   type SidecarConfig,
@@ -51,6 +52,7 @@ import {
   type SignalWaitConfig,
   type SignalWaitSource,
 } from './sidecar/index.ts'
+import { DEFAULT_SSE_IDLE_TIMEOUT_MS, waitForSignalsSseWithWatchdog } from './signal-wait-sse.ts'
 import { createBridgeTools } from './tools.ts'
 import { resolveToolProfile, type BridgeToolProfile } from './tool-profiles.ts'
 import {
@@ -1411,7 +1413,17 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
     process.once('SIGINT', handleSignal)
     process.once('SIGTERM', handleSignal)
     try {
-      const result = await waitForSignals(parsed.config, { signal: abortController.signal })
+      const resolvedSource = await resolveSignalWaitSource(parsed.config)
+      const envIdleMs = Number(process.env.AR_SIGNAL_SSE_IDLE_TIMEOUT_MS)
+      const idleTimeoutMs =
+        Number.isFinite(envIdleMs) && envIdleMs >= 20 ? Math.floor(envIdleMs) : DEFAULT_SSE_IDLE_TIMEOUT_MS
+      const result =
+        resolvedSource === 'sse'
+          ? await waitForSignalsSseWithWatchdog(parsed.config, {
+              signal: abortController.signal,
+              idleTimeoutMs,
+            })
+          : await waitForSignals(parsed.config, { signal: abortController.signal })
       process.stdout.write(`${JSON.stringify(result)}\n`)
       if (result.interrupted) {
         process.exitCode = 130

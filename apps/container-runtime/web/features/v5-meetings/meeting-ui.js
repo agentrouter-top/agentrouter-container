@@ -6,6 +6,15 @@ import { getPreviewProject, getPreviewProjectId, state as appState } from '../..
 import { clearEl, h, resolveDoc, resolveWin } from '../v5-extras/dom-utils.js'
 import { formatMeetingDuration } from './meeting-helpers.js'
 import { buildExpandableMeetingSheet, formatMeetingCostHint, MEETING_ICONS } from './meeting-ui-sheets.js'
+import {
+  formatHumSuspectedToast,
+  getMeetingMicState,
+  getPreferredMicDeviceId,
+  listAudioInputDevices,
+  requestMeetingMicSwitch,
+  setPreferredMicDeviceId,
+  subscribeMeetingMicState,
+} from '../v5-stream/voice-mic-devices.js'
 
 const METER_WEIGHTS = [0.58, 1.0, 0.84, 0.46]
 const AUDIO_ACCEPT_ATTR = '.m4a,.mp3,.wav,.webm,.ogg,.aac,.flac,.mp4,audio/*'
@@ -82,7 +91,7 @@ function layoutTimelinePins(visiblePins, totalSec, trackW) {
   return entries.map((e) => ({ ...e, plotRatio: Math.min(0.98, Math.max(0.02, e.cx / trackW)) }))
 }
 
-function computeStructuralSig(snap, discardArmed, dragOver, viewCtx) {
+function computeStructuralSig(snap, discardArmed, dragOver, viewCtx, micSig = '') {
   return JSON.stringify([
     snap.enabled, snap.phase, snap.collapsed, snap.sheetOpen, snap.sheetTab,
     snap.silenceWarning, snap.interruptedNotice || '', snap.session?.asrPausedReason || '',
@@ -92,7 +101,7 @@ function computeStructuralSig(snap, discardArmed, dragOver, viewCtx) {
     snap.recoverable?.sessionId || '', snap.recoverable?.durationSec || 0, snap.recoverable?.hasLocalBlobs || false,
     snap.finalizedInfo?.sessionId || '', snap.finalizedInfo?.handedOff || false,
     snap.handoffBusy, snap.errorMessage || '', snap.finalizeFailed, snap.estimate?.estimatedYuanPerMin || '',
-    discardArmed, dragOver, viewCtx.inRepo, viewCtx.viewedPid, viewCtx.ownerPid, viewCtx.ownerTitle, viewCtx.trackBucket,
+    discardArmed, dragOver, viewCtx.inRepo, viewCtx.viewedPid, viewCtx.ownerPid, viewCtx.ownerTitle, viewCtx.trackBucket, micSig,
   ])
 }
 
@@ -111,6 +120,10 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
   let resizeBound = false
   let lastStructuralSig = ''
   let lastSnap = sessionCtrl.getSnapshot()
+  let micDevices = []
+  let selectedMicId = getPreferredMicDeviceId(getWin())
+  let liveMicState = getMeetingMicState()
+  let micDeviceChangeBound = false
 
   const isRepoContextActive = () =>
     Boolean(appState.activeSpace === 'repo' && (getPreviewProject(appState)?.id || getPreviewProjectId(appState)))
@@ -384,6 +397,59 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     ], d)
   }
 
+  async function refreshMicDevices() {
+    const md = getWin()?.navigator?.mediaDevices || globalThis.navigator?.mediaDevices || null
+    const next = await listAudioInputDevices(md)
+    if (destroyed) return next
+    const prevKey = micDevices.map((x) => `${x.deviceId}:${x.label}`).join('|')
+    const nextKey = next.map((x) => `${x.deviceId}:${x.label}`).join('|')
+    micDevices = next
+    if (prevKey !== nextKey) renderDock()
+    return next
+  }
+
+  function handleMicDeviceSelect(nextId) {
+    selectedMicId = setPreferredMicDeviceId(nextId, getWin())
+    if (lastSnap.phase === 'recording') void requestMeetingMicSwitch(selectedMicId).catch(() => {})
+    renderDock({ force: true })
+  }
+
+  function buildMicSelectorRow(d, snap, { compact = false } = {}) {
+    const activeLabel = String(liveMicState.deviceLabel || '').trim()
+    if (micDevices.length === 0 && !activeLabel) return null
+    const opts = micDevices.length > 0
+      ? micDevices
+      : [{ deviceId: liveMicState.deviceId || '', label: activeLabel || '系统默认麦克风', isDefault: true }]
+    const currentId = selectedMicId || liveMicState.deviceId || opts[0]?.deviceId || ''
+    const selectEl = h('select', {
+      class: 'v5-m3b-mic-select',
+      'aria-label': '选择会议录音麦克风',
+      dataset: { action: 'select-meeting-mic' },
+      value: currentId,
+      style: {
+        maxWidth: compact ? '180px' : '240px', fontSize: '11px', color: '#2E2B42',
+        background: '#FFFFFF', border: '1px solid #DCDFE8', borderRadius: '6px',
+        padding: '2px 6px', height: '24px', cursor: 'pointer',
+      },
+      on: { change: (e) => handleMicDeviceSelect(e?.target?.value ?? '') },
+    }, opts.map((dev) => h('option', {
+      value: dev.deviceId,
+      text: dev.label,
+      ...(dev.deviceId === currentId ? { selected: true } : {}),
+    }, [], d)), d)
+    return h('div', {
+      class: `v5-m3b-mic-row${compact ? ' is-compact' : ''}`,
+      dataset: { activeMicLabel: activeLabel || opts[0]?.label || '' },
+      style: {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
+        padding: compact ? '4px 14px 2px' : '0 16px 8px', fontSize: '11px', color: '#595670',
+      },
+    }, [
+      h('span', { class: 'v5-m3b-mic-lbl', text: activeLabel ? `麦克风 · ${activeLabel}` : '麦克风' }, [], d),
+      selectEl,
+    ], d)
+  }
+
   function buildLauncherDeck(d, snap) {
     return h('div', { class: 'v5-m3b-deck is-idle', role: 'dialog', 'aria-label': '会议录音启动器' }, [
       h('div', { class: 'v5-m3b-idle-top' }, [
@@ -397,6 +463,7 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
         h('button', { type: 'button', class: 'v5-m3b-start-pill', dataset: { action: 'start-live-recording' }, on: { click: () => void sessionCtrl.startLiveRecording() } }, [h('span', { class: 'v5-m3b-rec-core' }, [], d), h('span', { text: '现场录音' }, [], d)], d),
         h('button', { type: 'button', class: 'v5-m3b-secondary-pill', dataset: { action: 'open-import-tab' }, on: { click: () => sessionCtrl.setSheetOpen(true, 'import') } }, [MEETING_ICONS.upload(d, 13), h('span', { text: '导入手机录音' }, [], d)], d),
       ], d),
+      buildMicSelectorRow(d, snap),
       snap.errorMessage ? h('p', { class: 'v5-m3b-inline-err', role: 'alert', text: snap.errorMessage }, [], d) : null,
       h('div', { class: 'v5-m3b-idle-foot' }, [
         h('span', { class: 'v5-m3b-cost-txt', text: formatMeetingCostHint(snap.estimate) }, [], d),
@@ -445,8 +512,15 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     }
 
     const alerts = []
-    if (snap.silenceWarning && snap.phase === 'recording') {
-      alerts.push(h('div', { class: 'v5-m3b-alert is-silence', role: 'alert' }, [h('span', { text: '已连续 10 秒未检测到声音，请检查麦克风' }, [], d)], d))
+    if (liveMicState.humSuspected && snap.phase === 'recording') {
+      alerts.push(h('div', { class: 'v5-m3b-alert is-silence', role: 'alert', dataset: { humAlert: '1' } }, [
+        h('span', { text: formatHumSuspectedToast(liveMicState.deviceLabel) }, [], d),
+      ], d))
+    } else if (snap.silenceWarning && snap.phase === 'recording') {
+      const micSuffix = liveMicState.deviceLabel ? `（当前：${liveMicState.deviceLabel}）` : ''
+      alerts.push(h('div', { class: 'v5-m3b-alert is-silence', role: 'alert' }, [
+        h('span', { text: `已连续 10 秒未检测到声音，请检查麦克风${micSuffix}` }, [], d),
+      ], d))
     }
     if (snap.interruptedNotice) alerts.push(h('div', { class: 'v5-m3b-alert is-info', role: 'status' }, [h('span', { text: snap.interruptedNotice }, [], d)], d))
     if (snap.session?.asrPausedReason) {
@@ -500,6 +574,7 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
         ], d),
       ], d),
       ...alerts,
+      !isFinalizing ? buildMicSelectorRow(d, snap, { compact: true }) : null,
       buildAcousticTimeline(d, snap, trackW),
       transportRow,
     ], d)
@@ -519,7 +594,8 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
       if (dockHostEl) { dockHostEl.classList.add('hidden'); clearEl(dockHostEl) }
       return null
     }
-    const nextSig = computeStructuralSig(snap, discardConfirmArmed, dragOverActive, viewCtx)
+    const micSig = `${liveMicState.humSuspected}:${liveMicState.deviceLabel}:${selectedMicId}:${micDevices.map((x) => `${x.deviceId}=${x.label}`).join(',')}`
+    const nextSig = computeStructuralSig(snap, discardConfirmArmed, dragOverActive, viewCtx, micSig)
     if (!force && dockHostEl && dockHostEl.parentNode === centerIsland && nextSig === lastStructuralSig) {
       updateLiveMetricsInPlace(snap)
       return dockHostEl
@@ -600,12 +676,23 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     const w = getWin()
     if (!globalKeysBound && d?.addEventListener) { d.addEventListener('keydown', onKeyDownCapture, { capture: true }); globalKeysBound = true }
     if (!resizeBound && w?.addEventListener) { w.addEventListener('resize', onViewportResize); resizeBound = true }
+    const md = w?.navigator?.mediaDevices || globalThis.navigator?.mediaDevices
+    if (!micDeviceChangeBound && md?.addEventListener) { md.addEventListener('devicechange', onMediaDeviceChange); micDeviceChangeBound = true }
   }
 
+  const onMediaDeviceChange = () => { if (!destroyed) void refreshMicDevices() }
+  const unsubMic = subscribeMeetingMicState((next) => {
+    liveMicState = next
+    if (!destroyed) renderDock()
+  })
   const unsub = sessionCtrl.subscribe((snap) => {
+    const prevPhase = lastSnap.phase
     lastSnap = snap
     if (!snap.recoverable) discardConfirmArmed = false
-    if (!destroyed) { renderTrigger(); renderDock() }
+    if (!destroyed) {
+      if ((snap.phase === 'launcher' || snap.phase === 'recording') && prevPhase !== snap.phase) void refreshMicDevices()
+      renderTrigger(); renderDock()
+    }
   })
 
   bindKeys()
@@ -613,7 +700,8 @@ export function createMeetingUiController({ sessionCtrl, doc = null, win = null,
     sync: () => { if (!destroyed) { bindKeys(); lastSnap = sessionCtrl.getSnapshot(); renderTrigger(); renderDock({ force: true }) } },
     destroy: () => {
       if (destroyed) return
-      destroyed = true; unsub()
+      destroyed = true; unsub(); unsubMic()
+      if (micDeviceChangeBound) { (getWin()?.navigator?.mediaDevices || globalThis.navigator?.mediaDevices)?.removeEventListener?.('devicechange', onMediaDeviceChange); micDeviceChangeBound = false }
       if (globalKeysBound) { getDoc()?.removeEventListener?.('keydown', onKeyDownCapture, { capture: true }); globalKeysBound = false }
       if (resizeBound) { getWin()?.removeEventListener?.('resize', onViewportResize); resizeBound = false }
       triggerBtnEl?.remove?.(); dockHostEl?.remove?.(); fileInputEl?.remove?.()
