@@ -96,7 +96,7 @@ export const TOOL_GROUP_METADATA: readonly ToolGroupMetadata[] = [
       'container_doc_lint', 'container_xlsx_preserve_sheets', 'container_doc_assemble',
       'container_doc_ci_run', 'container_doc_diagram', 'container_office_render_verify',
       'container_office_verify_status', 'container_office_extract', 'container_docx_patch',
-      'container_doc_diff', 'container_facts_ledger',
+      'container_doc_diff', 'container_facts_ledger', 'container_doc_build',
     ],
   },
   {
@@ -184,7 +184,7 @@ export const TOOL_PROFILE_ALLOWLISTS: Record<
     'container_doc_ci_run', 'container_doc_lint', 'container_doc_diagram',
     'container_xlsx_preserve_sheets', 'container_office_render_verify',
     'container_office_verify_status', 'container_office_extract', 'container_docx_patch',
-    'container_doc_diff', 'container_facts_ledger',
+    'container_doc_diff', 'container_facts_ledger', 'container_doc_build',
     'container_vault_search', 'container_vault_link', 'container_publish_deliverables',
     'container_propose_vault', 'container_persona_get', 'container_persona_list',
     'container_persona_bindings', 'container_artifact_list', 'container_artifact_upsert',

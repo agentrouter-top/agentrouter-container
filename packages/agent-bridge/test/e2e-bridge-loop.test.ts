@@ -250,6 +250,7 @@ describe('agent-bridge full E2E Business Container loop', () => {
       'container_docx_patch',
       'container_doc_diff',
       'container_facts_ledger',
+      'container_doc_build',
       'container_vault_search',
       'container_vault_link',
       'container_tool_catalog',
