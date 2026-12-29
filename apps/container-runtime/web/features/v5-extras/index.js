@@ -166,10 +166,13 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     const prev = activeLeftOverlay
     activeLeftOverlay = null
     clearOverlayViewport()
-    if (prev === 'plans' && restoreRail && railCollapsedBeforePlans !== null) {
-      state.railCollapsed = railCollapsedBeforePlans
-      railCollapsedBeforePlans = null
-      dispatchWindowEvent('xuzhang:rail-toggle', { collapsed: state.railCollapsed }, getWin())
+    if (prev === 'plans') {
+      if (restoreRail && railCollapsedBeforePlans !== null) {
+        state.railCollapsed = railCollapsedBeforePlans
+        railCollapsedBeforePlans = null
+        dispatchWindowEvent('xuzhang:rail-toggle', { collapsed: state.railCollapsed }, getWin())
+      }
+      syncSwarmGateAndTabLock()
       dispatchWindowEvent('xuzhang:v5-state-sync', { source: 'v5-extras' }, getWin())
     }
   }
@@ -374,12 +377,13 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     } else {
       plansView.setUnlockContext(null)
     }
-    if (activeLeftOverlay !== 'plans') {
+    const wasPlans = activeLeftOverlay === 'plans'
+    activeLeftOverlay = 'plans'
+    if (!wasPlans) {
       railCollapsedBeforePlans = Boolean(state.railCollapsed)
       state.railCollapsed = true
       dispatchWindowEvent('xuzhang:rail-toggle', { collapsed: true }, getWin())
     }
-    activeLeftOverlay = 'plans'
     const container = ensureOverlayContainer()
     if (container) {
       container.classList?.remove?.('is-hidden')
@@ -491,7 +495,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
       decorateSwarmTabLock(swarmTabBtn, swarmEnabled, d)
     }
     if (state.activeSpace === 'repo' && state.activeLeftTab === 'swarm' && !swarmEnabled) {
-      if (activeLeftOverlay !== 'swarm-gate') {
+      if (activeLeftOverlay !== 'swarm-gate' && activeLeftOverlay !== 'plans') {
         openSwarmGate()
       }
     } else if (activeLeftOverlay === 'swarm-gate') {

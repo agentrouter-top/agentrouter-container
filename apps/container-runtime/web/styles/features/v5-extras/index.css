@@ -184,7 +184,7 @@
 }
 .v5x-micro-btn:hover { border-color: var(--v5-indigo-line); color: var(--v5-indigo-deep); background: var(--v5-indigo-soft); }
 
-.v5x-tier-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+.v5x-tier-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; align-items: stretch; }
 .v5x-tier-card {
   background: var(--v5-paper); border: 1px solid var(--v5-line-cli); border-radius: 10px;
   padding: 14px 15px 13px; display: flex; flex-direction: column;
