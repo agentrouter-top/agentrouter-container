@@ -24,9 +24,13 @@ export function cloneStoreCheckout(raw) {
   return { checkoutUrl, topUpUrl }
 }
 
-export function normalizeStoreCheckoutFromApi(billing, fallback = null) {
-  const fresh = cloneStoreCheckout(billing?.storeCheckout)
-  return fresh || cloneStoreCheckout(fallback)
+export function normalizeStoreCheckoutFromApi(billing, fallback = null, entitlements = null) {
+  const b = billing?.storeCheckout
+  const e = entitlements?.storeCheckout
+  const merged = (b || e)
+    ? { checkoutUrl: b?.checkoutUrl || e?.checkoutUrl || '', topUpUrl: b?.topUpUrl || e?.topUpUrl || '' }
+    : null
+  return cloneStoreCheckout(merged) || cloneStoreCheckout(fallback)
 }
 
 export function resolveLocalPaymentAvailable(billing, fallback = true) {

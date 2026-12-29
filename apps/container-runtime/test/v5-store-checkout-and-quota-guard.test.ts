@@ -262,7 +262,37 @@ describe('XuZhang Prod Store Checkout CTAs & Quota Guard ¥0.00 Hardening', () =
     expect(toasts.at(-1)?.tone).toBe('warn')
   })
 
-  it('4. Enforces <420L modularity, zero innerHTML/backdrop-filter/window.confirm, and clean esbuild bundle', async () => {
+  it('4. Hydrates top-level sharedBalanceCny/usedQuota, preserves usage.sharedBalanceCny across null credits, and reads entitlements.storeCheckout', () => {
+    const nullSafe = hydrateEntitlementConfigFromApi({
+      billing: {
+        usage: { used: 120, limit: 6000, sharedBalanceCny: '42.50' },
+        activeAccount: { balanceCredits: null },
+        balanceCredits: null,
+      },
+      entitlements: {
+        values: {},
+        storeCheckout: {
+          checkoutUrl: 'https://api.agentrouter.top/plans?appId=xuzhang',
+          topUpUrl: 'https://api.agentrouter.top/plans?term=usage&appId=xuzhang',
+        },
+      },
+    })
+    expect(nullSafe.usage.sharedBalanceCny).toBe('42.50')
+    expect(nullSafe.storeCheckout?.checkoutUrl).toContain('appId=xuzhang')
+    expect(nullSafe.storeCheckout?.topUpUrl).toContain('term=usage')
+
+    const topLevel = hydrateEntitlementConfigFromApi({
+      billing: {
+        sharedBalanceCny: 88.5,
+        usedQuota: 1234,
+        currentTierId: 'basic',
+      },
+    })
+    expect(topLevel.usage.sharedBalanceCny).toBe('88.50')
+    expect(topLevel.usage.used).toBe(1234)
+  })
+
+  it('5. Enforces <420L modularity, zero innerHTML/backdrop-filter/window.confirm, and clean esbuild bundle', async () => {
     const files = [
       path.join(SERVER_DIR, 'domains/billing/platform-store-client.ts'),
       path.join(WEB_DIR, 'features/v5-extras/plans-store-checkout.js'),

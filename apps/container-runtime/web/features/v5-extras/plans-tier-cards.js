@@ -175,7 +175,7 @@ export function hydrateEntitlementConfigFromApi(
   if (snap) cfg.billingSnapshot = snap
 
   cfg.billingAuthorityMode = String(billing?.billingAuthorityMode || snap?.authorityMode || cfg.billingAuthorityMode || 'standalone')
-  cfg.storeCheckout = normalizeStoreCheckoutFromApi(billing, cfg.storeCheckout)
+  cfg.storeCheckout = normalizeStoreCheckoutFromApi(billing, cfg.storeCheckout, entitlements)
   cfg.localPaymentAvailable = resolveLocalPaymentAvailable(billing, cfg.localPaymentAvailable)
 
   const serverTierId =
@@ -228,14 +228,23 @@ export function hydrateEntitlementConfigFromApi(
     cfg.usage.renewDate = pickRenewDate(primarySnapPool.nextResetAt || '')
   } else {
     cfg.usage.limit = Math.max(1, Number(activeTier?.monthlyQuota || 6000))
+    cfg.usage.used = Math.max(0, Number(billing?.usedQuota || 0))
   }
 
-  if (snap?.wallet && Number.isFinite(Number(snap.wallet.effectiveTotalBalancePoints))) {
-    cfg.usage.sharedBalanceCny = formatCnyFromCredits(snap.wallet.effectiveTotalBalancePoints, cpy)
-  } else if (activeAccount && Number.isFinite(Number(activeAccount.balanceCredits))) {
+  const hasUsageBalance = billing?.usage?.sharedBalanceCny != null && Number.isFinite(Number(billing.usage.sharedBalanceCny))
+  const hasRawWallet = Boolean(billing?.billingSnapshot?.wallet || entitlements?.billingSnapshot?.wallet)
+  if (billing?.sharedBalanceCny != null && Number.isFinite(Number(billing.sharedBalanceCny))) {
+    cfg.usage.sharedBalanceCny = Number(billing.sharedBalanceCny).toFixed(2)
+  } else if (activeAccount?.balanceCredits != null && Number.isFinite(Number(activeAccount.balanceCredits))) {
     cfg.usage.sharedBalanceCny = formatCnyFromCredits(activeAccount.balanceCredits, cpy)
-  } else if (Number.isFinite(Number(billing?.balanceCredits))) {
+  } else if (billing?.balanceCredits != null && Number.isFinite(Number(billing.balanceCredits))) {
     cfg.usage.sharedBalanceCny = formatCnyFromCredits(billing.balanceCredits, cpy)
+  } else if (
+    snap?.wallet?.effectiveTotalBalancePoints != null &&
+    Number.isFinite(Number(snap.wallet.effectiveTotalBalancePoints)) &&
+    (hasRawWallet || !hasUsageBalance)
+  ) {
+    cfg.usage.sharedBalanceCny = formatCnyFromCredits(snap.wallet.effectiveTotalBalancePoints, cpy)
   }
 
   if (Array.isArray(billing?.projectUsage)) cfg.projectUsage = normalizeProjectUsageRows(billing.projectUsage)
