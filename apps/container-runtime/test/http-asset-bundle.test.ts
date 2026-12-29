@@ -181,8 +181,14 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     expect(code).not.toContain('WebGLRenderer')
     expect(code).not.toContain('ZB-2026-YQYW-001')
     expect(code).not.toContain('千万级政企园区全栈信息化与智能化运维投标响应文件')
+    expect(code).not.toContain('xuzhang_meeting_spool_v1')
+    expect(code).not.toContain('pcm-ring-worklet.js')
+    expect(code).not.toContain('createDocGovernanceDrawerController')
+    expect(code).not.toContain('DOC_CI_STARTER_PACKS')
     expect(code).toMatch(/import\(["']\/hero-3d-studio\.bundle\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/starter-templates\.bundle\.js\?v=[a-f0-9]{16}["']\)/)
+    expect(code).toMatch(/import\(["']\/v5-meetings\.bundle\.js\?v=[a-f0-9]{16}["']\)/)
+    expect(code).toMatch(/import\(["']\/v5-doc-governance\.bundle\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/vendor\/tiptap-doc-bundle\.min\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/vendor\/docx-preview-bundle\.min\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/vendor\/pdfjs\/pdf\.min\.mjs\?v=[a-f0-9]{16}["']\)/)
@@ -228,6 +234,36 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     expect(tplCode).toContain('case-smart-park')
     expect(tplCode).toContain('<!-- cover:start -->')
     expect(tplCode).not.toMatch(/from\s+["']\.\/templates\//)
+
+    // Lazy V5 Meetings bundle is servable in 1 single gzipped immutable request
+    const mtgUrlMatch = code.match(/\/v5-meetings\.bundle\.js\?v=[a-f0-9]{16}/)
+    expect(mtgUrlMatch?.[0]).toBeTruthy()
+    const mtgRes = await rawRequest(baseUrl, mtgUrlMatch![0], {
+      headers: { 'Accept-Encoding': 'gzip' },
+    })
+    expect(mtgRes.status).toBe(200)
+    expect(mtgRes.headers['content-type']).toBe('application/javascript; charset=utf-8')
+    expect(mtgRes.headers['content-encoding']).toBe('gzip')
+    expect(mtgRes.headers['cache-control']).toBe('public, max-age=31536000, immutable')
+    const mtgCode = gunzipSync(mtgRes.body).toString('utf8')
+    expect(mtgCode).toContain('xuzhang_meeting_spool_v1')
+    expect(mtgCode).toContain('pcm-ring-worklet.js')
+    expect(mtgCode).not.toMatch(/from\s+["']\.\.\/\.\.\/modules\//)
+
+    // Lazy V5 Document Governance bundle is servable in 1 single gzipped immutable request
+    const dgUrlMatch = code.match(/\/v5-doc-governance\.bundle\.js\?v=[a-f0-9]{16}/)
+    expect(dgUrlMatch?.[0]).toBeTruthy()
+    const dgRes = await rawRequest(baseUrl, dgUrlMatch![0], {
+      headers: { 'Accept-Encoding': 'gzip' },
+    })
+    expect(dgRes.status).toBe(200)
+    expect(dgRes.headers['content-type']).toBe('application/javascript; charset=utf-8')
+    expect(dgRes.headers['content-encoding']).toBe('gzip')
+    expect(dgRes.headers['cache-control']).toBe('public, max-age=31536000, immutable')
+    const dgCode = gunzipSync(dgRes.body).toString('utf8')
+    expect(dgCode).toContain('createDocGovernanceDrawerController')
+    expect(dgCode).toContain('DOC_CI_STARTER_PACKS')
+    expect(dgCode).not.toMatch(/from\s+["']\.\.\/\.\.\/modules\//)
 
     // Lazy Tiptap vendor bundle URL inside app.bundle.js also resolves gzipped + immutable
     const tiptapUrlMatch = code.match(/\/vendor\/tiptap-doc-bundle\.min\.js\?v=[a-f0-9]{16}/)

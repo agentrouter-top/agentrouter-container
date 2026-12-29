@@ -30,7 +30,64 @@ const COMPRESSIBLE_EXTENSIONS = new Set([
   '.txt',
 ])
 
-const VIRTUAL_JS_BUNDLES = new Set(['app.bundle.js', 'hero-3d-studio.bundle.js', 'starter-templates.bundle.js'])
+const VIRTUAL_JS_BUNDLES = new Set([
+  'app.bundle.js',
+  'hero-3d-studio.bundle.js',
+  'starter-templates.bundle.js',
+  'v5-meetings.bundle.js',
+  'v5-doc-governance.bundle.js',
+])
+
+const HOST_BRIDGE_NAMESPACE = 'xuzhang-bridge'
+
+const HOST_BRIDGE_MODULES: Record<string, { key: string; exports: string[] }> = {
+  'modules/state.js': {
+    key: 'state',
+    exports: ['state', 'getPreviewProject', 'getPreviewProjectId', 'getPreviewFiles'],
+  },
+  'modules/api.js': {
+    key: 'api',
+    exports: ['apiFetch', 'generateIdempotencyKey'],
+  },
+  'features/v5-stream/voice-mic-devices.js': {
+    key: 'voiceMicDevices',
+    exports: [
+      'analyzeSpeechVsHumSignal',
+      'formatHumSuspectedToast',
+      'getMeetingMicState',
+      'getPreferredMicDeviceId',
+      'listAudioInputDevices',
+      'publishMeetingMicState',
+      'registerMeetingMicSwitcher',
+      'requestMeetingMicSwitch',
+      'resolveActiveTrackDeviceInfo',
+      'setPreferredMicDeviceId',
+      'subscribeMeetingMicState',
+    ],
+  },
+  'features/v5-stream/voice-pcm-capture.js': {
+    key: 'voicePcmCapture',
+    exports: [
+      'acquireVoiceMediaStream',
+      'closeAudioContextSafely',
+      'computeByteTimeDomainRms',
+      'computeRmsAndPeak',
+      'encodePcmWav16kMono',
+      'normalizeMeterLevel',
+      'PCM_TARGET_SAMPLE_RATE',
+      'prewarmAudioContext',
+      'SILENT_MIC_PEAK_RMS',
+      'stopMediaStreamTracks',
+    ],
+  },
+}
+
+const LAZY_BUNDLE_SPECS = [
+  { bundleName: 'hero-3d-studio.bundle.js', entryRel: 'modules/hero-3d-studio.js', useHostBridge: false },
+  { bundleName: 'starter-templates.bundle.js', entryRel: 'modules/templates.js', useHostBridge: false },
+  { bundleName: 'v5-meetings.bundle.js', entryRel: 'features/v5-meetings/index.js', useHostBridge: true },
+  { bundleName: 'v5-doc-governance.bundle.js', entryRel: 'features/v5-doc-governance/index.js', useHostBridge: true },
+] as const
 
 interface CachedStaticAsset extends CachedCompressedPayload {
   mtimeMs: number
@@ -370,6 +427,7 @@ async function trackMetaInputs(
   if (!metafile?.inputs) return tracked
   const seen = new Set<string>()
   for (const inputKey of Object.keys(metafile.inputs)) {
+    if (inputKey.startsWith(`${HOST_BRIDGE_NAMESPACE}:`)) continue
     const resolved = path.resolve(inputKey)
     if (seen.has(resolved) || !isWithinRoot(realWebDir, resolved)) continue
     seen.add(resolved)
@@ -419,49 +477,46 @@ async function tryBuildJsBundleSetOnDemand(
   const bundles = new Map<string, CachedJsBundle>()
   const vendorDigests = await collectVendorDigests(realWebDir)
 
-  // 1. Optional lazy 3D Storefront Hero bundle
-  let heroDigest: string | null = null
-  const heroEntry = path.join(realWebDir, 'modules', 'hero-3d-studio.js')
-  try {
-    const heroStat = await stat(heroEntry)
-    if (heroStat.isFile()) {
-      const heroRes = await esbuild.build({
-        entryPoints: [heroEntry],
-        bundle: true,
-        format: 'esm',
-        platform: 'browser',
-        target: ['es2022'],
-        minify: true,
-        sourcemap: false,
-        legalComments: 'none',
-        write: false,
-        metafile: true,
+  const lazyExternalsByEntry = new Map<string, string>()
+  const hostBridgePlugin = {
+    name: 'xuzhang-lazy-host-bridge',
+    setup(b: {
+      onResolve: (
+        opts: { filter: RegExp },
+        cb: (args: { path: string; resolveDir?: string }) => { path: string; namespace: string } | null,
+      ) => void
+      onLoad: (
+        opts: { filter: RegExp; namespace: string },
+        cb: (args: { path: string }) => { contents: string; loader: string } | null,
+      ) => void
+    }) {
+      b.onResolve({ filter: /^\./ }, (args) => {
+        if (!args.resolveDir) return null
+        const candidate = path.resolve(args.resolveDir, args.path)
+        const rel = path.relative(realWebDir, candidate).replace(/\\/g, '/')
+        if (!Object.prototype.hasOwnProperty.call(HOST_BRIDGE_MODULES, rel)) return null
+        return { path: rel, namespace: HOST_BRIDGE_NAMESPACE }
       })
-      const heroOutput = heroRes.outputFiles[0]
-      if (heroOutput) {
-        const heroPayload = makeCompressedPayload(Buffer.from(heroOutput.contents))
-        heroDigest = heroPayload.digest
-        bundles.set('hero-3d-studio.bundle.js', {
-          ...heroPayload,
-          bundleName: 'hero-3d-studio.bundle.js',
-          source: 'esbuild',
-          distMtimeMs: null,
-          files: await trackMetaInputs(heroRes.metafile, realWebDir),
-        })
-      }
-    }
-  } catch {
-    heroDigest = null
+      b.onLoad({ filter: /.*/, namespace: HOST_BRIDGE_NAMESPACE }, (args) => {
+        const spec = HOST_BRIDGE_MODULES[args.path]
+        if (!spec) return null
+        const contents =
+          `const _b = globalThis.__xuzhangLazyHostBridge && globalThis.__xuzhangLazyHostBridge.${spec.key};\n` +
+          `if (!_b) throw new Error('XuZhang lazy host bridge unavailable: ${spec.key}');\n` +
+          `export const { ${spec.exports.join(', ')} } = _b;\n`
+        return { contents, loader: 'js' }
+      })
+    },
   }
 
-  // 1b. Optional lazy Starter Templates bundle
-  let templatesDigest: string | null = null
-  const templatesEntry = path.join(realWebDir, 'modules', 'templates.js')
-  try {
-    const tplStat = await stat(templatesEntry)
-    if (tplStat.isFile()) {
-      const tplRes = await esbuild.build({
-        entryPoints: [templatesEntry],
+  // 1. Optional lazy feature & asset bundles
+  for (const spec of LAZY_BUNDLE_SPECS) {
+    const entryPath = path.join(realWebDir, ...spec.entryRel.split('/'))
+    try {
+      const entryStat = await stat(entryPath)
+      if (!entryStat.isFile()) continue
+      const res = await esbuild.build({
+        entryPoints: [entryPath],
         bundle: true,
         format: 'esm',
         platform: 'browser',
@@ -471,22 +526,22 @@ async function tryBuildJsBundleSetOnDemand(
         legalComments: 'none',
         write: false,
         metafile: true,
+        ...(spec.useHostBridge ? { plugins: [hostBridgePlugin] } : {}),
       })
-      const tplOutput = tplRes.outputFiles[0]
-      if (tplOutput) {
-        const tplPayload = makeCompressedPayload(Buffer.from(tplOutput.contents))
-        templatesDigest = tplPayload.digest
-        bundles.set('starter-templates.bundle.js', {
-          ...tplPayload,
-          bundleName: 'starter-templates.bundle.js',
-          source: 'esbuild',
-          distMtimeMs: null,
-          files: await trackMetaInputs(tplRes.metafile, realWebDir),
-        })
-      }
+      const output = res.outputFiles[0]
+      if (!output) continue
+      const payload = makeCompressedPayload(Buffer.from(output.contents))
+      bundles.set(spec.bundleName, {
+        ...payload,
+        bundleName: spec.bundleName,
+        source: 'esbuild',
+        distMtimeMs: null,
+        files: await trackMetaInputs(res.metafile, realWebDir),
+      })
+      lazyExternalsByEntry.set(spec.entryRel, `/${spec.bundleName}?v=${payload.digest.slice(0, 16)}`)
+    } catch {
+      // optional bundle absent in minimal test webDirs
     }
-  } catch {
-    templatesDigest = null
   }
 
   // 2. Primary application ESM bundle
@@ -516,25 +571,13 @@ async function tryBuildJsBundleSetOnDemand(
             const rel = path.relative(realWebDir, candidate).replace(/\\/g, '/')
             if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
 
-            if (rel === 'modules/hero-3d-studio.js' && heroDigest) {
-              return {
-                path: `/hero-3d-studio.bundle.js?v=${heroDigest.slice(0, 16)}`,
-                external: true,
-              }
-            }
-            if (rel === 'modules/templates.js' && templatesDigest) {
-              return {
-                path: `/starter-templates.bundle.js?v=${templatesDigest.slice(0, 16)}`,
-                external: true,
-              }
-            }
+            const lazyUrl = lazyExternalsByEntry.get(rel)
+            if (lazyUrl) return { path: lazyUrl, external: true }
+
             if (rel.startsWith('vendor/')) {
               const vendorDigest = vendorDigests.get(rel)
               const suffix = vendorDigest ? `?v=${vendorDigest.slice(0, 16)}` : ''
-              return {
-                path: `/${rel}${suffix}`,
-                external: true,
-              }
+              return { path: `/${rel}${suffix}`, external: true }
             }
             return null
           })

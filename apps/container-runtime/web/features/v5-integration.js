@@ -16,9 +16,8 @@ import {
   state,
 } from '../modules/state.js'
 import { bootstrapV5Artifacts } from './v5-artifacts/index.js'
-import { bootstrapV5DocGovernance } from './v5-doc-governance/index.js'
 import { bootstrapV5EvidenceLedger } from './v5-evidence-ledger/index.js'
-import { bootstrapV5Meetings } from './v5-meetings/index.js'
+import { bootstrapLazyV5DocGovernance, bootstrapLazyV5Meetings } from './v5-lazy-features.js'
 
 const PORTAL_MOUNT_IDS = [
   'v5-shell-identity-dialog-mount',
@@ -668,10 +667,10 @@ export function createV5Integration(ctx = {}, opts = {}) {
       ctx.v5Artifacts = bootstrapV5Artifacts(ctx, { doc, win })
     }
     if (!ctx.v5Meetings && !win?.__v5Meetings) {
-      ctx.v5Meetings = bootstrapV5Meetings(ctx, { doc, win })
+      ctx.v5Meetings = bootstrapLazyV5Meetings(ctx, { doc, win })
     }
     if (!ctx.v5DocGovernance && !win?.__v5DocGovernance) {
-      ctx.v5DocGovernance = bootstrapV5DocGovernance(ctx, { doc, win })
+      ctx.v5DocGovernance = bootstrapLazyV5DocGovernance(ctx, { doc, win })
     }
     if (!ctx.v5EvidenceLedger && !win?.__v5EvidenceLedger) ctx.v5EvidenceLedger = bootstrapV5EvidenceLedger(ctx, { doc, win })
     wrapExtrasOverlayMethods()
