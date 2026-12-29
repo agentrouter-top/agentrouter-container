@@ -15,9 +15,12 @@ import {
 import { getProjectSandboxDir } from './sandbox.ts'
 import {
   VAULT_LINK_ID_RE,
+  formatVaultSourceLabel,
   hashExistingSandboxFile,
   inferSafeExtension,
+  isDifferentVaultSource,
   mapToolScopeToManifestScope,
+  readVaultLinksManifest,
   resolveVaultSandboxPath,
   slugifyVaultLinkId,
   upsertVaultLinkEntry,
@@ -60,6 +63,7 @@ export const ContainerVaultLinkInputSchema = z
     vaultLinksPath: z.string().trim().min(1).max(512).default(VAULT_LINKS_FILENAME),
     snapshotDir: z.string().trim().min(1).max(256).default('refs'),
     fetchSnapshot: z.boolean().default(true),
+    forceOverwrite: z.boolean().default(false),
   })
   .refine((v) => Boolean(v.vaultFileId || v.sourcePath || v.title), {
     message: 'At least one of vaultFileId, sourcePath, or title must be provided',
@@ -191,6 +195,25 @@ export function createVaultTools(ctx: VaultToolContext): VaultToolDefinition[] {
           throw new Error(`Invalid vault link id "${id}": must match /^[A-Za-z0-9._-]+$/`)
         }
 
+        const normalizedVaultPath = resolvedSpacePath
+          ? resolvedSpacePath.replace(/\\/g, '/').replace(/^\/+/, '')
+          : undefined
+
+        // Pre-check collision BEFORE downloading/writing local snapshot so existing snapshot bytes are never clobbered
+        if (!args.forceOverwrite) {
+          const current = await readVaultLinksManifest(sandboxDir, args.vaultLinksPath)
+          const existing = current.manifest.links.find((item) => item.id === id)
+          const incomingProbe = {
+            ...(args.vaultFileId ? { vaultFileId: args.vaultFileId } : {}),
+            ...(normalizedVaultPath ? { vaultPath: normalizedVaultPath } : {}),
+          }
+          if (existing && isDifferentVaultSource(existing, incomingProbe)) {
+            throw new Error(
+              `Refusing to overwrite existing vault link "${id}" pointing to a different source (${formatVaultSourceLabel(existing)} vs ${formatVaultSourceLabel(incomingProbe)}). Pass forceOverwrite: true or choose a distinct id.`,
+            )
+          }
+        }
+
         const title = args.title ?? resolvedFilename ?? args.sourcePath ?? id
         let localSnapshotPath: string | undefined
         let sha256: string | undefined
@@ -220,9 +243,7 @@ export function createVaultTools(ctx: VaultToolContext): VaultToolDefinition[] {
           title,
           vaultScope: mapToolScopeToManifestScope(resolvedScope),
           ...(args.vaultFileId ? { vaultFileId: args.vaultFileId } : {}),
-          ...(resolvedSpacePath
-            ? { vaultPath: resolvedSpacePath.replace(/\\/g, '/').replace(/^\/+/, '') }
-            : {}),
+          ...(normalizedVaultPath ? { vaultPath: normalizedVaultPath } : {}),
           ...(args.version ? { version: args.version } : {}),
           authority: args.authority,
           readOnly: true,
@@ -231,7 +252,9 @@ export function createVaultTools(ctx: VaultToolContext): VaultToolDefinition[] {
           ...(args.excerpt ? { excerpt: args.excerpt } : {}),
         }
 
-        const upserted = await upsertVaultLinkEntry(sandboxDir, entry, args.vaultLinksPath)
+        const upserted = await upsertVaultLinkEntry(sandboxDir, entry, args.vaultLinksPath, {
+          forceOverwrite: args.forceOverwrite,
+        })
         const warnings: string[] = []
         if (entry.authority === 'internal_draft') {
           warnings.push(

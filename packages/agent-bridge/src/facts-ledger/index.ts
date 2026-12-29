@@ -11,6 +11,7 @@ import {
   queryFactsInLedger,
   saveFactsLedger,
   upsertFactsInLedger,
+  withFactsLedgerLock,
   type ExportFlatFactsResult,
   type FactAuthority,
   type FactHistoryEntry,
@@ -66,7 +67,6 @@ export interface FactsLedgerOptions {
 
 export async function runSandboxFactsLedger(options: FactsLedgerOptions): Promise<Record<string, unknown>> {
   const ledgerRel = options.ledgerPath ?? DEFAULT_FACTS_LEDGER_PATH
-  const loaded = await loadFactsLedger(options.sandboxDir, ledgerRel)
 
   switch (options.action) {
     case 'upsert': {
@@ -74,37 +74,41 @@ export async function runSandboxFactsLedger(options: FactsLedgerOptions): Promis
       if (inputs.length === 0) {
         throw new Error('facts[] must contain at least one fact when action is "upsert"')
       }
-      const res = upsertFactsInLedger(loaded.ledger, inputs)
-      const savedPath = await saveFactsLedger(options.sandboxDir, ledgerRel, res.ledger)
-      let syncedFlat: ExportFlatFactsResult | null = null
-      if (options.syncFlatFactsPath) {
-        syncedFlat = await exportFlatFactsFile(
-          options.sandboxDir,
-          res.ledger,
-          options.syncFlatFactsPath,
-          {
-            projectConfigPath: options.projectConfigPath,
-            ensureDocProjectLinked: options.ensureDocProjectLinked,
-          },
-        )
-      }
-      return {
-        ok: true,
-        action: 'upsert',
-        ledgerPath: savedPath,
-        totalFacts: res.ledger.facts.length,
-        added: res.added,
-        updated: res.updated,
-        unchanged: res.unchanged,
-        records: res.records,
-        ...(syncedFlat ? { syncedFlatFacts: syncedFlat } : {}),
-      }
+      return withFactsLedgerLock(options.sandboxDir, ledgerRel, async () => {
+        const loaded = await loadFactsLedger(options.sandboxDir, ledgerRel)
+        const res = upsertFactsInLedger(loaded.ledger, inputs)
+        const savedPath = await saveFactsLedger(options.sandboxDir, ledgerRel, res.ledger)
+        let syncedFlat: ExportFlatFactsResult | null = null
+        if (options.syncFlatFactsPath) {
+          syncedFlat = await exportFlatFactsFile(
+            options.sandboxDir,
+            res.ledger,
+            options.syncFlatFactsPath,
+            {
+              projectConfigPath: options.projectConfigPath,
+              ensureDocProjectLinked: options.ensureDocProjectLinked,
+            },
+          )
+        }
+        return {
+          ok: true,
+          action: 'upsert',
+          ledgerPath: savedPath,
+          totalFacts: res.ledger.facts.length,
+          added: res.added,
+          updated: res.updated,
+          unchanged: res.unchanged,
+          records: res.records,
+          ...(syncedFlat ? { syncedFlatFacts: syncedFlat } : {}),
+        }
+      })
     }
 
     case 'get': {
       if (!options.key) {
         throw new Error('key is required when action is "get"')
       }
+      const loaded = await loadFactsLedger(options.sandboxDir, ledgerRel)
       const matched = queryFactsInLedger(loaded.ledger, { key: options.key })
       return {
         ok: true,
@@ -116,6 +120,7 @@ export async function runSandboxFactsLedger(options: FactsLedgerOptions): Promis
     }
 
     case 'list': {
+      const loaded = await loadFactsLedger(options.sandboxDir, ledgerRel)
       const matched = queryFactsInLedger(loaded.ledger, {
         key: options.key,
         keys: options.keys,
@@ -138,32 +143,35 @@ export async function runSandboxFactsLedger(options: FactsLedgerOptions): Promis
       if (!options.key) {
         throw new Error('key is required when action is "delete"')
       }
-      const res = deleteFactFromLedger(loaded.ledger, options.key)
-      let savedPath = loaded.ledgerPath
-      let syncedFlat: ExportFlatFactsResult | null = null
-      if (res.deleted) {
-        savedPath = await saveFactsLedger(options.sandboxDir, ledgerRel, res.ledger)
-        if (options.syncFlatFactsPath) {
-          syncedFlat = await exportFlatFactsFile(
-            options.sandboxDir,
-            res.ledger,
-            options.syncFlatFactsPath,
-            {
-              projectConfigPath: options.projectConfigPath,
-              ensureDocProjectLinked: options.ensureDocProjectLinked,
-            },
-          )
+      return withFactsLedgerLock(options.sandboxDir, ledgerRel, async () => {
+        const loaded = await loadFactsLedger(options.sandboxDir, ledgerRel)
+        const res = deleteFactFromLedger(loaded.ledger, options.key!)
+        let savedPath = loaded.ledgerPath
+        let syncedFlat: ExportFlatFactsResult | null = null
+        if (res.deleted) {
+          savedPath = await saveFactsLedger(options.sandboxDir, ledgerRel, res.ledger)
+          if (options.syncFlatFactsPath) {
+            syncedFlat = await exportFlatFactsFile(
+              options.sandboxDir,
+              res.ledger,
+              options.syncFlatFactsPath,
+              {
+                projectConfigPath: options.projectConfigPath,
+                ensureDocProjectLinked: options.ensureDocProjectLinked,
+              },
+            )
+          }
         }
-      }
-      return {
-        ok: true,
-        action: 'delete',
-        ledgerPath: savedPath,
-        deleted: res.deleted,
-        previous: res.previous,
-        totalFacts: res.ledger.facts.length,
-        ...(syncedFlat ? { syncedFlatFacts: syncedFlat } : {}),
-      }
+        return {
+          ok: true,
+          action: 'delete',
+          ledgerPath: savedPath,
+          deleted: res.deleted,
+          previous: res.previous,
+          totalFacts: res.ledger.facts.length,
+          ...(syncedFlat ? { syncedFlatFacts: syncedFlat } : {}),
+        }
+      })
     }
 
     case 'detect_conflicts': {
@@ -171,6 +179,7 @@ export async function runSandboxFactsLedger(options: FactsLedgerOptions): Promis
       if (scanPaths.length === 0) {
         throw new Error('paths[] must contain at least one file when action is "detect_conflicts"')
       }
+      const loaded = await loadFactsLedger(options.sandboxDir, ledgerRel)
       const scopedFacts = queryFactsInLedger(loaded.ledger, {
         key: options.key,
         keys: options.keys,
@@ -196,21 +205,24 @@ export async function runSandboxFactsLedger(options: FactsLedgerOptions): Promis
     }
 
     case 'export_flat_facts': {
-      const exported = await exportFlatFactsFile(
-        options.sandboxDir,
-        loaded.ledger,
-        options.outputPath ?? DEFAULT_FLAT_FACTS_PATH,
-        {
-          projectConfigPath: options.projectConfigPath,
-          ensureDocProjectLinked: options.ensureDocProjectLinked,
-        },
-      )
-      return {
-        ok: true,
-        action: 'export_flat_facts',
-        ledgerPath: loaded.ledgerPath,
-        ...exported,
-      }
+      return withFactsLedgerLock(options.sandboxDir, ledgerRel, async () => {
+        const loaded = await loadFactsLedger(options.sandboxDir, ledgerRel)
+        const exported = await exportFlatFactsFile(
+          options.sandboxDir,
+          loaded.ledger,
+          options.outputPath ?? DEFAULT_FLAT_FACTS_PATH,
+          {
+            projectConfigPath: options.projectConfigPath,
+            ensureDocProjectLinked: options.ensureDocProjectLinked,
+          },
+        )
+        return {
+          ok: true,
+          action: 'export_flat_facts',
+          ledgerPath: loaded.ledgerPath,
+          ...exported,
+        }
+      })
     }
   }
 }
