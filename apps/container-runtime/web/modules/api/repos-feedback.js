@@ -24,6 +24,8 @@ export async function listEngineeringRepos(opts = {}) {
 export async function createZeroFileProject(
   {
     title,
+    kind,
+    initReadme,
     description,
     initialPrompt,
     workflowMode = 'direct',
@@ -32,22 +34,28 @@ export async function createZeroFileProject(
   } = {},
   opts = {},
 ) {
-  const cleanTitle = String(title || '').trim() || '未命名项目'
+  const isChat = kind === 'chat'
+  const cleanTitle = String(title || '').trim() || (isChat ? '新对话' : '未命名项目')
   return apiFetchWithRetry('/api/projects', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       title: cleanTitle,
+      ...(kind ? { kind } : {}),
+      ...(isChat
+        ? { initReadme: false }
+        : initReadme !== undefined
+          ? { initReadme: Boolean(initReadme) }
+          : { zeroFile: true }),
       ...(description && String(description).trim()
         ? { description: String(description).trim() }
         : {}),
       ...(initialPrompt && String(initialPrompt).trim()
         ? { initialPrompt: String(initialPrompt).trim() }
         : {}),
-      zeroFile: true,
       workflowMode,
       intakeData: {
-        entry: 'zero_file',
+        entry: isChat ? 'blank_project' : 'zero_file',
         ...(intakeData && typeof intakeData === 'object' ? intakeData : {}),
       },
       ...(mountedVaultProfileId ? { mountedVaultProfileId } : {}),

@@ -29,6 +29,8 @@ import {
   ListProjectArtifactsQuerySchema,
   PLATFORM_CAPABILITY_CATALOG,
   PostAgentEventInputSchema,
+  ProjectKindSchema,
+  PromoteProjectInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
   ReleaseProjectRequestSchema,
@@ -74,6 +76,7 @@ import {
   type ProjectArtifact,
   type ProjectArtifactView,
   type ProjectEvent,
+  type ProjectKind,
   type ProjectQuotaStatus,
   type ProjectStatus,
   type ProjectUsageHistoryItem,
@@ -1052,13 +1055,72 @@ export class InMemoryContainerServer {
       const statuses = statusParam
         ? (statusParam.split(',').filter(Boolean) as ProjectStatus[])
         : null
+      const kindParam = url.searchParams.get('kind')
+      const kinds = kindParam
+        ? (kindParam
+            .split(',')
+            .map((k) => k.trim())
+            .filter(Boolean)
+            .map((k) => ProjectKindSchema.parse(k)) as ProjectKind[])
+        : null
+      const hasPendingWorkRaw = url.searchParams.get('hasPendingWork')
+      const hasPendingWorkOnly = hasPendingWorkRaw === '1' || hasPendingWorkRaw === 'true'
       const limit = Number(url.searchParams.get('limit') ?? '50')
-      let list = [...this.projects.values()]
+
+      const nonSubstantiveAgentKinds = new Set([
+        'coordinator_receipt',
+        'team_activity',
+        'agent_handoff',
+        'agent_challenge',
+        'canvas_activity',
+        'file_updated',
+        'subagent_tree',
+      ])
+      const projectHasPendingWork = (p: Project): boolean => {
+        if (
+          p.status === 'completed' ||
+          p.status === 'cancelled' ||
+          p.status === 'draft' ||
+          p.deliveryReleaseMode === 'manual_release' ||
+          isProjectQuotaBlocked(p)
+        ) {
+          return false
+        }
+        const evts = this.eventsByProject.get(p.id) ?? []
+        let latestAgentSeq = 0
+        for (const e of evts) {
+          if (e.actor.role === 'agent' && !nonSubstantiveAgentKinds.has(e.payload.kind)) {
+            if (e.seq > latestAgentSeq) latestAgentSeq = e.seq
+          }
+        }
+        return evts.some(
+          (e) =>
+            e.seq > latestAgentSeq &&
+            ((e.actor.role === 'customer' && e.payload.kind !== 'annotation') ||
+              (e.actor.role === 'system' && e.payload.kind === 'signal_received')),
+        )
+      }
+
+      let list = [...this.projects.values()].filter((p) => !p.archivedAt)
       if (statuses && statuses.length > 0) {
         const set = new Set(statuses)
-        list = list.filter(p => set.has(p.status))
+        list = list.filter((p) => set.has(p.status))
       }
-      list.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      if (kinds && kinds.length > 0) {
+        const set = new Set(kinds)
+        list = list.filter((p) => set.has(p.kind ?? 'space'))
+      }
+      if (hasPendingWorkOnly) {
+        list = list.filter(projectHasPendingWork)
+      }
+      list.sort((a, b) => {
+        const pa = projectHasPendingWork(a) ? 0 : 1
+        const pb = projectHasPendingWork(b) ? 0 : 1
+        if (pa !== pb) return pa - pb
+        const upd = b.updatedAt.localeCompare(a.updatedAt)
+        if (upd !== 0) return upd
+        return b.createdAt.localeCompare(a.createdAt)
+      })
       sendJson(res, 200, { projects: list.slice(0, Math.max(1, Math.min(100, limit))) })
       return
     }
@@ -1088,6 +1150,11 @@ export class InMemoryContainerServer {
     const projectId = decodeURIComponent(match[1]!)
     const rest = match[2] ?? ''
     const project = this.getProjectOrThrow(projectId)
+
+    if (method === 'GET' && rest === '') {
+      sendJson(res, 200, { project })
+      return
+    }
 
     if (method === 'POST' && rest === '/claim') {
       const body = ClaimProjectRequestSchema.parse(await readJsonBody(req))
@@ -2476,6 +2543,50 @@ export class InMemoryContainerServer {
       }
     }
 
+    if ((method === 'POST' || method === 'GET') && pathname === '/api/container/v1/spaces/main') {
+      const existing = [...this.projects.values()].find(
+        (p) =>
+          p.subject === subject &&
+          p.kind === 'main' &&
+          !p.archivedAt &&
+          p.status !== 'cancelled',
+      )
+      if (existing) {
+        sendJson(res, 200, { project: existing, created: false })
+        return
+      }
+      const ts = nowIso()
+      const project: Project = {
+        id: `prj_${randomUUID().slice(0, 12)}`,
+        containerId: this.container.id,
+        subject,
+        title: '主助理',
+        kind: 'main',
+        status: 'open',
+        workflowMode: 'direct',
+        collaborationMode: 'autonomous',
+        deliveryReleaseMode: this.defaultDeliveryReleaseMode,
+        paymentStatus: 'unpaid',
+        uploadUnlocked: true,
+        studioStatus: null,
+        usageSummary: null,
+        currentStageId: this.container.stages[0]?.id ?? null,
+        intakeData: { entry: 'blank_project', kind: 'main' },
+        mountedVaultProfileId: null,
+        claimedBy: null,
+        leaseExpiresAt: null,
+        activeHoldId: null,
+        lastEventSeq: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      }
+      this.refreshProjectUsageSummary(project)
+      this.projects.set(project.id, project)
+      this.eventsByProject.set(project.id, [])
+      sendJson(res, 200, { project, created: true })
+      return
+    }
+
     if (method === 'GET' && pathname === '/api/container/v1/projects') {
       const list = [...this.projects.values()].filter(p => p.subject === subject)
       sendJson(res, 200, { projects: list })
@@ -2561,6 +2672,7 @@ export class InMemoryContainerServer {
         containerId: this.container.id,
         subject,
         title: body.title,
+        kind: body.kind,
         status: 'open',
         workflowMode,
         collaborationMode: body.collaborationMode ?? 'autonomous',
@@ -2609,6 +2721,36 @@ export class InMemoryContainerServer {
         201,
         starterFile ? { project, starterFile, openingEvent } : { project },
       )
+      return
+    }
+
+    const projectPromoteMatch = pathname.match(
+      /^\/api\/container\/v1\/projects\/([^/]+)\/promote$/,
+    )
+    if (method === 'POST' && projectPromoteMatch) {
+      const projectId = decodeURIComponent(projectPromoteMatch[1]!)
+      const project = this.getProjectOrThrow(projectId, subject)
+      if (project.kind === 'main') {
+        throw new HttpFailure(
+          400,
+          'main_assistant_protected',
+          'Main assistant cannot be promoted to a space',
+        )
+      }
+      const rawBody = await readJsonBody(req).catch(() => ({}))
+      const body = PromoteProjectInputSchema.parse(rawBody ?? {})
+      const promoted = project.kind === 'chat'
+      if (promoted) {
+        project.kind = 'space'
+      }
+      if (body.title) {
+        project.title = body.title
+      }
+      if (body.description !== undefined) {
+        project.intakeData = { ...project.intakeData, description: body.description }
+      }
+      project.updatedAt = nowIso()
+      sendJson(res, 200, { project, promoted })
       return
     }
 

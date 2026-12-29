@@ -11,8 +11,18 @@ export async function listProjects() {
   return apiFetch('/api/container/v1/projects')
 }
 
+export async function ensureMainAssistant() {
+  return apiFetch('/api/container/v1/spaces/main', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+}
+
 export async function createProject({
   title,
+  kind,
+  initReadme,
   workflowMode = 'direct',
   intakeData = {},
   mountedVaultProfileId,
@@ -22,11 +32,24 @@ export async function createProject({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      title,
+      ...(title !== undefined ? { title } : {}),
+      ...(kind ? { kind } : {}),
+      ...(initReadme !== undefined ? { initReadme: Boolean(initReadme) } : {}),
       workflowMode,
       intakeData,
       mountedVaultProfileId: mountedVaultProfileId || undefined,
       ...(starterTemplate ? { starterTemplate } : {}),
+    }),
+  })
+}
+
+export async function promoteProjectToSpace(projectId, { title, description } = {}) {
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/promote`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...(title ? { title } : {}),
+      ...(description !== undefined ? { description } : {}),
     }),
   })
 }

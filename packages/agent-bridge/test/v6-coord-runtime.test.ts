@@ -36,6 +36,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     containerId: 'generic-workspace-v1',
     subject: 'sub_customer_01',
     title: 'V6 Coordinator Runtime Test',
+    kind: 'space',
     status: 'in_progress',
     workflowMode: 'direct',
     collaborationMode: 'autonomous',

@@ -34,6 +34,7 @@ import {
   shouldHideLiveTeamBoardEvents,
 } from './event-hydration.ts'
 import { resolveReplyToQuoteTx, verifyFileReceiptsTx } from './text-event-enricher.ts'
+import { deriveConciseChatTitle, isDefaultChatPlaceholderTitle } from './repo/chat-title.ts'
 
 function deriveWebImActorMeta(
   projectId: string,
@@ -369,6 +370,32 @@ export class EventsDomain {
             `UPDATE projects SET status = 'in_progress', updated_at = NOW() WHERE id = $1 AND status = 'completed'`,
             [project.id],
           )
+        }
+        if (!appended.deduplicated && project.kind === 'chat') {
+          const autoTitlePending = project.intakeData?.autoTitlePending === true
+          let shouldAutoTitle = autoTitlePending
+          if (!shouldAutoTitle && isDefaultChatPlaceholderTitle(project.title)) {
+            const priorRes = await client.query(
+              `SELECT 1 FROM project_events
+               WHERE project_id = $1 AND actor_role = 'customer' AND payload->>'kind' = 'text' AND seq < $2
+               LIMIT 1`,
+              [project.id, appended.event.seq],
+            )
+            shouldAutoTitle = priorRes.rows.length === 0
+          }
+          if (shouldAutoTitle) {
+            const derivedTitle = deriveConciseChatTitle(input.body)
+            if (derivedTitle) {
+              await client.query(
+                `UPDATE projects
+                 SET title = $2,
+                     intake_data = COALESCE(intake_data, '{}'::jsonb) - 'autoTitlePending',
+                     updated_at = NOW()
+                 WHERE id = $1`,
+                [project.id, derivedTitle],
+              )
+            }
+          }
         }
         return {
           ...appended,

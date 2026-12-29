@@ -16,6 +16,7 @@ export async function backfillTelemetryOutbox(
   const projectsRes = await pool.query(
     `SELECT id, container_id, subject, status, workflow_mode, purged_at, created_at
      FROM projects
+     WHERE kind = 'space'
      ORDER BY created_at ASC`,
   )
   for (const row of projectsRes.rows) {

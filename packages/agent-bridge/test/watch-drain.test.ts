@@ -1098,6 +1098,7 @@ describe('Watch Daemon Zero-Drop Drain-then-Swap (Pillar 3)', () => {
         containerId: 'c1',
         subject: 's1',
         title: projectId,
+        kind: 'space',
         status: 'in_progress',
         workflowMode: 'direct',
         uploadUnlocked: true,

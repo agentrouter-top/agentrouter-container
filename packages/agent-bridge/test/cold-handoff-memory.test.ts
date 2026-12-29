@@ -64,6 +64,7 @@ async function startSimulatedHandoffServer(options?: {
     containerId: 'bid-delivery-v1',
     subject: 'cust_sim_1',
     title: 'Multi-Machine Cold Handoff Tender',
+    kind: 'space',
     status: 'open',
     workflowMode: 'direct',
     paymentStatus: 'waived',

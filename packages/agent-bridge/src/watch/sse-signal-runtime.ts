@@ -348,6 +348,17 @@ export async function handleIncomingPlatformReplySignal(
 
   const { item } = parsed
   let project = ctx.knownProjects.get(item.projectId)
+  if (!project && typeof ctx.client.getProject === 'function') {
+    try {
+      const fetched = await ctx.client.getProject(item.projectId)
+      if (fetched?.project) {
+        ctx.knownProjects.set(fetched.project.id, fetched.project)
+        project = fetched.project
+      }
+    } catch {
+      // Non-fatal: fall through to listProjects fallback
+    }
+  }
   if (!project && typeof ctx.client.listProjects === 'function') {
     try {
       const refreshed = await ctx.client.listProjects({ limit: 100 })

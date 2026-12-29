@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { enrichProjectsForList } from '../domains/personal-space/index.ts'
 import { getProjectSpaceHygiene } from '../domains/spaces/space-hygiene-service.ts'
 import { HttpError } from '../errors.ts'
 import {
@@ -128,6 +129,18 @@ export async function tryRouteCustomerSpacesAndVault(
         url.searchParams.get('includeArchived') === 'true'
       const tree = await store.getUnifiedWorkspaceTree(customer.access, { includeArchived })
       sendJson(res, 200, tree)
+      return true
+    }
+
+    // ---- Pinned Main Assistant (`kind='main'`) Idempotent Ensure -----------------------------------------
+
+    if ((method === 'POST' || method === 'GET') && pathname === '/api/container/v1/spaces/main') {
+      const result = await store.ensureMainAssistant(customer.access, customer.identity.name)
+      const enriched = (await enrichProjectsForList(store, [result.project], customer.access))[0] ?? result.project
+      sendJson(res, 200, {
+        project: enriched,
+        created: result.created,
+      })
       return true
     }
 

@@ -56,6 +56,7 @@ function makeBaseProject(overrides: Partial<Project> = {}): Project {
     containerId: 'bid-delivery-v1',
     subject: 'usr_trial_1',
     title: '新人体验项目',
+    kind: 'space',
     status: 'in_progress',
     workflowMode: 'direct',
     deliveryReleaseMode: 'auto',

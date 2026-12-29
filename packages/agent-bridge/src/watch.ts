@@ -6,6 +6,7 @@ import { appendFile, mkdir } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  isProjectQuotaBlocked,
   resolveCliStreamProfile,
   type BridgeAgentProfileResponse,
   type CliStreamProfile,
@@ -61,6 +62,7 @@ import { SandboxdClient } from './watch/sandboxd-client.ts'
 import {
   ensurePlatformReplyCursorLoaded,
   ensurePlatformReplySseSubscription,
+  ensureSseSubscription,
   handleIncomingMeshSignal as processMeshSignal,
   handleIncomingPlatformReplySignal as processPlatformReplySignal,
   isProjectDrainingOnPeer,
@@ -898,20 +900,50 @@ export class AgentWatchDaemon {
   private async handleSseWakeup(projectId: string): Promise<void> {
     if (this.rt.stopping || this.rt.draining) return
     if (await isProjectDrainingOnPeer(this.ctx, projectId)) return
-    const project = this.knownProjects.get(projectId)
+    let project = this.knownProjects.get(projectId)
+    let fetchedOnDemand = false
+    if (!project && typeof this.client.getProject === 'function') {
+      try {
+        const res = await this.client.getProject(projectId)
+        if (res?.project) {
+          project = res.project
+          this.knownProjects.set(project.id, project)
+          fetchedOnDemand = true
+          this.log('INFO', 'sse_wakeup_fetched_unknown_project', {
+            projectId: project.id,
+            kind: project.kind,
+            status: project.status,
+          })
+        }
+      } catch (err) {
+        this.log('WARN', 'sse_wakeup_fetch_project_failed', {
+          projectId,
+          error: err instanceof Error ? err.message.slice(0, 200) : String(err),
+        })
+      }
+    }
     if (!project) return
     if (TERMINAL_PROJECT_STATUSES.has(project.status)) return
     if (project.deliveryReleaseMode === 'manual_release') {
       this.log('INFO', 'skip_manual_release', { projectId: project.id, source: 'sse' })
       return
     }
-    await evaluateProjectFrontdesk(
+    if (isProjectQuotaBlocked(project)) return
+    const nowMs = Date.now()
+    if (fetchedOnDemand) {
+      const stealEval = this.leaseManager.canAttemptLeaseSteal(project, nowMs)
+      if (!stealEval.allowed) return
+    }
+    const outcome = await evaluateProjectFrontdesk(
       this.ctx,
       project,
-      Date.now(),
+      nowMs,
       { fromSse: true },
       (params) => this.launchFrontdeskTurn(params),
     )
+    if (fetchedOnDemand && this.rt.sseEnabled && project.status !== 'draft') {
+      ensureSseSubscription(this.ctx, project, outcome.sseCursor ?? project.lastEventSeq)
+    }
   }
 
   private launchFrontdeskTurn(params: FrontdeskTurnParams): Promise<void> {

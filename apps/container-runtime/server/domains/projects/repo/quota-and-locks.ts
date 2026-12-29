@@ -50,7 +50,7 @@ export async function computeSubjectProjectQuotaWithEntitlement(
        COALESCE(SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END), 0)::int AS active_count,
        COALESCE(SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END), 0)::int AS archived_count
      FROM projects
-     WHERE subject = $1 AND purged_at IS NULL`,
+     WHERE subject = $1 AND purged_at IS NULL AND kind = 'space'`,
     [subject],
   )
   const activeCount = Number(countsRes.rows[0]?.active_count ?? 0)
@@ -126,7 +126,7 @@ export async function computeSubjectProjectQuota(
 }
 
 export function throwActiveProjectLimitError(input: {
-  action: 'create' | 'unarchive'
+  action: 'create' | 'unarchive' | 'promote'
   subject: string
   projectId?: string
   quotaEval: SubjectQuotaEvaluation
@@ -150,7 +150,9 @@ export function throwActiveProjectLimitError(input: {
   const message =
     input.action === 'unarchive'
       ? `活跃工程数量已达上限（当前 ${quota.activeCount}/${quota.maxActiveProjects}），请先归档其他工程释放名额或升级套餐后再恢复。`
-      : `活跃工程数量已达上限（当前 ${quota.activeCount}/${quota.maxActiveProjects}），请先归档已完成工程释放名额或升级套餐。`
+      : input.action === 'promote'
+        ? `活跃空间数量已达上限（当前 ${quota.activeCount}/${quota.maxActiveProjects}），请先归档其他空间释放名额或升级套餐后再升格。`
+        : `活跃工程数量已达上限（当前 ${quota.activeCount}/${quota.maxActiveProjects}），请先归档已完成工程释放名额或升级套餐。`
   throw new HttpError(403, 'active_project_limit_reached', message, {
     activeCount: quota.activeCount,
     archivedCount: quota.archivedCount,

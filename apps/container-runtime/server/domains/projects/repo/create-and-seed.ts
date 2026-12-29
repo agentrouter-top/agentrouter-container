@@ -9,6 +9,7 @@ import {
   type Project,
   type ProjectCollaborationMode,
   type ProjectEvent,
+  type ProjectKind,
   type ProjectQuotaStatus,
   type SandboxFile,
   type WorkflowMode,
@@ -40,6 +41,7 @@ import {
   type ProjectBillingOverlay,
   type StoreDomainContext,
 } from '../../shared/types.ts'
+import { isDefaultChatPlaceholderTitle } from './chat-title.ts'
 import {
   computeAdvisoryLockKeys,
   computeSubjectProjectQuotaWithEntitlement,
@@ -58,7 +60,13 @@ export async function createProject(
   openingEvent: ProjectEvent | null
 }> {
   const subject = ctx.assertOperatorWorkspaceCreateAccess(subjectOrAccess)
+  const rawObj =
+    rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? (rawBody as Record<string, unknown>)
+      : null
   const body = CreateProjectInputSchema.parse(rawBody)
+  const projectKind: ProjectKind = body.kind
+  const isChatKind = projectKind === 'chat'
   if (body.mountedVaultProfileId) {
     const vpRes = await ctx.pool.query(`SELECT subject FROM vault_profiles WHERE id = $1`, [
       body.mountedVaultProfileId,
@@ -68,13 +76,15 @@ export async function createProject(
     }
   }
 
-  const tpl = body.starterTemplate ?? null
+  const tpl = !isChatKind ? (body.starterTemplate ?? null) : null
   const sanitizedTpl = tpl ? sanitizeStarterTemplateSeed(tpl) : null
   const isFinanceStarter =
+    !isChatKind &&
     ctx.container.id === 'finance-copilot-v1' &&
     body.intakeData?.entry === 'finance_starter' &&
     !tpl
-  const isMiniprogramStarter = shouldSeedMiniprogramStarter(ctx.container.id, Boolean(tpl), body.intakeData)
+  const isMiniprogramStarter =
+    !isChatKind && shouldSeedMiniprogramStarter(ctx.container.id, Boolean(tpl), body.intakeData)
   const id = `prj_${randomUUID().slice(0, 12)}`
   const starterFileId = tpl ? `fil_${randomUUID().slice(0, 12)}` : null
 
@@ -118,11 +128,13 @@ export async function createProject(
       await client.query(`SELECT id FROM billing_accounts WHERE id = $1 FOR UPDATE`, [
         billingAccount.id,
       ])
-      const quotaEval = await computeSubjectProjectQuotaWithEntitlement(
-        ctx, entitlementsService, client, subject, isExplicitOp, billingAccount.id,
-      )
-      if (!quotaEval.allowed) {
-        throwActiveProjectLimitError({ action: 'create', subject, quotaEval })
+      if (projectKind === 'space') {
+        const quotaEval = await computeSubjectProjectQuotaWithEntitlement(
+          ctx, entitlementsService, client, subject, isExplicitOp, billingAccount.id,
+        )
+        if (!quotaEval.allowed) {
+          throwActiveProjectLimitError({ action: 'create', subject, quotaEval })
+        }
       }
 
       const activeSub = await ctx.getActiveSubscriptionTx(client, billingAccount.id, false)
@@ -183,6 +195,22 @@ export async function createProject(
       const initialStage =
         workflowMode === 'consult' ? 'consult' : (ctx.container.stages[0]?.id ?? null)
 
+      const rawTitleProvided = typeof rawObj?.title === 'string' ? rawObj.title.trim() : ''
+      const chatAutoTitlePending =
+        isChatKind && (!rawTitleProvided || isDefaultChatPlaceholderTitle(rawTitleProvided))
+      const chatIntakeData: Record<string, unknown> = isChatKind
+        ? {
+            ...body.intakeData,
+            entry:
+              typeof body.intakeData.entry === 'string' &&
+              body.intakeData.entry !== 'zero_file' &&
+              body.intakeData.entry.trim()
+                ? body.intakeData.entry
+                : 'blank_project',
+            ...(chatAutoTitlePending ? { autoTitlePending: true } : {}),
+          }
+        : body.intakeData
+
       const mergedIntakeData: Record<string, unknown> =
         tpl && sanitizedTpl && starterFileId
           ? {
@@ -205,7 +233,7 @@ export async function createProject(
               }
             : preparedMiniprogramStarter
               ? buildMiniprogramStarterIntake(body.intakeData, preparedMiniprogramStarter)
-              : body.intakeData
+              : chatIntakeData
 
       const dbAutoRelease = await loadSubjectAutoReleaseOverride(client, subject)
       const defaultReleaseMode = resolveSubjectEffectiveReleaseModeWithOverride({
@@ -220,19 +248,19 @@ export async function createProject(
 
       const { rows } = await client.query(
         `INSERT INTO projects (
-           id, container_id, subject, billing_account_id, title, status, workflow_mode,
+           id, container_id, subject, billing_account_id, title, kind, status, workflow_mode,
            collaboration_mode, delivery_release_mode, payment_status, upload_unlocked, studio_status, quota_status,
            usage_monthly_pass_tokens, current_stage_id, intake_data,
            mounted_vault_profile_id, last_event_seq, created_at, updated_at
          ) VALUES (
-           $1, $2, $3, $4, $5, 'open', $6,
-           $7, $8, $9, $10, NULL, $11,
-           0, $12, $13::jsonb,
-           $14, 0, NOW(), NOW()
+           $1, $2, $3, $4, $5, $6, 'open', $7,
+           $8, $9, $10, $11, NULL, $12,
+           0, $13, $14::jsonb,
+           $15, 0, NOW(), NOW()
          )
          RETURNING *`,
         [
-          id, ctx.container.id, subject, billingAccount.id, body.title, workflowMode,
+          id, ctx.container.id, subject, billingAccount.id, body.title, projectKind, workflowMode,
           collaborationMode, deliveryReleaseMode, paymentStatus, uploadUnlocked,
           initialQuotaStatus, initialStage, JSON.stringify(mergedIntakeData),
           body.mountedVaultProfileId ?? null,
@@ -317,20 +345,23 @@ export async function createProject(
           : {}),
       }
       const project = ctx.mapProjectRow(projectRow, undefined, overlay)
-      await enqueueTelemetryEvent(client, {
-        idempotencyKey: `order:created:${project.id}`,
-        occurredAt: project.createdAt,
-        eventType: 'order.created',
-        externalOrderId: project.id,
-        customerRef: subject,
-        revenueFen: 0,
-        creditsDelta: 0,
-        status: project.status,
-        dimensions: {
-          ...ctx.telemetryBaseDimensions(),
-          workflowMode,
-        },
-      })
+      if (projectKind === 'space') {
+        await enqueueTelemetryEvent(client, {
+          idempotencyKey: `order:created:${project.id}`,
+          occurredAt: project.createdAt,
+          eventType: 'order.created',
+          externalOrderId: project.id,
+          customerRef: subject,
+          revenueFen: 0,
+          creditsDelta: 0,
+          status: project.status,
+          dimensions: {
+            ...ctx.telemetryBaseDimensions(),
+            workflowMode,
+            projectKind,
+          },
+        })
+      }
       return { project, starterFile, openingEvent }
     })
   } catch (err) {

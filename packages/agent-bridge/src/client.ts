@@ -113,6 +113,7 @@ export class AgentBridgeClient {
   getCatalog() { return projectsOps.getCatalog(this.transport) }
   getAgentProfile() { return projectsOps.getAgentProfile(this.transport) }
   listProjects(query?: Partial<ListProjectsQuery>) { return projectsOps.listProjects(this.transport, query) }
+  getProject(projectId: string) { return projectsOps.getProject(this.transport, projectId) }
   claimProject(projectId: string, leaseTtlSeconds?: number, extra?: ClaimProjectExtra) {
     return projectsOps.claimProject(this.transport, projectId, leaseTtlSeconds, extra)
   }

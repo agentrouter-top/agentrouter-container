@@ -23,6 +23,7 @@ import {
   type ProjectAnnotation,
   type ProjectCollaborationMode,
   type ProjectEvent,
+  type ProjectKind,
   type ProjectQuotaStatus,
   type ProjectStatus,
   type SandboxArea,
@@ -321,12 +322,17 @@ export function mapProject(
         })
       : rawSummary
 
+  const rawKind = row.kind
+  const kind: ProjectKind =
+    rawKind === 'main' || rawKind === 'chat' || rawKind === 'space' ? rawKind : 'space'
+
   return {
     id: String(row.id),
     containerId: String(row.container_id),
     subject: String(row.subject),
     ...(row.billing_account_id ? { billingAccountId: String(row.billing_account_id) } : {}),
     title: String(row.title),
+    kind,
     status: row.status as ProjectStatus,
     workflowMode: (row.workflow_mode === 'consult' ? 'consult' : 'direct') as WorkflowMode,
     collaborationMode: (row.collaboration_mode === 'chat_first'
