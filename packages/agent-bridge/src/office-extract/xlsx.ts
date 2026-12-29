@@ -79,17 +79,32 @@ interface SheetDescriptor {
 
 const CELL_REF_RE = /^([A-Za-z]+)(\d+)$/
 
+function extractSpreadsheetRichText(containerEl: XmlElement): string {
+  const parts: string[] = []
+  for (const ch of containerEl.children) {
+    if (ch.kind !== 'element') continue
+    const local = xmlLocalName(ch.name)
+    if (local === 't') {
+      parts.push(getElementText(ch))
+    } else if (local === 'r') {
+      // Read only visible <r><t> runs, skipping Excel IME <rPh> phonetic ruby & <phoneticPr>.
+      for (const rChild of ch.children) {
+        if (rChild.kind === 'element' && xmlLocalName(rChild.name) === 't') {
+          parts.push(getElementText(rChild))
+        }
+      }
+    }
+  }
+  return parts.join('')
+}
+
 function parseSharedStrings(buf: Buffer | undefined): string[] {
   if (!buf) return []
   const out: string[] = []
   try {
     const root = parseXmlDocument(buf.toString('utf8'))
     for (const siEl of childElements(root, 'si')) {
-      const parts: string[] = []
-      walkElements(siEl, (node) => {
-        if (xmlLocalName(node.name) === 't') parts.push(getElementText(node))
-      })
-      out.push(parts.join(''))
+      out.push(extractSpreadsheetRichText(siEl))
     }
   } catch {
     // Graceful fallback if sharedStrings.xml is unreadable.
@@ -140,11 +155,7 @@ function decodeCellValue(
   if (cellType === 'inlineStr') {
     const isEl = firstChildElement(cEl, 'is')
     if (!isEl) return { value: null, formula }
-    const parts: string[] = []
-    walkElements(isEl, (node) => {
-      if (xmlLocalName(node.name) === 't') parts.push(getElementText(node))
-    })
-    return { value: parts.join(''), formula }
+    return { value: extractSpreadsheetRichText(isEl), formula }
   }
 
   const vEl = firstChildElement(cEl, 'v')

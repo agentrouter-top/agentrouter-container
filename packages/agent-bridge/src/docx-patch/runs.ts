@@ -1,8 +1,9 @@
 // Split-run XML coalescing and placeholder replacement engine for WordprocessingML (.docx).
 // Safely replaces `{{key}}` placeholders or literal keys split across arbitrary `<w:r><w:t>` runs
-// (including intervening `<w:proofErr>` / `<w:bookmarkStart>` nodes) while preserving the first
-// matched run's `<w:rPr>` formatting and surrounding runs' styles 100% intact.
+// (including intervening `<w:proofErr>` / `<w:bookmarkStart>` nodes and inline `<w:sdt><w:sdtContent>`
+// content controls) while preserving the first matched run's `<w:rPr>` formatting 100% intact.
 import {
+  firstChildElement,
   getElementText,
   setAttr,
   setElementText,
@@ -29,6 +30,7 @@ export interface RemainingPlaceholderHit {
 }
 
 interface TextSegment {
+  parentEl: XmlElement
   runEl: XmlElement
   textEl: XmlElement
   start: number
@@ -58,6 +60,7 @@ const RUN_BREAK_ELEMENTS = new Set([
   'endnoteReference',
 ])
 
+const BLOCK_LEVEL_ELEMENTS = new Set(['p', 'tbl', 'tr', 'tc'])
 const PLACEHOLDER_RE = /\{\{[^{}\r\n]{1,120}\}\}/g
 const BOUNDARY_SENTINEL = '\uE000'
 
@@ -108,6 +111,19 @@ function ensureXmlSpacePreserve(textEl: XmlElement, text: string): void {
   }
 }
 
+function sdtContentHasBlockElements(sdtContent: XmlElement): boolean {
+  for (const ch of sdtContent.children) {
+    if (ch.kind !== 'element') continue
+    const local = xmlLocalName(ch.name)
+    if (BLOCK_LEVEL_ELEMENTS.has(local)) return true
+    if (local === 'sdt') {
+      const nested = firstChildElement(ch, 'sdtContent')
+      if (nested && sdtContentHasBlockElements(nested)) return true
+    }
+  }
+  return false
+}
+
 function collectContainerSegments(containerEl: XmlElement): {
   logicalText: string
   segments: TextSegment[]
@@ -115,30 +131,41 @@ function collectContainerSegments(containerEl: XmlElement): {
   const segments: TextSegment[] = []
   let logicalText = ''
 
-  for (const ch of containerEl.children) {
-    if (ch.kind !== 'element') continue
-    const local = xmlLocalName(ch.name)
-    if (IGNORABLE_BETWEEN_RUNS.has(local)) continue
+  const visitChildren = (parentEl: XmlElement): void => {
+    for (const ch of parentEl.children) {
+      if (ch.kind !== 'element') continue
+      const local = xmlLocalName(ch.name)
+      if (IGNORABLE_BETWEEN_RUNS.has(local)) continue
 
-    if (local === 'r') {
-      for (const rChild of ch.children) {
-        if (rChild.kind !== 'element') continue
-        const rLocal = xmlLocalName(rChild.name)
-        if (rLocal === 't') {
-          const text = getElementText(rChild)
-          const start = logicalText.length
-          logicalText += text
-          segments.push({ runEl: ch, textEl: rChild, start, end: logicalText.length, text })
-        } else if (RUN_BREAK_ELEMENTS.has(rLocal)) {
+      if (local === 'r') {
+        for (const rChild of ch.children) {
+          if (rChild.kind !== 'element') continue
+          const rLocal = xmlLocalName(rChild.name)
+          if (rLocal === 't') {
+            const text = getElementText(rChild)
+            const start = logicalText.length
+            logicalText += text
+            segments.push({ parentEl, runEl: ch, textEl: rChild, start, end: logicalText.length, text })
+          } else if (RUN_BREAK_ELEMENTS.has(rLocal)) {
+            logicalText += BOUNDARY_SENTINEL
+          }
+        }
+      } else if (local === 'sdt') {
+        // Inline `<w:sdt><w:sdtContent><w:r>...</w:r></w:sdtContent></w:sdt>` inside `<w:p>` / `<w:hyperlink>` / `<w:ins>`
+        const sdtContent = firstChildElement(ch, 'sdtContent')
+        if (sdtContent && !sdtContentHasBlockElements(sdtContent)) {
+          visitChildren(sdtContent)
+        } else {
           logicalText += BOUNDARY_SENTINEL
         }
+      } else if (local !== 'pPr' && local !== 'sdtPr' && local !== 'sdtEndPr') {
+        // Non-run sibling (e.g. hyperlink / field) breaks direct run coalescing across it.
+        logicalText += BOUNDARY_SENTINEL
       }
-    } else if (local !== 'pPr') {
-      // Non-run sibling (e.g. hyperlink / field) breaks direct run coalescing across it.
-      logicalText += BOUNDARY_SENTINEL
     }
   }
 
+  visitChildren(containerEl)
   return { logicalText, segments }
 }
 
@@ -174,6 +201,15 @@ function findNonOverlappingMatches(
   return matches
 }
 
+function addToParentSet(map: Map<XmlElement, Set<XmlElement>>, parent: XmlElement, node: XmlElement): void {
+  let set = map.get(parent)
+  if (!set) {
+    set = new Set<XmlElement>()
+    map.set(parent, set)
+  }
+  set.add(node)
+}
+
 function applyPatternsToRunContainer(
   containerEl: XmlElement,
   patterns: readonly ReplacementPattern[],
@@ -185,8 +221,8 @@ function applyPatternsToRunContainer(
   const matches = findNonOverlappingMatches(logicalText, patterns)
   if (matches.length === 0) return 0
 
-  const runsToDrop = new Set<XmlElement>()
-  const proofErrsToDrop = new Set<XmlElement>()
+  const runsToDropByParent = new Map<XmlElement, Set<XmlElement>>()
+  const proofErrsToDropByParent = new Map<XmlElement, Set<XmlElement>>()
 
   // Apply right-to-left so earlier segment offsets stay exact.
   for (let mIdx = matches.length - 1; mIdx >= 0; mIdx -= 1) {
@@ -214,7 +250,7 @@ function applyPatternsToRunContainer(
         midSeg.text = ''
         setElementText(midSeg.textEl, '')
         if (midSeg.runEl !== firstSeg.runEl && !runHasNonTextContent(midSeg.runEl)) {
-          runsToDrop.add(midSeg.runEl)
+          addToParentSet(runsToDropByParent, midSeg.parentEl, midSeg.runEl)
         }
       }
 
@@ -223,16 +259,18 @@ function applyPatternsToRunContainer(
       if (lastSeg.text.length > 0) {
         ensureXmlSpacePreserve(lastSeg.textEl, lastSeg.text)
       } else if (lastSeg.runEl !== firstSeg.runEl && !runHasNonTextContent(lastSeg.runEl)) {
-        runsToDrop.add(lastSeg.runEl)
+        addToParentSet(runsToDropByParent, lastSeg.parentEl, lastSeg.runEl)
       }
 
-      const firstChildPos = containerEl.children.indexOf(firstSeg.runEl)
-      const lastChildPos = containerEl.children.indexOf(lastSeg.runEl)
-      if (firstChildPos !== -1 && lastChildPos > firstChildPos) {
-        for (let c = firstChildPos + 1; c < lastChildPos; c += 1) {
-          const node = containerEl.children[c]
-          if (node?.kind === 'element' && xmlLocalName(node.name) === 'proofErr') {
-            proofErrsToDrop.add(node)
+      if (firstSeg.parentEl === lastSeg.parentEl) {
+        const firstChildPos = firstSeg.parentEl.children.indexOf(firstSeg.runEl)
+        const lastChildPos = firstSeg.parentEl.children.indexOf(lastSeg.runEl)
+        if (firstChildPos !== -1 && lastChildPos > firstChildPos) {
+          for (let c = firstChildPos + 1; c < lastChildPos; c += 1) {
+            const node = firstSeg.parentEl.children[c]
+            if (node?.kind === 'element' && xmlLocalName(node.name) === 'proofErr') {
+              addToParentSet(proofErrsToDropByParent, firstSeg.parentEl, node)
+            }
           }
         }
       }
@@ -241,11 +279,17 @@ function applyPatternsToRunContainer(
     byKey[match.pattern.reportKey] = (byKey[match.pattern.reportKey] ?? 0) + 1
   }
 
-  if (runsToDrop.size > 0 || proofErrsToDrop.size > 0) {
-    containerEl.children = containerEl.children.filter((ch) => {
+  const affectedParents = new Set<XmlElement>([
+    ...runsToDropByParent.keys(),
+    ...proofErrsToDropByParent.keys(),
+  ])
+  for (const parentEl of affectedParents) {
+    const runsToDrop = runsToDropByParent.get(parentEl)
+    const proofErrsToDrop = proofErrsToDropByParent.get(parentEl)
+    parentEl.children = parentEl.children.filter((ch) => {
       if (ch.kind !== 'element') return true
-      if (proofErrsToDrop.has(ch)) return false
-      if (runsToDrop.has(ch)) {
+      if (proofErrsToDrop?.has(ch)) return false
+      if (runsToDrop?.has(ch)) {
         // Only drop a run if all of its `<w:t>` children are now empty.
         const allEmpty = ch.children.every(
           (rc) => rc.kind !== 'element' || xmlLocalName(rc.name) !== 't' || getElementText(rc) === '',

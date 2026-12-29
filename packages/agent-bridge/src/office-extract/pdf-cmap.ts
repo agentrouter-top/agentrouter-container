@@ -192,6 +192,9 @@ export function parseToUnicodeCMap(cmapText: string): PdfToUnicodeMap {
 export function decodeBytesWithCMap(bytes: Buffer, cmap?: PdfToUnicodeMap): string {
   if (cmap && cmap.entries.size > 0 && cmap.keyHexLengths.length > 0) {
     const hex = bytes.toString('hex').toUpperCase()
+    // Advance by min(keyHexLengths) on unmapped codes so 2-byte CIDFont CMaps (keyHexLengths=[4])
+    // never drift out of phase by 1 byte or emit bogus Latin-1 ASCII from raw CID bytes.
+    const minStep = Math.max(2, Math.min(...cmap.keyHexLengths))
     let out = ''
     let pos = 0
     while (pos < hex.length) {
@@ -208,11 +211,13 @@ export function decodeBytesWithCMap(bytes: Buffer, cmap?: PdfToUnicodeMap): stri
         }
       }
       if (!matched) {
-        const byteVal = parseInt(hex.slice(pos, pos + 2), 16)
-        if (Number.isFinite(byteVal) && byteVal >= 0x20 && byteVal <= 0x7e) {
-          out += String.fromCharCode(byteVal)
+        if (minStep === 2) {
+          const byteVal = parseInt(hex.slice(pos, pos + 2), 16)
+          if (Number.isFinite(byteVal) && byteVal >= 0x20 && byteVal <= 0x7e) {
+            out += String.fromCharCode(byteVal)
+          }
         }
-        pos += 2
+        pos += minStep
       }
     }
     return out
