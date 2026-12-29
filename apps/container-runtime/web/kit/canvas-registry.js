@@ -8,12 +8,11 @@ import {
   getFileExtension,
   registerCanvasViewer as registerGlobalCanvasViewer,
 } from '../modules/workspace-canvas.js'
-import { ensureSheetCanvasCssLoaded } from '../modules/boot-fastpath.js'
 import { registerDocumentViewers } from '../modules/viewers/doc-canvas-viewer.js'
 import { imagePreviewViewer, isSupportedImageFile } from '../modules/viewers/image-preview.js'
 import { opsCanvasViewer, registerOpsViewers } from '../modules/viewers/ops-canvas-viewer.js'
 import { textDataPreviewViewer } from '../modules/viewers/text-data-preview.js'
-import { registerSheetViewers } from '../sheet-canvas-viewer.js'
+import { registerLazySheetViewers } from './lazy-sheet-viewer.js'
 
 export const DEFAULT_CANVAS_PLUGIN_IDS = Object.freeze([
   'doc-canvas',
@@ -236,19 +235,10 @@ export function createBuiltInCanvasPlugins() {
       },
       register(workspaceCanvas) {
         const host = normalizeWorkspaceCanvasHost(workspaceCanvas)
-        registerSheetViewers((viewer) => {
-          const origMount = typeof viewer?.mount === 'function' ? viewer.mount : null
+        registerLazySheetViewers((viewer) => {
           host.registerViewer({
             ...viewer,
             pluginId: viewer.pluginId || 'sheet-canvas',
-            ...(origMount
-              ? {
-                  mount(...args) {
-                    if (typeof document !== 'undefined') ensureSheetCanvasCssLoaded(document)
-                    return origMount.apply(this, args)
-                  },
-                }
-              : {}),
           })
         })
       },
