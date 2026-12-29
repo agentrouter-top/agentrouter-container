@@ -1,106 +1,104 @@
 ---
 name: modular-doc-engineering
 description: >-
-  Foundational quality-floor skill for bid-delivery-v1 (小书桌): organize
-  multi-section and long-form proposals, bids, and reports like a software
-  engineering project with a shared working/doc-contract.md baseline, natural
-  exclusive-ownership section modules, and an integration consistency build check.
+  Foundational quality-floor skill for bid-delivery-v1 (小书桌): treat complex
+  proposals, bids, and data-heavy reports as compiled artifacts from a
+  structured single-source data layer (working/data/ + working/doc-contract.md)
+  and natural exclusive-ownership sections with repeatable build-check export.
 ---
 # Modular Document Engineering — 小书桌大型文档工程化质量底座
 
-> **Core Mindset**: Treat every substantial proposal, bid, or feasibility
-> report (`>= 5` pages or multi-file pack) with the rigor of a well-engineered
-> software repository — establish one shared contract first, split into natural
-> exclusive-ownership section modules for safe parallel work, and run a
-> deterministic integration build check before final export.
+> **Core Mindset**: Treat complex, data-heavy proposals, bids, or due-diligence
+> reports (`>= 5` pages or multi-table packs) as **compiled artifacts built
+> from structured source data — not one-shot prose**. Keep canonical data in
+> one source, split prose into natural exclusive-ownership modules, and compile
+> via a repeatable build/link check so any late change propagates cleanly in
+> sync — completely invisible to the customer.
 
 ## 1. Proportionality Rule (Scale Discipline to Deliverable Size)
 
-This is a **foundational quality-floor skill** paired silently with
-`skeleton-blueprint`, `multi-draft-batch`, `red-blue-review`, and
-`swarm-delivery` (never an unnecessary ceremony on tiny notes):
+Pair silently with `skeleton-blueprint`, `multi-draft-batch`,
+`red-blue-review`, and `swarm-delivery` — never force heavy machinery on small
+documents:
 
 | Deliverable Scale | Right Engineering Structure |
 | :--- | :--- |
-| Short **1–3 pages** (memo, notice, single-section letter) | **Single clean Markdown source** + direct export. Never over-split tiny docs. |
-| Medium / Long **>= 5 pages** (bid, technical proposal, feasibility study) | **`working/doc-contract.md` + natural per-section source files** + integration build check. |
-| **Multi-deliverable pack** (Word + Excel + PPT) | **Shared `working/doc-contract.md` + `container_facts_ledger`** governing every file so prose, Excel totals, and slides never diverge. |
+| Short **1–3 pages** (memo, notice, single-section letter) | **Single clean Markdown source** + direct build. Never build a database or multi-folder tree for a short memo. |
+| Medium / Long **>= 5 pages** (bid, tech proposal, feasibility study) | **`working/doc-contract.md` + `working/data/` + natural per-section files** + repeatable compile & consistency check. |
+| **Data-heavy / multi-deliverable pack** (Word + Excel + PPT, budgets, rosters, compliance matrices) | **Structured single-source data layer -> modular sections -> compiled `deliverables/*`** so every summary, table, and matrix stays 100% in sync. |
 
-- **Zero Internal Jargon**: Keep `working/doc-contract.md`, modular source
-  paths, and CI checks strictly behind the scenes; speak to the customer only
-  in plain business terms (统一口径表、章节分工、全文一致性校验、正式正件).
+- **Zero Internal Jargon**: Keep `working/data/`, `working/doc-contract.md`,
+  modular sources, and compilation steps strictly invisible behind the scenes;
+  the customer simply chats comfortably and reviews clean web previews and
+  business deliverables (统一口径、章节分工、数据联动校验、正式正件).
 
-## 2. Pillar 1 — Shared Doc Contract First (`working/doc-contract.md`)
+## 2. Pillar 1 — Structured Single-Source Data Layer & Shared Contract
 
-Before parallel drafting begins, author a concise, authoritative
-**`working/doc-contract.md`** (synchronized with `container_facts_ledger` for
-machine-checked variables) so every section shares one single source of truth:
+Before parallel drafting on complex or data-heavy work, establish a single
+authoritative source of truth:
 
-```markdown
-# Document Contract — <Project / Bid Title>
-- **Canonical Naming & Glossary**: Legal entity names, system titles, acronyms, forbidden synonyms.
-- **Locked Quantitative Baseline**: Budget ceiling, duration & milestones, headcount, BOM quantities, SLA & warranty (each citing raw source or `[待确认]`).
-- **Audience & Tone Contract**: Target evaluator, formality, table/diagram density, formatting preset.
-- **Mandatory RFP / Rubric Traceability Map**:
-  | Clause / Scoring Item | Weight / Veto | Owning Section File | Source Evidence / Gap |
-```
+- **Structured Source Data (`working/data/`)**: Store canonical structured
+  records in lightweight workspace files (`working/data/*.json`, `.csv`, or a
+  lightweight SQLite file when multi-table joins justify it) synchronized with
+  `container_facts_ledger`:
+  - Canonical budgets, line-item quotes, timelines/milestones, team rosters &
+    qualifications, hardware/software BOMs, SLAs, and RFP requirement-to-
+    response mappings.
+  - Mark unverified client values explicitly (`[待确认]`) instead of guessing.
+- **Shared Doc Contract (`working/doc-contract.md`)**: Keep a concise human-
+  readable contract beside the data layer defining exact entity names/glossary,
+  forbidden synonyms, audience/tone posture (`working/00-facts/style-contract.md`),
+  and the RFP/rubric traceability map assigning each scoring & veto clause to
+  **one owning section**.
+- **Edit Once, Rebuild Everywhere**: When the customer makes a late change
+  (e.g., "把工期从 60 天调成 45 天" or "去掉备选设备 B"), update **that single
+  source record** and re-run the compile/link pass so executive summaries,
+  Gantt schedules, pricing tables, and compliance matrices all refresh in sync
+  without hand-chasing numbers across 8 chapters.
 
-- **Define Once, Reference Everywhere**: Shared figures, dates, and entity
-  names live once in `working/doc-contract.md` / `container_facts_ledger` and
-  are referenced via `{{fact.*}}` or brief cross-references instead of being
-  re-typed from memory across five chapters.
+## 3. Pillar 2 — Natural Modular Sections (Zero Rigid Mechanical Slicing)
 
-## 3. Pillar 2 — Natural Modular Decomposition (Zero Rigid Mechanical Slicing)
-
-- **Follow Authentic Document Architecture**: Split along real logical chapters
-  (for example `working/sections/01-executive-summary.md`,
+- **Follow Authentic Document Architecture**: Split prose along natural logical
+  chapters (for example `working/sections/01-executive-summary.md`,
   `02-technical-architecture.md`, `03-implementation-plan.md`,
   `04-sla-and-ops.md`, `05-commercial-and-qualifications.md`), adapting cleanly
-  to each deliverable instead of imposing rigid boilerplate folder dogma.
-- **Exclusive Topic & File Ownership**: Every module owns its file and topic
-  exclusively so parallel specialists (`container_dispatch_specialist` /
-  `invoke_subagent`) can draft and revise concurrently without overwriting each
-  other or duplicating conflicting claims.
-- **Keep Prose Flow Natural Across Seams**: Modular files are an engineering
-  discipline, never an excuse for choppy "stitched-by-committee" text. Maintain
-  unified voice, consistent heading depth, and smooth transitions across
-  chapter boundaries.
-- **Vault-First Reference Hygiene**: Keep reusable qualifications, case proof,
-  and standards in Personal Vault (`shared_customer` / `shared_studio`) and
-  link read-only (`container_vault_link` / `ref://vault/<id>`) rather than
-  duplicating stale copies; separate officially issued specs from working drafts.
+  to each deliverable instead of enforcing rigid boilerplate folders.
+- **Reference Data Rather Than Hand-Copying**: Chapters consume canonical
+  values from `working/data/` / `container_facts_ledger` (`{{fact.*}}` or
+  generated tables) instead of duplicating raw numbers from memory.
+- **Exclusive Ownership & Natural Prose Flow**: Give every module exclusive
+  file and topic ownership for collision-free parallel drafting while keeping
+  heading depth, terminology, voice, and transitions seamless across seams.
+- **Vault-First Reference Hygiene**: Keep reusable credentials, case proof, and
+  standards in Personal Vault (`shared_customer` / `shared_studio`) linked
+  read-only (`container_vault_link` / `ref://vault/<id>`); separate officially
+  issued specifications from internal working drafts.
 
-## 4. Pillar 3 — Minimal-Blast-Radius Edits & Integration Build Check
+## 4. Pillar 3 — Repeatable Build/Link Check & Clean Compilation
 
-- **Edit Only the Owning Module**: When revising Chapter 3 or resolving an
-  annotation, patch strictly Chapter 3 (updating `working/doc-contract.md` and
-  dependent references only when a shared baseline figure changes) — never
-  regenerate untouched chapters.
-- **Mandatory Pre-Export Integration & Consistency Build Check**: Before
-  assembling or exporting any multi-section deliverable, run this 4-step gate:
-  1. **Cross-Section Contract Parity**: Verify every section's numbers, dates,
-     budgets, entity names, headcounts, SLAs, and terminology match
-     `working/doc-contract.md` and `container_facts_ledger`.
-  2. **Rubric & Veto Coverage**: Verify every veto clause and high-weight
-     scoring item in the traceability map is explicitly backed in its owning
-     section; separate missing client originals (stamped scans, wet signatures)
-     into an explicit `待客户补件` list.
-  3. **Deterministic Assembly & Automated Lint/CI**: Stitch sources cleanly via
+- **Minimal-Blast-Radius Updates**: Patch only the affected data record or
+  owning section, then recompile — never rewrite untouched chapters.
+- **Repeatable Pre-Export Build & Consistency Gate**:
+  1. **Data-to-Prose Parity**: Cross-check all section prose, tables, charts,
+     and companion spreadsheets against `working/data/`,
+     `working/doc-contract.md`, and `container_facts_ledger`.
+  2. **Rubric & Veto Coverage**: Verify every mandatory clause in the RFP
+     traceability map is backed in its owning section; separate missing client
+     originals (stamped scans, wet signatures) into a clear `待客户补件` list.
+  3. **Deterministic Stitch & Automated CI**: Compile sources via
      `container_doc_assemble`, then run `container_doc_lint` and
      `container_doc_ci_run` (zero unresolved `{{fact.*}}`, zero stray
-     `TBD`/`TODO`, zero broken diagram/table refs, zero duplicated blocks).
-  4. **Template-Clean Export & Visual Smoke**: Compile `.docx`/`.pdf` via
+     `TBD`/`TODO`, zero broken refs, zero duplicated blocks).
+  4. **Template-Clean Export & Visual Smoke**: Build `.docx`/`.pdf` via
      `container_doc_build` (or preserve client binaries via
      `container_docx_patch` / `container_xlsx_preserve_sheets` with live
-     formulas) and inspect rendered pages via `container_office_render_verify`
-     for clipped tables, page-break orphans, header/footer drift, or broken diagrams.
-- **Versionless Clean Delivery**: Publish final outputs in place inside
+     formulas) and inspect rendered pages via `container_office_render_verify`.
+- **Versionless Clean Delivery**: Publish final compiled outputs in place under
   `deliverables/` (never `v1/`/`v2/` folders or `-终稿2` suffixes) and keep
-  `deliverables/README.md` up to date.
+  `deliverables/README.md` current.
 
-## 5. Quality-Floor Verification Checklist
+## 5. Quality-Floor Sanity Reference
 
-- [ ] `working/doc-contract.md` authored before parallel drafting (glossary, locked figures, tone, RFP traceability map).
-- [ ] Sections split along natural boundaries with exclusive ownership; short 1–3 page docs kept unsplit.
-- [ ] Cross-section integration parity verified against `working/doc-contract.md` and `container_facts_ledger`.
-- [ ] `container_doc_assemble`, `container_doc_lint`, `container_doc_ci_run`, and export/visual smoke checks all green.
+- [ ] Short 1–3 page docs kept direct; complex/multi-table docs backed by `working/data/` + `working/doc-contract.md`.
+- [ ] Sections split along natural boundaries with exclusive ownership and zero hand-copied figure drift.
+- [ ] Repeatable build/link check (`container_doc_assemble`, `container_doc_lint`, `container_doc_ci_run`, visual smoke) green.

@@ -1,7 +1,7 @@
 ---
 name: red-blue-review
 description: >-
-  Intensive adversarial QA mode for bid-delivery-v1 (小书桌): run an uninvolved
+  Domain QA skill for bid-delivery-v1 (小书桌): run an uninvolved
   Red Team reviewer with a 5-dimension evidence-backed rubric against raw facts
   and scoring rules, close every BLOCKER and MAJOR defect via Blue Team fixes,
   and deliver a clear 《审稿整改对照单》 alongside the hardened document.
@@ -108,7 +108,7 @@ summary in chat):
   `container_office_render_verify` on the hardened document; update
   `deliverables/README.md`.
 
-## 6. Completion Checklist
+## 6. Quality Check
 
 - [ ] Deterministic lint/CI checks passed before and after Red-Blue closure.
 - [ ] Uninvolved Red Team audited all 5 rubric dimensions with cited evidence.

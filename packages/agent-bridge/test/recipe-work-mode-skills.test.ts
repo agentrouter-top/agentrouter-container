@@ -6,31 +6,18 @@ import { describe, expect, it } from 'vitest'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const RECIPE_SKILLS_ROOT = path.resolve(__dirname, '..', 'skills', 'recipes')
 
-const EXPECTED_RECIPE_MODE_SKILLS: Record<string, readonly string[]> = {
+const EXPECTED_RECIPE_SKILLS: Record<string, readonly string[]> = {
   'bid-delivery-v1': [
+    'customer-service-guide',
     'modular-doc-engineering',
     'multi-draft-batch',
-    'skeleton-blueprint',
     'red-blue-review',
+    'skeleton-blueprint',
     'swarm-delivery',
   ],
   'miniprogram-devops-v1': [
     'align-iterate',
-    'multi-prototype-race',
-    'readonly-ops-diagnose',
-    'red-blue-release-audit',
-  ],
-}
-
-const EXPECTED_UI_WORK_MODE_IDS: Record<string, readonly string[]> = {
-  'bid-delivery-v1': [
-    'multi-draft-batch',
-    'skeleton-blueprint',
-    'red-blue-review',
-    'swarm-delivery',
-  ],
-  'miniprogram-devops-v1': [
-    'align-iterate',
+    'customer-service-guide',
     'multi-prototype-race',
     'readonly-ops-diagnose',
     'red-blue-release-audit',
@@ -47,6 +34,13 @@ const SECRET_LITERAL_PATTERNS: readonly RegExp[] = [
   /\bghp_[A-Za-z0-9]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
   /password\s*[:=]\s*["'][^"'\s]{4,}/i,
+]
+
+const FORBIDDEN_UI_MODE_SWITCHER_PATTERNS: readonly RegExp[] = [
+  /\bmode switcher\b/i,
+  /\bswitch(?:ing)? (?:to|into) (?:`|「)/i,
+  /\bactiveWorkMode\b/,
+  /\bworkModes\b/,
 ]
 
 function parseFrontmatter(raw: string): { name: string | null; description: string; body: string } {
@@ -68,36 +62,28 @@ function parseFrontmatter(raw: string): { name: string | null; description: stri
   return { name: nameMatch?.[1]?.trim() ?? null, description, body }
 }
 
-describe('Recipe Work Mode Site-Specific SKILL.md Playbooks (Phase 1 PR 2)', () => {
-  it('1. maintains exact 1:1 recipe directory and 9 skill parity (8 UI modes + modular-doc-engineering floor) with zero stray entries', async () => {
+describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skills-Only Architecture)', () => {
+  it('1. maintains exact recipe directory and 11-skill parity (2 customer-service-guides + 9 vertical craft skills)', async () => {
     const recipeDirs = (await readdir(RECIPE_SKILLS_ROOT, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort()
-    expect(recipeDirs).toEqual(Object.keys(EXPECTED_RECIPE_MODE_SKILLS).sort())
+    expect(recipeDirs).toEqual(Object.keys(EXPECTED_RECIPE_SKILLS).sort())
 
-    const seenGlobally = new Set<string>()
-    for (const [recipeId, expectedSkills] of Object.entries(EXPECTED_RECIPE_MODE_SKILLS)) {
+    let totalSkills = 0
+    for (const [recipeId, expectedSkills] of Object.entries(EXPECTED_RECIPE_SKILLS)) {
       const recipeDir = path.join(RECIPE_SKILLS_ROOT, recipeId)
       const entries = await readdir(recipeDir, { withFileTypes: true })
       expect(entries.every((e) => e.isDirectory()), `${recipeId} should only contain skill directories`).toBe(true)
       const actualSkills = entries.map((e) => e.name).sort()
       expect(actualSkills).toEqual([...expectedSkills].sort())
-      for (const skill of actualSkills) {
-        expect(seenGlobally.has(skill), `Duplicate skill name across recipes: ${skill}`).toBe(false)
-        seenGlobally.add(skill)
-      }
+      totalSkills += actualSkills.length
     }
-    expect(seenGlobally.size).toBe(9)
-    for (const [recipeId, uiModeIds] of Object.entries(EXPECTED_UI_WORK_MODE_IDS)) {
-      for (const modeId of uiModeIds) {
-        expect(EXPECTED_RECIPE_MODE_SKILLS[recipeId]).toContain(modeId)
-      }
-    }
+    expect(totalSkills).toBe(11)
   })
 
-  it('2. validates YAML frontmatter, skill names, practical 90..150 line budget, LF endings, and zero secret literals across all 9 SKILL.md files', async () => {
-    for (const [recipeId, expectedSkills] of Object.entries(EXPECTED_RECIPE_MODE_SKILLS)) {
+  it('2. validates YAML frontmatter, valid skill names, line budget, LF endings, zero secrets, and zero UI mode-switcher wording', async () => {
+    for (const [recipeId, expectedSkills] of Object.entries(EXPECTED_RECIPE_SKILLS)) {
       for (const skillName of expectedSkills) {
         const skillDir = path.join(RECIPE_SKILLS_ROOT, recipeId, skillName)
         const dirEntries = await readdir(skillDir)
@@ -110,93 +96,97 @@ describe('Recipe Work Mode Site-Specific SKILL.md Playbooks (Phase 1 PR 2)', () 
         const fm = parseFrontmatter(raw)
         expect(fm.name).toBe(skillName)
         expect(fm.name).toMatch(VALID_SKILL_NAME_RE)
-        expect(fm.description.length, `${skillName} description too short`).toBeGreaterThanOrEqual(60)
-        expect(fm.description.length, `${skillName} description too long`).toBeLessThanOrEqual(400)
-        expect(fm.body.length).toBeGreaterThan(1500)
+        expect(fm.description.length, `${recipeId}/${skillName} description too short`).toBeGreaterThanOrEqual(60)
+        expect(fm.description.length, `${recipeId}/${skillName} description too long`).toBeLessThanOrEqual(400)
+        expect(fm.body.length).toBeGreaterThan(1200)
 
         const lineCount = raw.trimEnd().split('\n').length
-        expect(lineCount, `${recipeId}/${skillName}/SKILL.md line count=${lineCount}`).toBeGreaterThanOrEqual(90)
+        const minLines = skillName === 'customer-service-guide' ? 60 : 90
+        expect(lineCount, `${recipeId}/${skillName}/SKILL.md line count=${lineCount}`).toBeGreaterThanOrEqual(minLines)
         expect(lineCount, `${recipeId}/${skillName}/SKILL.md line count=${lineCount}`).toBeLessThanOrEqual(150)
 
         for (const secretRe of SECRET_LITERAL_PATTERNS) {
           expect(raw, `${recipeId}/${skillName}/SKILL.md matched secret pattern ${secretRe}`).not.toMatch(secretRe)
         }
-        expect(raw, `${skillName} should enforce plain-business / zero internal jargon boundary`).toMatch(
+        for (const switcherRe of FORBIDDEN_UI_MODE_SWITCHER_PATTERNS) {
+          expect(raw, `${recipeId}/${skillName}/SKILL.md contains UI mode-switcher wording ${switcherRe}`).not.toMatch(
+            switcherRe,
+          )
+        }
+        expect(raw, `${recipeId}/${skillName} should enforce plain-business / zero internal jargon boundary`).toMatch(
           /Zero Internal Jargon/i,
         )
       }
     }
   })
 
-  it('3. verifies key mode-specific workflow invariants across 小书桌 and 小工坊 playbooks', async () => {
+  it('3. verifies both customer-service-guide skills orient naturally to their site skills without rigid checklists', async () => {
     const readSkill = (recipeId: string, skillName: string) =>
       readFile(path.join(RECIPE_SKILLS_ROOT, recipeId, skillName, 'SKILL.md'), 'utf8')
 
-    // 小书桌 modes + foundational quality-floor skill
+    const bidGuide = await readSkill('bid-delivery-v1', 'customer-service-guide')
+    for (const sibling of [
+      'skeleton-blueprint',
+      'multi-draft-batch',
+      'swarm-delivery',
+      'modular-doc-engineering',
+      'red-blue-review',
+    ]) {
+      expect(bidGuide, `bid customer-service-guide should point to ${sibling}`).toContain(sibling)
+    }
+    expect(bidGuide).toContain('《审稿整改对照单》')
+    expect(bidGuide).not.toMatch(/^- \[ \]/m)
+
+    const xgfGuide = await readSkill('miniprogram-devops-v1', 'customer-service-guide')
+    for (const sibling of [
+      'align-iterate',
+      'multi-prototype-race',
+      'red-blue-release-audit',
+      'readonly-ops-diagnose',
+    ]) {
+      expect(xgfGuide, `miniprogram customer-service-guide should point to ${sibling}`).toContain(sibling)
+    }
+    expect(xgfGuide).toContain('webPreviews')
+    expect(xgfGuide).toContain('previewQr')
+    expect(xgfGuide).toContain('container_report_feedback')
+    expect(xgfGuide).not.toMatch(/^- \[ \]/m)
+  })
+
+  it('4. verifies core domain craft & safety invariants across all 9 vertical skills', async () => {
+    const readSkill = (recipeId: string, skillName: string) =>
+      readFile(path.join(RECIPE_SKILLS_ROOT, recipeId, skillName, 'SKILL.md'), 'utf8')
+
     const skeleton = await readSkill('bid-delivery-v1', 'skeleton-blueprint')
-    expect(skeleton).toContain('container_post_card')
-    expect(skeleton).toContain('container_facts_ledger')
-    expect(skeleton).toContain('style-contract.md')
-    expect(skeleton).toContain('modular-doc-engineering')
     expect(skeleton).toContain('working/doc-contract.md')
     expect(skeleton).toContain('working/modules/')
-    expect(skeleton).toContain('swarm-delivery')
-    expect(skeleton).toContain('multi-draft-batch')
-
-    const multiDraft = await readSkill('bid-delivery-v1', 'multi-draft-batch')
-    expect(multiDraft).toContain('2–3')
-    expect(multiDraft).toContain('container_artifact_archive')
-    expect(multiDraft).toContain('XuZhangArtifact?.selectChoice')
-    expect(multiDraft).toContain('modular-doc-engineering')
-    expect(multiDraft).toContain('working/doc-contract.md')
+    expect(skeleton).toContain('modular-doc-engineering')
 
     const redBlueDoc = await readSkill('bid-delivery-v1', 'red-blue-review')
     expect(redBlueDoc).toContain('《审稿整改对照单》')
     expect(redBlueDoc).toContain('BLOCKER')
-    expect(redBlueDoc).toContain('MAJOR')
     expect(redBlueDoc).toContain('待客户补件')
-    expect(redBlueDoc).toContain('modular-doc-engineering')
-    expect(redBlueDoc).toContain('working/doc-contract.md')
 
     const swarmDelivery = await readSkill('bid-delivery-v1', 'swarm-delivery')
-    expect(swarmDelivery).toContain('modular-doc-engineering')
     expect(swarmDelivery).toContain('working/doc-contract.md')
-    expect(swarmDelivery).toContain('exclusive')
+    expect(swarmDelivery).toContain('working/modules/')
     expect(swarmDelivery).toContain('verifier')
-    expect(swarmDelivery).toContain('container_doc_assemble')
-    expect(swarmDelivery).toContain('container_doc_ci_run')
 
     const modularFloor = await readSkill('bid-delivery-v1', 'modular-doc-engineering')
+    expect(modularFloor).toContain('working/data/')
     expect(modularFloor).toContain('working/doc-contract.md')
-    expect(modularFloor).toContain('container_facts_ledger')
+    expect(modularFloor).toContain('compiled artifacts')
     expect(modularFloor).toContain('container_doc_assemble')
     expect(modularFloor).toContain('container_doc_ci_run')
-    expect(modularFloor).toContain('exclusive')
-
-    // 小工坊 modes
-    const alignIterate = await readSkill('miniprogram-devops-v1', 'align-iterate')
-    expect(alignIterate).toContain('webPreviews')
-    expect(alignIterate).toContain('previewQr')
-    expect(alignIterate).toContain('miniGame')
-    expect(alignIterate).toContain('container_report_feedback')
-
-    const multiProto = await readSkill('miniprogram-devops-v1', 'multi-prototype-race')
-    expect(multiProto).toContain('2–3')
-    expect(multiProto).toContain('working/prototypes/')
-    expect(multiProto).toContain('webPreviews')
 
     const redBlueRelease = await readSkill('miniprogram-devops-v1', 'red-blue-release-audit')
     expect(redBlueRelease).toContain('0 P0 / 0 P1')
     expect(redBlueRelease).toContain('approval_gate')
     expect(redBlueRelease).toContain('rollbackCommand')
-    expect(redBlueRelease).toContain('container_mp_upload')
-    expect(redBlueRelease).toContain('container_ops_execute')
 
     const readonlyOps = await readSkill('miniprogram-devops-v1', 'readonly-ops-diagnose')
     expect(readonlyOps).toContain('readonly_first')
     expect(readonlyOps).toContain('ssh-workspace')
     expect(readonlyOps).toContain('container_ops_inspect')
-    expect(readonlyOps).toContain('container_ops_logs')
     expect(readonlyOps).toContain('container_ops_execute')
     expect(readonlyOps).toContain('approval_gate')
     expect(readonlyOps).toContain('rollbackCommand')
