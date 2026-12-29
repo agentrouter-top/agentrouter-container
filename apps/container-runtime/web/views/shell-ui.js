@@ -1,3 +1,6 @@
+import { resolveRecipeBranding } from '../modules/oidc-link-helper.js'
+import { resolveSigninConfig } from '../modules/signin-interface.js'
+export { resolveRecipeBranding }
 // Shared shell UI utilities: DOM lookup, staged-file session persistence, AI/quota gate modals,
 // URL sync, toasts/banners, drawers, topbar account pill, branding, quota surfaces & timeline focus.
 
@@ -480,12 +483,7 @@ export function createShellUi(ctx) {
   }
 
   function applyBranding(def) {
-    const storefrontEnabled = def?.canvasPolicy?.storefrontEnabled !== false
-    const rawFromDef = (def?.branding?.title || def?.name || '智能协作交付空间').trim()
-    const rawTitle = rawFromDef.replace(/标书智能交付空间/g, '智能协作交付空间')
-    const fullTitle = storefrontEnabled
-      ? (rawTitle.startsWith('序章') ? rawTitle : `序章 · ${rawTitle}`)
-      : rawTitle
+    const { storefrontEnabled, fullTitle, wordmark, shortBrand } = resolveRecipeBranding(def)
     document.title = fullTitle
     if (def?.branding?.locale) {
       document.documentElement.lang = def.branding.locale
@@ -503,12 +501,17 @@ export function createShellUi(ctx) {
     syncWorkroomTopbarVisibility(def)
 
     const sfWordmark = document.querySelector('.sf-brand-wordmark')
-    if (sfWordmark) {
-      sfWordmark.textContent = rawTitle.replace(/^序章\s*[·|]\s*/, '') || '智能协作交付空间'
-    }
+    if (sfWordmark) sfWordmark.textContent = wordmark
 
     const brandTitle = el('brand-title')
     if (brandTitle) brandTitle.textContent = fullTitle
+
+    const v5BrandBtn = el('v5-topbar-brand')
+    if (v5BrandBtn) {
+      v5BrandBtn.setAttribute?.('aria-label', `${shortBrand}首页`)
+      const v5BrandName = v5BrandBtn.querySelector?.('.v5-brand-name')
+      if (v5BrandName) v5BrandName.textContent = shortBrand
+    }
 
     const billingEnabled = isBillingEnabled(def)
     const zeroCost = isZeroCostContainer(def) && !isPaygContainer(def)
@@ -718,6 +721,12 @@ export function createShellUi(ctx) {
     el('btn-ai-gate-signin')?.addEventListener('click', () => {
       closeAiGateModal()
       openIdentityDialog('login')
+    })
+    el('oidc-login-link')?.addEventListener('click', (e) => {
+      if (resolveSigninConfig(state.me).enabled) {
+        e.preventDefault?.()
+        openIdentityDialog('login')
+      }
     })
   }
 

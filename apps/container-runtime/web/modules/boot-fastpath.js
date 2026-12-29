@@ -1,3 +1,4 @@
+import { resolveSigninConfig } from './signin-interface.js'
 // Zero-Flash Boot-Mode Gate, `?standalone=preview` Direct Fast-Path, Lazy Sheet CSS Loader,
 // and State-Preserving `更新` Reload Snapshot Controller.
 // Pure DOM builders only — zero raw HTML strings, pure solid porcelain surfaces, zero native dialogs.
@@ -560,6 +561,7 @@ export async function routeInitialBootView({
       }
       enterWorkroomLayer()
       setViewMode('oidc-gate')
+      if (resolveSigninConfig(state.me).enabled) ctx.openIdentityDialog?.('login', { reason: '请登录后查看该项目' })
     } else if (state.me?.authenticated) {
       try {
         await openProjectWithRestore(requestedProjectId)

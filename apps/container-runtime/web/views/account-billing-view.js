@@ -1,3 +1,4 @@
+import { resolveSigninConfig, signOutUnifiedSession } from '../modules/signin-interface.js'
 // Account & Project Switcher Drawers, Session Refresh, Unified Billing Modal, Vault Forms & Returning Topup Check.
 
 import * as api from '../modules/api.js'
@@ -169,6 +170,7 @@ export function createAccountBillingView(ctx) {
         }
       },
       onLogout: async () => {
+        await signOutUnifiedSession({ me: state.me })
         await api.logout()
         resetProjectContextState()
         state.projects = []
@@ -186,9 +188,14 @@ export function createAccountBillingView(ctx) {
         await refreshSessionData()
         if (state.me?.authMode === 'oidc' && !state.me?.authenticated) {
           ctx.setViewMode('oidc-gate')
+          if (resolveSigninConfig(state.me).enabled) ctx.openIdentityDialog?.('login')
         } else {
           void ctx.startFreshConsultationView()
         }
+      },
+      onOpenIdentityDialog: (mode) => {
+        ctx.closeAllDrawers()
+        ctx.openIdentityDialog?.(mode || 'login')
       },
       onOpenCredits: (tab) => {
         ctx.closeAllDrawers()
