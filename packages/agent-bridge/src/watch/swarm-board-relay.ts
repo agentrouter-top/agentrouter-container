@@ -72,6 +72,9 @@ export {
   classifySwarmPostTag,
   extractSwarmMentions,
   formatSwarmAgentLabel,
+  isPureEnglishInternalText,
+  normalizeHarshInternalRoleLabel,
+  truncateAtCleanBoundary,
   getAgySwarmDir,
   sanitizeSwarmPostText,
 } from './swarm-relay/post-sanitizer.ts'

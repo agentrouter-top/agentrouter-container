@@ -13,7 +13,14 @@ import {
   normalizeCliToolName,
   unwrapMcpToolCall,
 } from '../live-process-telemetry.ts'
-import { formatSwarmAgentLabel, sanitizeSwarmPostText, stableHash } from './post-sanitizer.ts'
+import {
+  formatSwarmAgentLabel,
+  isPureEnglishInternalText,
+  normalizeHarshInternalRoleLabel,
+  sanitizeSwarmPostText,
+  stableHash,
+  truncateAtCleanBoundary,
+} from './post-sanitizer.ts'
 import {
   MAX_ROSTER_MEMBERS,
   type EmitTeamworkSubagentMilestonesOptions,
@@ -22,6 +29,44 @@ import {
   type SwarmBoardRelayEvent,
   type SwarmRosterMember,
 } from './types.ts'
+
+function resolveMilestoneDetail(
+  node: EmitTeamworkSubagentMilestonesOptions['snapshot']['nodes'][number],
+  options: Pick<EmitTeamworkSubagentMilestonesOptions, 'secrets' | 'specialists'>,
+): { detail: string; fromToolLabel: boolean } {
+  const sanitizeOpts = {
+    maxChars: 160,
+    secrets: options.secrets ?? [],
+    specialists: options.specialists,
+    suppressPureEnglish: true,
+  }
+
+  if (node.thinkingSummary && !isPureEnglishInternalText(node.thinkingSummary)) {
+    const cleanThought = sanitizeSwarmPostText(node.thinkingSummary, sanitizeOpts)
+    if (cleanThought) return { detail: cleanThought, fromToolLabel: false }
+  }
+
+  if (node.toolSummaries && node.toolSummaries.length > 0) {
+    for (let i = node.toolSummaries.length - 1; i >= 0; i -= 1) {
+      const candidate = node.toolSummaries[i]
+      if (!candidate || isPureEnglishInternalText(candidate)) continue
+      const cleanToolSummary = sanitizeSwarmPostText(candidate, sanitizeOpts)
+      if (cleanToolSummary) return { detail: cleanToolSummary, fromToolLabel: false }
+    }
+  }
+
+  if (node.status !== 'done' && node.toolNames && node.toolNames.length > 0) {
+    const latestTool = node.toolNames[node.toolNames.length - 1]
+    if (latestTool) {
+      return {
+        detail: translateToolCallToCustomerLabel(latestTool),
+        fromToolLabel: true,
+      }
+    }
+  }
+
+  return { detail: '', fromToolLabel: false }
+}
 
 /**
  * Lightweight Teamwork-mode subagent milestone emitter:
@@ -49,12 +94,18 @@ export async function emitTeamworkSubagentMilestones(
 
   const rosterSnapshot: SwarmRosterMember[] = options.snapshot.nodes
     .slice(0, MAX_ROSTER_MEMBERS)
-    .map((n) => ({
-      name: n.role || n.conversationId.slice(0, 12),
-      label: formatSwarmAgentLabel(n.role, options.specialists),
-      state: n.status === 'done' ? 'done' : n.status === 'error' ? 'error' : 'working',
-      role: formatSwarmAgentLabel(n.role, options.specialists),
-    }))
+    .map((n) => {
+      const label = formatSwarmAgentLabel(n.role, options.specialists)
+      const safeName = normalizeHarshInternalRoleLabel(n.role)
+        ? label
+        : n.role || n.conversationId.slice(0, 12)
+      return {
+        name: safeName,
+        label,
+        state: n.status === 'done' ? 'done' : n.status === 'error' ? 'error' : 'working',
+        role: label,
+      }
+    })
 
   let emitted = 0
   let suppressed = 0
@@ -66,15 +117,10 @@ export async function emitTeamworkSubagentMilestones(
     if (emittedKeys.has(dedupeKey)) continue
 
     const label = formatSwarmAgentLabel(node.role, options.specialists)
-    const rawDetail =
-      node.thinkingSummary ||
-      (node.toolSummaries && node.toolSummaries[node.toolSummaries.length - 1]) ||
-      ''
-    const cleanDetail = sanitizeSwarmPostText(rawDetail, {
-      maxChars: 160,
-      secrets,
-      specialists: options.specialists,
-    })
+    const safeRole = normalizeHarshInternalRoleLabel(node.role)
+      ? label
+      : (node.role || 'worker').slice(0, 64)
+    const { detail: cleanDetail, fromToolLabel } = resolveMilestoneDetail(node, options)
     const statusText =
       node.status === 'done'
         ? cleanDetail
@@ -83,13 +129,15 @@ export async function emitTeamworkSubagentMilestones(
         : node.status === 'error'
           ? `${label} 处理遇到异常，正在交由主控协调`
           : cleanDetail
-            ? `${label} 正在推进：${cleanDetail}`
+            ? fromToolLabel
+              ? `${label} ${cleanDetail}`
+              : `${label} 正在推进：${cleanDetail}`
             : `${label} 正在并行处理子任务`
 
     const tag: SwarmBoardPostTag = node.status === 'done' ? 'done' : 'update'
     const post: SwarmBoardPost = {
       seq: seqCounter,
-      fromAgent: node.role.slice(0, 64) || 'worker',
+      fromAgent: safeRole.slice(0, 64) || 'worker',
       fromLabel: label,
       toAgents: node.status === 'done' ? ['coordinator'] : [],
       toLabels: node.status === 'done' ? ['项目总控'] : [],
@@ -121,16 +169,16 @@ export async function emitTeamworkSubagentMilestones(
         idempotencyKey: `tw:sub:${options.projectId}:${node.conversationId.slice(0, 32)}:${node.status}`,
         actor: {
           name: label.slice(0, 120),
-          agentRole: (node.role || 'worker').slice(0, 64),
+          agentRole: safeRole.slice(0, 64),
           agentLabel: label.slice(0, 120),
         },
         payload: {
           kind: 'team_activity',
-          agentRole: (node.role || 'worker').slice(0, 64),
+          agentRole: safeRole.slice(0, 64),
           agentLabel: label.slice(0, 120),
           status: node.status === 'done' ? 'done' : node.status === 'error' ? 'error' : 'working',
           taskType: 'teamwork_milestone',
-          summary: statusText.slice(0, 2000),
+          summary: truncateAtCleanBoundary(statusText, 2000),
           ...(node.status === 'done' ? { progress: 100 } : {}),
           lane: 'worker',
         },
@@ -152,8 +200,15 @@ export async function emitTeamworkSubagentMilestones(
 
   // Emit honest multi-primitive background_tasks snapshot only when new subagent state was observed
   if (emitted > 0) {
+    const normalizedSnapshot = {
+      ...options.snapshot,
+      nodes: options.snapshot.nodes.map((n) => {
+        const mapped = normalizeHarshInternalRoleLabel(n.role)
+        return mapped ? { ...n, role: mapped } : n
+      }),
+    }
     const bgTracker = new BackgroundTasksTracker()
-    bgTracker.recordSubagentTreeSnapshot(options.snapshot, {
+    bgTracker.recordSubagentTreeSnapshot(normalizedSnapshot, {
       nowIso,
       specialists: options.specialists,
     })
