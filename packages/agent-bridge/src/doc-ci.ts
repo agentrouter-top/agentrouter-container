@@ -4,9 +4,16 @@
 // AND as the pre-publish gate in `container_publish_deliverables`.
 //
 // Thin backward-compatible barrel re-exporting cohesive submodules under `./doc-ci/`.
-export { loadDocCiConfig, type LoadedDocCiConfig } from './doc-ci/config.ts'
+export {
+  buildBaselineDocCiConfig,
+  initBaselineDocCiConfig,
+  loadDocCiConfig,
+  type InitBaselineDocCiResult,
+  type LoadedDocCiConfig,
+} from './doc-ci/config.ts'
 export {
   runSandboxDocCi,
   type DocCiRunOptions,
   type ExternalCiTextTarget,
+  type SandboxDocCiResult,
 } from './doc-ci/runner.ts'

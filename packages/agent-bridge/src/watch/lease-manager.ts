@@ -1,144 +1,34 @@
 // Active-Active Multi-PC Worker Registration, Periodic Heartbeat & Monotonic Project Lease Manager.
 // Coordinates PR #134 server-side `watch_workers`, `project_watch_leases`, dead-worker lease steal,
 // `X-Lease-Epoch` fencing propagation (including child MCP bridge context), and clean 409 step-down.
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 import type {
   ClaimProjectResponse,
   Project,
-  WatchWorkerAuthMode,
   WatchWorkerHeartbeatRequest,
   WatchWorkerHeartbeatResponse,
   WatchWorkerStatus,
 } from '@agentrouter-top/container-protocol'
-import { BridgeHttpError, type AgentBridgeClient } from '../client.ts'
-import type { HeartbeatManager } from '../heartbeat.ts'
-import { isLeaseExpired, renameWithRetry } from './state.ts'
-import type { SandboxdClient } from './sandboxd-client.ts'
-import type { WatchLogFn } from './daemon-context.ts'
-import type { WatchConfig, WatchMode, WatchWorkspaceMode } from './types.ts'
-import type { WorkerQuotaProbe } from './worker-quota-probe.ts'
+import {
+  DEFAULT_WORKER_HEARTBEAT_INTERVAL_MS,
+  clearLeaseContext,
+  composeWorkerHeartbeatPayload,
+  isLeaseFencedHttpError,
+  resolveMachineLabel,
+  writeLeaseContextAtomic,
+  type HeldProjectLease,
+  type WatchLeaseManagerOptions,
+} from './lease-context.ts'
+import {
+  LeaseStealBackoffTracker,
+  evaluateLeaseStealEligibility,
+  type LeaseStealBackoffDecision,
+  type LeaseStealCooldownCheck,
+  type LeaseStealEvaluation,
+  type LeaseStealProjectSnapshot,
+} from './lease-steal-backoff.ts'
 
-export const LEASE_CONTEXT_FILENAME = '.ar-lease-context.json'
-export const DEFAULT_WORKER_HEARTBEAT_INTERVAL_MS = 15_000
-
-export interface PersistedLeaseContext {
-  projectId: string
-  workerId: string
-  leaseEpoch: number
-  leaseExpiresAt: string
-  updatedAt: string
-}
-
-export interface HeldProjectLease {
-  projectId: string
-  workerId: string
-  leaseEpoch: number
-  leaseTtlSeconds: number
-  leaseExpiresAt: string
-  acquiredAtMs: number
-  stolenFromWorkerId?: string | null
-}
-
-export interface LeaseStealEvaluation {
-  allowed: boolean
-  isSteal: boolean
-  previousHolder: string | null
-  previousLeaseExpiresAt: string | null
-}
-
-export interface WatchLeaseManagerOptions {
-  workerId: string
-  machineLabel?: string
-  workerTier?: string
-  config: WatchConfig
-  mode: WatchMode
-  workspaceMode: WatchWorkspaceMode
-  processPid: number
-  client: AgentBridgeClient
-  heartbeats: HeartbeatManager
-  quotaProbe: WorkerQuotaProbe
-  sandboxdClient?: SandboxdClient | null
-  heldLeaseProjectIds: Set<string>
-  resolveProjectSandboxDir: (projectId: string) => string
-  getLoadState: () => {
-    stopping: boolean
-    draining: boolean
-    activeRuns: number
-    activeProjects: number
-    maxConcurrent: number
-  }
-  onLeaseFenced: (projectId: string, reason: string) => void
-  log: WatchLogFn
-  nowFn?: () => number
-}
-
-export function resolveHostOsLabel(): string {
-  if (process.platform === 'win32') return 'windows'
-  if (process.platform === 'darwin') return 'darwin'
-  if (process.platform === 'linux') return 'linux'
-  return 'unknown'
-}
-
-export function resolveMachineLabel(config: WatchConfig): string {
-  return (
-    config.machineLabel?.trim() ||
-    config.executorDisplayName?.trim() ||
-    os.hostname() ||
-    config.agentId
-  )
-}
-
-export async function writeLeaseContextAtomic(
-  sandboxDir: string,
-  context: PersistedLeaseContext,
-): Promise<void> {
-  await mkdir(sandboxDir, { recursive: true })
-  const targetPath = path.join(sandboxDir, LEASE_CONTEXT_FILENAME)
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`
-  await writeFile(tmpPath, `${JSON.stringify(context)}\n`, 'utf8')
-  await renameWithRetry(tmpPath, targetPath)
-}
-
-export async function readLeaseContext(
-  sandboxDir: string,
-): Promise<PersistedLeaseContext | null> {
-  try {
-    const raw = await readFile(path.join(sandboxDir, LEASE_CONTEXT_FILENAME), 'utf8')
-    const parsed = JSON.parse(raw) as Partial<PersistedLeaseContext>
-    if (
-      typeof parsed.projectId === 'string' &&
-      typeof parsed.workerId === 'string' &&
-      typeof parsed.leaseEpoch === 'number' &&
-      Number.isInteger(parsed.leaseEpoch) &&
-      parsed.leaseEpoch >= 0
-    ) {
-      return {
-        projectId: parsed.projectId,
-        workerId: parsed.workerId,
-        leaseEpoch: parsed.leaseEpoch,
-        leaseExpiresAt: typeof parsed.leaseExpiresAt === 'string' ? parsed.leaseExpiresAt : '',
-        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
-      }
-    }
-    return null
-  } catch {
-    return null
-  }
-}
-
-export async function clearLeaseContext(sandboxDir: string): Promise<void> {
-  await rm(path.join(sandboxDir, LEASE_CONTEXT_FILENAME), { force: true }).catch(() => {})
-}
-
-export function isLeaseFencedHttpError(err: unknown): err is BridgeHttpError {
-  return (
-    err instanceof BridgeHttpError &&
-    err.status === 409 &&
-    (err.code === 'stale_lease_epoch' || err.code === 'lease_owned_by_other')
-  )
-}
+export * from './lease-context.ts'
+export * from './lease-steal-backoff.ts'
 
 export class WatchLeaseManager {
   readonly workerId: string
@@ -148,6 +38,7 @@ export class WatchLeaseManager {
   private readonly nowFn: () => number
   private readonly leases = new Map<string, HeldProjectLease>()
   private readonly fencedOutProjects = new Set<string>()
+  private readonly stealBackoff: LeaseStealBackoffTracker
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private registered = false
 
@@ -157,6 +48,7 @@ export class WatchLeaseManager {
     this.machineLabel = options.machineLabel?.trim() || resolveMachineLabel(options.config)
     this.workerTier = options.workerTier?.trim() || options.config.workerTier?.trim() || undefined
     this.nowFn = options.nowFn ?? (() => Date.now())
+    this.stealBackoff = new LeaseStealBackoffTracker(options.stealBackoff)
   }
 
   isRegistered(): boolean {
@@ -183,6 +75,38 @@ export class WatchLeaseManager {
     this.fencedOutProjects.delete(projectId)
   }
 
+  checkStealCooldown(
+    project: LeaseStealProjectSnapshot,
+    stealEval: Pick<LeaseStealEvaluation, 'isSteal' | 'previousHolder' | 'previousLeaseExpiresAt'>,
+    nowMs = this.nowFn(),
+  ): LeaseStealCooldownCheck {
+    return this.stealBackoff.check(project, stealEval, nowMs)
+  }
+
+  recordStealNoAction(
+    project: LeaseStealProjectSnapshot,
+    stealEval: Pick<LeaseStealEvaluation, 'previousHolder' | 'previousLeaseExpiresAt'>,
+    nowMs = this.nowFn(),
+  ): LeaseStealBackoffDecision {
+    return this.stealBackoff.recordNoAction(project, stealEval, nowMs)
+  }
+
+  recordStealFailure(
+    project: LeaseStealProjectSnapshot,
+    stealEval: Pick<LeaseStealEvaluation, 'previousHolder' | 'previousLeaseExpiresAt'>,
+    nowMs = this.nowFn(),
+  ): LeaseStealBackoffDecision {
+    return this.stealBackoff.recordFailure(project, stealEval, nowMs)
+  }
+
+  clearStealCooldown(projectId: string): void {
+    this.stealBackoff.clear(projectId)
+  }
+
+  pruneStealCooldowns(activeProjectIds: ReadonlySet<string>): number {
+    return this.stealBackoff.prune(activeProjectIds)
+  }
+
   /**
    * Evaluate whether this worker may claim (or steal an expired dead-worker lease on) a project.
    */
@@ -190,100 +114,26 @@ export class WatchLeaseManager {
     project: Pick<Project, 'claimedBy' | 'preferredExecutorId' | 'leaseExpiresAt'>,
     nowMs = this.nowFn(),
   ): LeaseStealEvaluation {
-    if (!project.claimedBy) {
-      return {
-        allowed: true,
-        isSteal: false,
-        previousHolder: project.preferredExecutorId ?? null,
-        previousLeaseExpiresAt: project.leaseExpiresAt ?? null,
-      }
-    }
-
-    const ownedBySelf =
-      project.claimedBy === this.opts.client.agentId &&
-      (!project.preferredExecutorId || project.preferredExecutorId === this.workerId)
-
-    if (ownedBySelf) {
-      return {
-        allowed: true,
-        isSteal: false,
-        previousHolder: this.workerId,
-        previousLeaseExpiresAt: project.leaseExpiresAt ?? null,
-      }
-    }
-
-    const expired = isLeaseExpired(project.leaseExpiresAt, nowMs)
-    const previousHolder = project.preferredExecutorId || project.claimedBy
-    return {
-      allowed: expired,
-      isSteal: expired,
-      previousHolder,
-      previousLeaseExpiresAt: project.leaseExpiresAt ?? null,
-    }
+    return evaluateLeaseStealEligibility(project, this.opts.client.agentId, this.workerId, nowMs)
   }
 
   async buildWorkerHeartbeatPayload(
     statusOverride?: WatchWorkerStatus,
   ): Promise<WatchWorkerHeartbeatRequest> {
-    const load = this.opts.getLoadState()
-    const skipCliProbe =
-      statusOverride === 'offline' ||
-      statusOverride === 'draining' ||
-      statusOverride === 'cooldown' ||
-      load.stopping ||
-      load.draining
-
-    const qSnap = skipCliProbe
-      ? this.opts.quotaProbe.getSnapshot()
-      : await this.opts.quotaProbe.refreshIfStale(false)
-
-    const status: WatchWorkerStatus =
-      statusOverride ??
-      (load.stopping ? 'offline' : load.draining ? 'draining' : qSnap.status)
-
-    const sandboxdCfg = this.opts.config.sandboxd
-    const sandboxdHealth = this.opts.sandboxdClient?.getLastHealth() ?? null
-    const authMode: WatchWorkerAuthMode = this.opts.config.authMode ?? 'keyring'
-
-    return {
+    return composeWorkerHeartbeatPayload({
       workerId: this.workerId,
-      agentId: this.opts.config.agentId,
-      hostOs: resolveHostOsLabel(),
-      authMode,
-      status,
-      draining: status === 'draining',
-      activeRuns: load.activeRuns,
-      activeProjects: load.activeProjects,
-      maxConcurrent: load.maxConcurrent,
-      maxConcurrency: load.maxConcurrent,
-      quotaHeadroomPct: status === 'cooldown' ? 0 : qSnap.quotaHeadroomPct,
-      quota5hUsedPct: qSnap.quota5hUsedPct,
-      quotaSource: qSnap.quotaSource,
-      quotaResetAt: qSnap.quotaResetAt,
-      cooldownUntil: qSnap.cooldownUntil,
-      capabilities: {
-        runner: this.opts.config.runner,
-        mode: this.opts.mode,
-        workspaceMode: this.opts.workspaceMode,
-        machineLabel: this.machineLabel,
-        ...(this.workerTier ? { workerTier: this.workerTier } : {}),
-        sandboxdEnabled: Boolean(sandboxdCfg?.enabled),
-        ...(sandboxdCfg?.enabled ? { sandboxdStrict: Boolean(sandboxdCfg.strict) } : {}),
-        ...(sandboxdHealth?.backend ? { sandboxdBackend: sandboxdHealth.backend } : {}),
-        bridgeVersion: '0.1.0',
-      },
-      metadata: {
-        machineLabel: this.machineLabel,
-        ...(this.workerTier ? { workerTier: this.workerTier } : {}),
-        quotaTelemetrySource: qSnap.quotaTelemetrySource,
-        heldLeasesCount: this.leases.size,
-        sandboxdEnabled: Boolean(sandboxdCfg?.enabled),
-        ...(sandboxdHealth ? { sandboxdHealthy: sandboxdHealth.healthy } : {}),
-      },
-      pid: this.opts.processPid,
-      runner: this.opts.config.runner,
-      bridgeVersion: '0.1.0',
-    }
+      machineLabel: this.machineLabel,
+      workerTier: this.workerTier,
+      config: this.opts.config,
+      mode: this.opts.mode,
+      workspaceMode: this.opts.workspaceMode,
+      processPid: this.opts.processPid,
+      heldLeasesCount: this.leases.size,
+      quotaProbe: this.opts.quotaProbe,
+      sandboxdClient: this.opts.sandboxdClient,
+      load: this.opts.getLoadState(),
+      statusOverride,
+    })
   }
 
   /**
@@ -345,13 +195,34 @@ export class WatchLeaseManager {
    * start periodic renewal, and persist `.ar-lease-context.json` for child MCP tool writes.
    */
   async claimProjectLease(
-    project: Pick<Project, 'id' | 'claimedBy' | 'preferredExecutorId' | 'leaseExpiresAt'>,
+    project: Pick<Project, 'id' | 'claimedBy' | 'preferredExecutorId' | 'leaseExpiresAt'> &
+      Partial<Pick<Project, 'status' | 'lastEventSeq'>>,
     leaseTtlSeconds = this.opts.config.leaseTtlSeconds,
   ): Promise<ClaimProjectResponse & { stolenFromWorkerId?: string | null }> {
     const stealEval = this.canAttemptLeaseSteal(project)
     this.fencedOutProjects.delete(project.id)
 
-    const claimed = await this.opts.client.claimProject(project.id, leaseTtlSeconds)
+    let claimed: ClaimProjectResponse
+    try {
+      claimed = await this.opts.client.claimProject(project.id, leaseTtlSeconds)
+    } catch (err) {
+      if (stealEval.isSteal) {
+        const backoff = this.stealBackoff.recordFailure(project, stealEval, this.nowFn())
+        const msg = err instanceof Error ? err.message : String(err)
+        this.opts.log('WARN', 'watch_lease_steal_failed', {
+          projectId: project.id,
+          workerId: this.workerId,
+          previousHolder: stealEval.previousHolder ?? 'unknown',
+          previousLeaseExpiresAt: stealEval.previousLeaseExpiresAt ?? 'none',
+          attempt: backoff.attempts,
+          cooldownMs: backoff.cooldownMs,
+          error: msg.slice(0, 200),
+        })
+      }
+      throw err
+    }
+
+    this.stealBackoff.clear(project.id)
     const epoch = claimed.leaseEpoch ?? this.opts.client.getProjectLeaseEpoch?.(project.id) ?? 1
     const workerId = claimed.workerId ?? this.workerId
     const nowMs = this.nowFn()
@@ -367,9 +238,7 @@ export class WatchLeaseManager {
     }
     this.leases.set(project.id, held)
     this.opts.heldLeaseProjectIds.add(project.id)
-    if (typeof this.opts.client.setProjectLeaseEpoch === 'function') {
-      this.opts.client.setProjectLeaseEpoch(project.id, epoch)
-    }
+    this.opts.client.setProjectLeaseEpoch?.(project.id, epoch)
 
     const sandboxDir = this.opts.resolveProjectSandboxDir(project.id)
     await writeLeaseContextAtomic(sandboxDir, {
@@ -454,14 +323,12 @@ export class WatchLeaseManager {
   handleLeaseFenced(projectId: string, err: unknown, source: string): void {
     const alreadyFenced = this.fencedOutProjects.has(projectId)
     this.fencedOutProjects.add(projectId)
+    this.stealBackoff.clear(projectId)
     this.leases.delete(projectId)
     this.opts.heldLeaseProjectIds.delete(projectId)
     this.opts.heartbeats.stop(projectId)
-    if (typeof this.opts.client.clearProjectLeaseEpoch === 'function') {
-      this.opts.client.clearProjectLeaseEpoch(projectId)
-    }
-    const sandboxDir = this.opts.resolveProjectSandboxDir(projectId)
-    void clearLeaseContext(sandboxDir)
+    this.opts.client.clearProjectLeaseEpoch?.(projectId)
+    void clearLeaseContext(this.opts.resolveProjectSandboxDir(projectId))
 
     if (!alreadyFenced) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -482,15 +349,10 @@ export class WatchLeaseManager {
     const held = this.leases.get(projectId)
     this.leases.delete(projectId)
     this.opts.heldLeaseProjectIds.delete(projectId)
-    const sandboxDir = this.opts.resolveProjectSandboxDir(projectId)
-    const clearCtxPromise = clearLeaseContext(sandboxDir)
+    const clearCtxPromise = clearLeaseContext(this.opts.resolveProjectSandboxDir(projectId))
 
     // Never issue a redundant `/release` call if we were already fenced out by 409!
-    if (this.fencedOutProjects.has(projectId)) {
-      await clearCtxPromise
-      return false
-    }
-    if (typeof this.opts.client.releaseProject !== 'function') {
+    if (this.fencedOutProjects.has(projectId) || typeof this.opts.client.releaseProject !== 'function') {
       await clearCtxPromise
       return false
     }
