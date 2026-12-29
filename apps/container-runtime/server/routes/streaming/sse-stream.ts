@@ -1,0 +1,316 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
+import { mergeAutoReleaseSubjectsFromOverrides } from '../../domains/operator/operator-overrides-query.ts'
+import {
+  getSseProjectHub,
+  type SseProjectSubscriber,
+} from '../../domains/projects/sse-project-hub.ts'
+import type { ProjectAccessContext } from '../../domains/shared/types.ts'
+import type { RouteContext, SseCleanupFn, SseCleanupOptions } from '../helpers.ts'
+
+// Drop stalled SSE subscribers whose socket write buffer exceeds 2 MiB to prevent unbounded RAM growth.
+export const MAX_SSE_BACKPRESSURE_BYTES = 2 * 1024 * 1024
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : null
+}
+
+function writeRestartNotice(res: ServerResponse, opts: SseCleanupOptions): void {
+  const retryMs =
+    typeof opts.retryMs === 'number' && Number.isFinite(opts.retryMs) && opts.retryMs > 0
+      ? Math.round(opts.retryMs)
+      : 300
+  const reason =
+    typeof opts.reason === 'string' && opts.reason.trim() ? opts.reason.trim() : 'rolling_update'
+  try {
+    res.write(`event: server_restarting\ndata: ${JSON.stringify({ reason, retryMs })}\n\n`)
+  } catch {
+    // ignore broken pipe during graceful shutdown
+  }
+}
+
+export function openSseStream(
+  ctx: RouteContext,
+  projectId: string,
+  initialAfterSeq: number,
+  req: IncomingMessage,
+  res: ServerResponse,
+  access?: ProjectAccessContext,
+  initialDeliveryReleaseMode: 'auto' | 'manual_release' = 'auto',
+  projectOwnerSubject?: string,
+  liveTeamBoardEntitled = true,
+): void {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    'X-Accel-Buffering': 'no',
+    Connection: 'keep-alive',
+  })
+  res.write(`: connected ${projectId}\n\n`)
+  const buildHash = typeof ctx.getBuildHash === 'function' ? ctx.getBuildHash() : ''
+  res.write(`event: server_hello\ndata: ${JSON.stringify({ projectId, buildHash })}\n\n`)
+
+  let closed = false
+  let pendingSseBytesOut = 0
+  let sseTrafficTimer: ReturnType<typeof setTimeout> | null = null
+  let unregisterDeferredFlush: (() => void) | null = null
+  let unsubscribeFromHub: (() => void) | null = null
+
+  const flushSseTraffic = () => {
+    if (sseTrafficTimer) {
+      clearTimeout(sseTrafficTimer)
+      sseTrafficTimer = null
+    }
+    if (unregisterDeferredFlush) {
+      unregisterDeferredFlush()
+      unregisterDeferredFlush = null
+    }
+    const bytesToFlush = pendingSseBytesOut
+    if (bytesToFlush > 0) {
+      pendingSseBytesOut = 0
+      ctx.store.recordProjectTraffic(projectId, { bridgeEventsBytesOut: bytesToFlush })
+    }
+  }
+
+  const scheduleSseTrafficFlush = (delayMs = 1000) => {
+    if (sseTrafficTimer) return
+    sseTrafficTimer = setTimeout(() => {
+      sseTrafficTimer = null
+      flushSseTraffic()
+    }, delayMs)
+    sseTrafficTimer.unref?.()
+  }
+
+  const writeSseFrame = (frame: string, recordTraffic = true): boolean => {
+    if (closed) return false
+    if (res.writableEnded || res.destroyed) {
+      cleanup(false)
+      return false
+    }
+    if (typeof res.writableLength === 'number' && res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+      cleanup(false)
+      return false
+    }
+    try {
+      res.write(frame)
+    } catch {
+      cleanup(false)
+      return false
+    }
+    if (recordTraffic) {
+      pendingSseBytesOut += Buffer.byteLength(frame, 'utf8')
+      if (!closed) scheduleSseTrafficFlush(1000)
+    }
+    return true
+  }
+
+  const sendEvent = (eventName: string, data: unknown) => {
+    if (closed) return
+    try {
+      writeSseFrame(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`)
+    } catch {
+      cleanup(false)
+    }
+  }
+
+  const isCustomerNonOperator = Boolean(access && !access.isExplicitOperator)
+  let manualReleaseActive = initialDeliveryReleaseMode === 'manual_release'
+  const isManualCustomer = () => isCustomerNonOperator && manualReleaseActive
+
+  const isWorkingAnnotationForCustomer = async (annotation: unknown): Promise<boolean> => {
+    if (!isManualCustomer()) return false
+    const rec = asRecord(annotation)
+    const anchor = asRecord(rec?.anchor)
+    const targetKind = String(anchor?.targetKind ?? rec?.targetKind ?? '')
+    const targetId = String(anchor?.targetId ?? rec?.targetId ?? '')
+    if (targetKind !== 'file' || !targetId) return false
+    try {
+      const { rows } = await ctx.store.pool.query(
+        `SELECT area FROM sandbox_files WHERE id = $1 AND project_id = $2`,
+        [targetId, projectId],
+      )
+      return String(rows[0]?.area ?? '') === 'working'
+    } catch {
+      return true
+    }
+  }
+
+  const hubSubscriber: SseProjectSubscriber = {
+    lastSentSeq: Math.max(0, initialAfterSeq),
+    initialSynced: false,
+    isCustomerNonOperator,
+    liveTeamBoardEntitled,
+    isManualReleaseActive: () => manualReleaseActive,
+    isClosed: () => closed,
+    deliverEvent: (evt) => {
+      try {
+        writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
+      } catch {
+        cleanup(false)
+      }
+    },
+    deliverSynced: (lastSeq) => sendEvent('sse_synced', { projectId, lastSeq }),
+  }
+
+  let lastStoredReleaseMode: string = initialDeliveryReleaseMode ?? 'auto'
+  const onReleaseMode = (mode: unknown) => {
+    lastStoredReleaseMode = typeof mode === 'string' ? mode : 'auto'
+    void mergeAutoReleaseSubjectsFromOverrides(
+      ctx.store.pool,
+      projectOwnerSubject ? [projectOwnerSubject] : [],
+      ctx.config.autoReleaseSubjects,
+    )
+      .then((effectiveSet) => {
+        if (closed) return
+        manualReleaseActive =
+          resolveProjectEffectiveReleaseMode(
+            lastStoredReleaseMode,
+            projectOwnerSubject,
+            effectiveSet,
+          ) === 'manual_release'
+      })
+      .catch(() => {})
+  }
+  const onAutoReleaseOverride = (overrideVal: unknown) => {
+    if (closed || !projectOwnerSubject) return
+    if (overrideVal === true) {
+      manualReleaseActive = false
+      return
+    }
+    void ctx.store.pool
+      .query(`SELECT delivery_release_mode FROM projects WHERE id = $1 LIMIT 1`, [projectId])
+      .then((r) => {
+        if (closed) return
+        const storedMode = r.rows[0]?.delivery_release_mode
+          ? String(r.rows[0].delivery_release_mode)
+          : lastStoredReleaseMode
+        lastStoredReleaseMode = storedMode
+        const effectiveSet = new Set<string>(ctx.config.autoReleaseSubjects)
+        if (overrideVal === false) effectiveSet.delete(projectOwnerSubject)
+        manualReleaseActive =
+          resolveProjectEffectiveReleaseMode(storedMode, projectOwnerSubject, effectiveSet) ===
+          'manual_release'
+      })
+      .catch(() => {})
+  }
+
+  const onAnnotationEvent = (annotation: unknown) => {
+    if (closed) return
+    if (!isManualCustomer()) {
+      sendEvent('annotation_event', { projectId, annotation })
+      return
+    }
+    void (async () => {
+      if (closed || (await isWorkingAnnotationForCustomer(annotation))) return
+      sendEvent('annotation_event', { projectId, annotation })
+    })()
+  }
+
+  const handleArtifactEvent = (
+    eventName: 'artifact_upserted' | 'artifact_archived',
+    rawPayload: unknown,
+    stripArea: boolean,
+  ) => {
+    if (closed) return
+    if (!isManualCustomer()) {
+      sendEvent(eventName, rawPayload)
+      return
+    }
+    const rec = asRecord(rawPayload)
+    const area = stripArea ? rec?.area : asRecord(rec?.artifact)?.area
+    if (area === 'working') return
+    void (async () => {
+      if (closed) return
+      try {
+        const safeCounts = await ctx.store.artifacts.computeCounts(projectId, true)
+        if (closed) return
+        const base = stripArea ? (({ area: _area, ...rest }) => rest)(rec ?? {}) : (rec ?? {})
+        writeSseFrame(
+          `event: ${eventName}\ndata: ${JSON.stringify({ ...base, counts: safeCounts })}\n\n`,
+        )
+      } catch {
+        // ignore transient count error
+      }
+    })()
+  }
+
+  const busSubscriptions: Array<[string, (...args: unknown[]) => void]> = [
+    [
+      `studio_status:${projectId}`,
+      (studioStatus) => {
+        if (!closed && !isManualCustomer()) sendEvent('studio_status', { projectId, studioStatus })
+      },
+    ],
+    [`usage_status:${projectId}`, (usageSummary) => sendEvent('usage_status', { projectId, usageSummary })],
+    [`annotation:${projectId}`, onAnnotationEvent],
+    [
+      `canvas_focus:${projectId}`,
+      (focusPayload) => {
+        if (!closed && !(isManualCustomer() && asRecord(focusPayload)?.area === 'working')) {
+          sendEvent('canvas_focus', focusPayload)
+        }
+      },
+    ],
+    [`artifact_upserted:${projectId}`, (p) => handleArtifactEvent('artifact_upserted', p, false)],
+    [`artifact_archived:${projectId}`, (p) => handleArtifactEvent('artifact_archived', p, true)],
+    [`meeting_session_updated:${projectId}`, (p) => sendEvent('meeting_session_updated', p)],
+    [`meeting_chunk_transcribed:${projectId}`, (p) => sendEvent('meeting_chunk_transcribed', p)],
+    [`meeting_session_finalized:${projectId}`, (p) => sendEvent('meeting_session_finalized', p)],
+    [`release_mode:${projectId}`, onReleaseMode],
+  ]
+  if (projectOwnerSubject) {
+    busSubscriptions.push([`auto_release_override:${projectOwnerSubject}`, onAutoReleaseOverride])
+  }
+  for (const [channel, listener] of busSubscriptions) ctx.store.eventsBus.on(channel, listener)
+
+  const keepaliveTimer = setInterval(() => {
+    writeSseFrame(': keepalive\n\n', false)
+  }, ctx.config.sseKeepaliveIntervalMs)
+  keepaliveTimer.unref?.()
+
+  const onDisconnect = () => cleanup(false)
+
+  const cleanup: SseCleanupFn = (options = false) => {
+    if (closed) return
+    const opts: SseCleanupOptions =
+      typeof options === 'boolean' ? { immediate: options } : (options ?? {})
+    const immediate = Boolean(opts.immediate || opts.restarting)
+    if (opts.restarting) writeRestartNotice(res, opts)
+    closed = true
+    if (unsubscribeFromHub) {
+      unsubscribeFromHub()
+      unsubscribeFromHub = null
+    }
+    clearInterval(keepaliveTimer)
+    if (immediate) {
+      flushSseTraffic()
+    } else if (pendingSseBytesOut > 0) {
+      if (sseTrafficTimer) {
+        clearTimeout(sseTrafficTimer)
+        sseTrafficTimer = null
+      }
+      unregisterDeferredFlush = ctx.store.registerDeferredTrafficFlush(flushSseTraffic)
+      scheduleSseTrafficFlush(1000)
+    }
+    for (const [channel, listener] of busSubscriptions) ctx.store.eventsBus.off(channel, listener)
+    req.off?.('close', onDisconnect)
+    req.off?.('aborted', onDisconnect)
+    res.off?.('close', onDisconnect)
+    ctx.activeSseCleanups.delete(cleanup)
+    try {
+      res.end()
+    } catch {
+      // ignore
+    }
+  }
+
+  ctx.activeSseCleanups.add(cleanup)
+  req.on('close', onDisconnect)
+  req.on('aborted', onDisconnect)
+  res.on('close', onDisconnect)
+
+  const hub = getSseProjectHub(ctx.store)
+  unsubscribeFromHub = hub.subscribe(projectId, hubSubscriber, {
+    pollIntervalMs: ctx.config.ssePollIntervalMs,
+  })
+}
