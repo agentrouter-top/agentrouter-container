@@ -296,6 +296,7 @@ export class BillingAccountsDomain {
       monthlyPassTokensUsed?: number
       memberMonthlyTokensUsed?: number
       availableBalanceCredits?: number
+      allowWalletDraw?: boolean
     },
   ): ProjectBillingOverlay {
     const subIsPoints = isPointsPoolSubscription(ctx.subscription)
@@ -321,6 +322,9 @@ export class BillingAccountsDomain {
         : {}),
       ...(overrides?.availableBalanceCredits !== undefined
         ? { availableBalanceCredits: overrides.availableBalanceCredits }
+        : {}),
+      ...(overrides?.allowWalletDraw !== undefined
+        ? { allowWalletDraw: overrides.allowWalletDraw }
         : {}),
     }
   }
@@ -512,6 +516,8 @@ export class BillingAccountsDomain {
     displayName?: string | null,
   ): Promise<{
     billingMode: BillingMode
+    allowWalletDraw: boolean
+    monthlyPassOnly: boolean
     allowOrganizationBilling: boolean
     creditsPerYuan: 100
     currency: 'CNY'
@@ -562,7 +568,8 @@ export class BillingAccountsDomain {
       this.ctx.billingAuthority && this.ctx.billingAuthority.mode !== 'standalone'
         ? await this.ctx.billingAuthority.getBillingSnapshot(subject, { billingAccountId: activeAccount.id })
         : null
-    const effectiveBalanceCredits = remoteSnap ? remoteSnap.wallet.effectiveTotalBalancePoints : activeAccount.balanceCredits
+    const allowWalletDraw = remoteSnap ? remoteSnap.wallet.allowWalletDraw !== false : (this.ctx.billingAuthority?.isWalletDrawAllowed?.() !== false)
+    const effectiveBalanceCredits = !allowWalletDraw ? 0 : remoteSnap ? remoteSnap.wallet.effectiveTotalBalancePoints : activeAccount.balanceCredits
     const usageQuotaPolicy = this.ctx.getUsageQuotaPolicy()
     const { policy: lanePolicy, source: laneSource } = this.ctx.resolveLaneQuotaPolicy(
       activeCtx.account.laneQuotaOverride,
@@ -595,7 +602,7 @@ export class BillingAccountsDomain {
       effectivePools,
     )
     const baseLaneInput = {
-      payerType: activeAccount.type, balanceCredits: effectiveBalanceCredits, usageQuotaPolicy, evalSummary,
+      payerType: activeAccount.type, balanceCredits: effectiveBalanceCredits, allowWalletDraw, usageQuotaPolicy, evalSummary,
       activeSubscription: activeAccount.activeSubscription, memberMonthlyTokenLimit: activeAccount.memberMonthlyTokenLimit,
       memberMonthlyTokensUsed: activeAccount.memberMonthlyTokensUsed, activeLeases, lanePolicy, laneSource,
       ...(effectivePools ? { pools: effectivePools } : {}),
@@ -612,7 +619,7 @@ export class BillingAccountsDomain {
       }
     }
     const laneQuota = buildAccountBillingLaneQuota({ ...baseLaneInput, workerArrearsCredits: totalWorkerArrears, perLaneUsage: aggPerLane })
-    if (remoteSnap) {
+    if (remoteSnap || !allowWalletDraw) {
       activeAccount.balanceCredits = effectiveBalanceCredits
       activeAccount.frontdeskReserveCredits = laneQuota.protectedFloorCredits
       activeAccount.workerSpendableCredits = laneQuota.workerSpendableCredits
@@ -620,6 +627,8 @@ export class BillingAccountsDomain {
 
     return {
       billingMode: this.ctx.getBillingMode(),
+      allowWalletDraw,
+      monthlyPassOnly: !allowWalletDraw,
       allowOrganizationBilling: this.ctx.container.pricingPolicy?.allowOrganizationBilling ?? true,
       creditsPerYuan: 100,
       currency: 'CNY',

@@ -314,6 +314,7 @@ export function mapProject(
           lanePolicy: overlay.laneQuotaPolicy,
           lanePolicySource: overlay.laneQuotaSource ?? 'platform_default',
           availableBalanceCredits: overlay.availableBalanceCredits,
+          ...(overlay.allowWalletDraw !== undefined ? { allowWalletDraw: overlay.allowWalletDraw } : {}),
           projRow: row,
           leases: overlay.activeLeases,
           ...(overlay.pools ? { pools: overlay.pools } : {}),
@@ -503,6 +504,7 @@ export async function enrichProjectRowsQuery(params: {
       monthlyPassTokensUsed: sub && !subIsPoints ? sub.monthlyTokensUsed : 0,
       monthlyPassPlanLabel: remoteSnap?.activePlan?.planLabel ?? (sub ? sub.planLabel : null),
       ...(effectivePools ? { pools: effectivePools } : {}),
+      ...(remoteSnap ? { allowWalletDraw: remoteSnap.wallet.allowWalletDraw !== false } : {}),
       ...(memberKey !== null ? { memberMonthlyTokenLimit: memberLimits.has(memberKey) ? (memberLimits.get(memberKey) ?? null) : null, memberMonthlyTokensUsed: memberUsage.get(memberKey) ?? 0 } : {}),
     }
     const overrideBalance = balanceOverrides?.get(String(row.id))

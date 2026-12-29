@@ -32,7 +32,7 @@ export interface StoreBillingSnapshotResponse {
   currency: 'CNY'
   pointsPerYuan: 100
   quotaUnitsPerPoint: number
-  wallet: { balancePoints: number; exactBalancePoints: number; quotaUnits: number }
+  wallet: { balancePoints: number; exactBalancePoints: number; quotaUnits: number; allowWalletDraw?: boolean; autoPlatformOverflow?: boolean; effectiveTotalBalancePoints?: number }
   pools: BillingQuotaPool[]
   activePlan: BillingSnapshot['activePlan']
   dailyAppBurn: { dayKey: string; timezone: string; chargedPoints: number; universalPlanPoints: number }
@@ -96,9 +96,9 @@ export interface StoreSnapshotLookupResult {
 export interface StoreCheckoutLinks {
   planOffersUrl: string
   planOrdersApiUrl: string
-  topUpsOffersUrl: string
+  topUpsOffersUrl: string | null
   checkoutUrl: string
-  topUpUrl: string
+  topUpUrl: string | null
 }
 
 export interface StoreEntitlementDeliveryResponse {
@@ -128,6 +128,7 @@ export interface PlatformStoreClientOptions {
   appId: string
   appSecret: string
   checkoutOrigin?: string | null
+  allowWalletDraw?: boolean
   snapshotCacheTtlMs?: number
   degradedGraceMaxAgeMs?: number
   frontdeskFloorMaxAgeMs?: number
@@ -164,6 +165,10 @@ export function isBrowserSafeStoreOrigin(rawOrigin: string): boolean {
   } catch { return false }
 }
 
+export function resolveStoreWalletDrawAllowed(w?: { allowWalletDraw?: boolean; autoPlatformOverflow?: boolean } | null, envAllowed = true): boolean {
+  if (!envAllowed) return false
+  return typeof w?.allowWalletDraw === 'boolean' ? w.allowWalletDraw : typeof w?.autoPlatformOverflow === 'boolean' ? w.autoPlatformOverflow : true
+}
 export function redactStoreSecret(text: string, secret: string | null | undefined): string {
   const s = secret?.trim()
   const clean = s && s.length >= 4 ? text.split(s).join('[REDACTED]') : text
@@ -198,12 +203,15 @@ export class PlatformStoreClient {
   private readonly appSecret: string
   private readonly fetchImpl: typeof fetch
   private readonly nowMs: () => number
+  private readonly allowWalletDrawConfig: boolean
+  private observedAllowWalletDraw: boolean | null = null
   private readonly snapshotCache = new Map<string, CacheEntry>()
   private cachedCatalog: { offers: unknown[]; cachedAtMs: number } | null = null
 
   constructor(options: PlatformStoreClientOptions) {
     this.baseUrl = options.baseUrl.trim().replace(/\/+$/, '')
     this.checkoutOrigin = (options.checkoutOrigin?.trim() || this.baseUrl).replace(/\/+$/, '')
+    this.allowWalletDrawConfig = options.allowWalletDraw !== false
     this.appId = options.appId.trim()
     this.appSecret = options.appSecret.trim()
     this.snapshotCacheTtlMs = Math.max(0, Math.floor(options.snapshotCacheTtlMs ?? DEFAULT_SNAPSHOT_CACHE_TTL_MS))
@@ -216,11 +224,7 @@ export class PlatformStoreClient {
   }
 
   private freshnessFor(ageMs: number): StoreSnapshotFreshness {
-    return evaluateStoreSnapshotFreshness(ageMs, {
-      snapshotCacheTtlMs: this.snapshotCacheTtlMs,
-      degradedGraceMaxAgeMs: this.degradedGraceMaxAgeMs,
-      frontdeskFloorMaxAgeMs: this.frontdeskFloorMaxAgeMs,
-    })
+    return evaluateStoreSnapshotFreshness(ageMs, { snapshotCacheTtlMs: this.snapshotCacheTtlMs, degradedGraceMaxAgeMs: this.degradedGraceMaxAgeMs, frontdeskFloorMaxAgeMs: this.frontdeskFloorMaxAgeMs })
   }
 
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -245,8 +249,19 @@ export class PlatformStoreClient {
     })
   }
 
+  private observeWalletDraw(snap?: StoreBillingSnapshotResponse | null): void {
+    const w = snap?.wallet
+    if (typeof w?.allowWalletDraw === 'boolean' || typeof w?.autoPlatformOverflow === 'boolean') {
+      this.observedAllowWalletDraw = resolveStoreWalletDrawAllowed(w, true)
+    }
+  }
+  isWalletDrawAllowed(w?: { allowWalletDraw?: boolean; autoPlatformOverflow?: boolean } | null): boolean {
+    if (!this.allowWalletDrawConfig) return false
+    if (typeof w?.allowWalletDraw === 'boolean' || typeof w?.autoPlatformOverflow === 'boolean') return resolveStoreWalletDrawAllowed(w, true)
+    return this.observedAllowWalletDraw ?? true
+  }
   invalidateAccount(account: string): boolean { return this.snapshotCache.delete(account.trim()) }
-  clearCache(): void { this.snapshotCache.clear(); this.cachedCatalog = null }
+  clearCache(): void { this.snapshotCache.clear(); this.cachedCatalog = null; this.observedAllowWalletDraw = null }
 
   peekCachedSnapshot(account: string): { snapshot: StoreBillingSnapshotResponse; cachedAtMs: number; freshness: StoreSnapshotFreshness } | null {
     const entry = this.snapshotCache.get(account.trim())
@@ -278,6 +293,7 @@ export class PlatformStoreClient {
       })
       if (res.ok) {
         const snapshot = (await res.json()) as StoreBillingSnapshotResponse
+        this.observeWalletDraw(snapshot)
         const fetchedAtMs = this.nowMs()
         if (cleanAccount !== CATALOG_PROBE_ACCOUNT) {
           this.snapshotCache.set(cleanAccount, { snapshot, cachedAtMs: fetchedAtMs })
@@ -302,25 +318,12 @@ export class PlatformStoreClient {
     return { ok: false, snapshot: null, cacheHit: false, cachedAtMs: null, freshness: this.freshnessFor(Number.POSITIVE_INFINITY), error: errText }
   }
 
-  async getLiveCatalog(
-    account?: string | null,
-    options: { bypassCache?: boolean; requestId?: string } = {},
-  ): Promise<unknown[] | null> {
-    if (!options.bypassCache && this.cachedCatalog) {
-      const ageMs = Math.max(0, this.nowMs() - this.cachedCatalog.cachedAtMs)
-      if (ageMs <= DEFAULT_CATALOG_CACHE_TTL_MS) return this.cachedCatalog.offers
-    }
+  async getLiveCatalog(account?: string | null, options: { bypassCache?: boolean; requestId?: string } = {}): Promise<unknown[] | null> {
+    if (!options.bypassCache && this.cachedCatalog && Math.max(0, this.nowMs() - this.cachedCatalog.cachedAtMs) <= DEFAULT_CATALOG_CACHE_TTL_MS) return this.cachedCatalog.offers
     const clean = account?.trim()
     const targetAccount = clean && /^acc_[a-zA-Z0-9._-]+$/.test(clean) ? clean : CATALOG_PROBE_ACCOUNT
-    const res = await this.getAccountSnapshot(targetAccount, {
-      bypassCache: true,
-      includeCatalog: true,
-      requestId: options.requestId,
-    })
-    if (res.ok && Array.isArray(res.snapshot?.catalog)) {
-      return res.snapshot.catalog
-    }
-    return this.cachedCatalog?.offers ?? null
+    const res = await this.getAccountSnapshot(targetAccount, { bypassCache: true, includeCatalog: true, requestId: options.requestId })
+    return res.ok && Array.isArray(res.snapshot?.catalog) ? res.snapshot.catalog : (this.cachedCatalog?.offers ?? null)
   }
 
   async debitUsage(request: StoreUsageDebitRequest, options: { timeoutMs?: number; requestId?: string } = {}): Promise<StoreUsageDebitResponse> {
@@ -347,6 +350,7 @@ export class PlatformStoreClient {
     if (!res.ok) throw await this.parseStoreError(res, 'STORE_DEBIT_FAILED')
     const receipt = (await res.json()) as StoreUsageDebitResponse
     if (receipt.snapshot) {
+      this.observeWalletDraw(receipt.snapshot)
       this.snapshotCache.set(request.account.trim(), { snapshot: receipt.snapshot, cachedAtMs: this.nowMs() })
     } else {
       this.invalidateAccount(request.account)
@@ -354,10 +358,7 @@ export class PlatformStoreClient {
     return receipt
   }
 
-  async getEntitlementDelivery(
-    orderId: string,
-    options: { timeoutMs?: number; requestId?: string } = {},
-  ): Promise<StoreEntitlementDeliveryResponse | null> {
+  async getEntitlementDelivery(orderId: string, options: { timeoutMs?: number; requestId?: string } = {}): Promise<StoreEntitlementDeliveryResponse | null> {
     const cleanOrderId = orderId.trim()
     if (!cleanOrderId) {
       throw new PlatformStoreClientError({ message: 'orderId is required to fetch Store entitlement delivery', status: 400, code: 'INVALID_ORDER_ID', retryable: false })
@@ -374,37 +375,36 @@ export class PlatformStoreClient {
     } catch (err) {
       throw new PlatformStoreClientError({ message: redactStoreSecret(`Store entitlement delivery fetch error: ${err instanceof Error ? err.message : String(err)}`, this.appSecret), status: null, code: 'STORE_DELIVERY_NETWORK_ERROR', retryable: true })
     }
-    if (res.status === 404) {
-      await res.body?.cancel().catch(() => {})
-      return null
-    }
+    if (res.status === 404) { await res.body?.cancel().catch(() => {}); return null }
     if (!res.ok) throw await this.parseStoreError(res, 'STORE_DELIVERY_FETCH_FAILED')
     return (await res.json()) as StoreEntitlementDeliveryResponse
   }
 
-  buildCheckoutLinks(input: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null } = {}): StoreCheckoutLinks {
+  buildCheckoutLinks(input: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null; allowWalletDraw?: boolean } = {}): StoreCheckoutLinks {
+    const allowTopUp = input.allowWalletDraw !== undefined ? input.allowWalletDraw : this.isWalletDrawAllowed()
     const checkout = new URL('/plans', this.checkoutOrigin)
     checkout.searchParams.set('appId', this.appId)
     if (input.offerId?.trim()) checkout.searchParams.set('offerId', input.offerId.trim())
     if (input.revision?.trim()) checkout.searchParams.set('revision', input.revision.trim())
     if (input.returnUrl?.trim()) checkout.searchParams.set('return_url', input.returnUrl.trim())
-    const topUp = new URL('/plans', this.checkoutOrigin)
-    topUp.searchParams.set('term', 'usage')
-    topUp.searchParams.set('appId', this.appId)
-    if (typeof input.topUpAmountYuan === 'number' && Number.isFinite(input.topUpAmountYuan) && input.topUpAmountYuan > 0) {
-      topUp.searchParams.set('amount', String(Math.floor(input.topUpAmountYuan)))
+    let topUpUrl: string | null = null
+    if (allowTopUp) {
+      const topUp = new URL('/plans', this.checkoutOrigin)
+      topUp.searchParams.set('term', 'usage')
+      topUp.searchParams.set('appId', this.appId)
+      if (typeof input.topUpAmountYuan === 'number' && Number.isFinite(input.topUpAmountYuan) && input.topUpAmountYuan > 0) topUp.searchParams.set('amount', String(Math.floor(input.topUpAmountYuan)))
+      if (input.returnUrl?.trim()) topUp.searchParams.set('return_url', input.returnUrl.trim())
+      topUpUrl = topUp.toString()
     }
-    if (input.returnUrl?.trim()) topUp.searchParams.set('return_url', input.returnUrl.trim())
     return {
       planOffersUrl: `${this.checkoutOrigin}/api/agentrouter/v1/plan-offers`,
       planOrdersApiUrl: `${this.checkoutOrigin}/api/agentrouter/v1/plan-orders`,
-      topUpsOffersUrl: `${this.checkoutOrigin}/api/agentrouter/v1/top-up-offers`,
+      topUpsOffersUrl: allowTopUp ? `${this.checkoutOrigin}/api/agentrouter/v1/top-up-offers` : null,
       checkoutUrl: checkout.toString(),
-      topUpUrl: topUp.toString(),
+      topUpUrl,
     }
   }
-
-  buildPublicCheckoutLinks(input: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null } = {}): StoreCheckoutLinks | null {
+  buildPublicCheckoutLinks(input: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null; allowWalletDraw?: boolean } = {}): StoreCheckoutLinks | null {
     return isBrowserSafeStoreOrigin(this.checkoutOrigin) ? this.buildCheckoutLinks(input) : null
   }
 }

@@ -18,6 +18,7 @@ import {
   computeCachedWorkerBufferPoints,
   emptyRemoteDebitResult,
   normalizeStoreQuotaPool,
+  resolvePlatformWalletFields,
   sortBillingPools,
   type PrepareRemoteUsageDebitInput,
   type PrepareRemoteUsageDebitResult,
@@ -28,11 +29,7 @@ import {
   type BillingOutboxDeliveryResult,
 } from '../billing-debit-outbox.ts'
 import { fetchMappedStoreCatalog, type MappedStoreCatalogResult } from '../store-catalog-mapper.ts'
-import type {
-  PlatformStoreClient,
-  StoreCheckoutLinks,
-  StoreSnapshotFreshness,
-} from '../platform-store-client.ts'
+import type { PlatformStoreClient, StoreCheckoutLinks, StoreSnapshotFreshness } from '../platform-store-client.ts'
 import { StandaloneBillingAuthority } from './standalone-authority.ts'
 import {
   DEFAULT_HYDRATE_SNAPSHOTS_CONCURRENCY,
@@ -91,14 +88,14 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     const freshness: StoreSnapshotFreshness = cached?.freshness ?? {
       window: 'unavailable', ageMs: Number.POSITIVE_INFINITY, degraded: true, authoritativeSource: 'store_cache_stale', frontdeskAllowed: false, workerPolicy: 'fail_closed',
     }
-    const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
+    const w = resolvePlatformWalletFields(storeSnap, this.storeClient, this.allowWalletDrawConfig, account.autoPlatformOverflow !== false)
     const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p))) : []
     const activePlan = storeSnap?.activePlan ?? null
     const fetchedMs = cached?.cachedAtMs ?? Date.now()
     const snapshot = BillingSnapshotSchema.parse({
       schemaVersion: '2.0', authorityMode: this.mode, appId: this.appId, subject, storeAccountId,
       billingAccountId: account.id, payerType: account.type, currency: 'CNY', pointsPerYuan: 100,
-      wallet: { localBalancePoints: 0, platformBalancePoints, effectiveTotalBalancePoints: platformBalancePoints, heldPoints: 0, autoPlatformOverflow: account.autoPlatformOverflow !== false },
+      wallet: { localBalancePoints: 0, platformBalancePoints: w.platformBalancePoints, effectiveTotalBalancePoints: w.effectiveTotalBalancePoints, heldPoints: 0, autoPlatformOverflow: w.autoPlatformOverflow, allowWalletDraw: w.allowWalletDraw },
       pools, activePlan,
       entitlements: { planId: activePlan?.planId ?? null, planName: activePlan?.planLabel ?? null, isOperator: false, values: {}, sources: {}, upgradePathByFeature: {} },
       syncMeta: { fetchedAt: storeSnap?.fetchedAt ?? new Date(fetchedMs).toISOString(), staleAfterAt: new Date(fetchedMs + this.storeClient.snapshotCacheTtlMs).toISOString(), degraded: freshness.degraded, authoritativeSource: freshness.authoritativeSource },
@@ -134,7 +131,8 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     return out
   }
 
-  override getCheckoutLinks(input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null }): StoreCheckoutLinks | null { return this.storeClient ? this.storeClient.buildPublicCheckoutLinks(input) : null }
+  override isWalletDrawAllowed(): boolean { return typeof this.storeClient?.isWalletDrawAllowed === "function" ? this.storeClient.isWalletDrawAllowed() : this.allowWalletDrawConfig }
+  override getCheckoutLinks(input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null; allowWalletDraw?: boolean }): StoreCheckoutLinks | null { return this.storeClient ? this.storeClient.buildPublicCheckoutLinks(input) : null }
   override getLiveStoreCatalog(input: { subject?: string | null; isGuest?: boolean; returnUrl?: string | null; creditsPerYuan?: number; bypassCache?: boolean } = {}): Promise<MappedStoreCatalogResult | null> {
     return fetchMappedStoreCatalog(this.storeClient, { storeAccountId: input.subject ? this.resolveStoreAccountId(input.subject, null, input.isGuest) : null, returnUrl: input.returnUrl, creditsPerYuan: input.creditsPerYuan, bypassCache: input.bypassCache })
   }
@@ -178,7 +176,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     const freshness: StoreSnapshotFreshness = lookup?.freshness ?? {
       window: 'unavailable', ageMs: Number.POSITIVE_INFINITY, degraded: true, authoritativeSource: 'store_cache_stale', frontdeskAllowed: false, workerPolicy: 'fail_closed',
     }
-    const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
+    const w = resolvePlatformWalletFields(storeSnap, this.storeClient, this.allowWalletDrawConfig, true)
     const pools = storeSnap ? sortBillingPools((storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p))) : []
     const activePlan = storeSnap?.activePlan ?? null
     const entitlements = await this.entitlementsService.resolveForSubject({
@@ -188,7 +186,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     const fetchedMs = lookup?.cachedAtMs ?? Date.now()
     const snapshot = this.buildNormalizedSnapshot({
       authorityMode: 'platform_shared', appId: local.appId, subject, storeAccountId, billingAccountId: local.billingAccountId, payerType: local.payerType,
-      localBalancePoints: 0, platformBalancePoints, effectiveTotalBalancePoints: platformBalancePoints, heldPoints: 0, autoPlatformOverflow: true,
+      localBalancePoints: 0, platformBalancePoints: w.platformBalancePoints, effectiveTotalBalancePoints: w.effectiveTotalBalancePoints, heldPoints: 0, autoPlatformOverflow: w.autoPlatformOverflow, allowWalletDraw: w.allowWalletDraw,
       pools, activePlan, entitlements, fetchedAt: storeSnap?.fetchedAt ?? new Date(fetchedMs).toISOString(),
       staleAfterAt: new Date(fetchedMs + (this.storeClient?.snapshotCacheTtlMs ?? 15_000)).toISOString(),
       degraded: freshness.degraded, authoritativeSource: freshness.authoritativeSource,
@@ -220,7 +218,8 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     const allMeters: ObjectiveMeterObservation[] = []
     const outboxIds: string[] = []
     let storeQueuedCredits = 0
-    const cachedBal = this.storeClient?.peekCachedSnapshot(storeAccountId)?.snapshot.wallet.balancePoints ?? 0
+    const cachedSnap = this.storeClient?.peekCachedSnapshot(storeAccountId)?.snapshot ?? null
+    const cachedBal = typeof this.storeClient?.isWalletDrawAllowed === "function" && !this.storeClient.isWalletDrawAllowed(cachedSnap?.wallet) ? 0 : (cachedSnap?.wallet.balancePoints ?? 0)
     const floor = computeWalletTargetReserveCredits(Math.max(0, Math.floor(cachedBal)), input.billingAccount.type, input.lanePolicy)
     for (const leg of buildSplitUsageLegs(input)) {
       const meters = buildObjectiveMetersFromUsage({
@@ -238,7 +237,7 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
 
   override async settleRemoteWorkerArrears(input: { projectId: string; subject: string; billingAccountId: string; storeAccountId?: string | null; arrearsCredits: number; lanePolicy: LaneQuotaPolicy; snapshot: BillingSnapshot }): Promise<{ settledPoints: number; receiptId: string | null }> {
     const owed = Math.max(0, Math.floor(input.arrearsCredits))
-    if (owed <= 0 || !this.storeClient || input.snapshot.wallet.autoPlatformOverflow === false) return { settledPoints: 0, receiptId: null }
+    if (owed <= 0 || !this.storeClient || (this.mode === 'hybrid' && input.snapshot.wallet.autoPlatformOverflow === false)) return { settledPoints: 0, receiptId: null }
     const storeAccountId = input.storeAccountId ?? input.snapshot.storeAccountId ?? this.resolveStoreAccountId(input.subject)
     if (!storeAccountId) return { settledPoints: 0, receiptId: null }
     let storePoolWorkerPoints = 0
@@ -251,7 +250,8 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
       if (pool.dailyAppCapPoints !== null && pool.dailyAppCapPoints !== undefined) avail = Math.min(avail, Math.max(0, pool.dailyAppCapPoints - pool.dailyAppUsedPoints))
       storePoolWorkerPoints += Math.max(0, avail)
     }
-    const storeBal = Math.max(0, Math.floor(input.snapshot.wallet.platformBalancePoints))
+    const allowWallet = input.snapshot.wallet.allowWalletDraw !== false && input.snapshot.wallet.autoPlatformOverflow !== false
+    const storeBal = allowWallet ? Math.max(0, Math.floor(input.snapshot.wallet.platformBalancePoints)) : 0
     const protectedFloorPoints = computeWalletTargetReserveCredits(storeBal, input.snapshot.payerType, input.lanePolicy)
     const storeWalletSpendable = input.lanePolicy.enabled ? Math.max(0, storeBal - protectedFloorPoints) : storeBal
     const settleTarget = Math.min(owed, storePoolWorkerPoints + storeWalletSpendable)

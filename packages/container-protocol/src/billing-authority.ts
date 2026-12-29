@@ -387,6 +387,7 @@ export const BillingSnapshotSchema = z.object({
     effectiveTotalBalancePoints: z.number().int().nonnegative().default(0),
     heldPoints: z.number().int().nonnegative().default(0),
     autoPlatformOverflow: z.boolean().default(true),
+    allowWalletDraw: z.boolean().optional(),
   }),
   /** Ordered ascending by (priority, expiresAt ASC NULLS LAST, poolId). */
   pools: z.array(BillingQuotaPoolSchema).default([]),
@@ -450,6 +451,7 @@ export interface EvaluateWaterfallDeductionInput {
   localWalletPoints: number
   platformWalletPoints?: number
   autoPlatformOverflow?: boolean
+  allowWalletDraw?: boolean
   protectedFloorPoints: number
   /** When false (gated lane), wallet spend never crosses protectedFloorPoints. */
   allowProtectedFloorDraw: boolean
@@ -675,7 +677,7 @@ export function evaluateWaterfallDeduction(
   let localWalletDebitedPoints = 0
   let platformWalletDebitedPoints = 0
 
-  if (remainingGross > 0) {
+  if (remainingGross > 0 && input.allowWalletDraw !== false) {
     const localBal = Math.max(0, Math.floor(input.localWalletPoints))
     const platformBal = input.autoPlatformOverflow !== false
       ? Math.max(0, Math.floor(input.platformWalletPoints ?? 0))

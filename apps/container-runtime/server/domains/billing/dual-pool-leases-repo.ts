@@ -279,9 +279,14 @@ export class DualPoolLeasesDomain {
       const monthlyTokensCharged = Number(projRow.usage_monthly_pass_tokens ?? 0)
       const workerArrearsCredits = Number(projRow.worker_arrears_credits ?? 0)
 
-      const effectiveBalanceCredits = remoteAuthMeta
-        ? remoteAuthMeta.snapshot.wallet.effectiveTotalBalancePoints
-        : acc.balanceCredits
+      const allowWalletDraw = remoteAuthMeta
+        ? remoteAuthMeta.snapshot.wallet.allowWalletDraw !== false
+        : (billingAuth?.isWalletDrawAllowed?.() !== false)
+      const effectiveBalanceCredits = !allowWalletDraw
+        ? 0
+        : remoteAuthMeta
+          ? remoteAuthMeta.snapshot.wallet.effectiveTotalBalancePoints
+          : acc.balanceCredits
       const activeSub = billingCtx.subscription
       const activeSubIsPoints = isPointsPoolSubscription(activeSub)
       const localLanePools =
@@ -364,6 +369,7 @@ export class DualPoolLeasesDomain {
       const buildSnap = (totals: WalletActiveLeaseTotals): LaneQuotaAccountSnapshot => ({
         payerType: billingCtx.account.type,
         totalBalanceCredits: effectiveBalanceCredits,
+        allowWalletDraw,
         overageMode: evaluated.overageMode,
         minCreditsToContinue,
         projectQuotaBlocked: evaluated.blocked,

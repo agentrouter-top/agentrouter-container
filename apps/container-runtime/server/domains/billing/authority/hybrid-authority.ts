@@ -58,6 +58,8 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     const lookup = storeAccountId && this.storeClient ? await this.storeClient.getAccountSnapshot(storeAccountId, { bypassCache: ctx.bypassCache }) : null
     const storeSnap = lookup?.snapshot ?? null
     const freshness = lookup?.freshness ?? null
+    const storeWalletDrawAllowed = typeof this.storeClient?.isWalletDrawAllowed === "function" ? this.storeClient.isWalletDrawAllowed(storeSnap?.wallet) : (this.allowWalletDrawConfig && storeSnap?.wallet?.allowWalletDraw !== false && storeSnap?.wallet?.autoPlatformOverflow !== false)
+    const effectiveAutoOverflow = local.autoPlatformOverflow && storeWalletDrawAllowed
     const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
     const storePools = storeSnap ? (storeSnap.pools ?? []).map((p) => normalizeStoreQuotaPool(p)) : []
     const localIds = new Set(local.pools.map((p) => p.poolId))
@@ -74,8 +76,8 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     const snapshot = this.buildNormalizedSnapshot({
       authorityMode: 'hybrid', appId: local.appId, subject, storeAccountId, billingAccountId: local.billingAccountId, payerType: local.payerType,
       localBalancePoints: local.localBalancePoints, platformBalancePoints,
-      effectiveTotalBalancePoints: local.localBalancePoints + (local.autoPlatformOverflow ? platformBalancePoints : 0),
-      heldPoints: local.heldPoints, autoPlatformOverflow: local.autoPlatformOverflow, pools: mergedPools, activePlan, entitlements,
+      effectiveTotalBalancePoints: !this.allowWalletDrawConfig ? 0 : local.localBalancePoints + (effectiveAutoOverflow ? platformBalancePoints : 0),
+      heldPoints: local.heldPoints, autoPlatformOverflow: effectiveAutoOverflow, allowWalletDraw: this.allowWalletDrawConfig && storeWalletDrawAllowed, pools: mergedPools, activePlan, entitlements,
       fetchedAt: storeSnap?.fetchedAt ?? new Date(fetchedMs).toISOString(),
       staleAfterAt: new Date(fetchedMs + (this.storeClient?.snapshotCacheTtlMs ?? 15_000)).toISOString(),
       degraded: Boolean(freshness?.degraded), authoritativeSource: !freshness ? 'local_pg' : freshness.degraded ? 'store_cache_stale' : 'hybrid_merged',

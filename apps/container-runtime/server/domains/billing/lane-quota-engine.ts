@@ -398,6 +398,7 @@ export function attachLaneQuotaToUsageSummary(params: {
   lanePolicy: LaneQuotaPolicy
   lanePolicySource: LaneQuotaPolicySource
   availableBalanceCredits?: number
+  allowWalletDraw?: boolean
   projRow?: Record<string, unknown>
   leases?: WalletActiveLeaseTotals
   dailyAccountTokenCap?: number
@@ -426,6 +427,7 @@ export function attachLaneQuotaToUsageSummary(params: {
   const snapshot: LaneQuotaAccountSnapshot = {
     payerType: summary.payerType,
     totalBalanceCredits,
+    ...(params.allowWalletDraw !== undefined ? { allowWalletDraw: params.allowWalletDraw } : {}),
     overageMode: summary.overageMode,
     minCreditsToContinue,
     projectQuotaBlocked: summary.blocked,
@@ -486,6 +488,7 @@ export function attachLaneQuotaToUsageSummary(params: {
 export function buildAccountBillingLaneQuota(params: {
   payerType: BillingAccountType
   balanceCredits: number
+  allowWalletDraw?: boolean
   usageQuotaPolicy: UsageQuotaPolicy | null
   evalSummary: Pick<
     ProjectUsageSummary,
@@ -525,6 +528,7 @@ export function buildAccountBillingLaneQuota(params: {
     {
       payerType: params.payerType,
       totalBalanceCredits: params.balanceCredits,
+      ...(params.allowWalletDraw !== undefined ? { allowWalletDraw: params.allowWalletDraw } : {}),
       overageMode: effectiveEval.overageMode,
       minCreditsToContinue: minCredits,
       projectQuotaBlocked: effectiveEval.blocked,
@@ -603,10 +607,12 @@ export async function assertReserveBulkWriteAllowedTx(
     [billingCtx.walletSubject],
   )
   const localAvailBal = balRes.rows[0] ? Number(balRes.rows[0].balance_credits ?? 0) : 0
-  const availBal = remoteMeta ? remoteMeta.snapshot.wallet.effectiveTotalBalancePoints : localAvailBal
+  const allowWalletDraw = remoteMeta ? remoteMeta.snapshot.wallet.allowWalletDraw !== false : (ctx.billingAuthority?.isWalletDrawAllowed?.() !== false)
+  const availBal = !allowWalletDraw ? 0 : (remoteMeta ? remoteMeta.snapshot.wallet.effectiveTotalBalancePoints : localAvailBal)
   const leasesMap = await ctx.getActiveLeaseTotalsByWalletTx(client, [billingCtx.walletSubject])
   const overlay = ctx.buildBillingOverlayFromContext(billingCtx, {
     availableBalanceCredits: availBal,
+    allowWalletDraw,
   })
   const localLanePools =
     !remoteMeta?.snapshot.pools?.length

@@ -73,6 +73,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
   protected readonly laneQuotaEnvOverride: LaneQuotaPolicyOverride | null
   protected readonly fingerprintSalt?: string
   protected readonly env?: Record<string, string | undefined>
+  protected readonly allowWalletDrawConfig: boolean
 
   constructor(options: StandaloneBillingAuthorityOptions) {
     this.pool = options.pool
@@ -87,7 +88,11 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     this.laneQuotaEnvOverride = options.laneQuotaEnvOverride ?? null
     this.fingerprintSalt = options.fingerprintSalt
     this.env = options.env
+    const rawDraw = options.env?.BILLING_ALLOW_WALLET_DRAW?.trim().toLowerCase()
+    this.allowWalletDrawConfig = options.allowWalletDraw ?? (rawDraw !== '0' && rawDraw !== 'false' && rawDraw !== 'no' && rawDraw !== 'off')
   }
+
+  isWalletDrawAllowed(): boolean { return this.allowWalletDrawConfig }
 
   protected extractAccountMeta(row: Record<string, unknown> | undefined) {
     return extractBillingAccountMeta(row)
@@ -148,8 +153,8 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     const snapshot = this.buildNormalizedSnapshot({
       authorityMode: this.mode, appId: local.appId, subject, storeAccountId: local.storeAccountId,
       billingAccountId: local.billingAccountId, payerType: local.payerType, localBalancePoints: local.localBalancePoints,
-      platformBalancePoints: 0, effectiveTotalBalancePoints: local.localBalancePoints, heldPoints: local.heldPoints,
-      autoPlatformOverflow: local.autoPlatformOverflow, pools: local.pools, activePlan: local.activePlan, entitlements,
+      platformBalancePoints: 0, effectiveTotalBalancePoints: this.allowWalletDrawConfig ? local.localBalancePoints : 0, heldPoints: local.heldPoints,
+      autoPlatformOverflow: this.allowWalletDrawConfig ? local.autoPlatformOverflow : false, allowWalletDraw: this.allowWalletDrawConfig, pools: local.pools, activePlan: local.activePlan, entitlements,
       fetchedAt: new Date(nowMs).toISOString(), staleAfterAt: new Date(nowMs + 15_000).toISOString(), degraded: false, authoritativeSource: 'local_pg',
     })
     return { snapshot, freshness: null, storeAccountId: local.storeAccountId }
@@ -236,7 +241,7 @@ export class StandaloneBillingAuthority implements BillingAuthority {
     const deduction = evaluateWaterfallDeduction({
       amountPoints: input.amountPoints, isGatedLane, pools: input.extraPools ? [...snapshot.pools, ...input.extraPools] : snapshot.pools,
       localWalletPoints: snapshot.wallet.localBalancePoints, platformWalletPoints: platformBal,
-      autoPlatformOverflow: snapshot.wallet.autoPlatformOverflow, protectedFloorPoints, allowProtectedFloorDraw: !isGatedLane,
+      autoPlatformOverflow: snapshot.wallet.autoPlatformOverflow, allowWalletDraw: snapshot.wallet.allowWalletDraw !== false, protectedFloorPoints, allowProtectedFloorDraw: !isGatedLane,
     })
     return { snapshot, deduction, laneQuotaPolicy, protectedFloorPoints }
   }

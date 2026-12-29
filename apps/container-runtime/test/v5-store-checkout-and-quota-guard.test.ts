@@ -141,7 +141,8 @@ describe('XuZhang Prod Store Checkout CTAs & Quota Guard ¥0.00 Hardening', () =
       returnUrl: 'https://xuzhang.agentrouter.top/projects/prj_1',
     })
 
-    const topUp = new URL(links.topUpUrl)
+    expect(links.topUpUrl).toBeTruthy()
+    const topUp = new URL(links.topUpUrl!)
     expect(topUp.origin).toBe('https://api.agentrouter.top')
     expect(topUp.pathname).toBe('/plans')
     expect(topUp.searchParams.get('term')).toBe('usage')
