@@ -148,6 +148,14 @@ export async function runSshSearch(
           truncated: parsed.truncated || rgRes.truncated,
         }
       }
+      const rgMissing =
+        rgRes.exitCode === 127 || /rg:.*not found|command not found/i.test(rgRes.stderr)
+      if (!rgMissing) {
+        throw new SshWorkspaceError(
+          'exec_error',
+          `ssh_search (rg) failed (exit=${rgRes.exitCode}): ${rgRes.stderr.trim() || rgRes.stdout.trim()}`,
+        )
+      }
       const grepRes = await session.exec(grepCmd, {
         timeoutMs: 20_000,
         maxOutputBytes: 256 * 1024,

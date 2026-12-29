@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -79,5 +79,59 @@ describe('ssh-workspace zero-dep OpenSSH ControlMaster multiplexed driver', () =
     expect(calls).toHaveLength(4)
     expect(calls[3]!.args).toContain('-O')
     expect(calls[3]!.args).toContain('exit')
+  })
+
+  it('fails fast on in-memory privateKey without privateKeyPath, merges knownHostsPath+Entries, and cleans ephemeral artifacts on connect failure', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ar-ssh-mux-hard-'))
+    tempDirs.push(dir)
+    const khPath = path.join(dir, 'base_known_hosts')
+    await writeFile(khPath, 'a.example.com ssh-ed25519 AAAAbase\n', 'utf8')
+
+    let seenMergedKh = ''
+    const failingDriver = createOpenSshMuxTransportDriver({
+      controlSocketDir: dir,
+      execFileFn: async (_file, args) => {
+        const khArg = args.find((a) => a.startsWith('UserKnownHostsFile='))
+        if (khArg) {
+          seenMergedKh = await readFile(khArg.slice('UserKnownHostsFile='.length), 'utf8')
+        }
+        return { exitCode: 255, stdout: '', stderr: 'Host key verification failed.' }
+      },
+    })
+    const pool = new SshWorkspacePool({ driver: failingDriver, reapIntervalMs: 0 })
+
+    // In-memory privateKey without privateKeyPath fails fast with invalid_target
+    await expect(
+      new SshWorkspace({
+        pool,
+        target: {
+          host: 'srv.example.com',
+          username: 'deploy',
+          workspaceRoot: '/srv/app',
+          knownHostsPath: khPath,
+          privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----',
+        },
+      }).exec({ command: 'uptime' }),
+    ).rejects.toMatchObject({ code: 'invalid_target' })
+
+    // Both knownHostsPath + knownHostsEntries are merged, AND ephemeral file is removed on connect failure
+    await expect(
+      new SshWorkspace({
+        pool,
+        target: {
+          host: 'srv.example.com',
+          username: 'deploy',
+          workspaceRoot: '/srv/app',
+          knownHostsPath: khPath,
+          knownHostsEntries: ['b.example.com ssh-ed25519 AAAAextra'],
+        },
+      }).exec({ command: 'uptime' }),
+    ).rejects.toBeInstanceOf(SshHostKeyError)
+
+    expect(seenMergedKh).toContain('a.example.com ssh-ed25519 AAAAbase')
+    expect(seenMergedKh).toContain('b.example.com ssh-ed25519 AAAAextra')
+    const remaining = (await readdir(dir)).filter((f) => f.startsWith('kh-') || f.startsWith('ctl-'))
+    expect(remaining).toEqual([])
+    await pool.closeAll()
   })
 })

@@ -1,7 +1,7 @@
 // Zero-dependency OpenSSH `ControlMaster` persistent multiplexed transport driver (`shell: false`).
 // Works immediately on Linux/WSL2/macOS/OpenSSH without installing native npm packages.
 import crypto from 'node:crypto'
-import { mkdir, rm, writeFile as fsWriteFile } from 'node:fs/promises'
+import { mkdir, readFile as fsReadFile, rm, writeFile as fsWriteFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -82,13 +82,19 @@ function buildPythonFileBridgeSftp(
   execCommand: (cmd: string, opts?: SshExecOptions) => Promise<SshExecResult>,
 ): SshSftpSession {
   const runJson = async <T>(script: string, args: readonly string[]): Promise<T> => {
+    const wrapped = `import errno,json,sys\ntry:\n${script
+      .split('\n')
+      .map((l) => ` ${l}`)
+      .join('\n')}\nexcept OSError as e:\n sys.stderr.write("AR_ERRNO:" + (errno.errorcode.get(e.errno, "EIO")) + ":" + str(e) + "\\n")\n sys.exit(1)`
     const quotedArgs = args.map((a) => posixShellQuote(a)).join(' ')
-    const cmd = `python3 -c ${posixShellQuote(script)} ${quotedArgs}`
+    const cmd = `python3 -c ${posixShellQuote(wrapped)} ${quotedArgs}`
     const res = await execCommand(cmd, { timeoutMs: 20_000, maxOutputBytes: 4 * 1024 * 1024 })
     if (res.exitCode !== 0) {
+      const errMatch = res.stderr.match(/AR_ERRNO:([A-Z0-9_]+):/)
       throw new SshWorkspaceError(
         'sftp_error',
         `Remote file op failed (exit=${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`,
+        errMatch ? { causeCode: errMatch[1] } : undefined,
       )
     }
     return JSON.parse(res.stdout) as T
@@ -97,8 +103,17 @@ function buildPythonFileBridgeSftp(
   return {
     async stat(remotePath: string): Promise<SshStatEntry> {
       const py =
-        'import json,os,stat,sys; s=os.lstat(sys.argv[1]); print(json.dumps({"size":s.st_size,"mode":s.st_mode,"mtimeMs":s.st_mtime*1000,"isDirectory":stat.S_ISDIR(s.st_mode),"isFile":stat.S_ISREG(s.st_mode),"isSymbolicLink":stat.S_ISLNK(s.st_mode)}))'
+        'import os,stat; s=os.stat(sys.argv[1]); print(json.dumps({"size":s.st_size,"mode":s.st_mode,"mtimeMs":s.st_mtime*1000,"isDirectory":stat.S_ISDIR(s.st_mode),"isFile":stat.S_ISREG(s.st_mode),"isSymbolicLink":stat.S_ISLNK(s.st_mode)}))'
       return runJson<SshStatEntry>(py, [remotePath])
+    },
+    async lstat(remotePath: string): Promise<SshStatEntry> {
+      const py =
+        'import os,stat; s=os.lstat(sys.argv[1]); print(json.dumps({"size":s.st_size,"mode":s.st_mode,"mtimeMs":s.st_mtime*1000,"isDirectory":stat.S_ISDIR(s.st_mode),"isFile":stat.S_ISREG(s.st_mode),"isSymbolicLink":stat.S_ISLNK(s.st_mode)}))'
+      return runJson<SshStatEntry>(py, [remotePath])
+    },
+    async realpath(remotePath: string): Promise<string> {
+      const py = 'import os; os.lstat(sys.argv[1]); print(json.dumps(os.path.realpath(sys.argv[1])))'
+      return runJson<string>(py, [remotePath])
     },
     async readdir(remotePath: string): Promise<SshDirEntry[]> {
       const py =
@@ -176,6 +191,13 @@ export function createOpenSshMuxTransportDriver(
       const username = assertSafeSshUser(target.username)
       const strictMode = target.strictHostKeyChecking ?? 'strict'
 
+      if ((target.privateKey !== undefined || target.passphrase !== undefined) && !target.privateKeyPath) {
+        throw new SshWorkspaceError(
+          'invalid_target',
+          'OpenSSH mux driver does not accept in-memory privateKey/passphrase without privateKeyPath (use ssh2 driver or supply privateKeyPath)',
+        )
+      }
+
       const hasInlineKnownHosts = (target.knownHostsEntries?.length ?? 0) > 0
       if (strictMode === 'strict' && !target.knownHostsPath && !hasInlineKnownHosts) {
         throw new SshHostKeyError(
@@ -194,9 +216,23 @@ export function createOpenSshMuxTransportDriver(
       const controlPath = path.join(socketDir, `ctl-${hash}-${seq}.sock`)
       let ephemeralKnownHostsPath: string | null = null
       let effectiveKnownHostsPath = target.knownHostsPath
-      if (!effectiveKnownHostsPath && hasInlineKnownHosts) {
+      if (hasInlineKnownHosts) {
+        const mergedLines: string[] = []
+        if (target.knownHostsPath) {
+          try {
+            const existingContent = await fsReadFile(target.knownHostsPath, 'utf8')
+            mergedLines.push(existingContent.trimEnd())
+          } catch (err) {
+            throw new SshHostKeyError(
+              'host_key_unverified',
+              `Cannot read known_hosts file (${target.knownHostsPath}): ${err instanceof Error ? err.message : String(err)}`,
+              { host, port },
+            )
+          }
+        }
+        mergedLines.push(...target.knownHostsEntries!)
         ephemeralKnownHostsPath = path.join(socketDir, `kh-${hash}-${seq}`)
-        await fsWriteFile(ephemeralKnownHostsPath, `${target.knownHostsEntries!.join('\n')}\n`, {
+        await fsWriteFile(ephemeralKnownHostsPath, `${mergedLines.filter(Boolean).join('\n')}\n`, {
           mode: 0o600,
         })
         effectiveKnownHostsPath = ephemeralKnownHostsPath
@@ -215,26 +251,39 @@ export function createOpenSshMuxTransportDriver(
       })
       const destination = `${username}@${host}`
 
-      const masterRes = await execFileBounded(
-        sshBin,
-        [
-          '-M',
-          '-N',
-          '-f',
-          '-o',
-          'ControlMaster=yes',
-          '-o',
-          `ControlPersist=${controlPersistSec}s`,
-          ...baseArgs,
-          destination,
-        ],
-        {
-          timeoutMs: target.readyTimeoutMs ?? 15_000,
-          maxOutputBytes: 16 * 1024,
-          execFileFn: options.execFileFn,
-        },
-      )
+      const cleanupConnectArtifacts = async () => {
+        await rm(controlPath, { force: true }).catch(() => {})
+        if (ephemeralKnownHostsPath) {
+          await rm(ephemeralKnownHostsPath, { force: true }).catch(() => {})
+        }
+      }
+      let masterRes: SshExecResult
+      try {
+        masterRes = await execFileBounded(
+          sshBin,
+          [
+            '-M',
+            '-N',
+            '-f',
+            '-o',
+            'ControlMaster=yes',
+            '-o',
+            `ControlPersist=${controlPersistSec}s`,
+            ...baseArgs,
+            destination,
+          ],
+          {
+            timeoutMs: target.readyTimeoutMs ?? 15_000,
+            maxOutputBytes: 16 * 1024,
+            execFileFn: options.execFileFn,
+          },
+        )
+      } catch (err) {
+        await cleanupConnectArtifacts()
+        throw err
+      }
       if (masterRes.exitCode !== 0) {
+        await cleanupConnectArtifacts()
         const cleanErr = redactSshSecrets(masterRes.stderr || masterRes.stdout)
         if (/host key verification failed|offending .* key/i.test(cleanErr)) {
           throw new SshHostKeyError(

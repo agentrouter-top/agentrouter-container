@@ -7,6 +7,36 @@ import {
   type SshStatEntry,
 } from './types.ts'
 
+function extractSftpCauseCode(err: unknown): string | undefined {
+  const e = err as (NodeJS.ErrnoException & { code?: string | number }) | undefined
+  if (typeof e?.code === 'string') return e.code
+  // SFTP v3 status code 2 = NO_SUCH_FILE, 3 = PERMISSION_DENIED
+  if (e?.code === 2) return 'ENOENT'
+  if (e?.code === 3) return 'EACCES'
+  const msg = err instanceof Error ? err.message : ''
+  if (/no such file|enoent/i.test(msg)) return 'ENOENT'
+  if (/permission denied|eacces/i.test(msg)) return 'EACCES'
+  return undefined
+}
+
+function mapStats(stats: {
+  size: number
+  mode: number
+  mtime: number
+  isDirectory(): boolean
+  isFile(): boolean
+  isSymbolicLink(): boolean
+}): SshStatEntry {
+  return {
+    size: Number(stats.size ?? 0),
+    mode: Number(stats.mode ?? 0),
+    mtimeMs: Number(stats.mtime ?? 0) * 1000,
+    isDirectory: Boolean(stats.isDirectory()),
+    isFile: Boolean(stats.isFile()),
+    isSymbolicLink: Boolean(stats.isSymbolicLink()),
+  }
+}
+
 export function wrapSsh2Sftp(rawSftp: Ssh2SftpLike): SshSftpSession {
   return {
     stat(remotePath: string): Promise<SshStatEntry> {
@@ -17,19 +47,54 @@ export function wrapSsh2Sftp(rawSftp: Ssh2SftpLike): SshSftpSession {
               new SshWorkspaceError(
                 'sftp_error',
                 `SFTP stat failed for ${remotePath}: ${err?.message ?? 'missing stats'}`,
-                { causeCode: (err as NodeJS.ErrnoException | undefined)?.code },
+                { causeCode: extractSftpCauseCode(err) },
               ),
             )
             return
           }
-          resolve({
-            size: Number(stats.size ?? 0),
-            mode: Number(stats.mode ?? 0),
-            mtimeMs: Number(stats.mtime ?? 0) * 1000,
-            isDirectory: Boolean(stats.isDirectory()),
-            isFile: Boolean(stats.isFile()),
-            isSymbolicLink: Boolean(stats.isSymbolicLink()),
-          })
+          resolve(mapStats(stats))
+        })
+      })
+    },
+
+    lstat(remotePath: string): Promise<SshStatEntry> {
+      return new Promise((resolve, reject) => {
+        const fn = typeof rawSftp.lstat === 'function' ? rawSftp.lstat.bind(rawSftp) : rawSftp.stat.bind(rawSftp)
+        fn(remotePath, (err, stats) => {
+          if (err || !stats) {
+            reject(
+              new SshWorkspaceError(
+                'sftp_error',
+                `SFTP lstat failed for ${remotePath}: ${err?.message ?? 'missing stats'}`,
+                { causeCode: extractSftpCauseCode(err) },
+              ),
+            )
+            return
+          }
+          resolve(mapStats(stats))
+        })
+      })
+    },
+
+    realpath(remotePath: string): Promise<string> {
+      if (typeof rawSftp.realpath !== 'function') {
+        return Promise.reject(
+          new SshWorkspaceError('sftp_error', `SFTP realpath unsupported by driver for ${remotePath}`),
+        )
+      }
+      return new Promise((resolve, reject) => {
+        rawSftp.realpath!(remotePath, (err, absPath) => {
+          if (err || !absPath) {
+            reject(
+              new SshWorkspaceError(
+                'sftp_error',
+                `SFTP realpath failed for ${remotePath}: ${err?.message ?? 'missing path'}`,
+                { causeCode: extractSftpCauseCode(err) },
+              ),
+            )
+            return
+          }
+          resolve(absPath)
         })
       })
     },

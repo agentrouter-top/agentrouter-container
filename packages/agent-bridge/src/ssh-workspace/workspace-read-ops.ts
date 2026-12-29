@@ -6,10 +6,12 @@ import {
   sha256Hex,
 } from './host-key-and-safety.ts'
 import type { SshWorkspacePool } from './pool.ts'
-import type {
-  SshApprovalVerifier,
-  SshPolicyMode,
-  SshWorkspaceTarget,
+import {
+  SshWorkspaceError,
+  type SshApprovalVerifier,
+  type SshPolicyMode,
+  type SshSftpSession,
+  type SshWorkspaceTarget,
 } from './types.ts'
 
 const DEFAULT_READ_MAX_BYTES = 256 * 1024
@@ -70,6 +72,73 @@ export interface SshListDirResult {
   truncated: boolean
 }
 
+export function isSftpNotFoundError(err: unknown): boolean {
+  if (!(err instanceof SshWorkspaceError) || err.code !== 'sftp_error') return false
+  return err.details?.causeCode === 'ENOENT'
+}
+
+function isPathInsideCanonicalRoot(canonicalRoot: string, candidate: string): boolean {
+  const root = path.posix.normalize(canonicalRoot).replace(/\/+$/, '') || '/'
+  const norm = path.posix.normalize(candidate).replace(/\/+$/, '') || '/'
+  const prefix = root === '/' ? '/' : `${root}/`
+  return norm === root || norm.startsWith(prefix)
+}
+
+/**
+ * Verify remote canonical `realpath` containment inside `realpath(workspaceRoot)`.
+ * Blocks symlink escapes (`workspaceRoot/link -> /etc`) for reads, listings, edits, and writes.
+ */
+export async function assertRemoteRealpathContained(
+  sftp: SshSftpSession,
+  workspaceRoot: string,
+  targetAbsPath: string,
+  options: { rejectTargetSymlink?: boolean; allowMissingLeaf?: boolean } = {},
+): Promise<{ canonicalRoot: string; existed: boolean }> {
+  const canonicalRoot = await sftp.realpath(workspaceRoot)
+  try {
+    const lst = await sftp.lstat(targetAbsPath)
+    if (options.rejectTargetSymlink && lst.isSymbolicLink) {
+      throw new SshWorkspaceError(
+        'invalid_path',
+        `Refusing to mutate symbolic link target: ${targetAbsPath}`,
+      )
+    }
+    const realTarget = await sftp.realpath(targetAbsPath)
+    if (!isPathInsideCanonicalRoot(canonicalRoot, realTarget)) {
+      throw new SshWorkspaceError(
+        'invalid_path',
+        `Remote symlink target escapes workspaceRoot (${canonicalRoot}): ${targetAbsPath}`,
+      )
+    }
+    return { canonicalRoot, existed: true }
+  } catch (err) {
+    if (!options.allowMissingLeaf || !isSftpNotFoundError(err)) {
+      throw err
+    }
+  }
+
+  // Leaf does not exist yet (writeFile create): verify deepest existing ancestor stays inside canonicalRoot.
+  let ancestor = path.posix.dirname(targetAbsPath)
+  while (ancestor && ancestor !== '/' && ancestor.length >= workspaceRoot.length) {
+    try {
+      const realAnc = await sftp.realpath(ancestor)
+      if (!isPathInsideCanonicalRoot(canonicalRoot, realAnc)) {
+        throw new SshWorkspaceError(
+          'invalid_path',
+          `Remote parent symlink escapes workspaceRoot (${canonicalRoot}): ${ancestor}`,
+        )
+      }
+      return { canonicalRoot, existed: false }
+    } catch (err) {
+      if (!isSftpNotFoundError(err)) throw err
+      const next = path.posix.dirname(ancestor)
+      if (next === ancestor) break
+      ancestor = next
+    }
+  }
+  return { canonicalRoot, existed: false }
+}
+
 function isLikelyBinaryBuffer(buf: Buffer): boolean {
   const sampleLen = Math.min(buf.length, 4096)
   for (let i = 0; i < sampleLen; i += 1) {
@@ -90,6 +159,7 @@ export async function runSshReadFile(
     ctx.target,
     async (session) => {
       const sftp = await session.getSftp()
+      await assertRemoteRealpathContained(sftp, ctx.target.workspaceRoot, resolved.absolutePath)
       const { data, truncated } = await sftp.readFile(resolved.absolutePath, maxBytes)
       const digest = sha256Hex(data)
       if (isLikelyBinaryBuffer(data)) {
@@ -149,6 +219,7 @@ export async function runSshListDir(
     ctx.target,
     async (session) => {
       const sftp = await session.getSftp()
+      await assertRemoteRealpathContained(sftp, ctx.target.workspaceRoot, resolved.absolutePath)
       const entries: SshListDirEntry[] = []
       let truncated = false
 

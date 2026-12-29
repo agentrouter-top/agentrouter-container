@@ -12,10 +12,11 @@ import {
 } from '../../src/ssh-workspace/index.ts'
 
 export interface MemNode {
-  kind: 'file' | 'dir'
+  kind: 'file' | 'dir' | 'symlink'
   content: Buffer
   mode: number
   mtimeSec: number
+  symlinkTarget?: string
 }
 
 export class MockSsh2Channel extends EventEmitter implements Ssh2ChannelLike {
@@ -40,6 +41,8 @@ export class MockSsh2Server {
   execCommands: string[] = []
   failNextRename = false
   rgAvailable = true
+  rgExitCodeOverride: number | null = null
+  deniedPaths = new Set<string>()
   execHandler?: (cmd: string, ch: MockSsh2Channel, client: MockSsh2Client) => void
 
   constructor(hostKeyLabel = 'mock-server-ed25519') {
@@ -52,7 +55,17 @@ export class MockSsh2Server {
 
   mkdirSync(p: string) {
     const norm = path.posix.normalize(p).replace(/\/+$/, '') || '/'
-    this.fs.set(norm, { kind: 'dir', content: Buffer.alloc(0), mode: 0o755, mtimeSec: 1_760_000_000 })
+    const parts = norm.split('/').filter(Boolean)
+    let cur = ''
+    for (const seg of parts) {
+      cur = `${cur}/${seg}`
+      if (!this.fs.has(cur)) {
+        this.fs.set(cur, { kind: 'dir', content: Buffer.alloc(0), mode: 0o755, mtimeSec: 1_760_000_000 })
+      }
+    }
+    if (norm === '/') {
+      this.fs.set('/', { kind: 'dir', content: Buffer.alloc(0), mode: 0o755, mtimeSec: 1_760_000_000 })
+    }
   }
 
   writeFileSync(p: string, data: string | Buffer, mode = 0o644) {
@@ -61,6 +74,39 @@ export class MockSsh2Server {
     if (!this.fs.has(parent)) this.mkdirSync(parent)
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8')
     this.fs.set(norm, { kind: 'file', content: buf, mode, mtimeSec: 1_760_000_000 })
+  }
+
+  symlinkSync(linkPath: string, targetPath: string) {
+    const norm = path.posix.normalize(linkPath)
+    const parent = path.posix.dirname(norm)
+    if (!this.fs.has(parent)) this.mkdirSync(parent)
+    this.fs.set(norm, {
+      kind: 'symlink',
+      content: Buffer.alloc(0),
+      mode: 0o777,
+      mtimeSec: 1_760_000_000,
+      symlinkTarget: targetPath,
+    })
+  }
+
+  resolveRealpath(rawPath: string): string | null {
+    const norm = path.posix.normalize(rawPath).replace(/\/+$/, '') || '/'
+    const parts = norm.split('/').filter(Boolean)
+    let cur = ''
+    for (let i = 0; i < parts.length; i += 1) {
+      cur = `${cur}/${parts[i]}`
+      const node = this.fs.get(cur)
+      if (!node) return null
+      if (node.kind === 'symlink' && node.symlinkTarget) {
+        const nextTarget = node.symlinkTarget.startsWith('/')
+          ? node.symlinkTarget
+          : path.posix.resolve(path.posix.dirname(cur), node.symlinkTarget)
+        const rest = parts.slice(i + 1)
+        const combined = rest.length > 0 ? path.posix.join(nextTarget, ...rest) : nextTarget
+        return this.resolveRealpath(combined)
+      }
+    }
+    return cur || '/'
   }
 
   createClient(): MockSsh2Client {
@@ -114,15 +160,37 @@ export class MockSsh2Client extends EventEmitter implements Ssh2ClientLike {
       mtime: n.mtimeSec,
       isDirectory: () => n.kind === 'dir',
       isFile: () => n.kind === 'file',
-      isSymbolicLink: () => false,
+      isSymbolicLink: () => n.kind === 'symlink',
     })
 
     const sftp: Ssh2SftpLike = {
       stat: (p, done) => {
         if (!this.connected) return done(new Error('Connection closed'))
-        const node = fsMap.get(path.posix.normalize(p))
+        const norm = path.posix.normalize(p)
+        if (server.deniedPaths.has(norm)) return done(Object.assign(new Error(`EACCES: ${p}`), { code: 'EACCES' }))
+        const real = server.resolveRealpath(norm)
+        const node = real ? fsMap.get(real) : undefined
         if (!node) return done(Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' }))
         done(null, mkStats(node))
+      },
+      lstat: (p, done) => {
+        if (!this.connected) return done(new Error('Connection closed'))
+        const norm = path.posix.normalize(p)
+        if (server.deniedPaths.has(norm)) return done(Object.assign(new Error(`EACCES: ${p}`), { code: 'EACCES' }))
+        // POSIX lstat(2) resolves parent directory symlinks and inspects the final entry without dereferencing it.
+        const parentReal = norm === '/' ? '/' : server.resolveRealpath(path.posix.dirname(norm))
+        const lookup = norm === '/' ? '/' : parentReal ? path.posix.join(parentReal, path.posix.basename(norm)) : null
+        const node = lookup ? fsMap.get(lookup) : undefined
+        if (!node) return done(Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' }))
+        done(null, mkStats(node))
+      },
+      realpath: (p, done) => {
+        if (!this.connected) return done(new Error('Connection closed'))
+        const norm = path.posix.normalize(p)
+        if (server.deniedPaths.has(norm)) return done(Object.assign(new Error(`EACCES: ${p}`), { code: 'EACCES' }))
+        const real = server.resolveRealpath(norm)
+        if (!real) return done(Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' }))
+        done(null, real)
       },
       readdir: (p, done) => {
         if (!this.connected) return done(new Error('Connection closed'))
@@ -207,6 +275,11 @@ export class MockSsh2Client extends EventEmitter implements Ssh2ClientLike {
 
     queueMicrotask(() => {
       if (command.startsWith("'rg'")) {
+        if (this.server.rgExitCodeOverride !== null) {
+          ch.stderr.emit('data', 'regex parse error\n')
+          ch.emit('close', this.server.rgExitCodeOverride)
+          return
+        }
         if (!this.server.rgAvailable) {
           ch.stderr.emit('data', 'sh: rg: not found\n')
           ch.emit('close', 127)

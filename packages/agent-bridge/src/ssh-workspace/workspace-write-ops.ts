@@ -13,7 +13,11 @@ import {
   type SshActionApproval,
   type SshSftpSession,
 } from './types.ts'
-import type { SshWorkspaceContext } from './workspace-read-ops.ts'
+import {
+  assertRemoteRealpathContained,
+  isSftpNotFoundError,
+  type SshWorkspaceContext,
+} from './workspace-read-ops.ts'
 
 const DEFAULT_WRITE_MAX_BYTES = 2 * 1024 * 1024
 
@@ -73,7 +77,13 @@ async function ensureRemoteParentDirs(
   for (const seg of rel.split('/').filter(Boolean)) {
     current = path.posix.join(current, seg)
     try {
-      const st = await sftp.stat(current)
+      const st = await sftp.lstat(current)
+      if (st.isSymbolicLink) {
+        throw new SshWorkspaceError(
+          'invalid_path',
+          `Refusing to traverse symbolic link parent directory during write: ${current}`,
+        )
+      }
       if (!st.isDirectory) {
         throw new SshWorkspaceError(
           'sftp_error',
@@ -81,7 +91,7 @@ async function ensureRemoteParentDirs(
         )
       }
     } catch (err) {
-      if (err instanceof SshWorkspaceError && err.message.includes('not a directory')) throw err
+      if (!isSftpNotFoundError(err)) throw err
       await sftp.mkdir(current, 0o755)
     }
   }
@@ -140,7 +150,10 @@ export async function runSshEditFile(
     ctx.target,
     async (session) => {
       const sftp = await session.getSftp()
-      const st = await sftp.stat(resolved.absolutePath)
+      await assertRemoteRealpathContained(sftp, ctx.target.workspaceRoot, resolved.absolutePath, {
+        rejectTargetSymlink: true,
+      })
+      const st = await sftp.lstat(resolved.absolutePath)
       const { data, truncated } = await sftp.readFile(resolved.absolutePath, DEFAULT_WRITE_MAX_BYTES)
       if (truncated) {
         throw new SshWorkspaceError(
@@ -230,19 +243,34 @@ export async function runSshWriteFile(
     ctx.target,
     async (session) => {
       const sftp = await session.getSftp()
-      let existed = false
+      const { existed } = await assertRemoteRealpathContained(
+        sftp,
+        ctx.target.workspaceRoot,
+        resolved.absolutePath,
+        { rejectTargetSymlink: true, allowMissingLeaf: true },
+      )
       let prevText = ''
       let prevSha: string | null = null
       let prevMode: number | undefined
-      try {
-        const st = await sftp.stat(resolved.absolutePath)
-        existed = true
+      if (existed) {
+        const st = await sftp.lstat(resolved.absolutePath)
+        if (st.isDirectory) {
+          throw new SshWorkspaceError(
+            'sftp_error',
+            `Cannot write file over directory: ${resolved.relativePath}`,
+            { causeCode: 'EISDIR' },
+          )
+        }
         prevMode = st.mode ? st.mode & 0o777 : undefined
         const prevRead = await sftp.readFile(resolved.absolutePath, DEFAULT_WRITE_MAX_BYTES)
+        if (prevRead.truncated) {
+          throw new SshWorkspaceError(
+            'file_too_large',
+            `Existing file ${resolved.relativePath} exceeds max writable size (${DEFAULT_WRITE_MAX_BYTES} bytes)`,
+          )
+        }
         prevSha = sha256Hex(prevRead.data)
         prevText = prevRead.data.toString('utf8')
-      } catch {
-        existed = false
       }
       if (input.expectedSha256 === null && existed) {
         throw new SshConflictError(

@@ -92,6 +92,7 @@ describe('ssh-workspace strict host-key verification & safety primitives', () =>
         `[custom.example.com]:2222 ssh-ed25519 ${serverKey.b64}`,
         `${hashedEntry} ssh-ed25519 ${serverKey.b64}`,
         `* ssh-ed25519 ${wrongKey.b64}`, // Wildcard MUST be ignored in strict mode!
+        `@cert-authority ca.example.com ssh-ed25519 ${serverKey.b64}`, // CA line MUST NOT authorize raw host key!
         `@revoked revoked.example.com ssh-ed25519 ${serverKey.b64}`,
       ].join('\n'),
       'utf8',
@@ -135,6 +136,25 @@ describe('ssh-workspace strict host-key verification & safety primitives', () =>
       expect(err).toBeInstanceOf(SshHostKeyError)
       expect((err as SshHostKeyError).code).toBe('host_key_revoked')
     }
+
+    // @cert-authority line must NEVER match raw host key verification
+    expect(() =>
+      verifyPresentedHostKey(serverKey.blob, {
+        host: 'ca.example.com',
+        port: 22,
+        knownHostsPath: khPath,
+      }),
+    ).toThrow(SshHostKeyError)
+
+    // Unreadable explicit knownHostsPath MUST fail closed even when pinnedHostKeyFingerprints is set!
+    expect(() =>
+      verifyPresentedHostKey(serverKey.blob, {
+        host: 'app.example.com',
+        port: 22,
+        knownHostsPath: path.join(dir, 'does-not-exist-known_hosts'),
+        pinnedHostKeyFingerprints: [serverKey.fingerprint],
+      }),
+    ).toThrow(SshHostKeyError)
   })
 
   it('enforces remote workspaceRoot containment, POSIX quoting, env safety, and zero credential leaks', () => {
@@ -198,29 +218,59 @@ describe('ssh-workspace strict host-key verification & safety primitives', () =>
     // Safe read-only inspection commands
     for (const cmd of [
       'systemctl status nginx.service',
+      'systemctl --no-pager is-active app.service',
+      'journalctl -u nginx -n 50 --no-pager',
       'docker ps -a',
-      'docker compose ps',
+      'docker compose -f compose.yml logs --tail 50 api',
+      'docker compose -p demo ps',
       'docker stats --no-stream',
       'nginx -t',
       'df -h',
       'free -m',
+      'date -u +%Y-%m-%d',
+      'hostname -f',
+      'rg -n hello src',
       'git status --short',
       'git log -n 5 --oneline',
+      'git branch --show-current',
       'tail -n 50 /var/log/nginx/error.log',
       'uptime',
     ]) {
       expect(classifyShellCommand({ command: cmd }).tier, `expected read_only: ${cmd}`).toBe('read_only')
     }
 
-    // Chaining, redirection, streaming, mutating subcommands -> approval_required!
+    // Chaining, redirection, streaming, flag-spoofing, and mutating subcommands -> approval_required!
     for (const cmd of [
+      'rg --pre /bin/sh hello src',
+      'rg --pre=/bin/sh hello src',
+      'date -s 2026-01-01',
+      'date --set=2026-01-01',
+      'date 12291200',
+      'hostname pwned-host',
+      'hostname -F /tmp/name',
+      'systemctl -H status stop nginx',
+      'systemctl --host=status stop nginx',
       'systemctl status nginx; rm -rf /tmp/x',
       'systemctl restart nginx.service',
+      'journalctl --vacuum-size=1M',
+      'journalctl --rotate',
+      'journalctl --flush',
       'nginx -s reload',
-      'docker compose up -d',
+      'docker compose -p ps up -d',
+      'docker compose -f compose.yml logs -tf api',
+      'docker compose config --output /tmp/out.yml',
+      'docker compose config -o /tmp/out.yml',
+      'docker logs -tf api',
       'docker logs -f api',
       'tail -f /var/log/syslog',
       'git -c core.pager=sh log',
+      'git -ccore.pager=sh log',
+      'git --exec-path=/tmp log',
+      'git --git-dir=/etc status',
+      'git diff --output=/tmp/pwn',
+      'git log --ext-diff',
+      'git branch -C main backup',
+      'git tag -f v1',
       'git push origin main',
       'cat /etc/hosts | wc -l',
       'df -h > /tmp/out',
@@ -235,6 +285,7 @@ describe('ssh-workspace strict host-key verification & safety primitives', () =>
     // Critical destructive patterns -> hard-denied even in trusted_operator mode!
     for (const bad of [
       'rm -rf /',
+      'rm --no-preserve-root -rf /',
       'rm -rf /*',
       ':(){ :|:& };:',
       'mkfs.ext4 /dev/sda1',

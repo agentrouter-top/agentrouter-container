@@ -225,7 +225,7 @@ function evaluateKnownHostsLines(
     if (!constantTimeBufferEqual(presentedSha256, entrySha256)) continue
     if (marker === '@revoked') {
       matchedRevoked = true
-    } else if (!marker || marker === '@cert-authority') {
+    } else if (!marker) {
       matchedAllowed = true
     }
   }
@@ -271,13 +271,13 @@ export function verifyPresentedHostKey(
       const fileContent = readFileSync(target.knownHostsPath, 'utf8')
       knownLines.push(...fileContent.split(/\r?\n/))
     } catch (err) {
-      if (pins.length === 0 && knownLines.length === 0) {
-        throw new SshHostKeyError(
-          'host_key_unverified',
-          `Cannot read known_hosts file (${target.knownHostsPath}): ${err instanceof Error ? err.message : String(err)}`,
-          { host, port, fingerprint },
-        )
-      }
+      // Always fail closed if an explicitly configured knownHostsPath cannot be read
+      // (prevents silently skipping @revoked entries when pinnedHostKeyFingerprints is also set).
+      throw new SshHostKeyError(
+        'host_key_unverified',
+        `Cannot read known_hosts file (${target.knownHostsPath}): ${err instanceof Error ? err.message : String(err)}`,
+        { host, port, fingerprint },
+      )
     }
   }
 

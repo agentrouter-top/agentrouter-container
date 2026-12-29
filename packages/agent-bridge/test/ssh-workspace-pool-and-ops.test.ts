@@ -256,6 +256,51 @@ describe('ssh-workspace persistent ssh2 pool & all 6 natural workspace primitive
     expect(timed.stdout.length).toBeLessThanOrEqual(512)
     expect(timed.exitCode).toBe(124)
 
+    // 7. SFTP symlink escape defense: symlink inside workspaceRoot pointing to /etc is blocked on read/list/edit/write!
+    server.mkdirSync('/etc')
+    server.writeFileSync('/etc/passwd', 'root:x:0:0')
+    server.symlinkSync('/srv/app/escape-dir', '/etc')
+    server.symlinkSync('/srv/app/escape-file', '/etc/passwd')
+    server.symlinkSync('/srv/app/internal-link', '/srv/app/src/app.ts')
+
+    await expect(ws.readFile({ path: 'escape-file' })).rejects.toMatchObject({ code: 'invalid_path' })
+    await expect(ws.readFile({ path: 'escape-dir/passwd' })).rejects.toMatchObject({ code: 'invalid_path' })
+    await expect(ws.listDir({ path: 'escape-dir' })).rejects.toMatchObject({ code: 'invalid_path' })
+    await expect(
+      ws.writeFile({
+        path: 'escape-dir/new.txt',
+        content: 'pwn',
+        approval: { token: 'approved_token_1' },
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_path' })
+    await expect(
+      ws.writeFile({
+        path: 'internal-link',
+        content: 'overwrite-symlink',
+        approval: { token: 'approved_token_1' },
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_path' })
+
+    // 8. Non-ENOENT (EACCES) on writeFile is rethrown (never silently masked as existed=false!)
+    server.writeFileSync('/srv/app/locked.txt', 'secret')
+    server.deniedPaths.add('/srv/app/locked.txt')
+    await expect(
+      ws.writeFile({
+        path: 'locked.txt',
+        content: 'new',
+        expectedSha256: null,
+        approval: { token: 'approved_token_1' },
+      }),
+    ).rejects.toMatchObject({ code: 'sftp_error' })
+
+    // 9. rg exitCode=2 (invalid regex) throws immediately instead of silently falling back to grep
+    server.execHandler = undefined
+    server.rgAvailable = true
+    server.rgExitCodeOverride = 2
+    const beforeCmds = server.execCommands.length
+    await expect(ws.search({ query: '[invalid', regex: true })).rejects.toMatchObject({ code: 'exec_error' })
+    expect(server.execCommands.length).toBe(beforeCmds + 1)
+
     await pool.closeAll()
   })
 })

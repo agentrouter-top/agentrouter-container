@@ -113,6 +113,8 @@ export interface SshDirEntry {
 
 export interface SshSftpSession {
   stat(remotePath: string): Promise<SshStatEntry>
+  lstat(remotePath: string): Promise<SshStatEntry>
+  realpath(remotePath: string): Promise<string>
   readdir(remotePath: string): Promise<SshDirEntry[]>
   readFile(remotePath: string, maxBytes: number): Promise<{ data: Buffer; truncated: boolean }>
   writeFile(remotePath: string, data: Buffer, mode?: number): Promise<void>
@@ -173,6 +175,8 @@ export interface Ssh2ReadStreamLike {
 
 export interface Ssh2SftpLike {
   stat(path: string, cb: (err: Error | null | undefined, stats?: Ssh2StatsLike) => void): void
+  lstat?(path: string, cb: (err: Error | null | undefined, stats?: Ssh2StatsLike) => void): void
+  realpath?(path: string, cb: (err: Error | null | undefined, absPath?: string) => void): void
   createReadStream?(path: string, options?: { start?: number; end?: number }): Ssh2ReadStreamLike
   readdir(path: string, cb: (err: Error | null | undefined, list?: Ssh2DirItemLike[]) => void): void
   readFile(path: string, cb: (err: Error | null | undefined, data?: Buffer) => void): void
