@@ -24,7 +24,7 @@ import {
 } from './safety-and-redaction.ts'
 
 export const OPS_INSPECT_CHECKS = [
-  'uptime', 'df_h', 'free_m', 'docker_ps', 'systemctl_status', 'http_health', 'tls_cert_expiry',
+  'uptime', 'df_h', 'free_m', 'docker_ps', 'systemctl_status', 'http_health', 'tls_cert_expiry', 'nginx_test',
 ] as const
 export type OpsInspectCheck = (typeof OPS_INSPECT_CHECKS)[number]
 
@@ -211,6 +211,12 @@ export async function runServerOpsInspect(
         http.push(res)
         checkLog.push({ check: `http:${url}`, ok: res.ok, detail: res.ok ? `HTTP ${res.statusCode} (${res.latencyMs}ms)` : (res.error ?? `HTTP ${res.statusCode}`) })
       }
+    } else if (check === 'nginx_test') {
+      const r = await runSshReadOnly(conn, 'nginx -t', timeoutMs, hooks)
+      const ok = r.exitCode === 0
+      if (!ok) degradedCount += 1
+      const detail = (r.stderr || r.stdout).trim().split('\n').slice(-2).join(' | ').slice(0, 200)
+      checkLog.push({ check, ok, detail: detail || (ok ? 'syntax ok' : 'nginx -t failed') })
     } else if (check === 'tls_cert_expiry') {
       const targets = tlsTargets.length > 0 ? tlsTargets : [{ host, port: 443 }]
       for (const t of targets) {

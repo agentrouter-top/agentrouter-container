@@ -14,7 +14,10 @@ import {
   isPlaceholderValue,
 } from './safety-and-redaction.ts'
 
-export const MP_FRAMEWORKS = ['native', 'uni-app', 'taro'] as const
+export const MP_PROJECT_TYPES = ['miniProgram', 'miniGame'] as const
+export type MpProjectType = (typeof MP_PROJECT_TYPES)[number]
+
+export const MP_FRAMEWORKS = ['native', 'uni-app', 'taro', 'cocos', 'web'] as const
 export type MpFramework = (typeof MP_FRAMEWORKS)[number]
 
 export const MP_BUILD_PRESETS = [
@@ -23,6 +26,9 @@ export const MP_BUILD_PRESETS = [
   'npm:build:weapp',
   'uni:mp-weixin',
   'taro:weapp',
+  'npm:build',
+  'vite:build',
+  'next:build',
 ] as const
 export type MpBuildPreset = (typeof MP_BUILD_PRESETS)[number]
 
@@ -31,12 +37,17 @@ const BUILD_PRESET_ARGV: Record<Exclude<MpBuildPreset, 'none'>, readonly [string
   'npm:build:weapp': ['npm', ['run', 'build:weapp']],
   'uni:mp-weixin': ['npx', ['--no-install', 'uni', 'build', '-p', 'mp-weixin']],
   'taro:weapp': ['npx', ['--no-install', 'taro', 'build', '--type', 'weapp']],
+  'npm:build': ['npm', ['run', 'build']],
+  'vite:build': ['npx', ['--no-install', 'vite', 'build']],
+  'next:build': ['npx', ['--no-install', 'next', 'build']],
 }
 
 const DEFAULT_DIST_SUBDIR: Record<MpFramework, string> = {
   native: '.',
   'uni-app': 'dist/build/mp-weixin',
   taro: 'dist',
+  cocos: 'build/wechatgame',
+  web: 'dist',
 }
 
 export interface MpBridgeClient extends ApprovalEventsClient {
@@ -64,6 +75,7 @@ export interface MpRunnerHooks {
 
 export interface MpPreviewInput {
   projectId: string
+  projectType?: MpProjectType
   framework?: MpFramework
   projectSubdir?: string
   distSubdir?: string
@@ -82,6 +94,7 @@ export interface MpUploadInput {
   approvalCardId: string
   version: string
   desc: string
+  projectType?: MpProjectType
   framework?: MpFramework
   projectSubdir?: string
   distSubdir?: string
@@ -97,6 +110,7 @@ export interface MpSetupRequiredResult {
   ok: false
   status: 'setup_required'
   projectId: string
+  projectType: MpProjectType
   framework: MpFramework
   missing: Array<'appid' | 'private_key_path' | 'miniprogram_ci_cli'>
   summary: string
@@ -173,6 +187,7 @@ export function buildSetupChecklist(
   framework: MpFramework,
   missing: Array<'appid' | 'private_key_path' | 'miniprogram_ci_cli'>,
   approvalCardId?: string,
+  projectType: MpProjectType = 'miniProgram',
 ): MpSetupRequiredResult {
   const checklist: string[] = []
   if (missing.includes('appid') || missing.includes('private_key_path')) {
@@ -194,7 +209,8 @@ export function buildSetupChecklist(
     projectId,
     framework,
     missing,
-    summary: '尚未完成微信小程序体验版/提审环境绑定，请先按以下清单完成配置后重试：',
+    projectType,
+    summary: `尚未完成${projectType === 'miniGame' ? '微信小游戏' : '微信小程序'}体验版/提审环境绑定，请先按以下清单完成配置后重试：`,
     checklist,
     ...(approvalCardId ? { approvalCardId } : {}),
   }
@@ -204,6 +220,7 @@ export async function resolveWorkspaceAndConfig(
   ctx: MpRunnerContext,
   input: {
     projectId: string
+    projectType?: MpProjectType
     framework?: MpFramework
     projectSubdir?: string
     distSubdir?: string
@@ -213,6 +230,7 @@ export async function resolveWorkspaceAndConfig(
   hooks?: MpRunnerHooks,
 ) {
   const env = hooks?.env ?? process.env
+  const projectType: MpProjectType = input.projectType ?? 'miniProgram'
   const framework: MpFramework = input.framework ?? 'native'
   const sandboxDir = getProjectSandboxDir(ctx.workDir, input.projectId, {
     isolationProfileId: ctx.isolationProfileId ?? null,
@@ -249,6 +267,7 @@ export async function resolveWorkspaceAndConfig(
   }
 
   return {
+    projectType,
     framework,
     sandboxDir,
     projectDir,
