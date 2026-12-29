@@ -60,6 +60,7 @@ export function crc32(bytes: BinaryInput): number
 export interface UnzipLimits {
   maxEntryBytes?: number
   maxTotalBytes?: number
+  maxEntries?: number
 }
 export const ZIP_MAX_ENTRY_BYTES: number
 export const ZIP_MAX_TOTAL_BYTES: number

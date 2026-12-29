@@ -68,6 +68,8 @@ COPY --chown=node:node apps/container-runtime/web/features/v5-meetings/pcm-ring-
 COPY --chown=node:node apps/container-runtime/web/modules/sheet-ooxml.js \
      apps/container-runtime/web/modules/sheet-reconcile.js \
      ./apps/container-runtime/web/modules/
+COPY --chown=node:node apps/container-runtime/web/modules/sheet-ooxml \
+     ./apps/container-runtime/web/modules/sheet-ooxml
 COPY --from=web-build --chown=node:node /app/apps/container-runtime/web/.dist ./apps/container-runtime/web/.dist
 
 USER node
