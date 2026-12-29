@@ -1,0 +1,202 @@
+// S2-D Editorial Markdown & User/Agent Turn DOM Builders
+// Pure #FFFFFF open stream rendering with ZERO raw HTML sinks and ZERO message bubbles.
+
+import { appendGfmInlineTokens, lexGfmBlocks } from '../../kit/markdown-gfm.js'
+import { formatBytes, formatTime } from '../../modules/state.js'
+import { appendInlineAudioBars, isInlineAudioAttachment } from '../../modules/inline-audio-bar.js'
+import { isVoiceAttachment } from '../../modules/voice-bubble.js'
+import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
+
+function isSafeHref(rawHref) {
+  const href = String(rawHref || '').trim()
+  if (!href) return false
+  if (href.startsWith('/api/container/v1/') || href.startsWith('/api/personal-space/')) return true
+  try {
+    const parsed = new URL(href)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+function appendInlineMarkdown(doc, targetEl, line) {
+  appendGfmInlineTokens(targetEl, line, {
+    doc,
+    renderLink({ href, text: label, raw }) {
+      if (isSafeHref(href)) {
+        const a = createEl(doc, 'a', 'v5-ans-link', label)
+        a.href = href
+        a.target = '_blank'
+        a.rel = 'noopener noreferrer'
+        return a
+      }
+      return doc.createTextNode(raw)
+    },
+  })
+}
+
+function isAmberCalloutQuote(quoteLines) {
+  const first = String(quoteLines[0] || '').trim()
+  return /^(?:\[!WARNING\]|\[!CAUTION\]|\[!IMPORTANT\]|⚠️|⚠|注意[：:]|待确认|待拍板|尚余|风险[：:]|缺口[：:])/i.test(
+    first,
+  )
+}
+
+/**
+ * Pure safe editorial Markdown renderer for open #FFFFFF S2-D AI answers.
+ * Powered by `marked.lexer(..., { gfm: true })` — ZERO raw HTML sinks, open hairline tables,
+ * 2px amber left-bar callouts (NO amber box fill!).
+ */
+export function renderEditorialMarkdown(containerEl, rawText, doc) {
+  const d = getDocument(doc)
+  if (!d || !containerEl || !rawText) return
+  const blocks = lexGfmBlocks(rawText, { preserveLines: true })
+
+  for (const b of blocks) {
+    if (b.type === 'code') {
+      const pre = createEl(d, 'pre', 'v5-ans-code')
+      pre.appendChild(createEl(d, 'code', '', (b.lines || []).join('\n')))
+      containerEl.appendChild(pre)
+      continue
+    }
+
+    if (b.type === 'table') {
+      const aligns = b.aligns || []
+      const cols = Math.max(b.headers.length, ...(b.rows || []).map((r) => r.length))
+      const wrap = createEl(d, 'div', 'v5-open-table-wrap')
+      const table = createEl(d, 'table', 'v5-open-table')
+      const thead = createEl(d, 'thead')
+      const htr = createEl(d, 'tr')
+      for (let c = 0; c < cols; c += 1) {
+        const th = createEl(d, 'th')
+        if (aligns[c] && aligns[c] !== 'left') th.style.textAlign = aligns[c]
+        appendInlineMarkdown(d, th, b.headers[c] ?? '')
+        htr.appendChild(th)
+      }
+      thead.appendChild(htr)
+      table.appendChild(thead)
+
+      const tbody = createEl(d, 'tbody')
+      for (const r of b.rows || []) {
+        const tr = createEl(d, 'tr')
+        for (let c = 0; c < cols; c += 1) {
+          const td = createEl(d, 'td')
+          if (aligns[c] && aligns[c] !== 'left') td.style.textAlign = aligns[c]
+          appendInlineMarkdown(d, td, r[c] ?? '')
+          tr.appendChild(td)
+        }
+        tbody.appendChild(tr)
+      }
+      table.appendChild(tbody)
+      wrap.appendChild(table)
+      containerEl.appendChild(wrap)
+      continue
+    }
+
+    if (b.type === 'heading') {
+      const h = createEl(d, 'div', 'v5-ans-h')
+      appendInlineMarkdown(d, h, b.text)
+      containerEl.appendChild(h)
+      continue
+    }
+
+    if (b.type === 'hr') {
+      containerEl.appendChild(createEl(d, 'hr', 'v5-ans-hr'))
+      continue
+    }
+
+    if (b.type === 'blockquote') {
+      const qLines = Array.isArray(b.lines) && b.lines.length > 0 ? b.lines : [b.text]
+      const isAmber = isAmberCalloutQuote(qLines)
+      const qEl = createEl(d, 'div', isAmber ? 'v5-open-pending' : 'v5-open-quote')
+      qLines.forEach((ql, idx) => {
+        const cleaned =
+          idx === 0
+            ? ql.replace(/^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, '')
+            : ql
+        if (!cleaned && idx === 0 && qLines.length > 1) return
+        const rowDiv = createEl(d, 'div')
+        appendInlineMarkdown(d, rowDiv, cleaned)
+        qEl.appendChild(rowDiv)
+      })
+      containerEl.appendChild(qEl)
+      continue
+    }
+
+    if (b.type === 'list') {
+      const listEl = createEl(d, b.ordered ? 'ol' : 'ul', 'v5-ans-list')
+      if (b.ordered && Number(b.start) > 1) listEl.setAttribute('start', String(b.start))
+      ;(b.items || []).forEach((item, idx) => {
+        const li = createEl(d, 'li')
+        const depth = Math.max(0, Number(b.depths?.[idx]) || 0)
+        if (depth > 0) li.style.marginLeft = `${depth * 18}px`
+        appendInlineMarkdown(d, li, item)
+        listEl.appendChild(li)
+      })
+      containerEl.appendChild(listEl)
+      continue
+    }
+
+    if (b.type === 'paragraph') {
+      const p = createEl(d, 'p', 'v5-ans-p')
+      const pLines = Array.isArray(b.lines) && b.lines.length > 0 ? b.lines : [b.text]
+      pLines.forEach((ln, idx) => {
+        if (idx > 0) p.appendChild(createEl(d, 'br'))
+        appendInlineMarkdown(d, p, ln)
+      })
+      containerEl.appendChild(p)
+    }
+  }
+}
+
+export function buildUserTurnElement(evt, { doc, projectId }) {
+  const payload = evt.payload || evt
+  const row = createEl(doc, 'div', 'v5-s2d-user')
+  if (evt.seq != null) row.dataset.eventSeq = String(evt.seq)
+
+  const col = createEl(doc, 'div', 'v5-s2d-user-col')
+  const txt = createEl(doc, 'p', 'v5-s2d-txt', String(payload.body || '').trim())
+  col.appendChild(txt)
+
+  // Render `↳` attachment sub-line ONLY when the turn actually has attachments (ZERO workspace file-count noise!)
+  const rawAtts = Array.isArray(payload.attachments) ? payload.attachments : []
+  const fileAtts = rawAtts.filter(
+    (a) => a && !isVoiceAttachment(a) && !isInlineAudioAttachment(a) && (a.filename || a.name),
+  )
+  if (fileAtts.length > 0) {
+    const tree = createEl(doc, 'div', 'v5-s2d-att-tree')
+    fileAtts.forEach((att, idx) => {
+      const item = createEl(doc, 'span', 'v5-s2d-att-item')
+      if (idx === 0) {
+        const branch = createEl(doc, 'span', 'v5-s2d-branch', '↳')
+        branch.setAttribute('aria-hidden', 'true')
+        item.appendChild(branch)
+      }
+      const fname = String(att.filename || att.name)
+      item.append(
+        createAttachmentIconSvg(doc, fname, att.mimeType),
+        createEl(doc, 'span', 'v5-s2d-att-name', fname),
+      )
+      if (att.bytes !== undefined && att.bytes !== null && Number(att.bytes) > 0) {
+        item.appendChild(createEl(doc, 'span', 'v5-s2d-size', `· ${formatBytes(att.bytes)}`))
+      }
+      tree.appendChild(item)
+    })
+    col.appendChild(tree)
+  }
+  appendInlineAudioBars(col, rawAtts, { projectId, doc })
+
+  const timeText = formatTime(evt.createdAt)
+  const timeEl = createEl(doc, 'span', 'v5-s2d-time', timeText)
+  row.append(col, timeEl)
+  return row
+}
+
+export function buildAgentAnswerElement(evt, cleanBody, { doc, projectId }) {
+  // Pure #FFFFFF editorial Markdown prose — ZERO bubble/card wrapper, ZERO fake `定位/下载` file cards!
+  const ansEl = createEl(doc, 'div', 'v5-open-ans')
+  if (evt.seq != null) ansEl.dataset.eventSeq = String(evt.seq)
+  if (cleanBody) renderEditorialMarkdown(ansEl, cleanBody, doc)
+  appendInlineAudioBars(ansEl, (evt.payload || evt)?.attachments, { projectId, doc })
+  return ansEl
+}
