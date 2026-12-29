@@ -11,6 +11,7 @@ import {
   writeDrainMarker,
   type DrainMarker,
 } from './drain.ts'
+import { cancelAllMeshBurstWakeups } from './mesh-burst-coalescer.ts'
 import { stopAllSseSubscriptions } from './sse-signal-runtime.ts'
 import { sleep } from './state.ts'
 import { flushDirtyUsageReports } from './usage-queue-runtime.ts'
@@ -101,6 +102,7 @@ export async function performDrain(
   }
   ctx.rt.sseEnabled = false
   stopAllSseSubscriptions(ctx)
+  cancelAllMeshBurstWakeups(ctx.config.workDir)
   ctx.frontdeskPendingRecheck.clear()
   ctx.storeHeartbeat?.stop()
   ctx.warmFrontdeskPool.closeIdleSessions(new Set(ctx.frontdeskActiveRuns))
@@ -253,6 +255,7 @@ export async function performShutdownCleanup(
   stopDrainMarkerPoller(ctx)
   ctx.storeHeartbeat?.stop()
   stopAllSseSubscriptions(ctx)
+  cancelAllMeshBurstWakeups(ctx.config.workDir)
   ctx.clearAllAffinityWakeups()
   for (const relay of [...ctx.activeSwarmRelays.values()]) {
     await relay.stop().catch(() => {})
