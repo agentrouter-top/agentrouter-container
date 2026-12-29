@@ -353,6 +353,7 @@ describe('Track 3 static craft, XSS, and module hygiene invariants', () => {
       'modules/viewers/ops-canvas/devops-targets-api.js',
       'modules/viewers/ops-canvas/devops-targets-panel.js',
       'modules/viewers/ops-canvas/devops-targets-modal.js',
+      'modules/viewers/ops-canvas/devops-targets-modal-fields.js',
       'modules/viewers/ops-canvas/miniprogram-ops-panel.js',
     ]
     for (const rel of jsFiles) {
