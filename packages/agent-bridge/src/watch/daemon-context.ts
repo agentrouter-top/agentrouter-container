@@ -112,6 +112,12 @@ export interface WatchDaemonMutableState {
     controller: AbortController
     promise: Promise<void>
   } | null
+  platformReplyScopedMode: boolean
+  projectSignalSseSubscriptions: Map<
+    string,
+    { controller: AbortController; promise: Promise<void> }
+  >
+  projectSignalCursors: Map<string, number>
   lastUsageCatchupSweepAt: number
   usageCatchupCursorIndex: number
   workerLaunchQueue: Promise<void>

@@ -19,6 +19,14 @@ import {
   readWatchPlatformReplyCursor,
   writeWatchPlatformReplyCursorAtomic,
 } from './platform-reply-inbox.ts'
+import {
+  ensureProjectScopedSignalSse,
+  pollScopedPlatformRepliesOnce,
+  stopAllProjectScopedSignalSse,
+  stopProjectScopedSignalSse,
+  syncProjectScopedSignalSubscriptions,
+  type ScopedSignalDispatchHooks,
+} from './scoped-signal-sse.ts'
 import { isLeaseExpired, readWatchState, sleep } from './state.ts'
 import {
   MAX_SSE_RECONNECT_MS,
@@ -27,6 +35,12 @@ import {
 } from './types.ts'
 
 export const WATCH_REVERSE_SIGNAL_TOPICS: string[] = [PLATFORM_REPLY_TOPIC, ...WATCH_MESH_TOPICS]
+
+const SCOPED_SIGNAL_HOOKS: ScopedSignalDispatchHooks = {
+  topics: WATCH_REVERSE_SIGNAL_TOPICS,
+  onPlatformReply: (ctx, sig, opts) => handleIncomingPlatformReplySignal(ctx, sig, opts),
+  onMeshSignal: (ctx, sig, opts) => handleIncomingMeshSignal(ctx, sig, opts),
+}
 
 export function ensureSseSubscription(
   ctx: WatchDaemonContext,
@@ -44,10 +58,14 @@ export function ensureSseSubscription(
     }
   })
   ctx.sseSubscriptions.set(project.id, { controller, promise })
+  if (ctx.rt.platformReplyScopedMode) {
+    ensureProjectScopedSignalSse(ctx, project.id, SCOPED_SIGNAL_HOOKS)
+  }
 }
 
 export function stopSseSubscription(ctx: WatchDaemonContext, projectId: string): void {
   ctx.clearAffinityWakeup(projectId)
+  stopProjectScopedSignalSse(ctx, projectId)
   const entry = ctx.sseSubscriptions.get(projectId)
   if (!entry) return
   ctx.sseSubscriptions.delete(projectId)
@@ -97,7 +115,16 @@ export async function ensurePlatformReplyCursorLoaded(ctx: WatchDaemonContext): 
       }
       await writeWatchPlatformReplyCursorAtomic(ctx.config.workDir, seedSeq)
     } catch (err) {
-      if (!(err instanceof BridgeHttpError && (err.status === 404 || err.status === 403))) {
+      if (err instanceof BridgeHttpError && err.status === 403) {
+        if (!ctx.rt.platformReplyScopedMode) {
+          ctx.rt.platformReplyScopedMode = true
+          ctx.log('INFO', 'platform_reply_sse_scoped_fallback', {
+            reason: 'bridge_token_least_privilege',
+            source: 'cursor_seed',
+            activeProjects: ctx.sseSubscriptions.size,
+          })
+        }
+      } else if (!(err instanceof BridgeHttpError && err.status === 404)) {
         const msg = err instanceof Error ? err.message : String(err)
         ctx.log('WARN', 'platform_reply_seed_failed', { error: msg.slice(0, 200) })
       }
@@ -110,8 +137,12 @@ export async function ensurePlatformReplyCursorLoaded(ctx: WatchDaemonContext): 
 
 export function ensurePlatformReplySseSubscription(ctx: WatchDaemonContext): void {
   if (!ctx.rt.sseEnabled || ctx.config.once || ctx.rt.stopping || ctx.rt.draining) return
-  if (ctx.rt.platformReplySseSubscription) return
   if (typeof ctx.client.streamSignals !== 'function') return
+  if (ctx.rt.platformReplyScopedMode) {
+    syncProjectScopedSignalSubscriptions(ctx, SCOPED_SIGNAL_HOOKS)
+    return
+  }
+  if (ctx.rt.platformReplySseSubscription) return
 
   const controller = new AbortController()
   const promise = runPlatformReplySseLoop(ctx, controller).finally(() => {
@@ -123,6 +154,7 @@ export function ensurePlatformReplySseSubscription(ctx: WatchDaemonContext): voi
 }
 
 export function stopPlatformReplySseSubscription(ctx: WatchDaemonContext): void {
+  stopAllProjectScopedSignalSse(ctx)
   const entry = ctx.rt.platformReplySseSubscription
   if (!entry) return
   ctx.rt.platformReplySseSubscription = null
@@ -172,7 +204,16 @@ async function runPlatformReplySseLoop(
         err instanceof Error ? err.message : String(err),
         ctx.secretsToRedact,
       )
-      if (err instanceof BridgeHttpError && (err.status === 404 || err.status === 403)) {
+      if (err instanceof BridgeHttpError && err.status === 403) {
+        ctx.rt.platformReplyScopedMode = true
+        ctx.log('INFO', 'platform_reply_sse_scoped_fallback', {
+          reason: 'bridge_token_least_privilege',
+          activeProjects: ctx.sseSubscriptions.size,
+        })
+        syncProjectScopedSignalSubscriptions(ctx, SCOPED_SIGNAL_HOOKS)
+        break
+      }
+      if (err instanceof BridgeHttpError && err.status === 404) {
         ctx.log('WARN', 'platform_reply_sse_stop_fatal', {
           status: err.status,
           error: msg.slice(0, 200),
@@ -205,6 +246,10 @@ export async function pollPlatformRepliesOnce(ctx: WatchDaemonContext): Promise<
   if (ctx.rt.stopping || ctx.rt.draining) return
   if (typeof ctx.client.listSignals !== 'function') return
   await ensurePlatformReplyCursorLoaded(ctx)
+  if (ctx.rt.platformReplyScopedMode) {
+    await pollScopedPlatformRepliesOnce(ctx, SCOPED_SIGNAL_HOOKS)
+    return
+  }
 
   for (let page = 0; page < 10; page += 1) {
     let res
@@ -215,7 +260,12 @@ export async function pollPlatformRepliesOnce(ctx: WatchDaemonContext): Promise<
         limit: 100,
       })
     } catch (err) {
-      if (!(err instanceof BridgeHttpError && (err.status === 404 || err.status === 403))) {
+      if (err instanceof BridgeHttpError && err.status === 403) {
+        ctx.rt.platformReplyScopedMode = true
+        await pollScopedPlatformRepliesOnce(ctx, SCOPED_SIGNAL_HOOKS)
+        return
+      }
+      if (!(err instanceof BridgeHttpError && err.status === 404)) {
         const msg = redactSecrets(
           err instanceof Error ? err.message : String(err),
           ctx.secretsToRedact,
