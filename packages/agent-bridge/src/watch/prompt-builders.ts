@@ -28,6 +28,7 @@ import {
   appendEntitlementNoticeSection,
   resolveFrontdeskUpgradeAdvisorNote,
 } from './entitlements-effort.ts'
+import { formatVaultAssetsHintLine } from './vault-assets-io.ts'
 import { formatCustomerServiceGuideHintLine } from './workspace-pack.ts'
 import {
   appendFastGreetingDirectiveSection,
@@ -480,6 +481,8 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
   if (singleOfficeToolHint) lines.push('', singleOfficeToolHint)
   const singleGuideHint = !isResuming ? formatCustomerServiceGuideHintLine(input.sandboxDir) : null
   if (singleGuideHint) lines.push('', singleGuideHint)
+  const singleVaultHint = !isResuming ? formatVaultAssetsHintLine(input.sandboxDir) : null
+  if (singleVaultHint) lines.push('', singleVaultHint)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('', '## Operator Instructions', input.customInstructions.trim())
@@ -623,6 +626,8 @@ export function buildFrontdeskPrompt(
   }
   const serviceGuideHint = !isResuming ? formatCustomerServiceGuideHintLine(input.sandboxDir) : null
   if (serviceGuideHint) runtimeConstraints.push(serviceGuideHint)
+  const frontdeskVaultHint = !isResuming ? formatVaultAssetsHintLine(input.sandboxDir) : null
+  if (frontdeskVaultHint) runtimeConstraints.push(frontdeskVaultHint)
   runtimeConstraints.push(
     ...buildFrontdeskAlignmentRhythmLines({ isResuming, isConsultPrePayment, isChatFirst }),
   )
@@ -738,6 +743,8 @@ export function buildWorkerPrompt(input: {
   if (workerFocusRule) workerRules.push(workerFocusRule)
   const workerOfficeToolHint = buildBinaryOfficeToolHintLine([], input.syncResult)
   if (workerOfficeToolHint) workerRules.push(workerOfficeToolHint)
+  const workerVaultHint = !isResuming ? formatVaultAssetsHintLine(input.sandboxDir) : null
+  if (workerVaultHint) workerRules.push(workerVaultHint)
   workerRules.push(
     `- **Mid-Flight Notes & Exit**: Check \`${notesPath}\` if present; zero internal paths/IDs/role slugs${isMeteredBilling ? ' and no false free-trial claims' : ''}; exit immediately without calling \`container_wait_reply\`.`,
   )

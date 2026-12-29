@@ -26,8 +26,10 @@ import {
   upsertVaultLinkEntry,
   writeVaultSnapshotAtomic,
 } from './vault-links.ts'
+import { VAULT_ASSET_CATEGORIES } from './vault-assets.ts'
 import { executeVaultSearch, type VaultSearchScope } from './vault-search.ts'
 
+export * from './vault-assets.ts'
 export { executeVaultSearch, type VaultSearchParams, type VaultSearchScope } from './vault-search.ts'
 
 export const VaultSearchScopeSchema = z.enum([
@@ -37,12 +39,15 @@ export const VaultSearchScopeSchema = z.enum([
   'project',
 ])
 
+export const VaultAssetCategorySchema = z.enum(VAULT_ASSET_CATEGORIES)
+
 export const ContainerVaultSearchInputSchema = z.object({
   projectId: z.string().trim().min(1).max(128),
   query: z.string().trim().max(256).optional(),
   scopes: z.array(VaultSearchScopeSchema).min(1).max(4).optional(),
   extensions: z.array(z.string().trim().min(1).max(32)).max(50).optional(),
   authority: z.array(VaultAuthoritySchema).min(1).max(3).optional(),
+  assetCategories: z.array(VaultAssetCategorySchema).min(1).max(4).optional(),
   includeSnippets: z.boolean().default(false),
   maxResults: z.number().int().min(1).max(50).default(15),
   vaultLinksPath: z.string().trim().min(1).max(512).optional(),
@@ -144,6 +149,7 @@ export function createVaultTools(ctx: VaultToolContext): VaultToolDefinition[] {
           scopes: args.scopes,
           extensions: args.extensions,
           authority: args.authority,
+          assetCategories: args.assetCategories,
           includeSnippets: args.includeSnippets,
           maxResults: args.maxResults,
           vaultLinksPath: args.vaultLinksPath,
