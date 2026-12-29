@@ -179,27 +179,15 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     let now = 1_000_000
 
     expect(tracker.check(project, stealEval, now).inCooldown).toBe(false)
-
-    // Attempt 1 -> 30s, shouldLog = true
     const d1 = tracker.recordNoAction(project, stealEval, now)
-    expect(d1.attempts).toBe(1)
-    expect(d1.cooldownMs).toBe(DEFAULT_STEAL_IDLE_BACKOFF_BASE_MS)
-    expect(d1.shouldLog).toBe(true)
+    expect(d1).toMatchObject({ attempts: 1, cooldownMs: DEFAULT_STEAL_IDLE_BACKOFF_BASE_MS, shouldLog: true })
+    expect(tracker.check(project, stealEval, now + 4_000)).toMatchObject({ inCooldown: true, reason: 'idle_no_action' })
 
-    // Mid-cooldown at +4s -> inCooldown = true
-    const c1 = tracker.check(project, stealEval, now + 4_000)
-    expect(c1.inCooldown).toBe(true)
-    expect(c1.reason).toBe('idle_no_action')
-
-    // After 30s -> eligible again; still idle -> 60s, shouldLog = false
     now += DEFAULT_STEAL_IDLE_BACKOFF_BASE_MS
     expect(tracker.check(project, stealEval, now).inCooldown).toBe(false)
     const d2 = tracker.recordNoAction(project, stealEval, now)
-    expect(d2.attempts).toBe(2)
-    expect(d2.cooldownMs).toBe(60_000)
-    expect(d2.shouldLog).toBe(false)
+    expect(d2).toMatchObject({ attempts: 2, cooldownMs: 60_000, shouldLog: false })
 
-    // Exponential progression caps at 600s
     let lastDecision = d2
     for (let i = 0; i < 6; i += 1) {
       now += lastDecision.cooldownMs
@@ -208,24 +196,18 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     }
     expect(lastDecision.cooldownMs).toBe(DEFAULT_STEAL_IDLE_BACKOFF_MAX_MS)
 
-    // Customer sends new message -> lastEventSeq bumps -> instant bypass mid-cooldown!
     const wokenCheck = tracker.check({ ...project, lastEventSeq: 11 }, stealEval, now + 4_000)
-    expect(wokenCheck.inCooldown).toBe(false)
-    expect(wokenCheck.fingerprintChanged).toBe(true)
+    expect(wokenCheck).toMatchObject({ inCooldown: false, fingerprintChanged: true })
     expect(tracker.size).toBe(0)
 
-    // Failure backoff starts at 15s and caps at 300s
     const f1 = tracker.recordFailure(project, stealEval, now)
     expect(f1.cooldownMs).toBe(DEFAULT_STEAL_FAILURE_BACKOFF_BASE_MS)
-    const f2 = tracker.recordFailure(project, stealEval, now + f1.cooldownMs)
-    expect(f2.cooldownMs).toBe(DEFAULT_STEAL_FAILURE_BACKOFF_BASE_MS * 2)
-    let lastFail = f2
+    let lastFail = tracker.recordFailure(project, stealEval, now + f1.cooldownMs)
+    expect(lastFail.cooldownMs).toBe(DEFAULT_STEAL_FAILURE_BACKOFF_BASE_MS * 2)
     for (let i = 0; i < 6; i += 1) {
       lastFail = tracker.recordFailure(project, stealEval, now + 999_999)
     }
     expect(lastFail.cooldownMs).toBe(DEFAULT_STEAL_FAILURE_BACKOFF_MAX_MS)
-
-    // Prune drops removed projects cleanly
     expect(tracker.prune(new Set(['other-project']))).toBe(1)
     expect(tracker.size).toBe(0)
   })
@@ -260,7 +242,6 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
       return { status: 'idle' as const, sseCursor: project.lastEventSeq }
     })
 
-    // Simulate 8 consecutive 4s polls (0s .. 28s) on unchanged idle expired project
     for (let i = 0; i < 8; i += 1) {
       vi.setSystemTime(baseTime + i * 4_000)
       const summary = await runWatchPollOnce(ctx, { waitForRuns: false }, evalFrontdesk)
@@ -271,14 +252,12 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     expect(logs.filter((l) => l.event === 'watch_lease_steal_candidate')).toHaveLength(0)
     expect(logs.filter((l) => l.event === 'watch_lease_steal_deferred')).toHaveLength(1)
 
-    // At +32s (past 30s base cooldown): re-evaluates once silently, doubles cooldown to 60s
     vi.setSystemTime(baseTime + 32_000)
     await runWatchPollOnce(ctx, { waitForRuns: false }, evalFrontdesk)
     expect(evalFrontdesk).toHaveBeenCalledTimes(2)
     expect(logs.filter((l) => l.event === 'watch_lease_steal_candidate')).toHaveLength(0)
     expect(logs.filter((l) => l.event === 'watch_lease_steal_deferred')).toHaveLength(1)
 
-    // At +40s (inside 60s cooldown), customer sends a new message -> lastEventSeq bumps to 11
     currentProject = makeProject({ lastEventSeq: 11 })
     vi.setSystemTime(baseTime + 40_000)
     const wakeSummary = await runWatchPollOnce(ctx, { waitForRuns: true }, evalFrontdesk)
@@ -288,7 +267,7 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     heartbeats.stopAll()
   })
 
-  it('never logs steal candidate on manual_release, quota_blocked, or draft expired projects and respects capacity saturation', async () => {
+  it('never logs steal candidate on manual_release/quota_blocked/draft and never overwrites active retry/saturated projects to idle_no_action', async () => {
     vi.useFakeTimers()
     const baseTime = Date.parse('2026-12-29T05:20:00.000Z')
     vi.setSystemTime(baseTime)
@@ -297,6 +276,7 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     const config = makeBaseConfig(workDir)
     const logs: string[] = []
 
+    const retryingProject = makeProject({ id: 'prj_retry_steal', status: 'in_progress', lastEventSeq: 14 })
     const projects: Project[] = [
       makeProject({ id: 'prj_manual', deliveryReleaseMode: 'manual_release' }),
       makeProject({
@@ -305,6 +285,7 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
       }),
       makeProject({ id: 'prj_draft', status: 'draft' }),
       makeProject({ id: 'prj_busy', status: 'in_progress', lastEventSeq: 8 }),
+      retryingProject,
     ]
 
     const client = {
@@ -314,7 +295,7 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     } as unknown as AgentBridgeClient
 
     const activeRuns = new Set<string>(['other'])
-    const { ctx, heartbeats } = makeMockPollContext({
+    const { ctx, heartbeats, leaseManager } = makeMockPollContext({
       workDir,
       config,
       client,
@@ -323,8 +304,14 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
       onLog: (_lvl, event) => logs.push(event),
     })
 
-    // Capacity is saturated (1/1) and prj_busy has unread events (sseCursor=5 < lastEventSeq=8)
-    const evalFrontdesk = vi.fn(async (p: Project) => {
+    // Seed prior claim_failed (attempt 1, 15s cooldown already elapsed at baseTime) + active 20s frontdeskRetryState
+    const stealEval = leaseManager.canAttemptLeaseSteal(retryingProject, baseTime)
+    leaseManager.recordStealFailure(retryingProject, stealEval, baseTime - 16_000)
+    ctx.frontdeskRetryState.set(retryingProject.id, { failures: 1, nextRetryAt: baseTime + 20_000 })
+
+    const evalFrontdesk = vi.fn(async (p: Project, nowMs: number) => {
+      const retry = ctx.frontdeskRetryState.get(p.id)
+      if (retry && nowMs < retry.nextRetryAt) return { status: 'idle' as const }
       if (activeRuns.size >= 1) return { status: 'idle' as const, sseCursor: 5 }
       return { status: 'triggered' as const, promise: Promise.resolve(), sseCursor: p.lastEventSeq }
     })
@@ -332,16 +319,26 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     const s1 = await runWatchPollOnce(ctx, { waitForRuns: false }, evalFrontdesk)
     expect(s1.skippedManualRelease).toEqual(['prj_manual'])
     expect(s1.skippedQuotaBlocked).toEqual(['prj_quota'])
-    expect(s1.idle).toEqual(['prj_draft', 'prj_busy'])
+    expect(s1.idle).toEqual(['prj_draft', 'prj_busy', 'prj_retry_steal'])
     expect(logs).not.toContain('watch_lease_steal_candidate')
     expect(logs).not.toContain('watch_lease_steal_deferred')
 
-    // Slot frees up 4s later -> prj_busy was NOT deferred and triggers immediately!
+    // Retrying project MUST keep its prior claim_failed record (NOT overwritten to idle_no_action!)
+    const afterRetryPoll = leaseManager.checkStealCooldown(retryingProject, stealEval, baseTime + 4_000)
+    expect(afterRetryPoll).toMatchObject({ inCooldown: false, reason: 'claim_failed', attempts: 1 })
+
+    // Slot frees up at +4s -> prj_busy triggers immediately; prj_retry_steal stays waiting for nextRetryAt (+20s)
     activeRuns.clear()
     vi.setSystemTime(baseTime + 4_000)
     const s2 = await runWatchPollOnce(ctx, { waitForRuns: true }, evalFrontdesk)
     expect(s2.triggered).toEqual(['prj_busy'])
-    expect(logs.filter((e) => e === 'watch_lease_steal_candidate')).toHaveLength(1)
+    expect(logs).not.toContain('watch_lease_steal_deferred')
+
+    // Once frontdeskRetryState.nextRetryAt elapses at +20s -> prj_retry_steal resumes immediately (zero 30s idle penalty!)
+    vi.setSystemTime(baseTime + 20_000)
+    const s3 = await runWatchPollOnce(ctx, { waitForRuns: true }, evalFrontdesk)
+    expect(s3.triggered).toContain('prj_retry_steal')
+    expect(logs.filter((e) => e === 'watch_lease_steal_candidate').length).toBeGreaterThanOrEqual(2)
     heartbeats.stopAll()
   })
 
@@ -356,9 +353,7 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     const client = {
       agentId: config.agentId,
       claimProject: vi.fn(async () => {
-        if (shouldFail) {
-          throw new BridgeHttpError(409, 'lease_owned_by_other', 'transient race')
-        }
+        if (shouldFail) throw new BridgeHttpError(409, 'lease_owned_by_other', 'transient race')
         return {
           project: { ...expiredProject, claimedBy: config.agentId, preferredExecutorId: 'pc-eu-1' },
           leaseTtlSeconds: 90,
@@ -382,13 +377,7 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
       quotaProbe: new WorkerQuotaProbe({ runner: 'custom', enableCliProbe: false }),
       heldLeaseProjectIds: new Set<string>(),
       resolveProjectSandboxDir: (pid) => path.join(workDir, pid),
-      getLoadState: () => ({
-        stopping: false,
-        draining: false,
-        activeRuns: 0,
-        activeProjects: 0,
-        maxConcurrent: 2,
-      }),
+      getLoadState: () => ({ stopping: false, draining: false, activeRuns: 0, activeProjects: 0, maxConcurrent: 2 }),
       onLeaseFenced: () => {},
       log: (_lvl, event) => logs.push(event),
       nowFn: () => now,
@@ -398,11 +387,11 @@ describe('WatchLeaseManager & poll-cycle-runtime lease-steal backoff', () => {
     expect(logs).toContain('watch_lease_steal_failed')
 
     const stealEval = leaseMgr.canAttemptLeaseSteal(expiredProject, now)
-    const cool1 = leaseMgr.checkStealCooldown(expiredProject, stealEval, now + 4_000)
-    expect(cool1.inCooldown).toBe(true)
-    expect(cool1.reason).toBe('claim_failed')
+    expect(leaseMgr.checkStealCooldown(expiredProject, stealEval, now + 4_000)).toMatchObject({
+      inCooldown: true,
+      reason: 'claim_failed',
+    })
 
-    // After 15s failure cooldown elapses, claim succeeds -> clears cooldown and logs watch_lease_stolen
     now += DEFAULT_STEAL_FAILURE_BACKOFF_BASE_MS
     shouldFail = false
     const claimed = await leaseMgr.claimProjectLease(expiredProject, 90)

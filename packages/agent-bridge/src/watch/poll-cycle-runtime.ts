@@ -279,11 +279,29 @@ export async function runWatchPollOnce(
           activeWatchableIds.add(project.id)
         }
       } else {
+        const frontdeskRetrying =
+          (ctx.frontdeskRetryState.get(project.id)?.nextRetryAt ?? 0) > nowMs
+        const workerRetrying =
+          (ctx.workerRetryState.get(project.id)?.nextRetryAt ?? 0) > nowMs
+        const hasActiveWorker = ctx.getProjectActiveWorkerCount(project.id) > 0
+        const hasPendingWorkerDispatch =
+          ctx.mode === 'dual' &&
+          project.status !== 'draft' &&
+          !isChatFirstAlignmentActive(project) &&
+          (await hasPendingDispatchFile(ctx.resolveProjectSandboxDir(project.id)))
         const caughtUp =
           outcome.sseCursor === undefined || outcome.sseCursor >= project.lastEventSeq
         const frontdeskSaturated =
           ctx.frontdeskActiveRuns.size >= ctx.getMaxConcurrentFrontdesk()
-        if (caughtUp || !frontdeskSaturated) {
+        const shouldDeferIdleSteal =
+          !ctx.rt.stopping &&
+          !ctx.rt.draining &&
+          !hasActiveWorker &&
+          !frontdeskRetrying &&
+          !workerRetrying &&
+          !hasPendingWorkerDispatch &&
+          (caughtUp || !frontdeskSaturated)
+        if (shouldDeferIdleSteal) {
           const backoff = ctx.leaseManager.recordStealNoAction(project, stealEval, nowMs)
           if (backoff.shouldLog) {
             ctx.log('INFO', 'watch_lease_steal_deferred', {
