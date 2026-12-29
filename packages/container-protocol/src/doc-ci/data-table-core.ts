@@ -10,6 +10,8 @@ export const DATA_TABLE_TOKEN_RE =
 export const COMPLIANCE_MATRIX_TOKEN_RE =
   /\{\{\s*compliance_matrix(?:\s*:\s*([^}]+))?\s*\}\}/g
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 function escapeMdCell(text: string): string {
   return text.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim()
 }
@@ -61,13 +63,15 @@ export function parseCsvTable(rawText: string): StructuredDataTable {
   if (row.some((c) => c.length > 0)) grid.push(row)
 
   if (grid.length === 0) return { columns: [], rows: [] }
-  const columns = grid[0]!.map((c, idx) => c || `col_${idx + 1}`)
+  const columns = grid[0]!.map((c, idx) => (c && !FORBIDDEN_PROTO_KEYS.has(c) ? c : `col_${idx + 1}`))
   const rows: Array<Record<string, string>> = []
   for (let r = 1; r < grid.length; r += 1) {
     const line = grid[r]!
-    const rec: Record<string, string> = {}
+    const rec = Object.create(null) as Record<string, string>
     for (let c = 0; c < columns.length; c += 1) {
-      rec[columns[c]!] = line[c] ?? ''
+      const col = columns[c]!
+      if (FORBIDDEN_PROTO_KEYS.has(col)) continue
+      rec[col] = line[c] ?? ''
     }
     rows.push(rec)
   }

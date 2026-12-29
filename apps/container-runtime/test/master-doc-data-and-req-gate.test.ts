@@ -1,9 +1,54 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildDefaultDocCiConfig, type RequirementRecord } from '@agentrouter-top/container-protocol'
 import { runInMemoryDocCi } from '../server/domains/projects/doc-governance-engine.ts'
+import { runProjectDocCi } from '../server/domains/projects/doc-governance-service.ts'
 import { loadCloudMasterDocDataBindings } from '../server/domains/spaces/master-doc/data-binding.ts'
 import { stitchMasterDocSections } from '../server/domains/spaces/master-doc/stitcher.ts'
 import type { SpaceFileRecord } from '../server/domains/spaces/master-doc/types.ts'
+import type { ContainerStore } from '../server/store.ts'
+
+function makeMockGovernanceStore(files: Array<{ id: string; area: string; path: string; content: string }>) {
+  const byRel = new Map<string, string>()
+  const rows = files.map((f, idx) => {
+    const rel = `blob_${idx}`
+    byRel.set(rel, f.content)
+    const parts = f.path.split('/')
+    return {
+      id: f.id,
+      area: f.area,
+      path: f.path,
+      filename: parts[parts.length - 1]!,
+      mime_type: f.path.endsWith('.json') ? 'application/json' : 'text/markdown',
+      bytes: Buffer.byteLength(f.content, 'utf8'),
+      sha256: `sha_${idx}`,
+      storage_rel_path: rel,
+      effective_updated_at: '2026-12-29T12:00:00Z',
+    }
+  })
+
+  return {
+    getProjectOrThrow: vi.fn(async () => ({
+      id: 'prj_cloud_gov_1',
+      subject: 'usr_1',
+      title: '云端项目',
+      deliveryReleaseMode: 'auto_release',
+    })),
+    pool: {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM sandbox_files')) return { rows }
+        return { rows: [] }
+      }),
+    },
+    storage: {
+      readStoredFile: vi.fn(async (rel: string) => Buffer.from(byRel.get(rel) ?? '', 'utf8')),
+      buildProjectPrefix: () => 'p',
+      writeRawFile: vi.fn(async () => {}),
+      writeRawObject: vi.fn(async () => {}),
+      provider: { putFile: vi.fn(async () => {}), readFile: vi.fn(async () => null) },
+    },
+    uploadFile: vi.fn(async () => ({ id: 'fil_ci_cache' })),
+  } as unknown as ContainerStore
+}
 
 describe('Cloud MasterDocCompiler & Doc Governance — Data-Linked Compilation + 0-Gap Requirement Gate', () => {
   it('expands {{data.*}}, {{data_table:*}}, and {{compliance_matrix}} directly inside MasterDocCompilerDomain stitcher from Cloud working/data/*', async () => {
@@ -97,5 +142,56 @@ describe('Cloud MasterDocCompiler & Doc Governance — Data-Linked Compilation +
     expect(res.blocked).toBe(true)
     expect(res.findings.some((f) => f.rule === 'requirement_coverage' && f.matched === 'REQ-STAR-99')).toBe(true)
     expect(res.findings.some((f) => f.rule === 'data_link_integrity' && f.matched === '{{data.schedule.missing}}')).toBe(true)
+  })
+
+  it('P1-3 Cloud runProjectDocCi: catches missing ownerModule file, fails closed on malformed requirements.json, and catches {{data.*}} even without requirements.json', async () => {
+    const access = { subject: 'usr_1' } as never
+
+    // 1. Missing ownerModule file in Cloud space -> MUST fail (not pass due to undefined in fileExistsMap!)
+    const missingOwnerStore = makeMockGovernanceStore([
+      {
+        id: 'f_req',
+        area: 'working',
+        path: 'data/requirements.json',
+        content: JSON.stringify({
+          version: 1,
+          updatedAt: '2026-12-29T12:00:00Z',
+          requirements: [
+            {
+              reqId: 'REQ-CLOUD-MISSING',
+              title: '缺失章节校验',
+              sourceRef: 'rfp#p5',
+              mandatory: true,
+              ownerModule: 'working/chapters/nonexistent.md',
+              status: 'addressed',
+              evidenceRef: 'working/chapters/nonexistent.md#REQ-CLOUD-MISSING',
+              updatedAt: '2026-12-29T12:00:00Z',
+            },
+          ],
+        }),
+      },
+      { id: 'f_doc', area: 'deliverables', path: 'draft.md', content: '# 正文\n\n干净正文。\n' },
+    ])
+    const missingOwnerRes = await runProjectDocCi(missingOwnerStore, 'prj_cloud_gov_1', access, {})
+    expect(missingOwnerRes.ok).toBe(false)
+    expect(missingOwnerRes.findings.some((f) => f.rule === 'requirement_coverage' && f.matched === 'REQ-CLOUD-MISSING' && /missing/i.test(f.message))).toBe(true)
+
+    // 2. Malformed working/data/requirements.json -> MUST fail closed!
+    const malformedStore = makeMockGovernanceStore([
+      { id: 'f_req_bad', area: 'working', path: 'data/requirements.json', content: '{not-valid-json' },
+      { id: 'f_doc2', area: 'deliverables', path: 'draft.md', content: '# 正文\n\n干净正文。\n' },
+    ])
+    const malformedRes = await runProjectDocCi(malformedStore, 'prj_cloud_gov_1', access, {})
+    expect(malformedRes.ok).toBe(false)
+    expect(malformedRes.findings.some((f) => f.rule === 'requirement_coverage' && /Malformed requirements ledger/i.test(f.message))).toBe(true)
+
+    // 3. Unresolved {{data.*}} without any requirements.json -> MUST fail via data_link_integrity!
+    const noReqDataStore = makeMockGovernanceStore([
+      { id: 'f_data', area: 'working', path: 'data/schedule.json', content: '{"totalDays":45}' },
+      { id: 'f_doc3', area: 'deliverables', path: 'draft.md', content: '# 排期\n\n工期：{{data.schedule.typoKey}}天。\n' },
+    ])
+    const noReqDataRes = await runProjectDocCi(noReqDataStore, 'prj_cloud_gov_1', access, {})
+    expect(noReqDataRes.ok).toBe(false)
+    expect(noReqDataRes.findings.some((f) => f.rule === 'data_link_integrity' && f.matched === '{{data.schedule.typoKey}}')).toBe(true)
   })
 })

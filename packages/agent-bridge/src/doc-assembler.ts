@@ -19,14 +19,7 @@ import {
   type DocSourceEntry,
   type VaultLinkEntry,
 } from './doc-engineering-types.ts'
-import {
-  COMPLIANCE_MATRIX_TOKEN_RE,
-  DATA_TABLE_TOKEN_RE,
-  DATA_TOKEN_RE,
-  loadMasterDocYamlAsProjectConfig,
-  loadSandboxDataBindings,
-  renderMarkdownDataTable,
-} from './doc-data-sources.ts'
+import { loadMasterDocYamlAsProjectConfig, loadSandboxDataBindings } from './doc-data-sources.ts'
 import {
   DEFAULT_REQUIREMENTS_LEDGER_PATH,
   loadRequirementsLedger,
@@ -36,6 +29,7 @@ import { DEFAULT_FACTS_LEDGER_PATH, loadFactsLedger } from './facts-ledger/store
 import { isPathSafelyInsideRoot } from './path-safety.ts'
 import {
   assertCleanRelativePath,
+  expandAssemblerDataLine,
   flattenFactObject,
   formatVaultCitation,
   loadDocProjectConfig,
@@ -230,39 +224,10 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
           unresolvedFacts.push({ key, file: cleanRel, line: srcLineNo })
           return full
         })
-        nextLine = nextLine.replace(new RegExp(DATA_TOKEN_RE.source, DATA_TOKEN_RE.flags), (full, key: string) => {
-          if (dataBindings.scalars.has(key)) return dataBindings.scalars.get(key)!
-          if (facts.has(key)) return facts.get(key)!
-          unresolvedDataRefs.push({ token: full, file: cleanRel, line: srcLineNo })
-          return full
+        nextLine = expandAssemblerDataLine({
+          line: nextLine, file: cleanRel, lineNo: srcLineNo, facts, dataBindings, loadedReqs, unresolvedDataRefs,
+          onComplianceMatrixEmbedded: () => { complianceMatrixEmbedded = true },
         })
-        nextLine = nextLine.replace(
-          new RegExp(DATA_TABLE_TOKEN_RE.source, DATA_TABLE_TOKEN_RE.flags),
-          (full, name: string, colsRaw?: string) => {
-            const tbl = dataBindings.tables.get(name)
-            if (!tbl) {
-              unresolvedDataRefs.push({ token: full, file: cleanRel, line: srcLineNo })
-              return full
-            }
-            const cols = colsRaw ? colsRaw.split(",").map((c) => c.trim()).filter(Boolean) : undefined
-            return renderMarkdownDataTable(tbl, cols)
-          },
-        )
-        nextLine = nextLine.replace(
-          new RegExp(COMPLIANCE_MATRIX_TOKEN_RE.source, COMPLIANCE_MATRIX_TOKEN_RE.flags),
-          (full, argRaw?: string) => {
-            if (!loadedReqs?.exists) {
-              unresolvedDataRefs.push({ token: full, file: cleanRel, line: srcLineNo })
-              return full
-            }
-            const arg = (argRaw ?? "").trim()
-            complianceMatrixEmbedded = true
-            return renderComplianceMatrixMarkdown(loadedReqs.ledger.requirements, {
-              mandatoryOnly: arg === "mandatory",
-              category: arg.startsWith("category=") ? arg.slice("category=".length).trim() : undefined,
-            }).trimEnd()
-          },
-        )
 
         const diagramMatches = [...nextLine.matchAll(DIAGRAM_EMBED_TOKEN_RE)]
         if (diagramMatches.length > 0) {
@@ -393,6 +358,11 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
     if (options.failOnUnresolvedFact) errors.push(msg)
     else warnings.push(msg)
   }
+  for (const ud of unresolvedDataRefs) {
+    const msg = `Unresolved data link '${ud.token}' at ${ud.file}:${ud.line}`
+    if (options.failOnUnresolvedData || options.failOnUnresolvedFact) errors.push(msg)
+    else warnings.push(msg)
+  }
   for (const md of missingDiagrams) {
     const msg = `Failed to render diagram embed '${md.token}' at ${md.file}:${md.line}: ${md.error}`
     if (options.failOnMissingDiagram !== false) errors.push(msg)
@@ -400,6 +370,10 @@ export async function runSandboxDocAssemble(options: DocAssembleOptions): Promis
   }
 
   await writeAtomicUtf8(absOutputPath, finalText)
+  if (options.complianceMatrixOutputPath && loadedReqs?.exists) {
+    const { absPath: cmAbs } = await resolveSafeSandboxFile(sandboxRoot, options.complianceMatrixOutputPath)
+    await writeAtomicUtf8(cmAbs, renderComplianceMatrixMarkdown(loadedReqs.ledger.requirements))
+  }
 
   const personaSummary: DocAssembleManifest['audiencePersona'] = projectConfig?.audiencePersona
     ? summarizePersona(projectConfig.audiencePersona)

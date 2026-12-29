@@ -48,6 +48,7 @@ export interface RunInMemoryDocCiInput {
   skippedTargets?: ReadonlyArray<{ label: string; bytes: number; maxBytes: number }>
   requirements?: readonly RequirementRecord[]
   requirementsPath?: string
+  requirementsParseError?: string
   fileExistsMap?: ReadonlyMap<string, boolean>
   fileContentMap?: ReadonlyMap<string, string>
   failOnNonMandatoryGaps?: boolean
@@ -74,6 +75,7 @@ export function runInMemoryDocCi(input: RunInMemoryDocCiInput): GovernanceDocCiR
     skippedTargets: input.skippedTargets,
     requirements: input.requirements,
     requirementsPath: input.requirementsPath,
+    requirementsParseError: input.requirementsParseError,
     fileExistsMap: input.fileExistsMap,
     fileContentMap: input.fileContentMap,
     failOnNonMandatoryGaps: input.failOnNonMandatoryGaps,

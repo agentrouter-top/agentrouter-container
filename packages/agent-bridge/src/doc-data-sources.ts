@@ -39,6 +39,7 @@ const MAX_DATA_FILE_BYTES = 2 * 1024 * 1024
 const MAX_SQLITE_ROWS = 500
 const MASTER_DOC_CANDIDATES = ['working/master_doc.yaml', 'master_doc.yaml', 'deliverables/master_doc.yaml']
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const FORBIDDEN_SQL_VERB_RE =
   /\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|LOAD_EXTENSION)\b/i
 
@@ -78,10 +79,10 @@ function isObjectRowArray(val: unknown): val is Array<Record<string, unknown>> {
 
 function toTableFromObjects(arr: Array<Record<string, unknown>>): StructuredDataTable {
   const colSet = new Set<string>()
-  for (const item of arr) for (const k of Object.keys(item)) colSet.add(k)
+  for (const item of arr) for (const k of Object.keys(item)) if (!FORBIDDEN_PROTO_KEYS.has(k)) colSet.add(k)
   const columns = [...colSet]
   const rows = arr.map((item) => {
-    const rec: Record<string, string> = {}
+    const rec = Object.create(null) as Record<string, string>
     for (const col of columns) {
       const v = item[col]
       rec[col] = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v)
@@ -131,6 +132,7 @@ function extractNestedTables(
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return 0
   let count = 0
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k)) continue
     count += extractNestedTables(v, prefix ? `${prefix}.${k}` : k, scalars, tables)
   }
   return count
@@ -284,6 +286,7 @@ export function interpolateJsonDataTokens(
     let anyChanged = false
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_PROTO_KEYS.has(k)) continue
       const r = interpolateJsonDataTokens(v, facts, dataScalars)
       if (r.changed) anyChanged = true
       out[k] = r.value

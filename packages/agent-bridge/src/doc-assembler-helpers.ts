@@ -24,6 +24,17 @@ import {
   parseSvgHeaderMeta,
   runSandboxDocDiagram,
 } from './doc-diagram.ts'
+import {
+  COMPLIANCE_MATRIX_TOKEN_RE,
+  DATA_TABLE_TOKEN_RE,
+  DATA_TOKEN_RE,
+  renderMarkdownDataTable,
+  type loadSandboxDataBindings,
+} from './doc-data-sources.ts'
+import {
+  renderComplianceMatrixMarkdown,
+  type loadRequirementsLedger,
+} from './facts-ledger/requirements.ts'
 import { assertPathSafelyInsideRoot, isPathSafelyInsideRoot } from './path-safety.ts'
 
 export function assertCleanRelativePath(raw: string): string {
@@ -349,4 +360,49 @@ export function summarizePersona(
     evaluators: p.evaluators,
     redLinesCount: p.redLines.length,
   }
+}
+
+export function expandAssemblerDataLine(opts: {
+  line: string
+  file: string
+  lineNo: number
+  facts: ReadonlyMap<string, string>
+  dataBindings: Awaited<ReturnType<typeof loadSandboxDataBindings>>
+  loadedReqs: Awaited<ReturnType<typeof loadRequirementsLedger>> | null
+  unresolvedDataRefs: Array<{ token: string; file: string; line: number }>
+  onComplianceMatrixEmbedded: () => void
+}): string {
+  let out = opts.line.replace(new RegExp(DATA_TOKEN_RE.source, DATA_TOKEN_RE.flags), (full, key: string) => {
+    if (opts.dataBindings.scalars.has(key)) return opts.dataBindings.scalars.get(key)!
+    if (opts.facts.has(key)) return opts.facts.get(key)!
+    opts.unresolvedDataRefs.push({ token: full, file: opts.file, line: opts.lineNo })
+    return full
+  })
+  out = out.replace(
+    new RegExp(DATA_TABLE_TOKEN_RE.source, DATA_TABLE_TOKEN_RE.flags),
+    (full, name: string, colsRaw?: string) => {
+      const tbl = opts.dataBindings.tables.get(name)
+      if (!tbl) {
+        opts.unresolvedDataRefs.push({ token: full, file: opts.file, line: opts.lineNo })
+        return full
+      }
+      const cols = colsRaw ? colsRaw.split(',').map((c) => c.trim()).filter(Boolean) : undefined
+      return renderMarkdownDataTable(tbl, cols)
+    },
+  )
+  return out.replace(
+    new RegExp(COMPLIANCE_MATRIX_TOKEN_RE.source, COMPLIANCE_MATRIX_TOKEN_RE.flags),
+    (full, argRaw?: string) => {
+      if (!opts.loadedReqs?.exists) {
+        opts.unresolvedDataRefs.push({ token: full, file: opts.file, line: opts.lineNo })
+        return full
+      }
+      const arg = (argRaw ?? '').trim()
+      opts.onComplianceMatrixEmbedded()
+      return renderComplianceMatrixMarkdown(opts.loadedReqs.ledger.requirements, {
+        mandatoryOnly: arg === 'mandatory',
+        category: arg.startsWith('category=') ? arg.slice('category='.length).trim() : undefined,
+      }).trimEnd()
+    },
+  )
 }

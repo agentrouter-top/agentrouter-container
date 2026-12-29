@@ -86,7 +86,10 @@ export async function augmentDocCiWithRequirementsAndData(
   }
 
   // 2. Unresolved {{data.*}} / {{fact.*}} / {{data_table:*}} / {{compliance_matrix*}} links
-  if (!dataLinkRule || dataLinkRule.enabled !== false) {
+  // Skip if evaluateDocCi already executed an explicit data_link_integrity rule (prevents duplicate findings!)
+  const dataLinkRuleId = dataLinkRule?.id ?? 'data-link-integrity'
+  const alreadyRanDataLink = Boolean(dataLinkRule && opts.result.rulesExecuted.includes(dataLinkRuleId))
+  if (!alreadyRanDataLink && (!dataLinkRule || dataLinkRule.enabled !== false)) {
     const unresolvedHits: Array<{ file: string; line: number; token: string; kind: string }> = []
     for (const doc of opts.documents) {
       for (const hit of scanUnresolvedDataLinks(doc.content)) {

@@ -145,6 +145,18 @@ export function evaluateDocCi(input: EvaluateDocCiInput): DocCiResult {
         runCustomRegex(ruleId, sev, rule.options, normalizedDocs, findings, ctx)
         break
       case 'requirement_coverage': {
+        if (input.requirementsParseError) {
+          pushDocCiFinding(findings, ctx, {
+            ruleId,
+            rule: 'requirement_coverage',
+            severity: 'error',
+            file: input.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH,
+            line: 1,
+            message: `Malformed requirements ledger ("${input.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH}"): ${input.requirementsParseError}`,
+            suggestion: '修正 working/data/requirements.json 的 JSON 语法与必填字段后重新执行检查。',
+          })
+          break
+        }
         const reqs = input.requirements ?? []
         if (reqs.length > 0) {
           const cov = evaluateRequirementCoveragePure({

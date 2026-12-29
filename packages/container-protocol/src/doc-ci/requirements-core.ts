@@ -146,6 +146,25 @@ function lookupMapFlexible<T>(map: ReadonlyMap<string, T> | undefined, key: stri
   return undefined
 }
 
+function stripComplianceMatrixSection(markdown: string): string {
+  const lines = markdown.split(/\r?\n/)
+  const out: string[] = []
+  let skipping = false
+  for (const line of lines) {
+    const headingMatch = line.match(/^(#{1,2})\s+(.*)$/)
+    if (headingMatch) {
+      const headingText = headingMatch[2] ?? ""
+      if (/指标响应对照表|偏离表/.test(headingText)) {
+        skipping = true
+        continue
+      }
+      if (skipping) skipping = false
+    }
+    if (!skipping) out.push(line)
+  }
+  return out.join("\n")
+}
+
 function verifyTextEvidence(
   req: RequirementRecord,
   candidateTexts: readonly string[],
@@ -259,7 +278,7 @@ export function evaluateRequirementCoveragePure(input: EvaluateRequirementCovera
     if (isLocalWorkspaceFileRef(req.ownerModule)) {
       const ownerFile = splitRefFileAndAnchor(req.ownerModule).filePart
       const exists = lookupMapFlexible(input.fileExistsMap, ownerFile)
-      if (exists === false) {
+      if (input.fileExistsMap !== undefined && exists !== true) {
         pushGap(
           req,
           'missing_owner_module_file',
@@ -277,7 +296,7 @@ export function evaluateRequirementCoveragePure(input: EvaluateRequirementCovera
       const { filePart, anchorPart } = splitRefFileAndAnchor(req.evidenceRef)
       evidenceAnchor = anchorPart
       const exists = lookupMapFlexible(input.fileExistsMap, filePart)
-      if (exists === false) {
+      if (input.fileExistsMap !== undefined && exists !== true) {
         pushGap(
           req,
           'missing_evidence_file',
@@ -292,11 +311,14 @@ export function evaluateRequirementCoveragePure(input: EvaluateRequirementCovera
     }
 
     if (req.mandatory) {
-      const textsToVerify = [
-        ...(ownerContent ? [ownerContent] : []),
-        ...(evidenceContent ? [evidenceContent] : []),
-        ...docTexts,
+      const specificTexts = [
+        ...(ownerContent !== undefined ? [ownerContent] : []),
+        ...(evidenceContent !== undefined ? [evidenceContent] : []),
       ]
+      const textsToVerify =
+        specificTexts.length > 0
+          ? specificTexts
+          : docTexts.map((d) => stripComplianceMatrixSection(d))
       if (textsToVerify.length > 0 && !verifyTextEvidence(req, textsToVerify, evidenceAnchor)) {
         pushGap(
           req,

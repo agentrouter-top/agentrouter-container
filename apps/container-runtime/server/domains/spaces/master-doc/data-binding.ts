@@ -13,6 +13,8 @@ import {
 import { flattenFactsValue, stripUtf8Bom } from './manifest-facts.ts'
 import type { SpaceFileRecord } from './types.ts'
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 export interface CloudMasterDocDataBindings {
   dataScalars: Record<string, string>
   dataTables: Map<string, StructuredDataTable>
@@ -29,10 +31,10 @@ function isObjectRowArray(val: unknown): val is Array<Record<string, unknown>> {
 
 function toTableFromObjects(arr: Array<Record<string, unknown>>): StructuredDataTable {
   const colSet = new Set<string>()
-  for (const item of arr) for (const k of Object.keys(item)) colSet.add(k)
+  for (const item of arr) for (const k of Object.keys(item)) if (!FORBIDDEN_PROTO_KEYS.has(k)) colSet.add(k)
   const columns = [...colSet]
   const rows = arr.map((item) => {
-    const rec: Record<string, string> = {}
+    const rec = Object.create(null) as Record<string, string>
     for (const col of columns) {
       const v = item[col]
       rec[col] = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v)
@@ -81,6 +83,7 @@ function extractNestedTables(
   }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k)) continue
     extractNestedTables(v, prefix ? `${prefix}.${k}` : k, scalars, tables)
   }
 }

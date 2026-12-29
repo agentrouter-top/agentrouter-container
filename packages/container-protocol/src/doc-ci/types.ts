@@ -384,6 +384,7 @@ export interface EvaluateDocCiInput {
   skippedTargets?: ReadonlyArray<{ label: string; bytes?: number; maxBytes?: number; detail?: string }>
   requirements?: readonly RequirementRecord[]
   requirementsPath?: string
+  requirementsParseError?: string
   fileExistsMap?: ReadonlyMap<string, boolean>
   fileContentMap?: ReadonlyMap<string, string>
   failOnNonMandatoryGaps?: boolean

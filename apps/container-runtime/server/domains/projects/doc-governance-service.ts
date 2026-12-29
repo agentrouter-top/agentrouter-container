@@ -9,6 +9,7 @@ import {
   DEFAULT_REQUIREMENTS_LEDGER_PATH,
   RequirementRecordSchema,
   RequirementsLedgerFileSchema,
+  scanUnresolvedDataLinks,
   type RequirementRecord,
   MAX_DOC_CI_FILES,
   MAX_DOC_CI_FILE_BYTES,
@@ -281,8 +282,9 @@ export async function runProjectDocCi(
     }
   }
 
-  // Auto-load Cloud Requirement Ledger (working/data/requirements.json) for 0-gap governance gate
+  // Auto-load Cloud Requirement Ledger (working/data/requirements.json) for 0-gap governance gate (fail-closed on malformed JSON!)
   let cloudRequirements: RequirementRecord[] = []
+  let requirementsParseError: string | undefined
   const reqRow = findRowByCandidatePaths(loaded.rows, [DEFAULT_REQUIREMENTS_LEDGER_PATH])
   if (reqRow) {
     try {
@@ -290,8 +292,8 @@ export async function runProjectDocCi(
       cloudRequirements = Array.isArray(rawReq)
         ? rawReq.map((item) => RequirementRecordSchema.parse(item))
         : RequirementsLedgerFileSchema.parse(rawReq).requirements
-    } catch {
-      // Ignore malformed ledger here; reported if explicitly invoked
+    } catch (err) {
+      requirementsParseError = err instanceof Error ? err.message : String(err)
     }
   }
   const fileExistsMap = new Map<string, boolean>()
@@ -301,17 +303,27 @@ export async function runProjectDocCi(
     fileExistsMap.set(stripAreaPrefix(r.path), true)
   }
   for (const doc of documents) fileContentMap.set(doc.label, doc.content)
-  // Auto-inject requirement_coverage & data_link_integrity when requirements.json exists and not explicitly disabled
+
+  const hasWorkingDataFiles = loaded.rows.some((r) =>
+    /^(?:working|deliverables)\/data\/[^/]+\.(?:json|csv)$/i.test(canonicalAreaPath(r.area, r.path)),
+  )
+  const hasUnresolvedDataLinkInDocs = documents.some((d) => scanUnresolvedDataLinks(d.content).length > 0)
+  const hasReqSignal = cloudRequirements.length > 0 || Boolean(requirementsParseError)
+  const hasDataLinkSignal = hasReqSignal || hasWorkingDataFiles || hasUnresolvedDataLinkInDocs
+  const configuredRules = effectiveConfig.rules ?? []
+  const hasExplicitReqRule = configuredRules.some((r) => r.type === "requirement_coverage")
+  const hasExplicitDataLinkRule = configuredRules.some((r) => r.type === "data_link_integrity")
+
   const effectiveRulesOverride =
-    cloudRequirements.length > 0 && !body.rulesOverride
+    !body.rulesOverride && (hasReqSignal || hasDataLinkSignal)
       ? [
-          ...(effectiveConfig.rules ?? []),
-          ...((effectiveConfig.rules ?? []).some((r) => r.type === "requirement_coverage")
-            ? []
-            : [{ id: "requirement-coverage", type: "requirement_coverage" as const, severity: "error" as const, enabled: true, options: {} }]),
-          ...((effectiveConfig.rules ?? []).some((r) => r.type === "data_link_integrity")
-            ? []
-            : [{ id: "data-link-integrity", type: "data_link_integrity" as const, severity: "error" as const, enabled: true, options: {} }]),
+          ...configuredRules,
+          ...(hasReqSignal && !hasExplicitReqRule
+            ? [{ id: "requirement-coverage", type: "requirement_coverage" as const, severity: "error" as const, enabled: true, options: {} }]
+            : []),
+          ...(hasDataLinkSignal && !hasExplicitDataLinkRule
+            ? [{ id: "data-link-integrity", type: "data_link_integrity" as const, severity: "error" as const, enabled: true, options: {} }]
+            : []),
         ]
       : body.rulesOverride
 
@@ -333,7 +345,7 @@ export async function runProjectDocCi(
     documents,
     missingTargets,
     skippedTargets,
-    ...(cloudRequirements.length > 0 ? { requirements: cloudRequirements, requirementsPath: DEFAULT_REQUIREMENTS_LEDGER_PATH, fileExistsMap, fileContentMap } : {}),
+    ...(hasReqSignal ? { requirements: cloudRequirements, requirementsPath: DEFAULT_REQUIREMENTS_LEDGER_PATH, ...(requirementsParseError ? { requirementsParseError } : {}), fileExistsMap, fileContentMap } : {}),
   })
 
   await writeLastCiRunCache(store, project.subject, project.id, result)
