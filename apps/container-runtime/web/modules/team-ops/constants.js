@@ -1,4 +1,5 @@
 // Domain-agnostic constants, labels, and compact formatting helpers for team-ops surfaces.
+import { INTERNAL_TELEMETRY_TASK_TYPES } from '../../kit/elements/cli-activity/sanitize-and-format.js'
 
 export const COORDINATOR_STAGES = [
   { id: 'received', label: '正在接收需求' },
@@ -69,7 +70,7 @@ export const GENERIC_ROLE_FALLBACKS = {
 }
 
 // A bridge frame describes a step in the conversation, not a specialist assignment.
-export const INLINE_TASK_KINDS = new Set(['cli_thought', 'cli_action', 'tool_activity'])
+export const INLINE_TASK_KINDS = INTERNAL_TELEMETRY_TASK_TYPES
 
 export function isTeamRun(studioStatus) {
   return studioStatus?.state === 'running' && !INLINE_TASK_KINDS.has(studioStatus.taskType)

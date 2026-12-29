@@ -16,6 +16,7 @@ import {
 } from './im-context.ts'
 import type { PendingMeshInboxItem } from './mesh-inbox.ts'
 import type { PendingPlatformReplyItem } from './platform-reply-inbox.ts'
+import { isTrivialGreetingTurn } from './greeting-fastpath.ts'
 import { loadCustomInstructions, updateWatchStateAtomic } from './profile-lease-runtime.ts'
 import { buildFrontdeskPrompt, buildWatchPrompt } from './prompt-builders.ts'
 import { resolveLaneEffort } from './runner-command.ts'
@@ -409,10 +410,22 @@ export async function prepareFrontdeskPromptAndContext(
     reason !== 'platform_reply' &&
     reason !== 'mesh_event' &&
     !(claimedProject.workflowMode === 'consult' && !claimedProject.uploadUnlocked)
+  const isFastGreeting =
+    !compactSeedPromptText &&
+    isTrivialGreetingTurn({
+      reason,
+      newCustomerEvents,
+      syncResult,
+      slashDirective: effectiveSlashDirective,
+      platformReplies: injectedPlatformReplies,
+      meshItems: injectedMeshItems,
+      voiceAttachments,
+    })
   const candidateDirectoryIndex = syncResult.directoryIndex ?? null
   const isResumingSession = Boolean(currentConversationId)
   const shouldAttachDirectoryIndex =
     shouldEvaluateUploadSoftHint &&
+    !isFastGreeting &&
     candidateDirectoryIndex !== null &&
     candidateDirectoryIndex.totalFiles > 0 &&
     (!isResumingSession ||

@@ -14,7 +14,11 @@ import {
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/kit/team-board-kit.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { deriveTeamState } from '../web/modules/team-ops.js'
+import { deriveTeamState, sanitizeCustomerText } from '../web/modules/team-ops.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { hydrateV5EventIntoState } from '../web/modules/state/telemetry-hydrate.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { extractInlineActionBeat } from '../web/kit/elements/waterfall-feed.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { tickLiveActivityElapsed } from '../web/kit/elements/activity-trace.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -810,5 +814,163 @@ describe('Team Board Kit (web/kit/team-board-kit.js + team-board.css)', () => {
     expect(kit.getCollaborationMode()).toBe('swarm')
 
     kit.destroy()
+  })
+
+  it('XGF-2: never leaks raw V5 turn_trace / background_tasks / swarm_snapshot / swarm_post JSON into ticker, team-ops, or waterfall while preserving V5 telemetry hydration', () => {
+    installMiniDom()
+    const rawTurnTraceJson = JSON.stringify({
+      v: 1,
+      turnKey: '1:35:frontdesk',
+      stats: { total: 4, read: 4, command: 0, search: 0, write: 0, collab: 0, other: 0 },
+      rows: [
+        {
+          id: 'r1',
+          kind: 'read',
+          status: 'done',
+          verb: '查阅了文件',
+          target: 'README.md',
+          summary: '查阅 README.md',
+        },
+      ],
+    })
+    const rawBgTasksJson = JSON.stringify({
+      v: 1,
+      tasks: [{ taskId: 'wk_1', name: '架构师', actionVerb: '正在梳理结构', state: 'running' }],
+    })
+    const rawSwarmSnapJson = JSON.stringify({
+      v: 1,
+      swarmId: 'sw_1',
+      title: '专家团',
+      overview: { percent: 50 },
+      roster: [],
+      posts: [],
+    })
+    const rawSwarmPostJson = JSON.stringify({
+      seq: 7,
+      time: '10:20:00',
+      who: 'architect',
+      tag: 'update',
+      preview: '完成目录设计',
+      detail: '已完成目录与接口设计',
+    })
+
+    const turnTraceEvt = {
+      seq: 10,
+      id: 'evt_trace_1',
+      createdAt: '2026-12-29T10:00:00Z',
+      actor: { role: 'agent', agentRole: 'frontdesk', agentLabel: '项目总控' },
+      payload: {
+        kind: 'team_activity',
+        taskType: 'turn_trace',
+        agentRole: 'frontdesk',
+        agentLabel: '项目总控',
+        status: 'working',
+        dispatchId: 'trace_fd_1',
+        waveId: '1:35:frontdesk',
+        targetSection: '正在查看资料 · 已读 4 处',
+        summary: rawTurnTraceJson,
+      },
+    }
+
+    const internalEvents = [
+      turnTraceEvt,
+      {
+        seq: 11,
+        id: 'evt_bg_1',
+        createdAt: '2026-12-29T10:00:01Z',
+        actor: { role: 'agent', agentRole: 'coordinator' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'background_tasks',
+          agentRole: 'coordinator',
+          status: 'working',
+          summary: rawBgTasksJson,
+        },
+      },
+      {
+        seq: 12,
+        id: 'evt_sws_1',
+        createdAt: '2026-12-29T10:00:02Z',
+        actor: { role: 'agent', agentRole: 'coordinator' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'swarm_snapshot',
+          agentRole: 'coordinator',
+          status: 'working',
+          summary: rawSwarmSnapJson,
+        },
+      },
+      {
+        seq: 13,
+        id: 'evt_swp_1',
+        createdAt: '2026-12-29T10:00:03Z',
+        actor: { role: 'agent', agentRole: 'architect' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'swarm_post',
+          agentRole: 'architect',
+          status: 'working',
+          summary: rawSwarmPostJson,
+        },
+      },
+      {
+        seq: 14,
+        id: 'evt_pe_1',
+        createdAt: '2026-12-29T10:00:04Z',
+        actor: { role: 'agent', agentRole: 'frontdesk' },
+        payload: {
+          kind: 'team_activity',
+          taskType: 'process_event',
+          agentRole: 'frontdesk',
+          status: 'working',
+          summary: '正在查阅 README.md',
+        },
+      },
+    ]
+
+    // 1. Team Board model & ticker must completely ignore internal telemetry frames
+    const boardModel = deriveTeamBoardModel({ events: internalEvents })
+    expect(boardModel.posts).toEqual([])
+    expect(boardModel.latestPost).toBeNull()
+    expect(boardModel.roster).toEqual([])
+    expect(boardModel.isVisible).toBe(false)
+
+    const tickerHost = new MiniElement('div')
+    expect(renderTeamBoardTicker(tickerHost, boardModel)).toBe(false)
+    expect(tickerHost.textContent).not.toContain('turnKey')
+    expect(tickerHost.textContent).not.toContain('"v":1')
+
+    // 2. team-ops state-deriver must keep all V5 internal telemetry out of opsFeed & specialists
+    const teamState = deriveTeamState({
+      events: internalEvents,
+      studioStatus: { state: 'running', taskType: 'turn_trace' },
+    })
+    expect(teamState.opsFeed).toEqual([])
+    expect(teamState.specialists).toEqual([])
+    expect(teamState.teamworkPhase).toBe('idle')
+
+    // 3. Waterfall feed must also ignore internal V5 telemetry team_activity frames
+    for (const evt of internalEvents) {
+      expect(extractInlineActionBeat(evt)).toBeNull()
+    }
+
+    // 4. Defense-in-depth: even unknown taskTypes carrying raw/truncated telemetry JSON are scrubbed
+    const truncatedTurnTrace = '{"v":1,"turnKey":"1:35:frontdesk","stats":{"total":4,"read":4'
+    expect(sanitizeTeamBoardText(rawTurnTraceJson)).toBe('')
+    expect(sanitizeTeamBoardText(truncatedTurnTrace)).toBe('')
+    expect(sanitizeTeamBoardText(rawSwarmPostJson)).toBe('')
+    expect(sanitizeCustomerText(rawTurnTraceJson)).toBe('')
+    expect(sanitizeCustomerText(truncatedTurnTrace)).toBe('')
+    expect(sanitizeCustomerText(rawSwarmPostJson)).toBe('')
+    expect(sanitizeCustomerText('已完成页面设计，请查收。')).toBe('已完成页面设计，请查收。')
+    expect(sanitizeCustomerText('示例配置：\n```json\n{"v":1,"name":"demo"}\n```')).toContain('"name":"demo"')
+
+    // 5. V5 live telemetry hydration remains 100% intact on raw turn_trace event
+    const v5State: Record<string, unknown> = {}
+    const hydrated = hydrateV5EventIntoState(turnTraceEvt, v5State)
+    expect(hydrated).toMatchObject({ changed: true, kind: 'turn_trace', traceId: 'trace_fd_1' })
+    const traces = v5State.s2dTurnTracesById as Record<string, { stats?: { read?: number }; rows?: unknown[] }>
+    expect(traces.trace_fd_1?.stats?.read).toBe(4)
+    expect(traces.trace_fd_1?.rows).toHaveLength(1)
   })
 })
