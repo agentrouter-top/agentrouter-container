@@ -1,0 +1,605 @@
+{
+  "$schema": "./schema.json",
+  "artifactKind": "golden_craft_checklist",
+  "corpusVersion": "1.0.0",
+  "title": "说人话 / 反写飘 商业文书自检参考包",
+  "purpose": "为政企招投标、园区可研、企业立项、法务合规及高管汇报提供可执行的反空话缺陷分类、AI套话人话改写对照表、合规专业术语白名单与交付前五步自检门禁。",
+  "failureTaxonomy": [
+    {
+      "code": "ai_slop_buzzwords",
+      "labelZh": "AI套话与空心大词",
+      "labelEn": "AI-Slop Buzzwords",
+      "severity": "high",
+      "definition": "用宏大抽象的动词或四字口号替代具体动作、对象和量化结果，读者读完无法判断交付方到底做什么、怎么验收。",
+      "symptomSignals": [
+        "单段高频出现“全面赋能、重要抓手、生态闭环、深度融合、保驾护航、提质增效”等空心短语",
+        "删掉修饰语后整句不剩下主语、具体机制、数字或时间节点"
+      ],
+      "rewriteRule": "将每个空心大词拆成“具体对象 + 可执行动作 + 量化变化或交付物”，删掉无法落到合同条款的表态词。",
+      "auditCheck": "逐句扫描套话对照表，命中即强制改写为具体动作与指标；全文保留率为0。"
+    },
+    {
+      "code": "ungrounded_promise",
+      "labelZh": "无依据空头承诺（写飘）",
+      "labelEn": "Ungrounded Promise",
+      "severity": "critical",
+      "definition": "做出绝对化或违背工程/商业常识的承诺（如零故障、100%达标、绝对安全、一路绿灯），既无历史基线与技术机制支撑，也无违约兜底。",
+      "symptomSignals": [
+        "出现“零故障、100%杜绝、一次性通过、绝无延误、全面领先”等绝对化措辞",
+        "只写乐观目标，不写前置假设、风险边界、容错阈值和未达标处理机制"
+      ],
+      "rewriteRule": "把绝对承诺改为“可测指标阈值 + 实现机制 + 触发偏差后的兜底或违约处理条款”。",
+      "auditCheck": "定位所有含“零/100%/确保/绝对/全面”的句子，逐条补充基线数据、测试方法或违约责任。"
+    },
+    {
+      "code": "jargon_overload",
+      "labelZh": "术语堆砌与无动机中英夹杂腔",
+      "labelEn": "Jargon Overload & English Leakage",
+      "severity": "medium",
+      "definition": "在中文商务语境中夹杂无必要英文装饰词（synergy/leverage/paradigm/holistic/best-in-class）或堆砌无阈值解释的技术名词，抬高阅读门槛却不增加信息量。",
+      "symptomSignals": [
+        "中文句子里夹带英文形容词或管理黑话，删掉或换回中文后语义反而更准确",
+        "连续堆叠行业缩写却未结合具体数值、版本、标准号或业务边界"
+      ],
+      "rewriteRule": "清除所有无动机英文装饰词；仅保留行业通用法定/工程术语白名单（如SLA、RTO、IRR、CAPEX等），并在当句绑定具体数值或口径。",
+      "auditCheck": "提取正文全部英文词汇，非白名单一律中文化，白名单术语核查是否附带可验证参数。"
+    },
+    {
+      "code": "numeric_contradiction",
+      "labelZh": "前后数字打架与汇总失真",
+      "labelEn": "Numeric Contradiction",
+      "severity": "critical",
+      "definition": "正文与表格、摘要与明细、分项之和与总计、新口径与旧草案之间出现数值冲突、量级误写（万/亿换算错位）或税率/百分比计算错误。",
+      "symptomSignals": [
+        "表格分项加总不等于文内声明的总投资、总报价或总工期",
+        "同一指标在摘要与正文出现两个版本（如99.95%与99.9%，380万元与3800万元）",
+        "引用的旧草案作废数字与最新批复口径混杂在同一份文档中"
+      ],
+      "rewriteRule": "以项目事实账本为单一事实来源，重算全部加总、税率、回收期和违约金公式；涉及口径变更的必须列表明示作废旧值与生效依据。",
+      "auditCheck": "逐项比对所有金额、百分比、工期、RTO/RPO、IRR与分项加总，核对误差必须严格为0。"
+    },
+    {
+      "code": "mechanical_repetition",
+      "labelZh": "机械重复段落与换壳注水",
+      "labelEn": "Mechanical Repetition",
+      "severity": "medium",
+      "definition": "用不同句式在相邻段落或小节反复重复同一句空洞表态（如两段都在强调“组建精锐团队全力推进”），拉长篇幅却不新增任何事实、步骤或责任边界。",
+      "symptomSignals": [
+        "相邻两段核心命题重合度高，只是同义词替换，未引入新数字或新约束",
+        "大段超过240字无小标题、无表格、无要点的纯文字墙"
+      ],
+      "rewriteRule": "合并重复表述为单一事实句，把文字墙改写为“结论句 + 明细表/编号要点”，确保每条要点承载独立新信息。",
+      "auditCheck": "逐段提炼10字主旨，若两段主旨重合则直接删并；超过220字的连续段落拆分为结构化列表或表格。"
+    },
+    {
+      "code": "missing_owner_deadline",
+      "labelZh": "缺责任人、时点与验收口径",
+      "labelEn": "Missing Owner, Deadline & Acceptance Criteria",
+      "severity": "high",
+      "definition": "方案只写“将推进、拟完成、积极配合”，没有明确到岗位/角色的唯一责任人、具体日期或相对里程碑（T+N）、以及可签字核验的验收交付物。",
+      "symptomSignals": [
+        "主语长期使用“我方/有关部门/团队/系统”等模糊泛称",
+        "时间表达停留在“尽快、近期、适时、后续阶段”，无具体日期或工作日上限",
+        "缺少验收方式（压测报告、测评文号、签收单、对账口径）"
+      ],
+      "rewriteRule": "每项关键承诺补齐四要素：责任岗位 + 具体动作 + 明确截止时点 + 可验证验收凭证。",
+      "auditCheck": "检查所有承诺、里程碑、整改措施与合同义务，确认四要素缺一不可。"
+    },
+    {
+      "code": "broken_structure_leak",
+      "labelZh": "格式泄漏与残缺结构",
+      "labelEn": "Broken Structure or Markup Leak",
+      "severity": "critical",
+      "definition": "最终交付文本残留HTML标签（如<br>）、平台告警语法（如[!WARNING]/[!NOTE]）、未替换模板占位符（{{...}}、待补充）或列数错位的破损Markdown表格。",
+      "symptomSignals": [
+        "正文中出现<br>、[!WARNING]、[!NOTE]、{{待补充}}、TBD等未清理标记",
+        "Markdown表格各行竖线数量不一致导致渲染错列或导出Word变形"
+      ],
+      "rewriteRule": "清除全部裸HTML、提示框标记和占位符；使用标准纯Markdown标题、列表和列数严格对齐的表格重新排版。",
+      "auditCheck": "全文检索<br>、[!、{{、}}、TBD、待补充，并逐表校验表头、分隔行与数据行列数一致。"
+    }
+  ],
+  "clicheRewrites": [
+    {
+      "id": "CL-01",
+      "cliche": "全面赋能",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "未说明具体提供什么能力、解决哪个环节瓶颈以及带来多少量化提升。",
+      "plainChinesePattern": "把“全面赋能X”改为“通过[具体功能/机制]，将[某业务环节]的[某指标]从A改善到B”。",
+      "badExample": "新平台将全面赋能水务调度业务，让管理更加智能高效。",
+      "goodRewrite": "新平台通过自动采集泵站压力与流量数据，将管网漏损定位耗时从平均45分钟缩短至8分钟以内。"
+    },
+    {
+      "id": "CL-02",
+      "cliche": "重要抓手",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "典型公文套语，在商业和工程文书中遮蔽了因果路径与考核指标。",
+      "plainChinesePattern": "改为“核心实施路径/关键控点”，并直接列出可核查的动作与目标值。",
+      "badExample": "本次产线改造是企业降本和提升竞争力的重要抓手。",
+      "goodRewrite": "本次2个机加工车间18条产线改造预计使设备综合效率从61%升至69%，年化直接降本240万元。"
+    },
+    {
+      "id": "CL-03",
+      "cliche": "生态闭环",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "“闭环”被泛用后常意味着环节之间的交接责任、系统接口和数据对账都没写清楚。",
+      "plainChinesePattern": "直接写出流程起点、关键交接节点、数据回写方式与终结签收标准。",
+      "badExample": "打通上下游资源，构建高效协同的数字化生态闭环。",
+      "goodRewrite": "订单下发、冷链出库扫码、签收回单及ERP财务对账四步通过标准API自动回写，日终差异率控制在0.1%以内。"
+    },
+    {
+      "id": "CL-04",
+      "cliche": "深度融合",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "无法判断究竟是单点登录、接口异步同步还是数据库重构，评标和审稿无法核验工作量。",
+      "plainChinesePattern": "写明集成方式（API/消息队列/批处理）、同步频次、主数据归属及异常重试机制。",
+      "badExample": "推动新WMS与既有ERP深度融合，释放数据价值。",
+      "goodRewrite": "WMS与既有ERP通过REST API实现出库单准实时异步同步（延迟≤5秒），失败消息自动重试3次并告警。"
+    },
+    {
+      "id": "CL-05",
+      "cliche": "多维度协同",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "掩盖了跨部门权责边界和冲突裁决机制，实际执行中极易推诿扯皮。",
+      "plainChinesePattern": "列出参与部门、各自负责产出、例会频次及出现分歧时的唯一拍板人。",
+      "badExample": "成立跨部门小组开展多维度协同，共同推动项目落地。",
+      "goodRewrite": "由专项办主任牵头，IT、财务、采购每周五核对进度与预算偏差，跨部门口径分歧由执委会纪要统一裁定。"
+    },
+    {
+      "id": "CL-06",
+      "cliche": "高质量发展",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "宏观口号无法替代可研报告或BP中的产能、毛利、能耗、IRR等硬约束。",
+      "plainChinesePattern": "替换为项目具体的亩均产值、税后IRR、单位能耗或产品良率指标。",
+      "badExample": "项目建成后将有力推动园区制造业迈向高质量发展新阶段。",
+      "goodRewrite": "项目达产后年产精密传感器114万套，税后财务内部收益率8.6%，高于8.0%行业基准。"
+    },
+    {
+      "id": "CL-07",
+      "cliche": "保驾护航",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "用表态代替运维SLA、备份策略和违约赔付，评审人会视为缺乏保障诚意。",
+      "plainChinesePattern": "写明响应时限、值守机制、灾备RTO/RPO及未达标的违约处理。",
+      "badExample": "我们将以专业运维团队为平台长期稳定运行保驾护航。",
+      "goodRewrite": "投标方提供7×24小时值守，承诺年度SLA不低于99.95%、RTO≤15分钟，未达标按当季运维费阶梯扣减。"
+    },
+    {
+      "id": "CL-08",
+      "cliche": "无缝衔接",
+      "category": "chinese_ai_slop",
+      "failureMode": "ungrounded_promise",
+      "whyBad": "工程切换必然存在割接窗口、并行核对与回滚预案，“无缝”往往意味着未做割接设计。",
+      "plainChinesePattern": "写明割接停机窗口、双轨并行天数、数据校验规则及失败回滚耗时。",
+      "badExample": "确保新旧结算系统在切换期间实现业务无缝衔接。",
+      "goodRewrite": "新旧系统在低峰窗口停机不超过2小时完成数据割接，保留14天双轨并行核对，异常时30分钟内回滚旧库。"
+    },
+    {
+      "id": "CL-09",
+      "cliche": "价值跃升",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "抽象修辞，既看不到收入增量，也看不到成本降幅或回收周期。",
+      "plainChinesePattern": "直接给出增量收入、成本节约额、现金流释放额及投资回收期。",
+      "badExample": "通过改造实现商业模式创新与企业整体价值跃升。",
+      "goodRewrite": "佛山基地3条窑炉改造后单位熟料煤耗降2.8%，年省燃煤成本410万元，19个月收回650万元投入。"
+    },
+    {
+      "id": "CL-10",
+      "cliche": "战略高地",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "空洞拔高定位，不能支撑发改委审批或投资委员会的客观需求论证。",
+      "plainChinesePattern": "改为可验证的区域市场规模、近三年增速出处及已签意向订单覆盖率。",
+      "badExample": "本项目致力于打造华东地区精密传感产业的战略高地。",
+      "goodRewrite": "据华东装备制造协会2025年报，区域需求近三年复合增速11.4%，目前已签54万套意向订单覆盖首年排产75%。"
+    },
+    {
+      "id": "CL-11",
+      "cliche": "全链路打通",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "没有界定上下游系统清单和边界，实施范围失控时极易引发变更纠纷。",
+      "plainChinesePattern": "明确列示本次纳入对接的系统名称、接口数量、数据方向及不在本期范围内的边界。",
+      "badExample": "项目将实现从采购、生产到交付的全链路打通。",
+      "goodRewrite": "本期完成ERP、MES与冷链WMS间12个核心单据接口对接，供应商门户与售后系统留待二期实施。"
+    },
+    {
+      "id": "CL-12",
+      "cliche": "提质增效",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "“质”与“效”都无度量基准，验收时无法判定是否达成。",
+      "plainChinesePattern": "拆成质量指标（错件率/废品率）与效率指标（单票耗时/换型时间）的基线与目标值。",
+      "badExample": "系统上线后将帮助分拨中心实现明显的提质增效。",
+      "goodRewrite": "昆山与苏州分拨中心试运行90天后，日均分拣错件率须≤0.08%，单票调度耗时须≤1.8秒。"
+    },
+    {
+      "id": "CL-13",
+      "cliche": "强强联合",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "宣传腔过重，掩盖了甲乙双方的权利义务、知识产权归属和责任切分。",
+      "plainChinesePattern": "改为明确甲方、乙方各自承担的交付范围、知识产权边界及违约责任。",
+      "badExample": "双方强强联合，共同孵化行业领先的智能算法成果。",
+      "goodRewrite": "受托方负责核心算法定制开发并交付可编译源码，定制成果知识产权归委托方独占，背景框架授予永久免费许可。"
+    },
+    {
+      "id": "CL-14",
+      "cliche": "顶层设计",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "在具体立项或汇报中空谈“顶层设计”，会令高管质疑团队回避本期预算与试点落地细节。",
+      "plainChinesePattern": "用“本期范围、分期节奏、预算上限及放行门槛”替代抽象架构口号。",
+      "badExample": "项目坚持顶层设计先行，统筹推进集团数字化蓝图落地。",
+      "goodRewrite": "本期限定2个试点中心试运行90天，须全部通过3项硬指标验收后，方可由执委会批准向其余14个中心推广。"
+    },
+    {
+      "id": "CL-15",
+      "cliche": "显著提升",
+      "category": "chinese_ai_slop",
+      "failureMode": "ungrounded_promise",
+      "whyBad": "模糊程度副词，缺少“基线是多少、目标是多少、何时测量、谁来核账”。",
+      "plainChinesePattern": "写明“由基线X提升至目标Y（增幅Z），于[时间]按[数据源]核验”。",
+      "badExample": "改造完成后产线综合效率和库存周转将获得显著提升。",
+      "goodRewrite": "上线满12个月时，产线OEE须由61%升至69%（+8个百分点），呆滞库存压缩15%以释放现金390万元。"
+    },
+    {
+      "id": "CL-16",
+      "cliche": "形成合力",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "未能指明具体谁牵头、谁配合、逾期如何追责。",
+      "plainChinesePattern": "写明主责岗位、配合部门、协同交付物和截止日期。",
+      "badExample": "各业务条线与IT部门要形成合力，确保切换顺利。",
+      "goodRewrite": "专项办主任主责进度统筹，财务与采购负责人须于2026年5月25日前完成合同与计划书口径对齐并签字归档。"
+    },
+    {
+      "id": "CL-17",
+      "cliche": "降本增效",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "所有项目都宣称降本增效，不拆成本科目与测算依据等于无效陈述。",
+      "plainChinesePattern": "拆出具体成本科目（能耗/废品/加班/库存资金）的年化节约额及测算前提。",
+      "badExample": "数字化投入将持续为工厂带来可观的降本增效收益。",
+      "goodRewrite": "通过废品率降1.2个百分点及加班工时减18%，预计实现年化直接降本240万元，按ERP月结账单复核。"
+    },
+    {
+      "id": "CL-18",
+      "cliche": "精准施策",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "只说要“精准”却不写具体风险触发条件和应对动作。",
+      "plainChinesePattern": "按“风险事件 -> 触发阈值 -> 应对动作 -> 责任人”四栏列明。",
+      "badExample": "针对审批和环保风险，园区将分类梳理、精准施策。",
+      "goodRewrite": "针对废水达标风险，自建600吨/日预处理站确保出水COD≤300mg/L，由环保工程师按周抽检并联网监控。"
+    },
+    {
+      "id": "CL-19",
+      "cliche": "夯实基础",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "空泛铺垫句，不说明具体要补齐哪一项基础设施、数据标准或资质证书。",
+      "plainChinesePattern": "直接写出具体前置条件、交付物名称与完成期限。",
+      "badExample": "提前做好安全合规与基础设施建设，为上线夯实基础。",
+      "goodRewrite": "系统上线前须于2026年8月10日前取得等保三级测评报告及ISO27001有效证书，未齐备不得开放生产流量。"
+    },
+    {
+      "id": "CL-20",
+      "cliche": "持续迭代",
+      "category": "chinese_ai_slop",
+      "failureMode": "missing_owner_deadline",
+      "whyBad": "常被用来掩盖范围未冻结、验收标准不清或交付延期。",
+      "plainChinesePattern": "写明版本号/阶段范围、冻结规则、评审周期及未达标止损线。",
+      "badExample": "项目将采用敏捷方式持续迭代，不断优化系统体验。",
+      "goodRewrite": "即日起冻结新增需求，聚焦8项核心发货对账功能，项目总监每周五向CFO提交燃尽图直至8月20日上线。"
+    },
+    {
+      "id": "CL-21",
+      "cliche": "全方位保障",
+      "category": "chinese_ai_slop",
+      "failureMode": "ungrounded_promise",
+      "whyBad": "范围无边等于责任无边，法务和评标专家都无法据此追责。",
+      "plainChinesePattern": "明确列出保障项清单、服务等级指标、责任边界及例外条款。",
+      "badExample": "公司将对数据隐私、系统可用性与合规性提供全方位保障。",
+      "goodRewrite": "供应商须确保数据仅存境内机房、日志加密留存≥180天，发生安全事件2小时内书面通报甲方信息安全官。"
+    },
+    {
+      "id": "CL-22",
+      "cliche": "数智化转型",
+      "category": "chinese_ai_slop",
+      "failureMode": "ai_slop_buzzwords",
+      "whyBad": "流行组合词掩盖了真实业务痛点与投入产出逻辑。",
+      "plainChinesePattern": "直指具体业务流程改造对象（如排产、窑炉控温、闸口核验）与财务目标。",
+      "badExample": "本次立项旨在全面加速集团数智化转型步伐。",
+      "goodRewrite": "本次立项拟投入650万元改造佛山基地3条窑炉温控系统，目标降低单位熟料煤耗2.8%。"
+    },
+    {
+      "id": "CL-23",
+      "cliche": "痛点难点堵点",
+      "category": "chinese_ai_slop",
+      "failureMode": "mechanical_repetition",
+      "whyBad": "同义排比堆砌，没有给出任何可核查的现状问题数据或根因。",
+      "plainChinesePattern": "只保留1—2个带数据的核心根因，说明它导致了多少进度或资金损失。",
+      "badExample": "当前项目存在诸多痛点难点堵点，亟需各方共同破局。",
+      "goodRewrite": "项目当前滞后24天、预算已耗82%，核心根因为低估3家主机厂EDI接口差异且未经审批新增19项需求。"
+    },
+    {
+      "id": "CL-24",
+      "cliche": "闭环管理",
+      "category": "chinese_ai_slop",
+      "failureMode": "missing_owner_deadline",
+      "whyBad": "不写谁发起、多久处理、谁复核销项，闭环只停留在字面。",
+      "plainChinesePattern": "写明“触发条件 + 处理时限 + 复核岗位 + 销项凭证”。",
+      "badExample": "建立问题清单台账，对各项整改任务实行闭环管理。",
+      "goodRewrite": "试运行满60天若任一指标未达标，15日内由运营副总裁组织复盘整改，复测连续30天达标方可签字销项。"
+    },
+    {
+      "id": "CL-25",
+      "cliche": "行业领先水平",
+      "category": "chinese_ai_slop",
+      "failureMode": "ungrounded_promise",
+      "whyBad": "无第三方对标基线和标准编号，属于不可证伪的夸大宣传。",
+      "plainChinesePattern": "改为具体国家/行业标准编号或可验证的实测性能指标。",
+      "badExample": "本方案在系统并发性能与容灾能力上均处于行业领先水平。",
+      "goodRewrite": "系统按峰值300单/秒压测且接口零丢单，同城双活切换实测RTO≤15分钟、RPO≤30秒。"
+    },
+    {
+      "id": "CL-26",
+      "cliche": "synergy",
+      "category": "english_leakage",
+      "failureMode": "jargon_overload",
+      "whyBad": "中文商业文档夹带英文黑话，显得悬浮做作且掩盖跨团队协作的具体产出。",
+      "plainChinesePattern": "改为“跨系统复用/联合交付”，并写明具体共享资源或减少的重复投入。",
+      "badExample": "通过跨部门synergy放大组织能力，加快系统落地。",
+      "goodRewrite": "复用集团统一身份认证与日志审计组件，减少重复开发工期20天并降低首年投入35万元。"
+    },
+    {
+      "id": "CL-27",
+      "cliche": "leverage",
+      "category": "english_leakage",
+      "failureMode": "jargon_overload",
+      "whyBad": "中英夹杂腔典型动词，日常中文里“复用/依托/利用”更直接且必须带出对象。",
+      "plainChinesePattern": "改为“依托/复用/借力”，并写明具体数据、资金或合同条款依据。",
+      "badExample": "我们应充分leverage现有资金与条款优势控制风险。",
+      "goodRewrite": "甲方依托合同第12条进度款抵扣权，可直接从未付节点款中扣除每日6000元的延期违约金。"
+    },
+    {
+      "id": "CL-28",
+      "cliche": "paradigm",
+      "category": "english_leakage",
+      "failureMode": "jargon_overload",
+      "whyBad": "“范式”类学术炫技词，在可研、财务和IT立项中不提供任何决策信息。",
+      "plainChinesePattern": "改为具体的“架构模式/测算口径/运营方式”并对比新旧方案差异。",
+      "badExample": "本项目采用全新技术paradigm重构企业仓配体系。",
+      "goodRewrite": "本项目采用“核心账务用商业ERP + 冷链仓配用自研WMS”的分层架构，三年TCO控制在620万元。"
+    },
+    {
+      "id": "CL-29",
+      "cliche": "holistic",
+      "category": "english_leakage",
+      "failureMode": "jargon_overload",
+      "whyBad": "等价于“全盘/整体”，单独夹在中文里徒增翻译腔，常用来掩盖缺少细节拆分。",
+      "plainChinesePattern": "改为“全周期/统筹”，并紧跟具体拆解维度（如范围、预算、风险三栏）。",
+      "badExample": "我们从holistic视角评估了实施团队配置与交付风险。",
+      "goodRewrite": "按180自然日工期拆解4个验收节点，配置8名核心驻场人员并约定每月在场不少于20个工作日。"
+    },
+    {
+      "id": "CL-30",
+      "cliche": "best-in-class",
+      "category": "english_leakage",
+      "failureMode": "jargon_overload",
+      "whyBad": "空泛溢美之词，既夹杂英文又属于不可验证的绝对化自夸。",
+      "plainChinesePattern": "删除自夸词，直接列明产品型号、实测压测值、认证证书或客户验收门槛。",
+      "badExample": "本项目选用best-in-class组件打造高可靠架构。",
+      "goodRewrite": "核心数据库采用双活集群部署，验收前完成峰值300单/秒压测及双机房断电切换演练。"
+    },
+    {
+      "id": "CL-31",
+      "cliche": "end-to-end",
+      "category": "english_leakage",
+      "failureMode": "jargon_overload",
+      "whyBad": "脱离起止点使用时沦为“全链路”的英文马甲，无法界定交付边界。",
+      "plainChinesePattern": "直接写出起点动作与终点签收环节（如“从入库扫码到月结对账”）。",
+      "badExample": "打造end-to-end冷链供应链管控能力。",
+      "goodRewrite": "覆盖冷链收货扫码、库内温控预警、出库复核至ERP月结对账四个环节，接口错误自动告警。"
+    },
+    {
+      "id": "CL-32",
+      "cliche": "actionable insights",
+      "category": "english_leakage",
+      "failureMode": "jargon_overload",
+      "whyBad": "咨询报告常见英文套话，读者需要的是具体指标异常后的执行动作，而非空喊“洞察”。",
+      "plainChinesePattern": "改为“可执行决策依据”，直接说明哪项指标超阈值触发哪项操作。",
+      "badExample": "通过数据看板为管理层持续输出actionable insights。",
+      "goodRewrite": "看板按班次监测换型停机占比，单日超过12%时自动推送工单至车间主任并在24小时内复盘。"
+    }
+  ],
+  "legitimateDomainTerms": [
+    {
+      "term": "SLA",
+      "fullName": "Service Level Agreement（服务等级协议）",
+      "applicableDomains": ["gov-bidding", "enterprise-digital-bp", "legal-compliance-memo"],
+      "usageRule": "必须绑定具体可用率百分比、统计周期、排外窗口及未达标违约扣款公式。",
+      "acceptableExample": "核心调度系统年度SLA≥99.95%（年累计非计划停机≤4.38小时），低于标准按当季运维费阶梯扣减。",
+      "misuseWarning": "禁止只写“提供高标准SLA保障”而不写具体数值与违约条款。"
+    },
+    {
+      "term": "RTO",
+      "fullName": "Recovery Time Objective（恢复时间目标）",
+      "applicableDomains": ["gov-bidding", "enterprise-digital-bp", "executive-decision-brief"],
+      "usageRule": "必须附带精确时间上限（分钟/小时）以及对应的演练验收场景。",
+      "acceptableExample": "同城双活切换实测RTO≤15分钟，上线前15日完成全链路断电演练并由信息中心签收。",
+      "misuseWarning": "不得与正文其他章节的“2小时内恢复”等口径冲突。"
+    },
+    {
+      "term": "RPO",
+      "fullName": "Recovery Point Objective（恢复点目标）",
+      "applicableDomains": ["gov-bidding", "enterprise-digital-bp", "legal-compliance-memo"],
+      "usageRule": "必须附带最大允许数据丢失时间窗口（秒/分钟）及底层复制机制。",
+      "acceptableExample": "核心交易库采用半同步复制，实测RPO≤30秒。",
+      "misuseWarning": "避免在缺乏底层同步机制说明时随意承诺RPO=0。"
+    },
+    {
+      "term": "IRR",
+      "fullName": "Internal Rate of Return（财务内部收益率）",
+      "applicableDomains": ["park-feasibility", "enterprise-digital-bp", "executive-decision-brief"],
+      "usageRule": "必须注明税前或税后口径，并与行业基准收益率对比。",
+      "acceptableExample": "本项目税后财务内部收益率（IRR）为8.6%，高于8.0%行业基准收益率。",
+      "misuseWarning": "不得混用税前与税后IRR，或脱离总投资额与达产节奏单独拔高数值。"
+    },
+    {
+      "term": "NPV",
+      "fullName": "Net Present Value（财务净现值）",
+      "applicableDomains": ["park-feasibility", "enterprise-digital-bp"],
+      "usageRule": "必须同时标明折现率、税前/税后口径及货币单位。",
+      "acceptableExample": "按8.0%折现率测算，项目税后NPV为1480万元，大于0具备财务可行性。",
+      "misuseWarning": "禁止只报NPV正值却隐去折现率假设。"
+    },
+    {
+      "term": "CAPEX",
+      "fullName": "Capital Expenditure（资本性支出）",
+      "applicableDomains": ["park-feasibility", "enterprise-digital-bp", "executive-decision-brief"],
+      "usageRule": "必须列明一次性采购/建设明细及分项金额，确保与总投资口径一致。",
+      "acceptableExample": "首年CAPEX合计360万元，包括核心ERP许可180万元、WMS定制及API开发130万元、冷链硬件50万元。",
+      "misuseWarning": "禁止将按年续费的云资源订阅费混入一次性CAPEX。"
+    },
+    {
+      "term": "OPEX",
+      "fullName": "Operating Expenditure（运营性支出）",
+      "applicableDomains": ["park-feasibility", "enterprise-digital-bp", "executive-decision-brief"],
+      "usageRule": "必须标明计费周期（年度/三年合计）与对应运维、云资源或维保科目。",
+      "acceptableExample": "三年OPEX合计260万元，含云资源40万元/年、原厂维保30万元/年及年度灰度升级预留50万元。",
+      "misuseWarning": "严禁在立项汇报中漏算3年OPEX以人为压低总成本。"
+    },
+    {
+      "term": "ISO27001",
+      "fullName": "ISO/IEC 27001 信息安全管理体系认证",
+      "applicableDomains": ["gov-bidding", "legal-compliance-memo"],
+      "usageRule": "须明确证书有效状态、覆盖业务范围及年度复审要求。",
+      "acceptableExample": "供应商须于2026年8月10日上线前提供有效期内ISO27001证书及等保三级测评报告。",
+      "misuseWarning": "不得将集团母公司证书冒充实际交付子公司的有效资质。"
+    },
+    {
+      "term": "API",
+      "fullName": "Application Programming Interface（应用程序接口）",
+      "applicableDomains": ["gov-bidding", "enterprise-digital-bp", "legal-compliance-memo"],
+      "usageRule": "须明确协议规范（如REST）、交互边界、性能压测指标或异常处理策略。",
+      "acceptableExample": "WMS与ERP通过标准REST API异步解耦，验收基准为峰值300单/秒压测零丢单。",
+      "misuseWarning": "避免空泛写“全面API化”，须明确本期对接的接口清单。"
+    },
+    {
+      "term": "ERP",
+      "fullName": "Enterprise Resource Planning（企业资源计划系统）",
+      "applicableDomains": ["enterprise-digital-bp", "executive-decision-brief"],
+      "usageRule": "须界定其在财务总账、采购或库存中的主数据职责边界。",
+      "acceptableExample": "核心财务总账与成本核算保留商业ERP处理，冷链仓配作业交由自研WMS执行。",
+      "misuseWarning": "不得在未说明主数据归属的情况下声称多套系统同时记账。"
+    },
+    {
+      "term": "TCO",
+      "fullName": "Total Cost of Ownership（总拥有成本）",
+      "applicableDomains": ["enterprise-digital-bp", "executive-decision-brief"],
+      "usageRule": "必须写清统计年限（如三年/五年），且等于CAPEX与同期OPEX的精确加总。",
+      "acceptableExample": "项目三年TCO为620万元，由首年CAPEX 360万元与三年OPEX 260万元构成。",
+      "misuseWarning": "严禁TCO数字与分项明细之和存在差额。"
+    },
+    {
+      "term": "ROI",
+      "fullName": "Return on Investment（投资回报率）",
+      "applicableDomains": ["enterprise-digital-bp", "executive-decision-brief"],
+      "usageRule": "必须同步披露投入基数、年化净收益口径与静态回收期。",
+      "acceptableExample": "一期投入380万元，年化直接降本240万元并释放库存现金390万元，静态回收期19个月。",
+      "misuseWarning": "禁止用不可核账的“品牌无形收益”充当ROI分子。"
+    },
+    {
+      "term": "MES",
+      "fullName": "Manufacturing Execution System（制造执行系统）",
+      "applicableDomains": ["enterprise-digital-bp", "legal-compliance-memo"],
+      "usageRule": "须结合覆盖车间、产线数量及生产绩效指标（如OEE、废品率）使用。",
+      "acceptableExample": "一期MES部署覆盖2个机加工车间18条产线，12个月内OEE须由61%提升至69%。",
+      "misuseWarning": "避免脱离具体车间工艺与设备采集现状空谈MES上云。"
+    },
+    {
+      "term": "SBOM",
+      "fullName": "Software Bill of Materials（软件物料清单）",
+      "applicableDomains": ["legal-compliance-memo", "gov-bidding"],
+      "usageRule": "在源码交付与开源合规条款中须明示许可证筛查范围（如禁止未授权GPL）。",
+      "acceptableExample": "里程碑验收后5个工作日内移交完整源码及SBOM清单，严禁引入未授权GPL传染性组件。",
+      "misuseWarning": "不要只要求“提供开源说明”，必须落到可机检的SBOM清单及侵权赔偿责任。"
+    }
+  ],
+  "fiveStepAudit": [
+    {
+      "step": 1,
+      "code": "STEP-1",
+      "title": "事实账本与数值零误差核对",
+      "objective": "确保全文金额、比例、工期、技术指标与项目权威事实账本完全一致，杜绝前后打架与算术错误。",
+      "targetFailureModes": ["numeric_contradiction"],
+      "checks": [
+        "逐表重算分项之和是否严格等于总投资、总报价、TCO或总工期，核查“万/亿”量级及增值税税率。",
+        "交叉比对摘要、正文、表格与附件中的同一指标（如SLA、RTO、IRR、违约金比例、截止日期）。",
+        "涉及多份冲突源材料时，确认已明确引用权威裁决依据并彻底清除作废旧草案数字。"
+      ],
+      "passGate": "全篇关键数值与权威事实账本误差为0，无任何未声明的旧草案残留数字。"
+    },
+    {
+      "step": 2,
+      "code": "STEP-2",
+      "title": "剥离AI套话、空头承诺与中英夹杂腔",
+      "objective": "将空心口号和无动机英文词全部改写为可验证的大白话动作与量化结果。",
+      "targetFailureModes": ["ai_slop_buzzwords", "ungrounded_promise", "jargon_overload"],
+      "checks": [
+        "对照32项AI套话改写表逐段检索，凡命中空心套话或无动机英文词一律改写为具体动作与量化指标。",
+        "定位“零故障/100%/全面领先/确保无误”等绝对承诺，替换为可测阈值、工程机制和违约兜底。",
+        "检查所有保留的专业缩写（SLA/RTO/IRR/CAPEX等）是否均在白名单内且绑定了具体数值或标准号。"
+      ],
+      "passGate": "AI套话与无动机英文词命中数为0；每项承诺均有基线、阈值或兜底条款支撑。"
+    },
+    {
+      "step": 3,
+      "code": "STEP-3",
+      "title": "责任人、时点与验收口径四要素补全",
+      "objective": "消除“将积极推进”“适时完成”等无法追责的表述，让每一项交付、风控与纠偏动作可执行、可签收。",
+      "targetFailureModes": ["missing_owner_deadline"],
+      "checks": [
+        "核查每个里程碑、风险对策、合规义务是否明确到具体责任岗位（如运维架构师、财务复核人、项目总监）。",
+        "确认每项动作均具备明确截止日期或相对节点（如2026年7月30日前、T+30日、5个工作日内）。",
+        "确认每项交付均写明客观验收凭证（如演练签收单、等保三级测评报告、隔离环境独立编译通过）。"
+      ],
+      "passGate": "所有核心承诺、里程碑与整改动作100%具备“责任岗位 + 动作 + 时点 + 验收标准”。"
+    },
+    {
+      "step": 4,
+      "code": "STEP-4",
+      "title": "去重降噪与结构格式净化",
+      "objective": "消灭机械重复段落、纯文字墙与原始语法泄漏，确保Markdown直接渲染或导出Word版式严谨。",
+      "targetFailureModes": ["mechanical_repetition", "broken_structure_leak"],
+      "checks": [
+        "逐段提炼核心主旨，删并仅换词不增信息的重复段落；超过220字的文字墙拆为表格或编号要点。",
+        "全文扫描并清除<br>、[!WARNING]、[!NOTE]、{{占位符}}、TBD、待补充等原始标记或半成品文本。",
+        "检查所有Markdown表格表头、分隔行、数据行列数严格一致，无断行和破损竖线。"
+      ],
+      "passGate": "零重复注水段、零原始HTML/告警标记/占位符残留、全部表格列数对齐。"
+    },
+    {
+      "step": 5,
+      "code": "STEP-5",
+      "title": "目标审稿人视角终审放行",
+      "objective": "代入对应角色（评标专家、可研评审、尽调合伙人、集团法务总监或高管决策人）完成红线终审。",
+      "targetFailureModes": ["ungrounded_promise", "numeric_contradiction", "missing_owner_deadline"],
+      "checks": [
+        "检查首段或首屏是否结论先行，审稿人能否在30秒内抓到核心数字、边界与需拍板事项。",
+        "对照目标角色核心否决红线逐条复核（如超招标限价、缺资本金比例、无限连带赔偿、缺止损淘汰门槛）。",
+        "复核文本无真实个人隐私、无主机路径、无凭证片段等安全合规泄漏。"
+      ],
+      "passGate": "零角色否决红线、结论首屏清晰、通过全部合规与脱敏校验后方可正式交付。"
+    }
+  ]
+}
