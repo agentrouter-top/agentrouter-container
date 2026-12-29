@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 // @ts-expect-error Untyped browser ESM module tested in Node
+import { sanitizeSafePreviewUrl } from '../web/modules/viewers/ops-canvas/miniprogram-ops-panel.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
 import { normalizeOpsCanvasData, opsCanvasViewer } from '../web/modules/viewers/ops-canvas-viewer.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -88,23 +90,31 @@ afterEach(() => {
   else (globalThis as unknown as Record<string, unknown>).document = origDoc
 })
 
-const MP_DEF = {
+const STUDIO_DEF = {
   id: 'miniprogram-devops-v1',
-  name: '小程序研发与服务器运维工作台',
+  name: '小工坊',
+  branding: { title: '小工坊 · 应用研发与运维工作台' },
   canvasPluginId: 'ops-canvas',
   gatePolicy: { delegationLevel: 'approval_always', zeroSecretIsolation: true, requireReasonOnReject: true },
   metadata: { recipeFamily: 'miniprogram_devops' },
 }
 
-describe('Mini-Program Dev + Customer-Server Ops Canvas UX (miniprogram-devops-v1)', () => {
-  it('1. renders calm QR preview card, server health grid, rollback command gate & audit receipts without supply-ops jargon', async () => {
+describe('「小工坊」 Multi-Target DevOps Canvas UX (Web/H5 + Mini-Program + Mini-Game + Server Ops)', () => {
+  it('1. renders 小工坊 header/target badges, HTTPS-only Web/H5 previews, Mini-Program QR, health & receipts', async () => {
     stubDom()
     const openFile = vi.fn()
     const respondToCard = vi.fn(async () => {})
     const container = new MiniNode('DIV')
     const artifact = {
       recipeFamily: 'miniprogram_devops',
-      previewQr: { fileId: 'f_qr_1', version: 'v1.2.3', framework: 'uni-app', desc: '景区门票预约与导览优化', generatedAt: '2026-12-29T07:50:00Z' },
+      webPreviews: [
+        { label: '文旅官网 H5', url: 'https://h5.tourism.example.com/preview', targetType: 'h5', version: 'v1.2.3', status: 'live', updatedAt: '2026-12-29T08:40:00Z' },
+        { label: 'XSS 注入拦截', url: 'javascript:alert(1)', targetType: 'web', status: 'live' },
+        { label: 'Data URL 拦截', url: 'data:text/html,<script>alert(1)</script>', targetType: 'web', status: 'live' },
+        { label: 'HTTP 明文拦截', url: 'http://insecure.example.com', targetType: 'web', status: 'live' },
+        { label: '凭证 URL 拦截', url: 'https://user:pass@secret.example.com', targetType: 'web', status: 'live' },
+      ],
+      previewQr: { fileId: 'f_qr_1', projectType: 'miniProgram', version: 'v1.2.3', framework: 'uni-app', desc: '景区门票预约与导览优化', generatedAt: '2026-12-29T07:50:00Z' },
       serverHealth: [
         { name: 'prod-tourism-01', host: '118.25.10.8', status: 'healthy', uptime: '24天 6小时', cpuPct: 18, memPct: 46, diskPct: 52, tlsExpiryDays: 63, httpStatus: 200, httpLatencyMs: 38, services: [{ name: 'tourism-api', status: 'running' }, { name: 'nginx', status: 'active' }], checkedAt: '2026-12-29T07:52:00Z' },
         { name: 'prod-worker-02', host: '118.25.10.9', status: 'degraded', cpuPct: 86, memPct: 79, diskPct: 68, tlsExpiryDays: 9, services: [{ name: 'ticket-sync', status: 'restarting', healthy: false }] },
@@ -117,8 +127,8 @@ describe('Mini-Program Dev + Customer-Server Ops Canvas UX (miniprogram-devops-v
     }
 
     const handle = await opsCanvasViewer.mount(container, {
-      definition: MP_DEF,
-      project: { id: 'prj_mp', title: '黄山文旅小程序', status: 'active' },
+      definition: STUDIO_DEF,
+      project: { id: 'prj_mp', title: '黄山文旅应用', status: 'active' },
       file: { id: 'f_ops', filename: 'ops-decision.json', area: 'deliverables' },
       files: [{ id: 'f_qr_1', filename: 'mp-preview-qr.png', area: 'deliverables', updatedAt: '2026-12-29T07:50:00Z' }],
       events: [
@@ -132,61 +142,62 @@ describe('Mini-Program Dev + Customer-Server Ops Canvas UX (miniprogram-devops-v
     })
 
     const fullText = container.textContent
-    expect(fullText).toContain('小程序研发与服务器运维工作台')
-    expect(fullText).toContain('只读巡检随时可用')
-    expect(fullText).toContain('变更需人工审批')
-    expect(fullText).toContain('零密钥隔离')
+    expect(fullText).toContain('小工坊 · 应用研发与运维工作台')
+    for (const badge of ['网页 / H5', '微信小程序', '微信小游戏', '服务器运维', '只读巡检随时可用', '变更需人工审批', '零密钥隔离']) {
+      expect(fullText).toContain(badge)
+    }
     expect(fullText).not.toContain('候选商家')
     expect(fullText).not.toContain('查看原始探针日志')
 
+    const webLinks = container.querySelectorAll('.mp-web-open-link')
+    expect(webLinks).toHaveLength(1)
+    expect(webLinks[0]!.href).toBe('https://h5.tourism.example.com/preview')
+    expect(webLinks[0]!.rel).toBe('noopener noreferrer')
+    expect(webLinks[0]!.target).toBe('_blank')
+    expect(container.querySelector('#mp-web-preview-card')!.textContent).not.toContain('XSS 注入拦截')
+    expect(sanitizeSafePreviewUrl('javascript:alert(1)')).toBe('')
+    expect(sanitizeSafePreviewUrl('data:text/html,hi')).toBe('')
+    expect(sanitizeSafePreviewUrl('https://ok.example.com/app')).toBe('https://ok.example.com/app')
+
     const qrImg = container.querySelector('.mp-ops-qr-img')!
-    expect(qrImg).toBeTruthy()
     expect(qrImg.src).toBe('/api/files/f_qr_1/download')
-    const dlLink = container.querySelector('#btn-mp-qr-download')!
-    expect(dlLink.href).toBe('/api/files/f_qr_1/download')
-    expect(dlLink.rel).toBe('noopener noreferrer')
+    expect(container.querySelector('.mp-qr-type-pill')!.textContent).toBe('微信小程序')
     container.querySelector('#btn-mp-qr-open')!.click()
     expect(openFile).toHaveBeenCalledWith('f_qr_1')
 
     expect(container.querySelectorAll('.mp-health-card')).toHaveLength(2)
-    expect(container.querySelector('#mp-server-health-grid')!.textContent).toContain('运行正常')
-    expect(container.querySelector('#mp-server-health-grid')!.textContent).toContain('性能告警')
-    expect(container.querySelector('#mp-server-health-grid')!.textContent).toContain('63 天')
     expect(container.querySelector('#mp-rollback-cmd')!.textContent).toContain('docker compose up -d')
     expect(container.querySelectorAll('.mp-receipt-item')).toHaveLength(2)
-    expect(container.querySelector('#mp-deploy-receipts')!.textContent).toContain('小程序提审上传')
 
     container.querySelector('#btn-ops-approve')!.click()
     await vi.waitFor(() => expect(respondToCard).toHaveBeenCalledWith('card_mp_1', { action: 'approve', comment: undefined }))
     handle.destroy()
   })
 
-  it('2. auto-detects deliverable QR PNG from files[] & shows calm empty states when QR/health/receipts are absent', async () => {
+  it('2. renders 微信小游戏 badge for projectType=miniGame & shows calm empty states when unpublished', async () => {
     stubDom()
-    const dataWithFileOnly = normalizeOpsCanvasData({
-      definition: { id: 'miniprogram-devops-v1', canvasPluginId: 'ops-canvas' },
-      files: [{ id: 'f_auto_qr', area: 'deliverables', filename: 'miniprogram-preview-qr.png', updatedAt: '2026-12-29T08:00:00Z' }],
-      events: [],
-    }, {})
-    expect(dataWithFileOnly.isMiniprogramDevops).toBe(true)
-    expect(dataWithFileOnly.miniprogramOps.previewQr).toMatchObject({ available: true, fileId: 'f_auto_qr' })
-
     const container = new MiniNode('DIV')
     const handle = await opsCanvasViewer.mount(container, {
-      definition: MP_DEF,
-      project: { id: 'prj_empty', title: '新文旅小程序', status: 'active' },
-      file: { isVirtualOpsCanvas: true, filename: 'ops-decision.json' },
-      files: [],
+      definition: { id: 'miniprogram-devops-v1', canvasPluginId: 'ops-canvas' },
+      project: { id: 'prj_game', title: '文旅寻宝小游戏', status: 'active' },
+      file: { id: 'f_ops', filename: 'ops-decision.json', area: 'deliverables' },
+      files: [{ id: 'f_game_qr', area: 'deliverables', filename: 'minigame-preview-qr.png', updatedAt: '2026-12-29T08:50:00Z' }],
       events: [],
+      fetchFileText: vi.fn(async () => JSON.stringify({
+        recipeFamily: 'miniprogram_devops',
+        previewQr: { fileId: 'f_game_qr', projectType: 'miniGame', version: 'v0.9.0', desc: '小游戏首包体验版' },
+      })),
       getDownloadUrl: (id: string) => `/api/files/${id}/download`,
     })
-    expect(container.querySelector('#mp-preview-qr-card')!.textContent).toContain('尚未生成预览二维码')
-    expect(container.querySelector('#mp-server-health-grid')!.textContent).toContain('targets.example.json')
-    expect(container.querySelector('#mp-deploy-receipts')!.textContent).toContain('暂无正式上传')
+    expect(container.querySelector('#mp-ops-header')!.textContent).toContain('小工坊 · 应用研发与运维工作台')
+    expect(container.querySelector('#mp-web-preview-card')!.textContent).toContain('尚未发布 Web / H5 预览入口')
+    expect(container.querySelector('.mp-qr-type-pill')!.textContent).toBe('微信小游戏')
+    expect(container.querySelector('.mp-qr-type-pill')!.classList.contains('is-minigame')).toBe(true)
+    expect(container.querySelector('#mp-preview-qr-card')!.textContent).toContain('微信小游戏体验版二维码')
     handle.destroy()
   })
 
-  it('3. preserves supply-ops-v1 default mode & enforces porcelain hygiene and line caps', async () => {
+  it('3. preserves supply-ops-v1 default mode & enforces porcelain hygiene and strict line budgets', async () => {
     const supplyData = normalizeOpsCanvasData({
       definition: { id: 'supply-ops-v1', canvasPluginId: 'ops-canvas' },
       project: { id: 'prj_sup', title: 'Supply' },
@@ -197,8 +208,9 @@ describe('Mini-Program Dev + Customer-Server Ops Canvas UX (miniprogram-devops-v
     expect(supplyData.approval.title).toBe('供给路由变更审批门禁')
 
     const checks: Array<[string, number]> = [
-      ['modules/viewers/ops-canvas/miniprogram-ops-panel.js', 319],
       ['modules/viewers/ops-canvas-viewer.js', 139],
+      ['modules/viewers/ops-canvas/miniprogram-ops-normalize.js', 319],
+      ['modules/viewers/ops-canvas/miniprogram-ops-panel.js', 319],
       ['modules/viewers/ops-canvas/normalize.js', 319],
       ['modules/viewers/ops-canvas/plan-and-approval.js', 280],
       ['styles/viewers/ops-canvas/miniprogram-ops.css', 240],

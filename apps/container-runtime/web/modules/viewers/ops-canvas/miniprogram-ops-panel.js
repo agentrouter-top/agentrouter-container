@@ -1,158 +1,25 @@
-// Mini-Program Dev + Customer-Server Ops Canvas Panels (pure DOM via makeEl, zero HTML strings).
+// 「小工坊」 Multi-Target DevOps Canvas Panels (Web/H5 + Mini-Program + Mini-Game + Server Ops; pure DOM via makeEl).
 
 import { formatFullTime, formatTime } from '../../state.js'
+import { isMiniprogramDevopsMode, normalizeMiniprogramOpsData, sanitizeSafePreviewUrl } from './miniprogram-ops-normalize.js'
 import { makeEl } from './probes-and-vendors.js'
 import { buildStateFlowEl } from './signal-panel.js'
 
-const FRAMEWORK_LABELS = { native: '原生 WXML', 'uni-app': 'uni-app', uniapp: 'uni-app', taro: 'Taro' }
-const HEALTH_META = {
-  healthy: { label: '运行正常', cls: 'tone-healthy' }, ok: { label: '运行正常', cls: 'tone-healthy' },
-  degraded: { label: '性能告警', cls: 'tone-degraded' }, warn: { label: '性能告警', cls: 'tone-degraded' },
-  down: { label: '服务异常', cls: 'tone-down' }, error: { label: '服务异常', cls: 'tone-down' },
-  unknown: { label: '待巡检', cls: 'tone-unknown' },
-}
-const RECEIPT_KIND_LABELS = {
-  upload: '小程序提审上传', mp_upload: '小程序提审上传', deploy: '服务发布',
-  restart: '服务重启', rollback: '版本回滚', execute: '受控运维执行',
-}
-const RECEIPT_STATUS_META = {
-  succeeded: { label: '执行成功', cls: 'tone-healthy' }, success: { label: '执行成功', cls: 'tone-healthy' },
-  ok: { label: '执行成功', cls: 'tone-healthy' }, rolled_back: { label: '已回滚恢复', cls: 'tone-degraded' },
-  blocked: { label: '门禁拦截', cls: 'tone-degraded' }, failed: { label: '执行失败', cls: 'tone-down' },
-  error: { label: '执行失败', cls: 'tone-down' },
-}
-const QR_FILE_RE = /(?:preview|qrcode|qr[-_]?code|mp[-_]?preview|miniprogram.*qr).*\.(?:png|jpg|jpeg|webp|svg)$/i
-const IMG_FILE_RE = /\.(?:png|jpg|jpeg|webp|svg)$/i
+export { isMiniprogramDevopsMode, normalizeMiniprogramOpsData, sanitizeSafePreviewUrl }
 
-export function isMiniprogramDevopsMode(definition = {}, artifact = {}) {
-  return (
-    String(definition?.id || '').trim() === 'miniprogram-devops-v1' ||
-    String(definition?.metadata?.recipeFamily || '').trim() === 'miniprogram_devops' ||
-    String(artifact?.recipeFamily || '').trim() === 'miniprogram_devops'
-  )
-}
-
-function findQrFile(files, rawQr) {
-  const list = Array.isArray(files) ? files.filter(Boolean) : []
-  if (rawQr?.fileId) {
-    const byId = list.find((f) => String(f.id) === String(rawQr.fileId))
-    if (byId) return byId
-  }
-  if (rawQr?.filename || rawQr?.path) {
-    const want = String(rawQr.path || rawQr.filename).toLowerCase()
-    const byName = list.find((f) => {
-      const fn = String(f.filename || '').toLowerCase(), fp = String(f.path || '').toLowerCase()
-      return fn === want || fp === want || fp.endsWith(`/${want}`)
-    })
-    if (byName) return byName
-  }
-  const scored = list
-    .filter((f) => QR_FILE_RE.test(String(f.filename || f.path || '')) || (f.area === 'deliverables' && /qr/i.test(String(f.filename || '')) && IMG_FILE_RE.test(String(f.filename || ''))))
-    .sort((a, b) => {
-      const d = (b.area === 'deliverables' ? 1 : 0) - (a.area === 'deliverables' ? 1 : 0)
-      return d !== 0 ? d : String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
-    })
-  return scored[0] || null
-}
-
-function normalizeHostEntry(raw, idx) {
-  if (!raw || typeof raw !== 'object') return null
-  const rawStatus = String(raw.status || (raw.healthy === true ? 'healthy' : raw.healthy === false ? 'down' : 'unknown')).toLowerCase()
-  const meta = HEALTH_META[rawStatus] || HEALTH_META.unknown
-  const rawServices = Array.isArray(raw.services) ? raw.services : Array.isArray(raw.units) ? raw.units : Array.isArray(raw.containers) ? raw.containers : []
-  const services = rawServices.map((item) => {
-    if (typeof item === 'string') return { name: item, status: 'active', healthy: true }
-    if (!item || typeof item !== 'object') return null
-    const st = String(item.status || item.state || 'active').toLowerCase()
-    const ok = typeof item.healthy === 'boolean' ? item.healthy : /^(up|running|active|healthy|ok)/i.test(st)
-    return { name: String(item.name || item.unit || item.service || 'service'), status: st, healthy: ok }
-  }).filter(Boolean)
-  const tlsDays = raw.tlsExpiryDays ?? raw.tlsCertDaysLeft ?? raw.tls?.daysRemaining ?? null
-  const httpCode = raw.httpStatus ?? raw.httpHealth?.status ?? raw.httpHealth?.statusCode ?? null
-  const httpMs = raw.httpLatencyMs ?? raw.httpHealth?.latencyMs ?? null
-  return {
-    name: String(raw.name || raw.label || raw.host || `服务器 #${idx + 1}`),
-    host: String(raw.host || raw.hostname || ''), env: String(raw.env || raw.role || ''),
-    status: rawStatus, statusLabel: meta.label, statusCls: meta.cls,
-    uptime: String(raw.uptime || ''),
-    cpu: raw.cpu ?? (raw.cpuPct != null ? `${raw.cpuPct}%` : ''),
-    memory: raw.memory ?? (raw.memPct != null ? `${raw.memPct}%` : ''),
-    disk: raw.disk ?? (raw.diskPct != null ? `${raw.diskPct}%` : ''),
-    services,
-    tlsExpiryDays: typeof tlsDays === 'number' && Number.isFinite(tlsDays) ? tlsDays : null,
-    httpStatus: httpCode != null ? Number(httpCode) : null,
-    httpLatencyMs: httpMs != null && Number.isFinite(Number(httpMs)) ? Math.round(Number(httpMs)) : null,
-    checkedAt: String(raw.checkedAt || raw.inspectedAt || raw.updatedAt || ''),
-  }
-}
-
-function normalizeReceipt(raw, fallbackKind = 'execute', fallbackTime = '') {
-  if (!raw || typeof raw !== 'object') return null
-  const kind = String(raw.kind || raw.action || fallbackKind).toLowerCase()
-  const status = String(raw.status || (raw.ok === false ? 'failed' : 'succeeded')).toLowerCase()
-  const stMeta = RECEIPT_STATUS_META[status] || RECEIPT_STATUS_META.succeeded
-  return {
-    id: String(raw.receiptId || raw.id || `${kind}:${raw.target || raw.version || ''}:${raw.executedAt || fallbackTime}`),
-    kind, kindLabel: RECEIPT_KIND_LABELS[kind] || String(raw.kindLabel || raw.action || '运维执行'),
-    status, statusLabel: stMeta.label, statusCls: stMeta.cls,
-    target: String(raw.target || raw.service || raw.host || raw.appName || ''),
-    version: String(raw.version || ''), summary: String(raw.summary || raw.desc || raw.note || ''),
-    approvalCardId: String(raw.approvalCardId || raw.cardId || ''),
-    rollbackNote: String(raw.rollbackNote || raw.rollbackCommand || ''),
-    preHealth: String(raw.preHealth || raw.preCheck || ''), postHealth: String(raw.postHealth || raw.postCheck || ''),
-    operatorName: String(raw.operatorName || raw.actor || ''),
-    executedAt: String(raw.executedAt || raw.createdAt || raw.timestamp || fallbackTime || ''),
-  }
-}
-
-export function normalizeMiniprogramOpsData({ artifact = {}, files = [], events = [], definition = {} } = {}) {
-  const safeEvents = Array.isArray(events) ? events : []
-  const rawQr = artifact.previewQr || artifact.miniprogramPreview || null
-  const qrFile = findQrFile(files, rawQr)
-  const rawFw = String(rawQr?.framework || artifact.framework || '').trim().toLowerCase()
-  const previewQr = (rawQr || qrFile) ? {
-    available: Boolean(qrFile?.id || rawQr?.fileId),
-    fileId: String(qrFile?.id || rawQr?.fileId || ''),
-    filename: String(qrFile?.filename || rawQr?.filename || 'mp-preview-qr.png'),
-    version: String(rawQr?.version || '体验版'),
-    framework: FRAMEWORK_LABELS[rawFw] || String(rawQr?.framework || '微信小程序'),
-    desc: String(rawQr?.desc || rawQr?.summary || '微信扫码即可真机体验最新研发版本'),
-    generatedAt: String(rawQr?.generatedAt || rawQr?.updatedAt || qrFile?.updatedAt || ''),
-    setupChecklist: Array.isArray(rawQr?.setupChecklist) ? rawQr.setupChecklist.map(String) : [],
-  } : { available: false, fileId: '', filename: '', version: '', framework: FRAMEWORK_LABELS[rawFw] || '原生 / uni-app / Taro', desc: '', generatedAt: '', setupChecklist: [] }
-
-  let rawHosts = artifact.serverHealth || artifact.hosts || []
-  if (!Array.isArray(rawHosts)) rawHosts = Array.isArray(rawHosts?.hosts) ? rawHosts.hosts : (rawHosts && typeof rawHosts === 'object' ? [rawHosts] : [])
-  if (rawHosts.length === 0) {
-    const snap = [...safeEvents].reverse().find((e) => e?.payload?.meta?.opsInspectSnapshot)?.payload?.meta?.opsInspectSnapshot
-    rawHosts = Array.isArray(snap) ? snap : snap ? [snap] : []
-  }
-  const serverHealth = rawHosts.map(normalizeHostEntry).filter(Boolean)
-
-  const receiptMap = new Map()
-  const pushReceipt = (item) => { if (item && !receiptMap.has(item.id)) receiptMap.set(item.id, item) }
-  const artReceipts = Array.isArray(artifact.deployReceipts) ? artifact.deployReceipts : Array.isArray(artifact.receipts) ? artifact.receipts : []
-  for (const r of artReceipts) pushReceipt(normalizeReceipt(r))
-  for (const evt of safeEvents) {
-    const meta = evt?.payload?.meta
-    if (meta?.opsReceipt) pushReceipt(normalizeReceipt(meta.opsReceipt, 'execute', evt.createdAt))
-    if (meta?.mpUploadReceipt) pushReceipt(normalizeReceipt(meta.mpUploadReceipt, 'upload', evt.createdAt))
-  }
-  const receipts = Array.from(receiptMap.values()).sort((a, b) => String(b.executedAt || '').localeCompare(String(a.executedAt || '')))
-
-  return {
-    title: String(definition?.name || '小程序研发与服务器运维工作台'),
-    subtitle: String(definition?.branding?.subtitle || '只读巡检随时可用 · 体验版二维码即时扫码 · 发布与变更需人工审批'),
-    previewQr, serverHealth, receipts,
-  }
-}
+const STUDIO_TARGETS = ['网页 / H5', '微信小程序', '微信小游戏', '服务器运维']
 
 export function renderMiniprogramHeaderBar(data) {
   const bar = makeEl('section', 'ops-security-bar mp-ops-header-bar')
   bar.id = 'mp-ops-header'
-  bar.setAttribute('aria-label', '小程序研发与服务器运维安全边界')
+  bar.setAttribute('aria-label', '小工坊多端研发与服务器运维安全边界')
   const left = makeEl('div', 'mp-ops-header-left')
   left.appendChild(makeEl('div', 'mp-ops-header-title', data.miniprogramOps.title))
+
+  const targets = makeEl('div', 'mp-target-badges')
+  for (const label of STUDIO_TARGETS) targets.appendChild(makeEl('span', 'mp-target-pill', label))
+  left.appendChild(targets)
+
   const badges = makeEl('div', 'ops-security-badges')
   badges.append(
     makeEl('span', 'ops-badge mp-badge-readonly', '只读巡检随时可用'),
@@ -160,8 +27,51 @@ export function renderMiniprogramHeaderBar(data) {
   )
   if (data.security.zeroSecretIsolated) badges.appendChild(makeEl('span', 'ops-badge ops-badge-secret', '零密钥隔离'))
   left.appendChild(badges)
+
   bar.append(left, buildStateFlowEl(data))
   return bar
+}
+
+export function renderWebPreviewsCard(data) {
+  const previews = data.miniprogramOps.webPreviews || []
+  const card = makeEl('section', 'ops-panel mp-web-preview-card')
+  card.id = 'mp-web-preview-card'
+  const head = makeEl('div', 'ops-panel-head is-wrap')
+  head.append(
+    makeEl('h3', 'ops-panel-title', 'Web / H5 实时预览'),
+    makeEl('span', `ops-badge ${previews.length > 0 ? 'mp-badge-ready' : 'mp-badge-muted'}`, previews.length > 0 ? `${previews.length} 个入口` : '待发布'),
+  )
+  card.appendChild(head)
+
+  if (previews.length === 0) {
+    card.appendChild(makeEl('p', 'ops-panel-sub', '尚未发布 Web / H5 预览入口。完成页面构建并部署至客户 HTTPS 预览地址后，可在此一键新标签页打开核验（仅允许安全 HTTPS 链接）。'))
+    return card
+  }
+
+  const list = makeEl('div', 'mp-web-preview-list')
+  for (const item of previews) {
+    const row = makeEl('div', 'mp-web-preview-item')
+    const info = makeEl('div', 'mp-web-preview-info')
+    const top = makeEl('div', 'mp-ops-pill-row')
+    top.append(
+      makeEl('strong', 'mp-health-host-name', item.label),
+      makeEl('span', 'ops-meta-pill', item.targetLabel),
+      makeEl('span', `mp-status-pill ${item.statusCls}`, item.statusLabel),
+    )
+    if (item.version) top.appendChild(makeEl('span', 'ops-meta-pill', item.version))
+    info.appendChild(top)
+    const meta = [item.url, item.updatedAt ? (formatFullTime(item.updatedAt) || formatTime(item.updatedAt) || item.updatedAt) : ''].filter(Boolean).join(' · ')
+    info.appendChild(makeEl('div', 'mp-web-preview-url', meta))
+
+    const openLink = makeEl('a', 'ops-btn-subtle mp-web-open-link', '新标签页打开')
+    openLink.href = item.url
+    openLink.target = '_blank'
+    openLink.rel = 'noopener noreferrer'
+    row.append(info, openLink)
+    list.appendChild(row)
+  }
+  card.appendChild(list)
+  return card
 }
 
 export function renderPreviewQrCard(data, getCurrentCtx) {
@@ -169,13 +79,18 @@ export function renderPreviewQrCard(data, getCurrentCtx) {
   const card = makeEl('section', 'ops-panel mp-ops-qr-card')
   card.id = 'mp-preview-qr-card'
   const head = makeEl('div', 'ops-panel-head is-wrap')
-  head.append(makeEl('h3', 'ops-panel-title', '小程序体验版二维码'), makeEl('span', `ops-badge ${qr.available ? 'mp-badge-ready' : 'mp-badge-muted'}`, qr.available ? `${qr.version} · 可扫码` : '待生成'))
+  const titleGroup = makeEl('div', 'mp-ops-pill-row')
+  titleGroup.append(
+    makeEl('h3', 'ops-panel-title', `${qr.projectTypeLabel}体验版二维码`),
+    makeEl('span', `ops-badge mp-qr-type-pill ${qr.projectType === 'miniGame' ? 'is-minigame' : 'is-miniprogram'}`, qr.projectTypeLabel),
+  )
+  head.append(titleGroup, makeEl('span', `ops-badge ${qr.available ? 'mp-badge-ready' : 'mp-badge-muted'}`, qr.available ? `${qr.version} · 可扫码` : '待生成'))
   card.appendChild(head)
 
   if (!qr.available) {
-    card.appendChild(makeEl('p', 'ops-panel-sub', '尚未生成预览二维码。绑定客户小程序 AppID 与本地上传密钥后（密钥不进入工作区），在对话中说「生成体验版预览」即可在此扫码真机体验。'))
+    card.appendChild(makeEl('p', 'ops-panel-sub', `尚未生成${qr.projectTypeLabel}预览二维码。绑定客户 AppID 与本地上传密钥后（密钥不进入工作区），在对话中说「生成体验版预览」即可在此扫码真机体验。`))
     const checklist = qr.setupChecklist.length > 0 ? qr.setupChecklist : [
-      '准备微信小程序 AppID（支持原生 WXML / uni-app / Taro）',
+      '准备微信小程序或微信小游戏 AppID（支持原生 WXML / uni-app / Taro / 小游戏）',
       '在服务端安全配置代码上传私钥路径与 IP 白名单',
       '触发体验版构建后自动输出预览二维码并可一键下载',
     ]
@@ -190,13 +105,14 @@ export function renderPreviewQrCard(data, getCurrentCtx) {
   const body = makeEl('div', 'mp-ops-qr-body')
   const frame = makeEl('div', 'mp-ops-qr-frame')
   const img = makeEl('img', 'mp-ops-qr-img')
-  img.src = dlUrl; img.alt = `${qr.filename || '小程序体验版'} 预览二维码`; img.loading = 'lazy'
+  img.src = dlUrl; img.alt = `${qr.filename || qr.projectTypeLabel} 预览二维码`; img.loading = 'lazy'
   frame.appendChild(img)
 
   const info = makeEl('div', 'mp-ops-qr-info')
   const pills = makeEl('div', 'mp-ops-pill-row')
+  pills.appendChild(makeEl('span', 'ops-meta-pill', qr.projectTypeLabel))
   if (qr.version) pills.appendChild(makeEl('span', 'ops-meta-pill', `版本 ${qr.version}`))
-  if (qr.framework) pills.appendChild(makeEl('span', 'ops-meta-pill', qr.framework))
+  if (qr.framework && qr.framework !== qr.projectTypeLabel) pills.appendChild(makeEl('span', 'ops-meta-pill', qr.framework))
   if (qr.generatedAt) pills.appendChild(makeEl('span', 'ops-meta-pill', formatFullTime(qr.generatedAt) || formatTime(qr.generatedAt) || qr.generatedAt))
   info.append(pills, makeEl('p', 'mp-ops-qr-desc', qr.desc))
 
@@ -299,6 +215,6 @@ export function renderDeployReceiptsPanel(data) {
 
 export function renderMiniprogramCanvasContent(data, { getCurrentCtx, planGrid, approvalPanel }) {
   const topGrid = makeEl('div', 'mp-ops-top-grid')
-  topGrid.append(renderPreviewQrCard(data, getCurrentCtx), renderServerHealthGrid(data))
-  return [renderMiniprogramHeaderBar(data), topGrid, planGrid, approvalPanel, renderDeployReceiptsPanel(data)]
+  topGrid.append(renderWebPreviewsCard(data), renderPreviewQrCard(data, getCurrentCtx))
+  return [renderMiniprogramHeaderBar(data), topGrid, renderServerHealthGrid(data), planGrid, approvalPanel, renderDeployReceiptsPanel(data)]
 }
