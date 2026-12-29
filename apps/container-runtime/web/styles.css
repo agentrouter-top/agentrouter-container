@@ -99,4 +99,5 @@
 @import './styles/features/v5-shell/space-hygiene.css';
 @import './styles/features/v5-evidence-ledger/index.css';
 @import './styles/features/v5-canvas/deliverable-diff.css';
+@import './styles/features/v6-mobile/index.css';
 @import './styles/viewers/ops-canvas/miniprogram-ops.css';
