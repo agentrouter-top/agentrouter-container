@@ -66,7 +66,7 @@ export class HybridBillingAuthority extends PlatformSharedBillingAuthority {
     const activePlan = remotePlan && (!local.activePlan || rankActivePlan(remotePlan) > rankActivePlan(local.activePlan)) ? remotePlan : local.activePlan
     const entitlements = await this.entitlementsService.resolveForSubject({
       subject, isGuest: effectiveIsGuest, isExplicitOperator: ctx.isExplicitOperator, billingAccountId: local.account?.id ?? null, queryable,
-      activePlanOverride: activePlan && activePlan === remotePlan
+      activePlanOverride: activePlan
         ? { planId: activePlan.planId, planLabel: activePlan.planLabel, tierOrder: activePlan.tierOrder, entitlementsSnapshot: activePlan.entitlementsSnapshot }
         : null,
     })

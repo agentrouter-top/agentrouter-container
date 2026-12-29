@@ -239,6 +239,15 @@ export function buildReplayResultFromDeliveryRow(
   return {
     ok: true,
     idempotentReplay: true,
+    ...(saved.staleSuperseded === true
+      ? {
+          staleSuperseded: true,
+          supersededBySeq:
+            typeof saved.supersededBySeq === 'number' && Number.isFinite(saved.supersededBySeq)
+              ? saved.supersededBySeq
+              : null,
+        }
+      : {}),
     source,
     deliveryId: String(row.id),
     storeDeliveryId: row.store_delivery_id ? String(row.store_delivery_id) : null,

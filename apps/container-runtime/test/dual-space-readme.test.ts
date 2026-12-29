@@ -617,6 +617,7 @@ describe('Dual-Space Personal Material Space, Repo README.md & Version History (
           method: 'PUT',
           headers: {
             Authorization: `Bearer ${bridgeToken}`,
+            'X-Bridge-Project-Id': zeroCreated.project.id,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({

@@ -255,10 +255,11 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
       summary: 'Sheet 2 column header layout diverged from spec',
       idempotencyKey: 'agent-sig-auto-1',
     }
+    const bridgeProj = { ...bridgeAuth, 'X-Bridge-Project-Id': proj.id }
     const sig1 = await postJson<{ signal: { id: string; threadId: string | null } }>(
       '/api/bridge/v1/signals',
       sigPayload,
-      { ...bridgeAuth, 'X-Agent-Id': 'frontdesk-1' },
+      { ...bridgeProj, 'X-Agent-Id': 'frontdesk-1' },
     )
     expect(sig1.status).toBe(201)
     expect(sig1.json.signal.threadId).toMatch(/^thr_[0-9a-f]{12}$/)
@@ -266,7 +267,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     const sigDup = await postJson<{ deduplicated: boolean; signal: { threadId: string } }>(
       '/api/bridge/v1/signals',
       sigPayload,
-      bridgeAuth,
+      bridgeProj,
     )
     expect(sigDup.status).toBe(200)
     expect(sigDup.json.deduplicated).toBe(true)
@@ -282,7 +283,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
         title: 'Follow-up diagnostic',
         summary: 'Attached to existing thread',
       },
-      bridgeAuth,
+      bridgeProj,
     )
     expect(reuse.status).toBe(201)
     expect(reuse.json.signal.threadId).toBe(sig1.json.signal.threadId)
@@ -291,7 +292,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
       const drift = await postJson<{ signal: { threadId: string | null } }>(
         '/api/bridge/v1/signals',
         { topic: driftTopic, projectId: proj.id, title: 'Drift', summary: 'Telemetry' },
-        bridgeAuth,
+        bridgeProj,
       )
       expect(drift.status).toBe(201)
       expect(drift.json.signal.threadId).toBeNull()
@@ -595,7 +596,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
         { topic, actorRole: 'agent', source: 'bridge_cli', title: 'Spoof', summary: 'Spoof' },
         { topic, actorRole: 'operator', source: 'agent_mcp', title: 'Spoof', summary: 'Spoof' },
       ]) {
-        const denied = await postJson<{ error: { code: string } }>('/api/bridge/v1/signals', body, bridgeAuth)
+        const denied = await postJson<{ error: { code: string } }>('/api/bridge/v1/signals', body, bridgeProjA)
         expect(denied.status).toBe(403)
         expect(denied.json.error.code).toBe('forbidden_signal_topic')
       }

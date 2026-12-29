@@ -334,6 +334,16 @@ export async function tryRoutePersonalSpaceAndAliases(
       : null
   if (readmePutMatch && auth.isBridgeRequest(req)) {
     const projectId = decodePathParam(readmePutMatch[1]!)
+    const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+    if (!scopedProjectId || scopedProjectId !== projectId) {
+      throw new HttpError(
+        403,
+        'bridge_project_scope_mismatch',
+        scopedProjectId
+          ? `Bridge caller scoped to ${scopedProjectId} cannot update README for project ${projectId}`
+          : `Bridge caller must provide X-Bridge-Project-Id matching ${projectId} to update README`,
+      )
+    }
     const rawBody = await readJsonBody(req, Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 4 * 1024 * 1024)))
     const result = await writeProjectReadme(store, {
       projectId,

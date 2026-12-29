@@ -264,6 +264,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
       method: 'POST',
       headers: {
         ...bridgeAuth,
+        'X-Bridge-Project-Id': 'prj_signal_test',
         'Content-Type': 'application/json',
         'X-Agent-Id': 'worker-audit-1',
       },
@@ -467,7 +468,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     for (const [idx, topic] of ['agent.custom', 'project.lifecycle', 'agent.custom'].entries()) {
       const r = await fetch(`${baseUrl}/api/bridge/v1/signals`, {
         method: 'POST',
-        headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+        headers: { ...bridgeAuth, 'X-Bridge-Project-Id': 'prj_signal_test', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           topic,
           severity: idx === 1 ? 'low' : 'high',
@@ -1062,7 +1063,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     // Now emit a normal live signal via HTTP -> seq jumps by +2, triggering single gap-catchup drain
     const nextRes = await fetch(`${baseUrl}/api/bridge/v1/signals`, {
       method: 'POST',
-      headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+      headers: { ...bridgeAuth, 'X-Bridge-Project-Id': 'prj_signal_gap', 'Content-Type': 'application/json' },
       body: JSON.stringify({
         topic: 'agent.custom',
         title: 'Live after gap',

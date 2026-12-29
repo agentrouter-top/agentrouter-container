@@ -167,11 +167,14 @@ export class EntitlementsService {
               queryable,
             })
           : undefined
-    const activePlanRec = ov
-      ? buildActivePlanRecordFromOverride(ov)
-      : input.subject
-        ? await findActivePlanRecord(queryable, input.subject, input.billingAccountId)
-        : null
+    const activePlanRec =
+      ov !== undefined
+        ? ov
+          ? buildActivePlanRecordFromOverride(ov)
+          : null
+        : input.subject
+          ? await findActivePlanRecord(queryable, input.subject, input.billingAccountId)
+          : null
 
     let subjectOverrides = this.getSubjectOverride(input.subject)
     if (input.subject) {

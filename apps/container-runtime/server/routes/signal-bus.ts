@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAuthorizedOperator } from '../auth.ts'
 import {
   ackPlatformSignal,
+  ensureSignalBusSchema,
   listPlatformSignals,
   parseSignalFilterQuery,
   type ListPlatformSignalsQuery,
@@ -103,21 +104,35 @@ function scopeBridgeSignalReadFilters(
   return { ...query, projectId: scopedProjectId }
 }
 
-function applyBridgeSignalEmitScope(req: IncomingMessage, rawBody: unknown): unknown {
+function applyBridgeSignalEmitScope(req: IncomingMessage, rawBody: unknown): { scopedProjectId: string; body: unknown } {
   const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
-  if (!scopedProjectId || !rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
-    return rawBody
+  if (!scopedProjectId) {
+    throw new HttpError(403, 'bridge_project_scope_mismatch', 'Bridge caller must provide X-Bridge-Project-Id to emit platform signals')
+  }
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return { scopedProjectId, body: rawBody }
   }
   const record = rawBody as Record<string, unknown>
   const bodyProjectId = typeof record.projectId === 'string' ? record.projectId.trim() : ''
   if (bodyProjectId && bodyProjectId !== scopedProjectId) {
-    throw new HttpError(
-      403,
-      'bridge_project_scope_mismatch',
-      `Bridge caller scoped to ${scopedProjectId} cannot emit signals for project ${bodyProjectId}`,
-    )
+    throw new HttpError(403, 'bridge_project_scope_mismatch', `Bridge caller scoped to ${scopedProjectId} cannot emit signals for project ${bodyProjectId}`)
   }
-  return bodyProjectId ? rawBody : { ...record, projectId: scopedProjectId }
+  return { scopedProjectId, body: bodyProjectId ? rawBody : { ...record, projectId: scopedProjectId } }
+}
+
+async function assertBridgeSignalThreadScope(ctx: RouteContext, scopedProjectId: string, body: unknown): Promise<void> {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return
+  const rawThreadId = (body as Record<string, unknown>).threadId
+  const threadId = typeof rawThreadId === 'string' ? rawThreadId.trim() : ''
+  if (!threadId) return
+  await ensureSignalBusSchema(ctx.store.pool)
+  const { rows } = await ctx.store.pool.query<{ project_id: string | null }>(
+    `SELECT project_id FROM platform_threads WHERE id = $1 LIMIT 1`,
+    [threadId],
+  )
+  if (!rows[0] || rows[0].project_id !== scopedProjectId) {
+    throw new HttpError(403, 'bridge_project_scope_mismatch', `Bridge caller scoped to ${scopedProjectId} cannot attach signals to thread ${threadId}`)
+  }
 }
 
 export async function tryRouteBridgeSignals(
@@ -160,8 +175,12 @@ export async function tryRouteBridgeSignals(
     }
     if (method === 'POST') {
       const rawBody = await readJsonBody(req)
-      const scopedBody =
-        callerAuth === 'bridge' ? applyBridgeSignalEmitScope(req, rawBody) : rawBody
+      let scopedBody = rawBody
+      if (callerAuth === 'bridge') {
+        const scoped = applyBridgeSignalEmitScope(req, rawBody)
+        await assertBridgeSignalThreadScope(ctx, scoped.scopedProjectId, scoped.body)
+        scopedBody = scoped.body
+      }
       const defaultActorId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await emitPlatformSignalWithAutoLink(ctx.store.pool, scopedBody, {
         eventsBus: ctx.store.eventsBus,
