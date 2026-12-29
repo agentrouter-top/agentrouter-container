@@ -1,6 +1,8 @@
 // Thin Operator Control Plane v1 CLI (`op-pulse`, `op-fleet`, `op-audit`, `op-grant`,
 // `op-override`, `op-control` / `op-project-control`, `op-mcp`).
 // Strictly uses AR_OPERATOR_TOKEN / AR_ADMIN_TOKEN; NEVER accepts AR_BRIDGE_TOKEN.
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   OPERATOR_AUDIT_ACTIONS,
   OPERATOR_AUDIT_TARGET_TYPES,
@@ -25,6 +27,8 @@ import {
   resolveOperatorClientConfig,
   type OperatorAuditQuery,
   type OperatorFleetLiveQuery,
+  type OperatorActivityDigestQuery,
+  type OperatorActivityDigestResponse,
   type OperatorUserPulseQuery,
 } from './operator-client.ts'
 
@@ -43,6 +47,23 @@ export type OperatorCliSubcommand = (typeof OPERATOR_CLI_SUBCOMMANDS)[number]
 
 export function isOperatorCliSubcommand(cmd: string | undefined): cmd is OperatorCliSubcommand {
   return Boolean(cmd && (OPERATOR_CLI_SUBCOMMANDS as readonly string[]).includes(cmd))
+}
+
+export const OPERATOR_DIGEST_SUBCOMMANDS = ['digest', 'op-digest'] as const
+
+export type OperatorDigestSubcommand = (typeof OPERATOR_DIGEST_SUBCOMMANDS)[number]
+
+export function isOperatorDigestSubcommand(
+  cmd: string | undefined,
+): cmd is OperatorDigestSubcommand {
+  return Boolean(cmd && (OPERATOR_DIGEST_SUBCOMMANDS as readonly string[]).includes(cmd))
+}
+
+export interface ParsedOperatorDigestCommand {
+  mode: 'op-digest'
+  connection: OperatorConnectionConfig
+  query: OperatorActivityDigestQuery
+  json: boolean
 }
 
 export interface OperatorConnectionConfig {
@@ -116,8 +137,18 @@ function parseNullableBoolFlag(raw: string, flagName: string): boolean | null {
 export function parseOperatorCliArgs(
   subcommand: OperatorCliSubcommand,
   args: string[],
+  env?: Record<string, string | undefined>,
+): ParsedOperatorCliCommand
+export function parseOperatorCliArgs(
+  subcommand: OperatorDigestSubcommand,
+  args: string[],
+  env?: Record<string, string | undefined>,
+): ParsedOperatorDigestCommand
+export function parseOperatorCliArgs(
+  subcommand: OperatorCliSubcommand | OperatorDigestSubcommand,
+  args: string[],
   env: Record<string, string | undefined> = process.env,
-): ParsedOperatorCliCommand {
+): ParsedOperatorCliCommand | ParsedOperatorDigestCommand {
   let url: string | undefined
   let operatorToken: string | undefined
   let actor: string | undefined
@@ -132,6 +163,10 @@ export function parseOperatorCliArgs(
   let deliverableLimit: number | undefined
   let activeWindowMinutes: number | undefined
   let windowMinutes: number | undefined
+  let digestHours: number | undefined
+  let digestProjectId: string | undefined
+  let digestSubject: string | undefined
+  let digestMaxMessages: number | undefined
 
   let auditActor: string | undefined
   let auditAction: OperatorAuditAction | undefined
@@ -214,6 +249,26 @@ export function parseOperatorCliArgs(
       i += 1
     } else if (arg === '--window-minutes') {
       windowMinutes = parseStrictInt(nextVal(arg, i), arg)
+      i += 1
+    } else if (arg === '--hours') {
+      digestHours = parseStrictInt(nextVal(arg, i), arg)
+      if (digestHours < 1 || digestHours > 168) {
+        throw new Error(`Invalid --hours value "${digestHours}" (expected integer 1..168)`)
+      }
+      i += 1
+    } else if (arg === '--project-id') {
+      digestProjectId = nextVal(arg, i).trim()
+      if (!digestProjectId) throw new Error('Missing value for --project-id')
+      i += 1
+    } else if (arg === '--subject') {
+      digestSubject = nextVal(arg, i).trim()
+      if (!digestSubject) throw new Error('Missing value for --subject')
+      i += 1
+    } else if (arg === '--max-messages') {
+      digestMaxMessages = parseStrictInt(nextVal(arg, i), arg)
+      if (digestMaxMessages < 1 || digestMaxMessages > 50) {
+        throw new Error(`Invalid --max-messages value "${digestMaxMessages}" (expected integer 1..50)`)
+      }
       i += 1
     } else if (arg === '--action') {
       const val = nextVal(arg, i).trim()
@@ -323,6 +378,24 @@ export function parseOperatorCliArgs(
 
   if (subcommand === 'op-mcp') {
     return { mode: 'op-mcp', connection }
+  }
+
+  if (subcommand === 'digest' || subcommand === 'op-digest') {
+    if (auditLimit !== undefined && (auditLimit < 1 || auditLimit > 100)) {
+      throw new Error(`Invalid --limit value "${auditLimit}" (expected integer 1..100)`)
+    }
+    return {
+      mode: 'op-digest',
+      connection,
+      query: {
+        ...(digestHours !== undefined ? { hours: digestHours } : {}),
+        ...(digestProjectId ? { projectId: digestProjectId } : {}),
+        ...(digestSubject ? { subject: digestSubject } : {}),
+        ...(auditLimit !== undefined ? { limit: auditLimit } : {}),
+        ...(digestMaxMessages !== undefined ? { maxMessagesPerProject: digestMaxMessages } : {}),
+      },
+      json,
+    }
   }
 
   if (subcommand === 'op-pulse') {
@@ -479,8 +552,56 @@ export function formatAuditSummary(a: OperatorAuditListResponse): string {
   return lines.join('\n')
 }
 
+export function parseOperatorDigestArgs(
+  args: string[],
+  env: Record<string, string | undefined> = process.env,
+): ParsedOperatorDigestCommand {
+  return parseOperatorCliArgs('digest', args, env)
+}
+
+export function formatActivityDigestSummary(d: OperatorActivityDigestResponse): string {
+  const s = d.summary
+  const lines: string[] = [
+    `[op-digest] app=${d.appId} window=${d.windowHours}h active=${s.activeProjectCount} turns=${s.totalCustomerTurns} deliv=${s.totalDeliverablesPublished} lowRatings=${s.lowRatingCount} pendingFb=${s.pendingFeedbackCount} docCi=${s.projectsWithDocCi} chatFirst=${s.projectsInChatFirst}`,
+  ]
+  if (d.projects.length === 0) {
+    lines.push(`  (no active projects in the last ${d.windowHours}h)`)
+    return lines.join('\n')
+  }
+  for (const prj of d.projects) {
+    const hints = prj.feedbackAndFriction.frictionHints
+    const hintTag = hints.length > 0 ? ` friction=[${hints.join(',')}]` : ''
+    lines.push(
+      `  - ${prj.projectId} | ${prj.subject} | ${prj.status}/${prj.collaborationMode} | last=${prj.lastActivityAt}${hintTag} | "${prj.title.slice(0, 48)}"`,
+    )
+    const m = prj.methodologyAdoption
+    const methFlags = [
+      m.hasDocCiConfig ? 'doc-ci' : null,
+      m.hasDocProjectManifest ? 'manifest' : null,
+      m.hasVaultLinks ? 'vault' : null,
+      m.hasFactsLedger ? 'facts' : null,
+    ].filter(Boolean)
+    lines.push(
+      `      deliv=${prj.deliverables.countInWindow}${prj.deliverables.latestVersionLabel ? ` (${prj.deliverables.latestVersionLabel})` : ''} files=${prj.deliverables.latestFiles.length} | method=[${methFlags.join(',') || 'none'}] personas=${m.boundPersonaCount} verify=${m.officeVerifyCountInWindow}`,
+    )
+    if (prj.feedbackAndFriction.ratings.length > 0 || prj.feedbackAndFriction.openSignals.length > 0) {
+      const ratingSummary = prj.feedbackAndFriction.ratings
+        .map((r) => `${r.rating}★(${r.category})${r.isLowRating ? '!' : ''}`)
+        .join(', ')
+      lines.push(
+        `      feedback: ratings=[${ratingSummary || '-'}] openSignals=${prj.feedbackAndFriction.openSignals.length}`,
+      )
+    }
+    for (const t of prj.customerTurns) {
+      const att = t.hasAttachment ? ' [att]' : ''
+      lines.push(`      #${t.seq} ${t.createdAt} ${t.preview.slice(0, 140)}${att}`)
+    }
+  }
+  return lines.join('\n')
+}
+
 export async function executeOperatorCli(
-  command: Exclude<ParsedOperatorCliCommand, { mode: 'op-mcp' }>,
+  command: Exclude<ParsedOperatorCliCommand, { mode: 'op-mcp' }> | ParsedOperatorDigestCommand,
   options: { fetchImpl?: typeof fetch } = {},
 ): Promise<{
   output: string
@@ -491,6 +612,7 @@ export async function executeOperatorCli(
     | OperatorGrantCreditsResponse
     | OperatorPatchUserOverridesResponse
     | OperatorPatchProjectControlResponse
+    | OperatorActivityDigestResponse
 }> {
   const client = new OperatorControlPlaneClient({
     baseUrl: command.connection.baseUrl,
@@ -507,6 +629,13 @@ export async function executeOperatorCli(
     case 'op-fleet': {
       const data = await client.getFleetLive(command.query)
       return { output: command.json ? JSON.stringify(data, null, 2) : formatFleetSummary(data), data }
+    }
+    case 'op-digest': {
+      const data = await client.getActivityDigest(command.query)
+      return {
+        output: command.json ? JSON.stringify(data, null, 2) : formatActivityDigestSummary(data),
+        data,
+      }
     }
     case 'op-audit': {
       const data = await client.listAuditLogs(command.query)
@@ -536,4 +665,43 @@ export async function executeOperatorCli(
       return { output, data }
     }
   }
+}
+
+export async function runOperatorCliEntrypoint(
+  argv: string[],
+  env: Record<string, string | undefined> = process.env,
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<{ output: string }> {
+  const normalized = argv[0] === 'operator' ? argv.slice(1) : argv
+  const cmd = normalized[0]
+  const rest = normalized.slice(1)
+  if (isOperatorDigestSubcommand(cmd)) {
+    const parsed = parseOperatorCliArgs(cmd, rest, env)
+    return executeOperatorCli(parsed, options)
+  }
+  if (isOperatorCliSubcommand(cmd) && cmd !== 'op-mcp') {
+    const parsed = parseOperatorCliArgs(cmd, rest, env)
+    if (parsed.mode === 'op-mcp') {
+      throw new Error('Use agentrouter-bridge op-mcp to start the Operator MCP server.')
+    }
+    return executeOperatorCli(parsed, options)
+  }
+  throw new Error(
+    `Unknown operator subcommand "${cmd ?? ''}". Expected digest | op-digest | ${OPERATOR_CLI_SUBCOMMANDS.join(' | ')}`,
+  )
+}
+
+const isDirectEntrypoint =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+
+if (isDirectEntrypoint) {
+  runOperatorCliEntrypoint(process.argv.slice(2))
+    .then((res) => {
+      process.stdout.write(`${res.output}\n`)
+    })
+    .catch((err) => {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 1
+    })
 }
