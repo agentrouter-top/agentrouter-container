@@ -14,6 +14,7 @@ const EXPECTED_RECIPE_SKILLS: Record<string, readonly string[]> = {
     'red-blue-review',
     'skeleton-blueprint',
     'swarm-delivery',
+    'vault-asset-compounding',
   ],
   'miniprogram-devops-v1': [
     'align-iterate',
@@ -63,7 +64,7 @@ function parseFrontmatter(raw: string): { name: string | null; description: stri
 }
 
 describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skills-Only Architecture)', () => {
-  it('1. maintains exact recipe directory and 11-skill parity (2 customer-service-guides + 9 vertical craft skills)', async () => {
+  it('1. maintains exact recipe directory and 12-skill parity (2 customer-service-guides + 10 vertical craft skills)', async () => {
     const recipeDirs = (await readdir(RECIPE_SKILLS_ROOT, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
@@ -79,7 +80,7 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
       expect(actualSkills).toEqual([...expectedSkills].sort())
       totalSkills += actualSkills.length
     }
-    expect(totalSkills).toBe(11)
+    expect(totalSkills).toBe(12)
   })
 
   it('2. validates YAML frontmatter, valid skill names, line budget, LF endings, zero secrets, and zero UI mode-switcher wording', async () => {
@@ -131,6 +132,7 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
       'swarm-delivery',
       'modular-doc-engineering',
       'red-blue-review',
+      'vault-asset-compounding',
     ]) {
       expect(bidGuide, `bid customer-service-guide should point to ${sibling}`).toContain(sibling)
     }
@@ -177,6 +179,16 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
     expect(modularFloor).toContain('compiled artifacts')
     expect(modularFloor).toContain('container_doc_assemble')
     expect(modularFloor).toContain('container_doc_ci_run')
+    expect(modularFloor).toContain('vault-asset-compounding')
+
+    const vaultCompound = await readSkill('bid-delivery-v1', 'vault-asset-compounding')
+    expect(vaultCompound).toContain('assets/data-schemas/')
+    expect(vaultCompound).toContain('assets/styles/')
+    expect(vaultCompound).toContain('assets/charts/')
+    expect(vaultCompound).toContain('assets/modules/')
+    expect(vaultCompound).toContain('container_vault_search')
+    expect(vaultCompound).toContain('container_propose_vault')
+    expect(vaultCompound).toContain('container_vault_link')
 
     const redBlueRelease = await readSkill('miniprogram-devops-v1', 'red-blue-release-audit')
     expect(redBlueRelease).toContain('0 P0 / 0 P1')

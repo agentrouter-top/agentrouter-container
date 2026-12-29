@@ -73,6 +73,10 @@ authoritative source of truth:
   standards in Personal Vault (`shared_customer` / `shared_studio`) linked
   read-only (`container_vault_link` / `ref://vault/<id>`); separate officially
   issued specifications from internal working drafts.
+- **Compound Validated Building Blocks**: Once a delivery succeeds, draw on
+  `vault-asset-compounding` to quietly offer saving proven `working/data/`
+  schemas, chart styles, and reusable sections (+ co-located module `SKILL.md`)
+  into the customer's Shared Vault (`assets/{data-schemas,styles,charts,modules}/`).
 
 ## 4. Pillar 3 — Repeatable Build/Link Check & Clean Compilation
 
