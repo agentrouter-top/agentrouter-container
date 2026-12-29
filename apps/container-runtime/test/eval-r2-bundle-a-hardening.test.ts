@@ -11,6 +11,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import { Pool } from 'pg'
 import { afterEach, describe, expect, it } from 'vitest'
+import { AgentBridgeClient } from '@agentrouter-top/agent-bridge'
 import type { ContainerDefinition } from '@agentrouter-top/container-protocol'
 import { bootstrapSchema } from '../server/db.ts'
 import {
@@ -343,6 +344,16 @@ describe('Round-2 Eval Bundle A Hardening (Billing Entitlements, Monotonic Seq, 
       body: JSON.stringify({ topic: 'agent.custom', projectId: projA, threadId: sigA.threadId, title: 'Own thread', summary: 'Allowed' }),
     })
     expect(ownThreadRes.status).toBe(201)
+
+    const bridgeClient = new AgentBridgeClient({ baseUrl: rt.baseUrl, token: bridgeToken, agentId: 'eval-r2-worker' })
+    const clientEmitted = await bridgeClient.emitSignal({
+      topic: 'agent.custom',
+      projectId: projA,
+      title: 'AgentBridgeClient scoped emit',
+      summary: 'Automatically sends X-Bridge-Project-Id header',
+    })
+    expect(clientEmitted.ok).toBe(true)
+    expect(clientEmitted.signal.projectId).toBe(projA)
 
     const opRes = await fetch(`${rt.baseUrl}/api/bridge/v1/signals`, {
       method: 'POST',

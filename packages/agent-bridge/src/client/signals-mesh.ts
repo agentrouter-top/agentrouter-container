@@ -144,11 +144,14 @@ export async function emitSignal(
   transport: BridgeClientTransport,
   input: EmitPlatformSignalRequest,
 ): Promise<EmitPlatformSignalResponse> {
+  const projectId = typeof input.projectId === 'string' ? input.projectId.trim() : ''
   return transport.requestJson(
     'POST',
     '/api/bridge/v1/signals',
     EmitPlatformSignalResponseSchema,
     input,
+    undefined,
+    projectId ? { 'X-Bridge-Project-Id': projectId } : undefined,
   )
 }
 
