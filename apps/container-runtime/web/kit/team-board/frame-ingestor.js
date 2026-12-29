@@ -1,5 +1,6 @@
 // Protocol frame & studioStatus ingestor powering `deriveTeamBoardModel`.
 
+import { INTERNAL_TELEMETRY_TASK_TYPES } from '../elements/cli-activity/sanitize-and-format.js'
 import { decodeCliActivity } from '../elements/cli-activity-stream.js'
 import { MAX_SUMMARY_CHARS } from './constants-and-labels.js'
 import {
@@ -265,6 +266,7 @@ export function createBoardFrameIngestor({ labelMap, collaborationMode = null })
         })
         return
       }
+      if (INTERNAL_TELEMETRY_TASK_TYPES.has(payload.taskType)) return
       if (
         payload.taskType === 'swarm_board_post' ||
         String(payload.waveId || '').startsWith('swarm_')

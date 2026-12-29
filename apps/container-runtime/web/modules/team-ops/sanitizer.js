@@ -1,5 +1,6 @@
 // Customer-safe text, HTML escaping, subagent edge sanitization, and legacy codename scrubbing.
 
+import { PROTOCOL_JSON_RE } from '../../kit/elements/cli-activity/sanitize-and-format.js'
 import { isPaygContainer, state } from '../state.js'
 import {
   DELIVERABLE_ENUM_LABELS,
@@ -118,7 +119,7 @@ function extractCleanPathBasename(rawPath, stripMdExt = true) {
 export function sanitizeCustomerText(raw, options = {}) {
   if (raw === null || raw === undefined) return ''
   let text = String(raw)
-  if (!text.trim()) return ''
+  if (!text.trim() || PROTOCOL_JSON_RE.test(text)) return ''
 
   const fileMap = options.fileMap instanceof Map ? options.fileMap : null
   const stripMdExt = options.stripMdExt !== false

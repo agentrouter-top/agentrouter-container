@@ -1,3 +1,4 @@
+import { INTERNAL_TELEMETRY_TASK_TYPES } from './cli-activity/sanitize-and-format.js'
 import { createCliDisclosure, decodeCliActivity, groupCliActivity } from './cli-activity-stream.js'
 
 // Atomic Design-System Element: Reusable Borderless CLI Waterfall Stream (`web/kit/elements/waterfall-feed.js`).
@@ -188,6 +189,7 @@ export function extractInlineActionBeat(
   }
 
   if (kind === 'team_activity') {
+    if (INTERNAL_TELEMETRY_TASK_TYPES.has(payload.taskType)) return null
     const who = roleLabel(payload.agentRole, payload.agentLabel)
     const summary = clean(payload.summary || payload.targetSection || '', 88)
     if (!summary) return null

@@ -7,6 +7,20 @@ const LEGACY_RED_ROLE_RE =
   /\u7ea2\u961f\u62c6\u53f0\u7834\u574f\u5b98|\u7ea2\u961f\u7834\u574f\u5b98|\u62c6\u53f0\u7834\u574f\u5b98|\bred_team_saboteur\b/gi
 const LEGACY_BLUE_ROLE_RE =
   /\u84dd\u961f\u6587\u6863\u4fee\u6539\u5b98|\u84dd\u961f\u4fee\u6539\u5b98|\bblue_team_fixer\b/gi
+export const INTERNAL_TELEMETRY_TASK_TYPES = new Set([
+  'cli_thought',
+  'cli_action',
+  'tool_activity',
+  'turn_trace',
+  'process_event',
+  'background_tasks',
+  'swarm_snapshot',
+  'swarm_post',
+  'canvas_focus',
+  'feedback',
+])
+export const PROTOCOL_JSON_RE =
+  /^\s*\{\s*"(?:v|turnKey|traceId|dispatchId|swarmId|tasks|rows|stats)"\s*:|^\s*\{\s*"seq"\s*:\s*\d+\s*,\s*"(?:time|who|preview)"\s*:/
 
 export const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -56,7 +70,7 @@ const V5_VERB_MATRIX = Object.freeze({
 export function sanitizeActivityText(raw) {
   if (raw === null || raw === undefined) return ''
   let text = String(raw)
-  if (!text.trim()) return ''
+  if (!text.trim() || PROTOCOL_JSON_RE.test(text)) return ''
 
   text = text.replace(/<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/gi, ' ')
   text = text.replace(/<thought\b[^>]*>[\s\S]*?(?:<\/thought>|$)/gi, ' ')

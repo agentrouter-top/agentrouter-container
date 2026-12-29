@@ -28,6 +28,10 @@ import {
   appendEntitlementNoticeSection,
   resolveFrontdeskUpgradeAdvisorNote,
 } from './entitlements-effort.ts'
+import {
+  appendFastGreetingDirectiveSection,
+  isTrivialGreetingTurn,
+} from './greeting-fastpath.ts'
 import { formatCloudHandoffContextSection } from './handoff.ts'
 import { appendImSenderContextSection } from './im-context.ts'
 import { formatMeetingHandoffHintBlock } from './meeting-handoff-hint.ts'
@@ -410,6 +414,15 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
     input.slashDirective,
     input.collaborationMode,
   )
+  const isFastGreeting = isTrivialGreetingTurn({
+    reason: input.reason,
+    newCustomerEvents: input.newCustomerEvents,
+    syncResult: input.syncResult,
+    slashDirective: directive,
+    platformReplies: input.platformReplies,
+    meshItems: input.meshItems,
+    voiceAttachments: input.voiceAttachments,
+  })
 
   lines.push(isResuming ? '# Autonomous Turn Envelope' : '# Autonomous Business Container Turn', '')
   lines.push(`- Project ID: \`${input.project.id}\``)
@@ -427,7 +440,9 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
       `- Synced Files: ${input.syncResult.downloaded.length} new, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} Vault items`,
     )
   }
-  appendDownloadedDeltaLines(lines, input.syncResult, isCloudMode)
+  if (!isFastGreeting) {
+    appendDownloadedDeltaLines(lines, input.syncResult, isCloudMode)
+  }
 
   const dirIndexBlock = formatDirectoryIndexPromptBlock(input.directoryIndex)
   if (!isResuming) {
@@ -444,6 +459,11 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
   if (input.newCustomerEvents.length > 0) {
     lines.push('', '## New Customer Events')
     for (const evt of input.newCustomerEvents) lines.push(formatEventForPrompt(evt))
+    if (isFastGreeting) {
+      appendFastGreetingDirectiveSection(lines, {
+        hasStarterArtifacts: hasEditableProjectArtifacts(input.syncResult),
+      })
+    }
   } else if (input.reason === 'new_project') {
     lines.push('', '## Initial Project Intake', 'New project claimed. Follow workspace `AGENTS.md` and skills to onboard concisely.')
   } else if (input.reason === 'platform_reply') {
@@ -494,6 +514,15 @@ export function buildFrontdeskPrompt(
   const isConsultUnlocked = isConsultMode && input.project.uploadUnlocked
   const hasNonVoiceDocs = hasNonVoiceInputFiles(input.syncResult)
   const hasEditableArtifacts = hasEditableProjectArtifacts(input.syncResult)
+  const isFastGreeting = isTrivialGreetingTurn({
+    reason: input.reason,
+    newCustomerEvents: input.newCustomerEvents,
+    syncResult: input.syncResult,
+    slashDirective: directive,
+    platformReplies: input.platformReplies,
+    meshItems: input.meshItems,
+    voiceAttachments: input.voiceAttachments,
+  })
   const isChatFirst = isChatFirstAlignmentActive(input.project)
   const { isMeteredBilling, defaultApproveLabel } = resolveBillingFlags(input.container, input.project)
 
@@ -521,7 +550,9 @@ export function buildFrontdeskPrompt(
       `- Synced Files: ${input.syncResult.downloaded.length} new, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} Vault items`,
     )
   }
-  appendDownloadedDeltaLines(lines, input.syncResult, isCloudMode)
+  if (!isFastGreeting) {
+    appendDownloadedDeltaLines(lines, input.syncResult, isCloudMode)
+  }
 
   const dirIndexBlock = formatDirectoryIndexPromptBlock(input.directoryIndex)
   if (!isResuming) {
@@ -547,6 +578,9 @@ export function buildFrontdeskPrompt(
   if (input.newCustomerEvents.length > 0) {
     lines.push('', '## New Customer Events')
     for (const evt of input.newCustomerEvents) lines.push(formatEventForPrompt(evt))
+    if (isFastGreeting) {
+      appendFastGreetingDirectiveSection(lines, { hasStarterArtifacts: hasEditableArtifacts })
+    }
   } else if (input.reason === 'new_project') {
     lines.push('', '## New Project Intake')
     if (isConsultPrePayment) {
