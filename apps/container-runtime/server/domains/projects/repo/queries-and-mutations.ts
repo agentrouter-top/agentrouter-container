@@ -198,7 +198,14 @@ export async function updateProjectWorkMode(
       ? row.active_work_mode.trim()
       : null
     const previousModeId = storedMode ?? resolveDefaultWorkMode(ctx.container)?.id ?? null
-    if (storedMode === targetMode.id) {
+    if (previousModeId === targetMode.id) {
+      if (storedMode !== targetMode.id) {
+        const backfilled = await client.query(
+          `UPDATE projects SET active_work_mode = $2 WHERE id = $1 RETURNING *`,
+          [projectId, targetMode.id],
+        )
+        return { row: backfilled.rows[0] ?? row, changed: false, event: null as ProjectEvent | null }
+      }
       return { row, changed: false, event: null as ProjectEvent | null }
     }
 
@@ -236,6 +243,9 @@ export async function updateProjectWorkMode(
     return { row: updatedRes.rows[0]!, changed: true, event }
   })
 
+  if (outcome.event) {
+    ctx.notifyProject(projectId, outcome.event)
+  }
   const enriched = await ctx.enrichProjectRows([outcome.row])
   const project = enriched[0]!
   return {

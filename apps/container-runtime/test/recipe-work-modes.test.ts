@@ -117,7 +117,10 @@ describe('Recipe Work Modes Manifest, Project Persistence & Mid-Chat Switch API 
     const badCreateJson = (await badCreateRes.json()) as { error: { code: string } }
     expect(badCreateJson.error.code).toBe('invalid_work_mode')
 
-    // 5. PATCH /api/container/v1/projects/:id/work-mode switches mid-chat & emits milestone event
+    // 5. PATCH /api/container/v1/projects/:id/work-mode switches mid-chat, emits milestone event & broadcasts live SSE
+    const liveSseEvents: Array<{ seq: number; payload: { kind: string; stageId?: string } }> = []
+    const onLiveEvent = (evt: { seq: number; payload: { kind: string; stageId?: string } }) => liveSseEvents.push(evt)
+    rt.store.eventsBus.on(`project:${defaultProj.id}`, onLiveEvent)
     const patchRes = await fetch(`${rt.baseUrl}/api/container/v1/projects/${defaultProj.id}/work-mode`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', 'X-Subject': 'alice' },
@@ -146,7 +149,11 @@ describe('Recipe Work Modes Manifest, Project Persistence & Mid-Chat Switch API 
       costTier: 'intensive',
       policyHint: 'default',
     })
+    rt.store.eventsBus.off(`project:${defaultProj.id}`, onLiveEvent)
     expect(patchJson.project.lastEventSeq).toBe(patchJson.event?.seq)
+    expect(liveSseEvents).toHaveLength(1)
+    expect(liveSseEvents[0]?.seq).toBe(patchJson.event?.seq)
+    expect(liveSseEvents[0]?.payload.stageId).toBe('work_mode.switched')
 
     // 6. Idempotent re-PATCH to same mode does NOT duplicate timeline events (also verifies /api/projects alias!)
     const noopRes = await fetch(`${rt.baseUrl}/api/projects/${defaultProj.id}/work-mode`, {
@@ -184,6 +191,18 @@ describe('Recipe Work Modes Manifest, Project Persistence & Mid-Chat Switch API 
     ).json()) as { project: { activeWorkMode: string }; activeWorkMode: string }
     expect(detailJson.project.activeWorkMode).toBe('skeleton-blueprint')
     expect(detailJson.activeWorkMode).toBe('skeleton-blueprint')
+
+    // 8b. Legacy NULL row PATCHed to its effective default mode is idempotent (silent backfill, 0 spurious milestone events!)
+    const legacyIdemRes = await fetch(`${rt.baseUrl}/api/container/v1/projects/${explicitProj.id}/work-mode`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'alice' },
+      body: JSON.stringify({ workModeId: 'skeleton-blueprint' }),
+    })
+    expect(legacyIdemRes.status).toBe(200)
+    const legacyIdemJson = (await legacyIdemRes.json()) as { changed: boolean; event: unknown; activeWorkMode: string }
+    expect(legacyIdemJson.changed).toBe(false)
+    expect(legacyIdemJson.event).toBeNull()
+    expect(legacyIdemJson.activeWorkMode).toBe('skeleton-blueprint')
   })
 
   it('exposes miniprogram-devops-v1 workModes including readonly_first policyHint on readonly-ops-diagnose', async () => {
