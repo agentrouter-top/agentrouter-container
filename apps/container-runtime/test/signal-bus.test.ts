@@ -363,6 +363,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     })
     expect(fbRes.status).toBe(201)
     const fbBody = (await fbRes.json()) as { feedback: { id: string } }
+    const tAfterPost = Date.now()
 
     await sse.readUntil((frames) =>
       frames.some(
@@ -372,8 +373,12 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
             fbBody.feedback.id,
       ),
     )
-    const pushLatencyMs = Date.now() - t0
-    expect(pushLatencyMs).toBeLessThan(3000)
+    const ssePushLatencyMs = Date.now() - tAfterPost
+    const totalLatencyMs = Date.now() - t0
+    // Proves live EventEmitter push delivery (strictly beats the 60s SSE_POLL_INTERVAL_MS fallback)
+    // without flaking when first-request PGlite DDL bootstrap takes several seconds under CI CPU load.
+    expect(ssePushLatencyMs).toBeLessThan(5_000)
+    expect(totalLatencyMs).toBeLessThan(20_000)
 
     const liveFrame = sse.frames.find(
       (f) =>

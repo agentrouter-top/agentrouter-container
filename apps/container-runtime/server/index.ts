@@ -32,6 +32,7 @@ import {
   type AgentPulseWorker,
 } from './domains/pulse/pulse-worker.ts'
 import { startTrashReaperWorker, type TrashReaperWorker } from './domains/spaces/trash-reaper.ts'
+import { createRetentionPruner, type RetentionPruner } from './domains/ops/retention-pruner.ts'
 
 export interface RunningContainerRuntime {
   config: RuntimeConfig
@@ -39,6 +40,7 @@ export interface RunningContainerRuntime {
   accessGate: AiAccessGateService
   businessSyncReporter: StoreBusinessSyncReporter
   trashReaper: TrashReaperWorker
+  retentionPruner: RetentionPruner
   meetingWorker: MeetingWorker
   officeVerifyWorker: OfficeVerifyWorker
   agentPulseWorker: AgentPulseWorker
@@ -289,6 +291,15 @@ export async function startContainerRuntime(
     businessSyncReporter.start()
     const approvalCallbackWorker = startApprovalCallbackWorker(pool, config, store)
     const trashReaper = startTrashReaperWorker(pool, storage, env)
+    const isVitestDefaultRetention =
+      process.env.VITEST === 'true' &&
+      env.RETENTION_PRUNER_ENABLED === undefined &&
+      env.RETENTION_PRUNE_INTERVAL_MS === undefined
+    const retentionPruner = createRetentionPruner(
+      pool,
+      isVitestDefaultRetention ? { ...env, RETENTION_PRUNE_INTERVAL_MS: '0' } : env,
+    )
+    retentionPruner.start()
     const isVitestDefaultMeetingPoll =
       process.env.VITEST === 'true' && env.MEETING_WORKER_POLL_MS === undefined
     const meetingWorker = startMeetingWorker({
@@ -382,6 +393,7 @@ export async function startContainerRuntime(
       accessGate,
       businessSyncReporter,
       trashReaper,
+      retentionPruner,
       meetingWorker,
       officeVerifyWorker,
       agentPulseWorker,
@@ -395,6 +407,7 @@ export async function startContainerRuntime(
         officeVerifyNudgeRef = null
         accessGate.stop()
         trashReaper.stop()
+        await retentionPruner.stop().catch(() => {})
         await agentPulseWorker.stop().catch(() => {})
         await officeVerifyWorker.stop().catch(() => {})
         await meetingWorker.stop().catch(() => {})
