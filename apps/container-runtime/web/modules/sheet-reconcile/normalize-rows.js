@@ -75,7 +75,7 @@ export function normalizeSheetRows(source) {
       direction = outflowFen < 0 ? 'inflow' : 'outflow'
       amountFen = Math.abs(outflowFen)
     } else if (inflowFen !== null && inflowFen !== 0) {
-      direction = 'inflow'
+      direction = inflowFen < 0 ? 'outflow' : 'inflow'
       amountFen = Math.abs(inflowFen)
     } else if (outflowFen !== null) {
       amountFen = outflowFen
