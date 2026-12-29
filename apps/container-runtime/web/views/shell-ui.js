@@ -1,4 +1,4 @@
-import { resolveRecipeBranding } from '../modules/oidc-link-helper.js'
+import { applyStorefrontBrandDom, resolveRecipeBranding } from '../modules/oidc-link-helper.js'
 import { resolveSigninConfig } from '../modules/signin-interface.js'
 export { resolveRecipeBranding }
 // Shared shell UI utilities: DOM lookup, staged-file session persistence, AI/quota gate modals,
@@ -224,6 +224,7 @@ export function createShellUi(ctx) {
   }
 
   async function ensureAiAccessBeforeAction() {
+    if (!state.me?.authenticated && state.me?.authMode === 'oidc') { openIdentityDialog('login'); return false }
     if (!state.me?.aiAccess || state.me.aiAccess.allowed !== false) {
       return true
     }
@@ -242,7 +243,7 @@ export function createShellUi(ctx) {
           return true
         }
       } catch (err) {
-        openAiGateModal(err?.message || 'URL 中的邀请码无效或已过期，请核对后重试')
+        openAiGateModal(err?.message || '邀请码无效或已过期')
         const errEl = el('ai-gate-error')
         if (errEl && err?.message) {
           errEl.textContent = err.message
@@ -500,8 +501,7 @@ export function createShellUi(ctx) {
 
     syncWorkroomTopbarVisibility(def)
 
-    const sfWordmark = document.querySelector('.sf-brand-wordmark')
-    if (sfWordmark) sfWordmark.textContent = wordmark
+    applyStorefrontBrandDom(document, def)
 
     const brandTitle = el('brand-title')
     if (brandTitle) brandTitle.textContent = fullTitle
@@ -704,7 +704,7 @@ export function createShellUi(ctx) {
         el('drop-intake-invite-pill')?.classList.add('hidden')
         closeAiGateModal()
         await ctx.refreshSessionData()
-        showToast('邀请码已生效，AI 协同权限已解锁，现在可以发送消息', 'ok', 4200)
+        showToast('邀请码已生效，权限已解锁', 'ok', 4200)
         const chatInput = el('chat-input')
         if (chatInput && !chatInput.disabled) {
           chatInput.focus()

@@ -7,6 +7,7 @@ import {
   persistAutoBalanceFallback,
   subscribeMonthlyTier,
 } from './api-extras.js'
+import { state } from '../../modules/state.js'
 import { clearEl, dispatchWindowEvent, h, resolveDoc, resolveWin } from './dom-utils.js'
 import { STATUS_LABELS_ZH, buildDualPoolCardNode, buildProjectCsvWithLanes } from './dual-pool-meter.js'
 import {
@@ -126,6 +127,7 @@ export function createPlansViewController({
     const snap = await fetchBillingAndEntitlementsSnapshot({
       fetchImpl,
       cachedBilling: hydrateOpts?.cachedBilling || null,
+      skipSummaryFetch: Boolean(hydrateOpts?.skipSummaryFetch),
       skipPlansFetch: Boolean(hydrateOpts?.skipPlansFetch),
     })
     const effectiveEntitlements = snap.entitlements || hydrateOpts?.cachedEntitlements || null
@@ -141,10 +143,12 @@ export function createPlansViewController({
 
   async function handleSelectTier(tier) {
     if (!tier || tier.id === config.currentTierId || busyTierId) return
+    const openAuth = () => getWin()?.__v5Shell?.openIdentityDialog?.('login')
+    if (state.me && !state.me.authenticated && state.me.authMode === 'oidc') { openAuth(); return }
     if (shouldUseStoreCheckout(config) && !config.localPaymentAvailable) {
       const storeUrl = buildTierStoreCheckoutUrl(config, tier.offerId || tier.id)
       if (storeUrl) {
-        emitToast(`请通过「前往商店选购套餐」完成「${tier.name}」升级，支付后自动生效`, 'info')
+        emitToast(`请前往商店完成「${tier.name}」升级`, 'info')
         if (hostEl) render(hostEl)
         return
       }
@@ -155,23 +159,15 @@ export function createPlansViewController({
       await subscribeMonthlyTier({ planId: tier.id, billingCycle: config.billingCycle }, { fetchImpl })
       config.currentTierId = tier.id
       if (Number(tier.monthlyQuota) > 0) config.usage.limit = Number(tier.monthlyQuota)
-      emitToast(`已切换至「${tier.name}」，权益已立即生效`, 'ok')
+      emitToast(`已切换至「${tier.name}」`, 'ok')
       notifyConfigUpdated()
     } catch (err) {
       const storeUrl = buildTierStoreCheckoutUrl(config, tier.offerId || tier.id)
-      if (err?.status === 402 || err?.code === 'insufficient_credits') {
-        emitToast(`当前 AgentRouter 余额不足，请先充值后再升级「${tier.name}」`, 'warn')
-        if (config.localPaymentAvailable || !storeUrl) {
-          onOpenBillingPortal?.({ tierId: tier.id, billingCycle: config.billingCycle, storeCheckoutUrl: storeUrl || undefined })
-        }
-      } else if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
-        emitToast(`已为您准备「${tier.name}」升级方案，请前往 AgentRouter 商店或账单中心确认`, 'info')
-        if (config.localPaymentAvailable || !storeUrl) {
-          onOpenBillingPortal?.({ tierId: tier.id, billingCycle: config.billingCycle, storeCheckoutUrl: storeUrl || undefined })
-        }
-      } else {
-        emitToast(err?.message || `切换「${tier.name}」失败，请稍后重试`, 'warn')
-      }
+      const openPortal = () => { if (config.localPaymentAvailable || !storeUrl) onOpenBillingPortal?.({ tierId: tier.id, billingCycle: config.billingCycle, storeCheckoutUrl: storeUrl || undefined }) }
+      if (err?.status === 402 || err?.code === 'insufficient_credits') { emitToast(`余额不足，请充值后再升级「${tier.name}」`, 'warn'); openPortal() }
+      else if (err?.status === 401 && state.me && !state.me.authenticated && getWin()?.__v5Shell?.openIdentityDialog) openAuth()
+      else if (err?.status === 401 || err?.status === 403 || err?.status === 404) { emitToast(`请前往 AgentRouter 商店完成「${tier.name}」升级`, 'info'); openPortal() }
+      else emitToast(err?.message || `切换「${tier.name}」失败`, 'warn')
     } finally {
       busyTierId = null
       if (hostEl) render(hostEl)
@@ -184,12 +180,12 @@ export function createPlansViewController({
       await persistAutoBalanceFallback(nextVal, { storage, fetchImpl })
       config.autoBalanceFallback = nextVal
       emitToast(
-        config.autoBalanceFallback ? '已开启 AgentRouter 余额自动续接' : '已关闭余额自动续接，额度用尽后将静默暂停',
+        config.autoBalanceFallback ? '已开启余额自动续接' : '已关闭余额自动续接',
         'ok',
       )
       notifyConfigUpdated()
     } catch (err) {
-      emitToast(err?.message || '更新余额自动续接设置失败，请稍后重试', 'warn')
+      emitToast(err?.message || '更新设置失败', 'warn')
     } finally {
       if (hostEl) render(hostEl)
     }
@@ -207,7 +203,7 @@ export function createPlansViewController({
         setTimeout(() => URL.revokeObjectURL(url), 1500)
       } catch { /* non-fatal */ }
     }
-    emitToast(`已导出《${proj.title}》透明用量明细 CSV`, 'ok')
+    emitToast(`已导出《${proj.title}》CSV`, 'ok')
     if (hostEl) render(hostEl)
   }
 

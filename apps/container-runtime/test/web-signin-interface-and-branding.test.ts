@@ -106,6 +106,10 @@ describe('Unified signin.agentrouter.top Browser Auth & Dynamic Recipe Branding'
   it('1. silently joins shared cross-site session via /continue & falls back quietly on NO_SESSION', async () => {
     const { win } = makeStubEnv()
     const fetchOk = vi.fn(async (url: string, opts?: Record<string, unknown>) => {
+      if (url === 'https://signin.agentrouter.top/session') {
+        expect(opts?.credentials).toBe('include')
+        return jsonRes({ signedIn: true })
+      }
       if (url === '/api/container/v1/auth/oidc/start') return jsonRes({ authRequest: 'V2_12345', signinInterfaceUrl: 'https://signin.agentrouter.top' })
       if (url === 'https://signin.agentrouter.top/continue') {
         expect(opts?.credentials).toBe('include')
@@ -123,11 +127,11 @@ describe('Unified signin.agentrouter.top Browser Auth & Dynamic Recipe Branding'
     })
     expect(joined).toMatchObject({ joined: true, navigated: false, me: { authenticated: true, subject: 'sub_1' } })
 
-    // Quiet NO_SESSION fallback (no throw, probes once when signinHint is false)
+    // DESK-4: Quiet 200 GET /session check (ZERO /oidc/start churn & ZERO 401 /continue console errors!)
     const { win: win2 } = makeStubEnv()
     const fetchNoSess = vi.fn(async (url: string) => {
-      if (url === '/api/container/v1/auth/oidc/start') return jsonRes({ authRequest: 'V2_999' })
-      return jsonRes({ error: 'NO_SESSION', reason: 'none' }, 401)
+      if (url === 'https://signin.agentrouter.top/session') return jsonRes({ signedIn: false })
+      throw new Error(`must not call ${url} when /session returns signedIn:false`)
     })
     const first = await attemptSilentSessionJoin({
       me: { authenticated: false, authMode: 'oidc', auth: { mode: 'oidc', signinInterfaceUrl: 'https://signin.agentrouter.top', signinHint: false } },
@@ -141,7 +145,7 @@ describe('Unified signin.agentrouter.top Browser Auth & Dynamic Recipe Branding'
       fetchImpl: fetchNoSess,
     })
     expect(second).toEqual({ joined: false, reason: 'already_probed' })
-    expect(fetchNoSess).toHaveBeenCalledTimes(2)
+    expect(fetchNoSess).toHaveBeenCalledTimes(1)
   })
 
   it('2. completes in-app sign-in + email verification step inside porcelain IdentityDialog (zero ZITADEL redirect)', async () => {
@@ -212,7 +216,7 @@ describe('Unified signin.agentrouter.top Browser Auth & Dynamic Recipe Branding'
   it('4. resolves dynamic recipe branding (小书桌 / 小工坊) cleanly without hardcoded 序章 prefix & keeps zero unsafe DOM sinks', async () => {
     expect(resolveRecipeBranding(BID_DELIVERY_RECIPE_V1)).toMatchObject({ fullTitle: '序章 · 智能协作交付空间', shortBrand: '序章' })
     expect(resolveRecipeBranding({ name: '小书桌', branding: { title: '小书桌 · 智能协作交付空间' }, canvasPolicy: { storefrontEnabled: true } }))
-      .toMatchObject({ fullTitle: '小书桌 · 智能协作交付空间', wordmark: '小书桌 · 智能协作交付空间', shortBrand: '小书桌' })
+      .toMatchObject({ fullTitle: '小书桌 · 智能协作交付空间', wordmark: '智能协作交付空间', shortBrand: '小书桌' })
     expect(resolveRecipeBranding({ name: '小工坊', branding: { title: '小工坊 · 应用研发与运维工作台' }, canvasPolicy: { storefrontEnabled: false } }))
       .toMatchObject({ fullTitle: '小工坊 · 应用研发与运维工作台', shortBrand: '小工坊' })
 

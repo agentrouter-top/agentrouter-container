@@ -389,7 +389,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
       container.classList?.remove?.('is-hidden')
       plansView.render(container)
     }
-    void plansView.hydrateFromServer().catch(() => {})
+    void plansView.hydrateFromServer(state.me?.authenticated ? undefined : { skipSummaryFetch: true }).catch(() => {})
     return container
   }
 
@@ -616,7 +616,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     w?.addEventListener?.('xuzhang:canvas-focus', onStateSyncEvt)
 
     syncDomAnchors()
-    if (opts.autoHydrateBilling !== false) {
+    if (opts.autoHydrateBilling !== false && state.me?.authenticated) {
       void plansView.hydrateFromServer().catch(() => {})
     }
     if (opts.autoHydrateComms !== false && state.me?.authenticated) {

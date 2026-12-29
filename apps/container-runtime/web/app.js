@@ -746,7 +746,8 @@ async function init() {
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#workroom' && state.layer !== 'workroom') {
-      void ctx.enterWorkroomSmart()
+      if (!state.me?.authenticated && state.me?.authMode === 'oidc') ctx.openIdentityDialog?.('login')
+      else void ctx.enterWorkroomSmart()
     }
   })
 

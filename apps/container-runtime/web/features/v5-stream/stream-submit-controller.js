@@ -95,6 +95,8 @@ export function createStreamSubmitController({
     const slashCommand = slashCheck.slashCommand || null
     const pendingFiles = Array.isArray(state.composerPendingFiles) ? state.composerPendingFiles : []
     if (!trimmed && pendingFiles.length === 0) return { handled: false }
+    const openId = typeof window !== 'undefined' ? window.__v5Shell?.openIdentityDialog : null
+    if (state.me && !state.me.authenticated && state.me.authMode === 'oidc' && openId) { openId('login'); return { handled: true } }
 
     setUserStopped(false)
     const activeQuote = state.activeQuote ? { ...state.activeQuote } : null

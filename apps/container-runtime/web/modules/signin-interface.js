@@ -16,9 +16,9 @@ const ERR_MSG = {
   CODE_INVALID: '验证码无效或已过期',
   EMAIL_CODE_INVALID: '验证码无效或已过期',
   EMAIL_VERIFIED: '邮箱已验证，请登录',
-  ORIGIN_REFUSED: '站点未加入登录白名单',
-  USER_SYSTEM_SUSPENDED: '身份服务已暂停',
-  IDENTITY_UNAVAILABLE: '登录服务暂不可用，请重试',
+  ORIGIN_REFUSED: '未授权站点',
+  USER_SYSTEM_SUSPENDED: '服务已暂停',
+  IDENTITY_UNAVAILABLE: '登录服务暂不可用',
 }
 const sig = () => (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(10_000) : undefined)
 
@@ -116,12 +116,22 @@ export const resendEmailVerificationCode = ({ baseUrl, fetchImpl = globalThis.fe
 export const requestPasswordReset = (o) => runStep('/password-reset', { loginName: String(o.loginName || '').trim() }, o)
 export const submitPasswordReset = (o) => runStep('/password', { userId: String(o.userId || '').trim(), code: String(o.code || '').trim(), password: String(o.password || '') }, o)
 
+export async function checkSigninSession(baseUrl, { fetchImpl = globalThis.fetch } = {}) {
+  const base = normalizeSigninBaseUrl(baseUrl)
+  if (!base) return false
+  try {
+    const r = await fetchImpl(`${base}/session`, { method: 'GET', credentials: 'include', signal: sig() })
+    return Boolean(r?.ok && (await r.json().catch(() => null))?.signedIn)
+  } catch { return false }
+}
+
 export async function attemptSilentSessionJoin({ me, win = typeof window !== 'undefined' ? window : null, fetchImpl = globalThis.fetch, refreshMe = null, force = false } = {}) {
   const cfg = resolveSigninConfig(me)
   if (!cfg.enabled || me?.authenticated) return { joined: false, reason: 'not_applicable' }
   const st = win?.sessionStorage
   if (!force && !cfg.signinHint) { try { if (st?.getItem?.(PROBE_KEY) === '1') return { joined: false, reason: 'already_probed' } } catch { /* ignore */ } }
   try { st?.setItem?.(PROBE_KEY, '1') } catch { /* ignore */ }
+  if (!force && !(await checkSigninSession(cfg.signinInterfaceUrl, { fetchImpl }))) return { joined: false, reason: 'NO_SESSION' }
   try {
     const r = await runStep('/continue', {}, { baseUrl: cfg.signinInterfaceUrl, win, fetchImpl, refreshMe })
     return r?.completed ? { joined: true, ...r } : { joined: false, reason: 'no_callback' }

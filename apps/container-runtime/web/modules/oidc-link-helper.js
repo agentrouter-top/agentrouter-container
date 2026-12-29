@@ -5,67 +5,39 @@ export const DEFAULT_OIDC_LOGIN_HREF = '/api/container/v1/auth/oidc/login'
 const OIDC_LOOP_PREFIX = '/api/container/v1/auth/oidc'
 const MAX_RETURN_TO_LENGTH = 1024
 
+const ERR_CANCEL = '您已取消统一身份认证登录，请重新登录。'
+const ERR_EXPIRED = '登录会话已超时失效，请重新登录。'
+const ERR_CB = '认证回调校验未通过，请重新登录。'
 export const OIDC_AUTH_ERROR_MESSAGES = Object.freeze({
-  oidc_cancelled: '您已取消统一身份认证登录，可随时重新点击下方按钮登录。',
-  access_denied: '您已取消统一身份认证登录，可随时重新点击下方按钮登录。',
-  oidc_state_expired: '登录会话已超时失效，请重新发起统一身份认证登录。',
-  expired_state: '登录会话已超时失效，请重新发起统一身份认证登录。',
-  oidc_invalid_callback: '认证回调校验未通过，请重新登录；如持续出现请刷新页面后重试。',
-  invalid_oidc_callback: '认证回调校验未通过，请重新登录；如持续出现请刷新页面后重试。',
-  oidc_login_failed: '统一身份认证未能完成，请稍后重试或联系空间管理员。',
-  oidc_error: '统一身份认证服务暂时异常，请稍后重新尝试登录。',
+  oidc_cancelled: ERR_CANCEL, access_denied: ERR_CANCEL,
+  oidc_state_expired: ERR_EXPIRED, expired_state: ERR_EXPIRED,
+  oidc_invalid_callback: ERR_CB, invalid_oidc_callback: ERR_CB,
+  oidc_login_failed: '统一身份认证未能完成，请稍后重试。',
+  oidc_error: '统一身份认证服务暂时异常，请稍后重试。',
 })
 
-const FALLBACK_OIDC_ERROR_MESSAGE = '统一身份认证登录未完成，请重新点击下方按钮尝试登录。'
+const FALLBACK_OIDC_ERROR_MESSAGE = '统一身份认证登录未完成，请重新登录。'
 
-function resolveWindow(win) {
-  if (win) return win
-  return typeof window !== 'undefined' ? window : null
-}
-
-function hasControlOrBackslash(value) {
-  return /[\u0000-\u001f\u007f\\]/.test(value)
-}
-
-function isOidcAuthLoopPath(pathname) {
-  return pathname === OIDC_LOOP_PREFIX || pathname.startsWith(`${OIDC_LOOP_PREFIX}/`)
-}
+const resolveWindow = (w) => w || (typeof window !== 'undefined' ? window : null)
+const badChars = (v) => /[\u0000-\u001f\u007f\\]/.test(v)
 
 export function sanitizeRelativeReturnTo(raw) {
   if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.length > MAX_RETURN_TO_LENGTH) return null
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null
-  if (hasControlOrBackslash(trimmed)) return null
-
-  let parsed
-  try {
-    parsed = new URL(trimmed, 'http://localhost.invalid')
-  } catch {
-    return null
-  }
-  if (parsed.origin !== 'http://localhost.invalid') return null
-  if (isOidcAuthLoopPath(parsed.pathname)) return null
-
-  parsed.searchParams.delete('auth_error')
-  const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`
-  if (!normalized.startsWith('/') || normalized.startsWith('//') || normalized.length > MAX_RETURN_TO_LENGTH) {
-    return null
-  }
-  return normalized
+  const s = raw.trim()
+  if (!s || s.length > MAX_RETURN_TO_LENGTH || !s.startsWith('/') || s.startsWith('//') || badChars(s)) return null
+  let p; try { p = new URL(s, 'http://localhost.invalid') } catch { return null }
+  if (p.origin !== 'http://localhost.invalid' || p.pathname === OIDC_LOOP_PREFIX || p.pathname.startsWith(`${OIDC_LOOP_PREFIX}/`) ) return null
+  p.searchParams.delete('auth_error')
+  const n = `${p.pathname}${p.search}${p.hash}`
+  return n.startsWith('/') && !n.startsWith('//') && n.length <= MAX_RETURN_TO_LENGTH ? n : null
 }
 
 export function sanitizeOidcLoginBaseHref(baseHref) {
   if (typeof baseHref !== 'string') return DEFAULT_OIDC_LOGIN_HREF
-  const trimmed = baseHref.trim()
-  if (!trimmed || hasControlOrBackslash(trimmed)) return DEFAULT_OIDC_LOGIN_HREF
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed
-  try {
-    const parsed = new URL(trimmed)
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.toString()
-  } catch {
-    // fall through to safe default
-  }
+  const s = baseHref.trim()
+  if (!s || badChars(s)) return DEFAULT_OIDC_LOGIN_HREF
+  if (s.startsWith('/') && !s.startsWith('//')) return s
+  try { const p = new URL(s); if (p.protocol === 'https:' || p.protocol === 'http:') return p.toString() } catch {}
   return DEFAULT_OIDC_LOGIN_HREF
 }
 
@@ -145,10 +117,20 @@ export function resolveRecipeBranding(def) {
   } else {
     fullTitle = rawTitle
   }
-  const wordmark = fullTitle.replace(/^序章\s*[·|]\s*/, '') || '智能协作交付空间'
   const leftSeg = fullTitle.split(/\s*[·|]\s*/)[0]?.trim() || ''
   const shortBrand = hasCustomName && defName.length <= 10
     ? defName
     : (leftSeg && leftSeg.length <= 10 && !LEGACY_GENERIC_BRAND_TITLES.has(leftSeg) ? leftSeg : '序章')
+  const s = fullTitle.replace(/^序章\s*[·|]\s*/, '')
+  const wordmark = (s.startsWith(shortBrand) ? s.slice(shortBrand.length).replace(/^\s*[·|]\s*/, '') : s) || '智能协作交付空间'
   return { storefrontEnabled, rawTitle, fullTitle, wordmark, shortBrand }
+}
+
+export function applyStorefrontBrandDom(doc, def) {
+  if (!doc || !def) return
+  const { shortBrand: b, wordmark: w } = resolveRecipeBranding(def)
+  for (const [s, t] of [['.sf-brand-name', b], ['.sf-brand-wordmark', w], ['.sf-footer-brand', b], ['.sf-footer-legal', `© 2026 ${b} · 所有案例均已脱敏处理，仅用于展示交付标准`]]) {
+    const n = doc.querySelector?.(s); if (n) n.textContent = t
+  }
+  doc.querySelector?.('a.sf-brand')?.setAttribute?.('aria-label', `${b} · ${w} 首页`)
 }
