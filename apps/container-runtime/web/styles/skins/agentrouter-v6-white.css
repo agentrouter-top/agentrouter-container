@@ -1,0 +1,227 @@
+/* ==========================================================================
+   AgentRouter V6 Pure-White Mature Skin (`[data-skin="v6-white"]`)
+   Strict Base-vs-Skin Separation: defines semantic V6 tokens and remaps legacy
+   --v5-* / --color-* surface & accent variables cleanly without modifying
+   business modules or base tokens.css. ZERO blur filters, ZERO purple-gray.
+   ========================================================================== */
+
+html[data-skin="v6-white"] {
+  /* Core V6 Semantic Surface & Ink Palette */
+  --ar-bg-canvas: #FFFFFF;
+  --ar-bg-sidebar: #F5F6F7;
+  --ar-bg-surface: #F7F8FA;
+  --ar-bg-surface-hover: rgba(18, 34, 64, 0.04);
+  --ar-bg-bubble-user: #F2F3F5;
+  --ar-ink-primary: #18191C;
+  --ar-ink-secondary: #646A73;
+  --ar-ink-muted: #8F959E;
+  --ar-ink-body: #2C2F36;
+  --ar-ink-nav: #40444B;
+  --ar-ink-avatar: #44484E;
+  --ar-ink-doc: #525860;
+  --ar-bg-badge-dark: #232529;
+  --ar-bg-avatar: #E5E7EA;
+  --ar-bg-icon-hover: rgba(23, 41, 69, 0.05);
+  --ar-border-focus: #A6BBED;
+  --ar-border-hair: rgba(24, 25, 28, 0.07);
+  --ar-border-sidebar: rgba(24, 25, 28, 0.06);
+  --ar-border: #E4E6E9;
+  --ar-border-strong: #C9CDD3;
+  --ar-scrim-drawer: rgba(24, 25, 28, 0.12);
+
+  /* Restrained Cobalt Action Accent & Live Dot */
+  --ar-accent: #2563EB;
+  --ar-accent-hover: #1D4ED8;
+  --ar-accent-deep: #1E40AF;
+  --ar-accent-soft: #EDF2FF;
+  --ar-accent-line: rgba(37, 99, 235, 0.26);
+  --ar-live: #07C160;
+  --ar-live-soft: #ECFDF3;
+
+  /* Elevation & Spatial Geometry */
+  --ar-shadow-sm: 0 1px 2px rgba(24, 25, 28, 0.03), 0 3px 10px rgba(24, 25, 28, 0.03);
+  --ar-shadow-float: 0 2px 4px rgba(24, 25, 28, 0.03), 0 8px 26px rgba(24, 25, 28, 0.06);
+  --ar-shadow-popover: 0 1px 4px rgba(24, 44, 70, 0.05), 0 10px 24px rgba(24, 44, 70, 0.06), 0 22px 60px rgba(24, 44, 70, 0.08), 0 0 0 1px rgba(24, 44, 70, 0.06);
+  --ar-shadow-active-nav: 0 1px 2px rgba(24, 25, 28, 0.03), 0 3px 10px rgba(24, 25, 28, 0.03), 0 0 0 1px rgba(24, 25, 28, 0.04);
+  --ar-shadow-badge: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(24, 25, 28, 0.06);
+  --ar-shadow-seg-track: inset 0 1px 2px rgba(26, 46, 71, 0.03);
+  --ar-shadow-seg-thumb: 0 1px 3px rgba(24, 25, 28, 0.09), 0 0 0 1px rgba(24, 25, 28, 0.03);
+  --ar-shadow-drawer: -7px 0 42px rgba(24, 25, 28, 0.08);
+  --ar-sidebar-w: 244px;
+  --ar-header-h: 56px;
+  --ar-stream-max-w: 760px;
+  --ar-space-max-w: 796px;
+  --ar-drawer-w: clamp(510px, 46vw, 720px);
+  --ar-ease: cubic-bezier(0.22, 0.75, 0.22, 1);
+
+  --ar-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --ar-font-serif: "Songti SC", "STSong", "Source Han Serif SC", "Noto Serif SC", SimSun, serif;
+  --ar-font-mono: "SFMono-Regular", "Cascadia Mono", "IBM Plex Mono", "Consolas", monospace;
+
+  /* Clean Skin Remap for Decoupled Business Modules (v5-canvas, v5-extras, dialogs, popovers) */
+  --color-canvas: #FFFFFF;
+  --color-surface: #F7F8FA;
+  --color-surface-porcelain: #FFFFFF;
+  --color-ink: #18191C;
+  --color-ink-plum: #18191C;
+  --color-ink-plum-raised: #2C2F36;
+  --color-ink-muted: #646A73;
+  --color-ink-faint: #8F959E;
+  --color-indigo: #2563EB;
+  --color-indigo-hover: #1D4ED8;
+  --color-indigo-tint: #EDF2FF;
+
+  --v5-backplane: #FFFFFF;
+  --v5-desk: #F5F6F7;
+  --v5-rail: #F5F6F7;
+  --v5-surface: #F7F8FA;
+  --v5-paper: #FFFFFF;
+  --v5-bg-seg: #F5F6F7;
+  --v5-bg-seg-recessed: #F0F1F4;
+  --v5-bg-c3-pill: #FFFFFF;
+  --v5-bg-c3-border: #E4E6E9;
+  --v5-bg-a3-tok: #F5F6F7;
+  --v5-bg-hover-row: rgba(18, 34, 64, 0.04);
+  --v5-bg-active-row: #EDF2FF;
+  --v5-bg-drop-band: #F7F8FA;
+  --v5-bg-drop-veil: #F5F6F7;
+  --v5-bg-ar-reason: #F7F8FA;
+  --v5-bg-monogram: #E5E7EA;
+  --v5-scrim-modal: rgba(24, 25, 28, 0.22);
+
+  --v5-ink: #18191C;
+  --v5-ink-body: #2C2F36;
+  --v5-ink-sec: #646A73;
+  --v5-ink-muted: #646A73;
+  --v5-ink-faint: #8F959E;
+  --v5-ink-time: #8F959E;
+  --v5-user-prompt-ink: #18191C;
+
+  --v5-indigo: #2563EB;
+  --v5-indigo-hover: #1D4ED8;
+  --v5-indigo-deep: #1E40AF;
+  --v5-indigo-soft: #EDF2FF;
+  --v5-indigo-line: rgba(37, 99, 235, 0.26);
+  --v5-emerald: #07C160;
+  --v5-emerald-deep: #059669;
+  --v5-emerald-bright: #07C160;
+  --v5-emerald-soft: #ECFDF3;
+  --v5-link-blue: #2563EB;
+  --v5-mention-violet: #2563EB;
+
+  --v5-hairline: rgba(24, 25, 28, 0.07);
+  --v5-divider: rgba(24, 25, 28, 0.07);
+  --v5-line-hair: rgba(24, 25, 28, 0.07);
+  --v5-line-soft: rgba(24, 25, 28, 0.10);
+  --v5-line-mid: #E4E6E9;
+  --v5-line-cli: #E4E6E9;
+  --v5-line-whisper: #EAECEF;
+  --v5-line-subbar-right: #EAECEF;
+  --v5-shadow-sheet: var(--ar-shadow-sm);
+  --v5-shadow-a4: 0 1px 3px rgba(22, 39, 64, 0.06), 0 6px 21px rgba(33, 52, 79, 0.04);
+  --v5-shadow-dialog: 0 24px 56px -24px rgba(24, 25, 28, 0.26);
+  --v5-shadow-popover: var(--ar-shadow-popover);
+  --v5-shadow-toast: var(--ar-shadow-float);
+  --v5-font-sans: var(--ar-font-sans);
+  --v5-font-serif: var(--ar-font-serif);
+  --v5-font-mono: var(--ar-font-mono);
+}
+
+html[data-skin="v6-white"] body {
+  font-family: var(--ar-font-sans);
+  color: var(--ar-ink-primary);
+  background: var(--ar-bg-canvas);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+html[data-skin="v6-white"] ::selection {
+  background: #DCEAFF;
+  color: var(--ar-ink-primary);
+}
+
+/* Harmonize Popovers & Identity Dialog under V6 Pure-White Skin */
+html[data-skin="v6-white"] .v5-ar-dialog {
+  border-color: var(--ar-border);
+  border-radius: 16px;
+}
+
+html[data-skin="v6-white"] .v5-ar-submit {
+  background: var(--ar-ink-primary);
+}
+
+html[data-skin="v6-white"] .v5-ar-submit:hover:not(:disabled) {
+  background: #2C2F36;
+}
+
+html[data-skin="v6-white"] .v5-ar-input:focus {
+  border-color: var(--ar-accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+html[data-skin="v6-white"] .v5-acct-popover {
+  border-color: var(--ar-border);
+  border-radius: 16px;
+  box-shadow: var(--ar-shadow-popover);
+}
+
+html[data-skin="v6-white"] .v5-acct-avatar {
+  background: #E5E7EA;
+  border-color: transparent;
+  color: #44484E;
+  font-family: var(--ar-font-sans);
+  font-weight: 600;
+}
+
+html[data-skin="v6-white"] .v5-notify-popover,
+html[data-skin="v6-white"] .v5-confirm-popover {
+  border-color: var(--ar-border);
+  border-radius: 14px;
+  box-shadow: var(--ar-shadow-popover);
+}
+
+html[data-skin="v6-white"] .v5-acct-popover.is-v6-sidebar-anchored {
+  top: auto;
+  right: auto;
+  bottom: 72px;
+  left: 16px;
+}
+
+html[data-skin="v6-white"] .v5-notify-popover.is-v6-header-anchored {
+  top: 62px;
+  right: 20px;
+}
+
+/* Neutralize V5 Canvas Desk Backgrounds to Pure Neutral Gray/White */
+html[data-skin="v6-white"] .v5-a4-desk,
+html[data-skin="v6-white"] .v5-pdf-desk,
+html[data-skin="v6-white"] .v5-img-desk,
+html[data-skin="v6-white"] .v5-sheet-desk,
+html[data-skin="v6-white"] .v5-reader-desk,
+html[data-skin="v6-white"] .v5-editorial-desk,
+html[data-skin="v6-white"] .v5-ver-shell,
+html[data-skin="v6-white"] .v5-ver-diff-pane {
+  background: var(--ar-bg-sidebar);
+}
+
+/* Harmonize Embedded DevOps Panels Inside V6 Space View */
+html[data-skin="v6-white"] .v6-space-devops-host .ops-panel,
+html[data-skin="v6-white"] .v6-space-devops-host .ops-security-bar {
+  background: var(--ar-bg-canvas);
+  border: 1px solid var(--ar-border);
+  border-radius: 14px;
+  box-shadow: var(--ar-shadow-sm);
+}
+
+html[data-skin="v6-white"] .v6-space-devops-host .ops-btn-subtle {
+  border-color: var(--ar-border);
+  background: var(--ar-bg-canvas);
+  color: var(--ar-ink-body);
+  border-radius: 9px;
+}
+
+html[data-skin="v6-white"] .v6-space-devops-host .ops-btn-subtle:hover {
+  border-color: var(--ar-accent-line);
+  color: var(--ar-accent);
+  background: var(--ar-accent-soft);
+}

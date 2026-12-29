@@ -36,6 +36,12 @@ const TELEMETRY_ONLY_SYNC_KINDS = new Set([
 
 function isV5ShellEligibleRecipe(definition) {
   if (!definition) return true
+  if (
+    String(definition.id || '').trim() === 'miniprogram-devops-v1' ||
+    String(definition.metadata?.recipeFamily || '').trim() === 'miniprogram_devops'
+  ) {
+    return true
+  }
   const pluginId = definition.canvasPluginId
   if (pluginId === 'sheet' || pluginId === 'ops-canvas') return false
   return true

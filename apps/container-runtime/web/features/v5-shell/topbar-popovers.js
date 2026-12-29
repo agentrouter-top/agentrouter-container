@@ -4,6 +4,7 @@
 // Zero topbar rating/comms clutter, zero red counter badges, solid porcelain surface, safe DOM builders only.
 
 import * as api from '../../modules/api.js'
+import { resolveRecipeBranding } from '../../modules/oidc-link-helper.js'
 import {
   getPreviewFiles,
   getPreviewProject,
@@ -387,10 +388,11 @@ export function createTopbarPopoversController({
     lastTopbarSig = nextTopbarSig
     clearEl(host)
 
+    const brandName = resolveRecipeBranding(state.definition).shortBrand || 'AgentRouter'
     const brandBtn = h('button', {
-      id: 'v5-topbar-brand', type: 'button', class: 'v5-brand-btn', 'aria-label': '序章首页',
+      id: 'v5-topbar-brand', type: 'button', class: 'v5-brand-btn', 'aria-label': `${brandName}首页`,
       on: { click: () => { closePopovers(); if (state.definition?.canvasPolicy?.storefrontEnabled !== false) onReturnStorefront?.() } },
-    }, [createBrandMarkSvg('v5-brand-mark', d), h('span', { class: 'v5-brand-name', text: '序章' }, [], d)], d)
+    }, [createBrandMarkSvg('v5-brand-mark', d), h('span', { class: 'v5-brand-name', text: brandName }, [], d)], d)
 
     const contextChildren = [
       h('span', {

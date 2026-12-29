@@ -142,146 +142,39 @@ export function createBrandMarkSvg(className = 'v5-brand-mark', docOverride = nu
   )
 }
 
+function strokeSvg(vb, paths, extra, doc) {
+  const kids = paths.map((p) => (typeof p === 'string' ? svgEl('path', { d: p }, [], doc) : p))
+  return svgEl('svg', { viewBox: vb, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', ...extra }, kids, doc)
+}
+
 export function createCloseSvg(className = 'v5-ico', docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      class: className,
-      viewBox: '0 0 20 20',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.65',
-      'stroke-linecap': 'round',
-      'aria-hidden': 'true',
-    },
-    [svgEl('path', { d: 'M5.5 5.5l9 9M14.5 5.5l-9 9' }, [], docOverride)],
-    docOverride,
-  )
+  return strokeSvg('0 0 20 20', ['M5.5 5.5l9 9M14.5 5.5l-9 9'], { class: className, 'stroke-width': '1.65' }, docOverride)
 }
 
 export function createEyeSvg(visible = false, docOverride = null) {
-  const children = [
-    svgEl('path', { d: 'M2.2 10s2.8-5 7.8-5 7.8 5 7.8 5-2.8 5-7.8 5-7.8-5-7.8-5z' }, [], docOverride),
-    svgEl('circle', { cx: '10', cy: '10', r: '2.2' }, [], docOverride),
-  ]
-  if (visible) {
-    children.push(svgEl('path', { d: 'M3.5 16.5L16.5 3.5' }, [], docOverride))
-  }
-  return svgEl(
-    'svg',
-    {
-      viewBox: '0 0 20 20',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.5',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    children,
-    docOverride,
-  )
+  const kids = ['M2.2 10s2.8-5 7.8-5 7.8 5 7.8 5-2.8 5-7.8 5-7.8-5-7.8-5z', svgEl('circle', { cx: '10', cy: '10', r: '2.2' }, [], docOverride)]
+  if (visible) kids.push('M3.5 16.5L16.5 3.5')
+  return strokeSvg('0 0 20 20', kids, { 'stroke-width': '1.5' }, docOverride)
 }
 
 export function createBellSvg(docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      viewBox: '0 0 20 20',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.5',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('path', { d: 'M15 7.5a5 5 0 0 0-10 0c0 4.2-1.8 5.6-1.8 5.6h13.6S15 11.7 15 7.5z' }, [], docOverride),
-      svgEl('path', { d: 'M8.4 16a1.8 1.8 0 0 0 3.2 0' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 20 20', ['M15 7.5a5 5 0 0 0-10 0c0 4.2-1.8 5.6-1.8 5.6h13.6S15 11.7 15 7.5z', 'M8.4 16a1.8 1.8 0 0 0 3.2 0'], { 'stroke-width': '1.5' }, docOverride)
 }
 
 export function createSidebarToggleSvg(docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      width: '13',
-      height: '13',
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.45',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('rect', { x: '1.8', y: '2.5', width: '12.4', height: '11', rx: '2' }, [], docOverride),
-      svgEl('path', { d: 'M6 2.5v11' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 16 16', [svgEl('rect', { x: '1.8', y: '2.5', width: '12.4', height: '11', rx: '2' }, [], docOverride), 'M6 2.5v11'], { width: '13', height: '13' }, docOverride)
 }
 
 export function createSearchSvg(className = 'v5-search-ico', docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      class: className,
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.45',
-      'stroke-linecap': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('circle', { cx: '7', cy: '7', r: '4.5' }, [], docOverride),
-      svgEl('path', { d: 'M10.6 10.6L14 14' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 16 16', [svgEl('circle', { cx: '7', cy: '7', r: '4.5' }, [], docOverride), 'M10.6 10.6L14 14'], { class: className }, docOverride)
 }
 
 export function createDocMiniSvg(docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      width: '12',
-      height: '12',
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.4',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('path', { d: 'M4 2.2h5.2L12 5v8.8H4V2.2z' }, [], docOverride),
-      svgEl('path', { d: 'M9.2 2.2V5H12M6.2 8.5h3.6M6.2 11h2.4', 'stroke-linecap': 'round' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 16 16', ['M4 2.2h5.2L12 5v8.8H4V2.2z', 'M9.2 2.2V5H12M6.2 8.5h3.6M6.2 11h2.4'], { width: '12', height: '12', 'stroke-width': '1.4' }, docOverride)
 }
 
 export function createTreeChevronSvg(docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      class: 'v5-tree-chevron-svg',
-      width: '10',
-      height: '10',
-      viewBox: '0 0 12 12',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [svgEl('path', { d: 'M4.25 2.5L7.75 6L4.25 9.5' }, [], docOverride)],
-    docOverride,
-  )
+  return strokeSvg('0 0 12 12', ['M4.25 2.5L7.75 6L4.25 9.5'], { class: 'v5-tree-chevron-svg', width: '10', height: '10', 'stroke-width': '1.6' }, docOverride)
 }
 
 export function createTreeFolderSvg(expanded = false, docOverride = null) {
@@ -370,173 +263,32 @@ export function createTreeFileSvg(filename = '', docOverride = null) {
   const name = String(filename || '').trim().toLowerCase()
   const dot = name.lastIndexOf('.')
   const ext = dot > 0 ? name.slice(dot) : ''
-
+  const base = { width: '13', height: '13', 'stroke-width': '1.3' }
   if (ext === '.xlsx' || ext === '.xls' || ext === '.csv') {
-    return svgEl(
-      'svg',
-      {
-        class: 'v5-tree-file-ico is-sheet',
-        width: '13',
-        height: '13',
-        viewBox: '0 0 16 16',
-        fill: 'none',
-        stroke: 'currentColor',
-        'stroke-width': '1.3',
-        'stroke-linejoin': 'round',
-        'aria-hidden': 'true',
-      },
-      [
-        svgEl('rect', { x: '2.75', y: '2.5', width: '10.5', height: '11', rx: '1.5' }, [], docOverride),
-        svgEl('path', { d: 'M2.75 6.1h10.5M2.75 9.7h10.5M6.8 6.1v7.4' }, [], docOverride),
-      ],
-      docOverride,
-    )
+    return strokeSvg('0 0 16 16', [svgEl('rect', { x: '2.75', y: '2.5', width: '10.5', height: '11', rx: '1.5' }, [], docOverride), 'M2.75 6.1h10.5M2.75 9.7h10.5M6.8 6.1v7.4'], { ...base, class: 'v5-tree-file-ico is-sheet' }, docOverride)
   }
-
-  if (ext === '.pdf') {
-    return svgEl(
-      'svg',
-      {
-        class: 'v5-tree-file-ico is-pdf',
-        width: '13',
-        height: '13',
-        viewBox: '0 0 16 16',
-        fill: 'none',
-        stroke: 'currentColor',
-        'stroke-width': '1.3',
-        'stroke-linejoin': 'round',
-        'aria-hidden': 'true',
-      },
-      [
-        svgEl('path', { d: 'M3.75 2.25h5.35l3.15 3.15v8.35H3.75V2.25z' }, [], docOverride),
-        svgEl('path', { d: 'M9.1 2.25V5.4h3.15', 'stroke-linecap': 'round' }, [], docOverride),
-        svgEl('path', { d: 'M5.75 8.85h4.5M5.75 11.2h2.75', 'stroke-linecap': 'round' }, [], docOverride),
-      ],
-      docOverride,
-    )
-  }
-
-  return svgEl(
-    'svg',
-    {
-      class: 'v5-tree-file-ico',
-      width: '13',
-      height: '13',
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.3',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('path', { d: 'M3.75 2.25h5.35l3.15 3.15v8.35H3.75V2.25z' }, [], docOverride),
-      svgEl('path', { d: 'M9.1 2.25V5.4h3.15M5.75 8.65h4.5M5.75 11.1h2.9', 'stroke-linecap': 'round' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  const cls = ext === '.pdf' ? 'v5-tree-file-ico is-pdf' : 'v5-tree-file-ico'
+  return strokeSvg('0 0 16 16', ['M3.75 2.25h5.35l3.15 3.15v8.35H3.75V2.25z', 'M9.1 2.25V5.4h3.15', 'M5.75 8.85h4.5M5.75 11.2h2.75'], { ...base, class: cls }, docOverride)
 }
 
 export function createArchiveMiniSvg(docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.4',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('rect', { x: '2', y: '2.5', width: '12', height: '3', rx: '1' }, [], docOverride),
-      svgEl('path', { d: 'M3.2 5.5v7a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1v-7M6.5 8.5h3' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 16 16', [svgEl('rect', { x: '2', y: '2.5', width: '12', height: '3', rx: '1' }, [], docOverride), 'M3.2 5.5v7a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1v-7M6.5 8.5h3'], { 'stroke-width': '1.4' }, docOverride)
 }
 
 export function createTrashMiniSvg(docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.4',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('path', { d: 'M2.8 4.4h10.4M6 2.6h4M4.2 4.4l.7 8.4a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.7-8.4' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 16 16', ['M2.8 4.4h10.4M6 2.6h4M4.2 4.4l.7 8.4a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.7-8.4'], { 'stroke-width': '1.4' }, docOverride)
 }
 
 export function createTraySvg(className = 'v5-drop-band-ico', docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      class: className,
-      viewBox: '0 0 18 18',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.5',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('path', { d: 'M2.6 10.8l1.6-5.6a1.4 1.4 0 0 1 1.35-1h6.9a1.4 1.4 0 0 1 1.35 1l1.6 5.6v2.8a1.4 1.4 0 0 1-1.4 1.4H4a1.4 1.4 0 0 1-1.4-1.4v-2.8z' }, [], docOverride),
-      svgEl('path', { d: 'M2.6 10.8h3.8l1.2 1.8h2.8l1.2-1.8h3.8' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 18 18', ['M2.6 10.8l1.6-5.6a1.4 1.4 0 0 1 1.35-1h6.9a1.4 1.4 0 0 1 1.35 1l1.6 5.6v2.8a1.4 1.4 0 0 1-1.4 1.4H4a1.4 1.4 0 0 1-1.4-1.4v-2.8z', 'M2.6 10.8h3.8l1.2 1.8h2.8l1.2-1.8h3.8'], { class: className, 'stroke-width': '1.5' }, docOverride)
 }
 
 export function createPenSvg(className = 'v5-cold-alt-ico', docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      class: className,
-      viewBox: '0 0 18 18',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.45',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('path', { d: 'M12.6 2.8l2.6 2.6-8.6 8.6-3.4.8.8-3.4 8.6-8.6z' }, [], docOverride),
-      svgEl('path', { d: 'M10.8 4.6l2.6 2.6' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 18 18', ['M12.6 2.8l2.6 2.6-8.6 8.6-3.4.8.8-3.4 8.6-8.6z', 'M10.8 4.6l2.6 2.6'], { class: className }, docOverride)
 }
 
 export function createFolderDropGlyphSvg(className = 'v5-drop-veil-glyph', docOverride = null) {
-  return svgEl(
-    'svg',
-    {
-      class: className,
-      viewBox: '0 0 28 28',
-      fill: 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.35',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
-    },
-    [
-      svgEl('path', { d: 'M4.5 9.5a2 2 0 0 1 2-2h5.2l2.1 2.2h7.7a2 2 0 0 1 2 2v9.3a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V9.5z' }, [], docOverride),
-      svgEl('path', { d: 'M14 12.8v6.2M11.4 16.4L14 19l2.6-2.6' }, [], docOverride),
-    ],
-    docOverride,
-  )
+  return strokeSvg('0 0 28 28', ['M4.5 9.5a2 2 0 0 1 2-2h5.2l2.1 2.2h7.7a2 2 0 0 1 2 2v9.3a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V9.5z', 'M14 12.8v6.2M11.4 16.4L14 19l2.6-2.6'], { class: className, 'stroke-width': '1.35' }, docOverride)
 }
 
 /**
