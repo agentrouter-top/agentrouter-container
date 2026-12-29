@@ -37,7 +37,8 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
-    STORAGE_DIR=/data/sandbox
+    STORAGE_DIR=/data/sandbox \
+    NODE_OPTIONS="--dns-result-order=ipv4first --no-network-family-autoselection"
 
 # Install tini for proper PID 1 signal forwarding (SIGTERM/SIGINT) and zombie reaping.
 RUN apk add --no-cache tini \
