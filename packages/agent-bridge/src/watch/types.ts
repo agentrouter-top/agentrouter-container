@@ -358,6 +358,8 @@ export interface ProjectWatchState {
   transcriptCursors: Record<string, number>
   uploadHintState?: UploadSoftHintState
   lastIndexedFilesSignature?: string | null
+  lastInjectedUserMemorySha256?: string | null
+  lastInjectedSpacesIndexVersion?: string | null
 }
 
 export interface RunnerTurnUsage {

@@ -489,6 +489,8 @@ export async function executeFrontdeskOrSingleTurn(
         uploadSoftHint: promptPrep.uploadSoftHint,
         directoryIndexForPrompt: promptPrep.directoryIndexForPrompt,
         imContextEval: promptPrep.imContextEval,
+        nextInjectedUserMemorySha256: promptPrep.nextInjectedUserMemorySha256,
+        nextInjectedSpacesIndexVersion: promptPrep.nextInjectedSpacesIndexVersion,
         injectedReplyKeys,
         injectedMeshItems,
         injectedMeshKeys,

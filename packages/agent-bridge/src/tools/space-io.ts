@@ -10,7 +10,16 @@ import { BridgeHttpError } from '../client.ts'
 import { sanitizeEdgeText, type TurnEdgeBudget } from '../edge-filter.ts'
 import type { BridgeToolDefinition, BridgeToolRuntime } from './shared.ts'
 
-function rethrowIfReadOnlyExternalRef(err: unknown): never {
+function rethrowIfReadOnlyProtectedFile(err: unknown): never {
+  if (err instanceof BridgeHttpError && err.status === 403 && err.code === 'user_memory_read_only_for_agent') {
+    throw new BridgeHttpError(
+      403,
+      'user_memory_read_only_for_agent',
+      '个人长期偏好与规范（偏好与规范.md / USER_MEMORY）对 Agent/Worker 严格只读，禁止直接写入、覆盖或删除；请提出建议由用户本人确认后在偏好设置中保存。 ' +
+        '(Read-only USER_MEMORY [403 user_memory_read_only_for_agent]: agents and workers cannot mutate 偏好与规范.md directly.)',
+      err.details,
+    )
+  }
   if (err instanceof BridgeHttpError && err.status === 403 && err.code === 'readonly_external_ref') {
     throw new BridgeHttpError(
       403,
@@ -54,7 +63,7 @@ function handleSpaceWriteError(err: unknown) {
           : err.message,
     }
   }
-  rethrowIfReadOnlyExternalRef(err)
+  rethrowIfReadOnlyProtectedFile(err)
 }
 
 export function createSpaceIoTools(rt: BridgeToolRuntime): BridgeToolDefinition[] {

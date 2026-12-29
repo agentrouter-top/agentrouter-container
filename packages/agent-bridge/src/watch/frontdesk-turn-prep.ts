@@ -15,6 +15,10 @@ import {
   resolveTurnSenderFromInputs,
 } from './im-context.ts'
 import type { PendingMeshInboxItem } from './mesh-inbox.ts'
+import {
+  resolveSpacesIndexForMainTurn,
+  resolveUserMemoryForFrontdeskTurn,
+} from './memory-envelope.ts'
 import type { PendingPlatformReplyItem } from './platform-reply-inbox.ts'
 import { isTrivialGreetingTurn } from './greeting-fastpath.ts'
 import { loadCustomInstructions, updateWatchStateAtomic } from './profile-lease-runtime.ts'
@@ -183,6 +187,8 @@ export async function handleFrontdeskSlashAndRatingControls(
         conversationId: null,
         frontdeskConversationId: null,
         lastIndexedFilesSignature: null,
+        lastInjectedUserMemorySha256: null,
+        lastInjectedSpacesIndexVersion: null,
         lastHandledSeq: Math.max(cur.lastHandledSeq, targetSeq),
         initialized: true,
         lastRunAt: new Date().toISOString(),
@@ -275,6 +281,8 @@ export async function handleFrontdeskSlashAndRatingControls(
         conversationId: null,
         frontdeskConversationId: null,
         lastIndexedFilesSignature: null,
+        lastInjectedUserMemorySha256: null,
+        lastInjectedSpacesIndexVersion: null,
         initialized: true,
       }),
       state,
@@ -342,6 +350,8 @@ export async function prepareFrontdeskPromptAndContext(
   directoryIndexForPrompt: DirectoryIndex | null
   imContextEval: ReturnType<ImSenderContextTracker['evaluate']>
   workerActiveNow: boolean
+  nextInjectedUserMemorySha256: string | null
+  nextInjectedSpacesIndexVersion: string | null
 }> {
   const {
     params,
@@ -426,6 +436,30 @@ export async function prepareFrontdeskPromptAndContext(
   const handoffContext: HandoffContextResponse | null =
     preloadedHandoffContext ?? fetchedHandoffContext
 
+  const isResumingSession = Boolean(currentConversationId)
+  // Resolve read-only USER_MEMORY (<=4KB, version-gated on warm resume) and Main spaces-index in parallel
+  const [resolvedUserMemory, resolvedSpacesIndex] = compactSeedPromptText
+    ? [
+        { userMemory: null, nextSha256: state.lastInjectedUserMemorySha256 ?? null },
+        { spacesIndex: null, changed: false, nextVersion: state.lastInjectedSpacesIndexVersion ?? null },
+      ]
+    : await Promise.all([
+        resolveUserMemoryForFrontdeskTurn({
+          client: ctx.client,
+          projectId: project.id,
+          syncResult,
+          handoffContext,
+          isResuming: isResumingSession,
+          lastInjectedUserMemorySha256: state.lastInjectedUserMemorySha256 ?? null,
+        }),
+        resolveSpacesIndexForMainTurn({
+          client: ctx.client,
+          project: claimedProject,
+          isResuming: isResumingSession,
+          lastInjectedSpacesIndexVersion: state.lastInjectedSpacesIndexVersion ?? null,
+        }),
+      ])
+
   let promptText: string
   let promptFile: string
   const workerActiveNow = ctx.getProjectActiveWorkerCount(project.id) > 0
@@ -447,7 +481,6 @@ export async function prepareFrontdeskPromptAndContext(
       voiceAttachments,
     })
   const candidateDirectoryIndex = syncResult.directoryIndex ?? null
-  const isResumingSession = Boolean(currentConversationId)
   const shouldAttachDirectoryIndex =
     shouldEvaluateUploadSoftHint &&
     !isFastGreeting &&
@@ -523,6 +556,9 @@ export async function prepareFrontdeskPromptAndContext(
       slashDirective: effectiveSlashDirective,
       voiceAttachments,
       handoffContext,
+      userMemory: resolvedUserMemory.userMemory,
+      spacesIndex: resolvedSpacesIndex.spacesIndex,
+      spacesIndexChanged: resolvedSpacesIndex.changed,
       platformReplies: injectedPlatformReplies,
       meshItems: injectedMeshItems,
       uploadSoftHint,
@@ -546,6 +582,9 @@ export async function prepareFrontdeskPromptAndContext(
       slashDirective: effectiveSlashDirective,
       voiceAttachments,
       handoffContext,
+      userMemory: resolvedUserMemory.userMemory,
+      spacesIndex: resolvedSpacesIndex.spacesIndex,
+      spacesIndexChanged: resolvedSpacesIndex.changed,
       platformReplies: injectedPlatformReplies,
       meshItems: injectedMeshItems,
       uploadSoftHint,
@@ -587,5 +626,7 @@ export async function prepareFrontdeskPromptAndContext(
     directoryIndexForPrompt,
     imContextEval,
     workerActiveNow,
+    nextInjectedUserMemorySha256: resolvedUserMemory.nextSha256,
+    nextInjectedSpacesIndexVersion: resolvedSpacesIndex.nextVersion,
   }
 }

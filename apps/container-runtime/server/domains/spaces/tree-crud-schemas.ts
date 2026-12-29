@@ -320,6 +320,11 @@ export const CreateExternalRefRequestSchema = z
     }
   })
 
+export const AttachExternalRefFilesRequestSchema = z.object({
+  sourceProjectId: z.string().trim().min(1).max(128),
+  fileIds: z.array(z.string().trim().min(1).max(128)).min(1).max(50),
+})
+
 export const ExtractFolderToProjectRequestSchema = z.object({
   bucket: LifecycleBucketSchema,
   folderPath: z.string().min(1).max(512),

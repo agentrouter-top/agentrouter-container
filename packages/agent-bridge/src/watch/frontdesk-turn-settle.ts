@@ -78,6 +78,8 @@ export async function settleFrontdeskTurnSuccess(
     uploadSoftHint: UploadSoftHintResult | null
     directoryIndexForPrompt: DirectoryIndex | null
     imContextEval: ReturnType<ImSenderContextTracker['evaluate']>
+    nextInjectedUserMemorySha256?: string | null
+    nextInjectedSpacesIndexVersion?: string | null
     injectedReplyKeys: string[]
     injectedMeshItems: PendingMeshInboxItem[]
     injectedMeshKeys: string[]
@@ -100,6 +102,8 @@ export async function settleFrontdeskTurnSuccess(
     uploadSoftHint,
     directoryIndexForPrompt,
     imContextEval,
+    nextInjectedUserMemorySha256,
+    nextInjectedSpacesIndexVersion,
     injectedReplyKeys,
     injectedMeshItems,
     injectedMeshKeys,
@@ -183,6 +187,17 @@ export async function settleFrontdeskTurnSuccess(
         : compactSeedPromptText || slashBatch.controlCommand?.command === 'clear'
           ? null
           : (cur.lastIndexedFilesSignature ?? null)
+      const isReset = Boolean(compactSeedPromptText || slashBatch.controlCommand?.command === 'clear')
+      const nextUserMemorySha256 = isReset
+        ? null
+        : nextInjectedUserMemorySha256 !== undefined
+          ? nextInjectedUserMemorySha256
+          : (cur.lastInjectedUserMemorySha256 ?? null)
+      const nextSpacesIndexVer = isReset
+        ? null
+        : nextInjectedSpacesIndexVersion !== undefined
+          ? nextInjectedSpacesIndexVersion
+          : (cur.lastInjectedSpacesIndexVersion ?? null)
       return {
         ...cur,
         runner: ctx.config.runner,
@@ -197,6 +212,8 @@ export async function settleFrontdeskTurnSuccess(
         turnCount: cur.turnCount + 1,
         ...(nextUploadHintState ? { uploadHintState: nextUploadHintState } : {}),
         lastIndexedFilesSignature: nextIndexedFilesSignature,
+        lastInjectedUserMemorySha256: nextUserMemorySha256,
+        lastInjectedSpacesIndexVersion: nextSpacesIndexVer,
       }
     },
     state,

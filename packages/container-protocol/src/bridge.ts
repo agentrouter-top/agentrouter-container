@@ -902,6 +902,18 @@ export const HandoffUnresolvedAnnotationSchema = z.object({
 })
 export type HandoffUnresolvedAnnotation = z.infer<typeof HandoffUnresolvedAnnotationSchema>
 
+export const HandoffUserMemorySchema = z.object({
+  fileId: z.string().min(1).nullable().default(null),
+  path: z.string().min(1).default('偏好与规范.md'),
+  content: z.string().max(8_192),
+  sha256: z.string().min(1).nullable().default(null),
+  bytes: z.number().int().nonnegative(),
+  truncated: z.boolean().default(false),
+  updatedAt: z.string().datetime().nullable().default(null),
+  readOnly: z.literal(true).default(true),
+})
+export type HandoffUserMemory = z.infer<typeof HandoffUserMemorySchema>
+
 export const HandoffContextResponseSchema = z.object({
   projectId: z.string().min(1),
   sessionEpoch: z.number().int().nonnegative(),
@@ -911,8 +923,43 @@ export const HandoffContextResponseSchema = z.object({
   recentTurns: z.array(HandoffRecentTurnSchema).max(20),
   spaceManifest: z.array(HandoffSpaceFileItemSchema).max(50),
   unresolvedAnnotations: z.array(HandoffUnresolvedAnnotationSchema).max(50),
+  userMemory: HandoffUserMemorySchema.nullable().optional(),
 })
 export type HandoffContextResponse = z.infer<typeof HandoffContextResponseSchema>
+
+export const SpaceIndexPrimaryDraftSchema = z.object({
+  title: z.string().min(1).max(120),
+  version: z.string().min(1).max(64).nullable().default(null),
+})
+export type SpaceIndexPrimaryDraft = z.infer<typeof SpaceIndexPrimaryDraftSchema>
+
+export const SpaceIndexItemSchema = z.object({
+  projectId: z.string().min(1),
+  title: z.string().min(1).max(120),
+  status: z.string().min(1).max(64),
+  stageId: z.string().min(1).max(128).nullable().default(null),
+  versionTag: z.string().min(1).max(128),
+  primaryDraft: SpaceIndexPrimaryDraftSchema.nullable().default(null),
+  runningBackgroundCount: z.number().int().nonnegative().default(0),
+  unresolvedAnnotationCount: z.number().int().nonnegative().default(0),
+  updatedAt: z.string().datetime(),
+  lines: z.array(z.string().min(1).max(200)).min(1).max(3),
+})
+export type SpaceIndexItem = z.infer<typeof SpaceIndexItemSchema>
+
+export const SpacesIndexResponseSchema = z.object({
+  schemaVersion: z.literal(1).default(1),
+  readOnly: z.literal(true).default(true),
+  source: z.literal('runtime_derived').default('runtime_derived'),
+  ownerSubject: z.string().min(1),
+  forProjectId: z.string().min(1).nullable().default(null),
+  version: z.string().min(1).max(64),
+  generatedAt: z.string().datetime(),
+  totalActiveSpaces: z.number().int().nonnegative(),
+  truncated: z.boolean().default(false),
+  spaces: z.array(SpaceIndexItemSchema).max(30),
+})
+export type SpacesIndexResponse = z.infer<typeof SpacesIndexResponseSchema>
 
 export const UpdateHandoffSummaryRequestSchema = z.object({
   handoffSummary: z.string().trim().min(1).max(8_000),

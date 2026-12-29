@@ -14,6 +14,10 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
+import {
+  createUserMemoryReadOnlyError,
+  isUserMemoryPath,
+} from '../personal-space/preferences-service.ts'
 import { mapSandboxFile, mapSpaceFile } from '../shared/mappers.ts'
 import { buildProjectDirectoryIndex } from './dir-index-builder.ts'
 import {
@@ -147,6 +151,14 @@ export class SharedSpacesDomain {
       maxFileBytes: input.maxFileBytes,
       scope,
     })
+
+    // Hard write-gate: agents/bridge/workers can NEVER create or overwrite USER_MEMORY (`偏好与规范.md`).
+    if (
+      input.uploadedBy === 'agent' &&
+      (isUserMemoryPath(validated.normalizedPath) || isUserMemoryPath(validated.filename))
+    ) {
+      throw createUserMemoryReadOnlyError()
+    }
 
     const cleanTags = Array.isArray(input.tags)
       ? input.tags.map((t) => t.trim()).filter(Boolean).slice(0, 32)
@@ -299,6 +311,14 @@ export class SharedSpacesDomain {
       scope: targetScope,
     })
 
+    // Hard write-gate (evaluated BEFORE deduplication): agents can NEVER promote onto `偏好与规范.md`.
+    if (
+      options.uploadedBy === 'agent' &&
+      (isUserMemoryPath(validated.normalizedPath) || isUserMemoryPath(validated.filename))
+    ) {
+      throw createUserMemoryReadOnlyError()
+    }
+
     // Clean deduplication: if identical SHA-256 + filename already exists in target shared space, return it
     const existingRes =
       targetScope === 'shared_studio'
@@ -341,6 +361,9 @@ export class SharedSpacesDomain {
     maxFileBytes?: number,
   ): Promise<{ spaceFile: SpaceFile; deduplicated: boolean }> {
     const body = BridgePromoteSpaceFileRequestSchema.parse(rawBody)
+    if (body.targetPath && isUserMemoryPath(body.targetPath)) {
+      throw createUserMemoryReadOnlyError()
+    }
     return this.promoteProjectFileToSharedSpace(
       undefined,
       projectId,

@@ -13,6 +13,11 @@ import {
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { assertReserveBulkWriteAllowedTx } from '../billing/lane-quota-engine.ts'
+import {
+  createUserMemoryReadOnlyError,
+  isSpaceFileUserMemory,
+  isUserMemoryPath,
+} from '../personal-space/preferences-service.ts'
 import { mapSandboxFile } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
 import {
@@ -96,6 +101,9 @@ export class CloudTextDomain {
         bytesCount = Number(sRow.size_bytes)
         sha256 = String(sRow.sha256)
         storageRelPath = String(sRow.storage_rel_path)
+        if (scope === 'shared_customer' && (isUserMemoryPath(relPath) || isUserMemoryPath(filename))) {
+          readOnly = true
+        }
       } else {
         const mounted = await this.ctx.findMountedExternalRefFileById?.(project.id, fileId)
         if (!mounted) {
@@ -179,6 +187,9 @@ export class CloudTextDomain {
       body.filename || safePath.split('/').pop() || 'document.md',
       256,
     )
+    if (isUserMemoryPath(safePath) || isUserMemoryPath(filename)) {
+      throw createUserMemoryReadOnlyError()
+    }
     if (body.area === 'deliverables' && safePath.toLowerCase() === 'deliverables/readme.md') {
       throw new HttpError(
         400,
@@ -462,6 +473,9 @@ export class CloudTextDomain {
     maxProjectStorageBytes?: number,
   ): Promise<BridgeSpacePatchTextResponse> {
     const body = BridgeSpacePatchTextRequestSchema.parse(rawBody)
+    if (body.targetPath && isUserMemoryPath(body.targetPath)) {
+      throw createUserMemoryReadOnlyError()
+    }
     const writtenPaths: string[] = []
 
     let result: {
@@ -492,6 +506,9 @@ export class CloudTextDomain {
         }
 
         const sourceFilename = String(sourceRow.filename)
+        if (isUserMemoryPath(String(sourceRow.path ?? '')) || isUserMemoryPath(sourceFilename)) {
+          throw createUserMemoryReadOnlyError()
+        }
         const sourceMime = String(sourceRow.mime_type)
         if (!this.isTextReadableFile(sourceFilename, sourceMime)) {
           throw new HttpError(
@@ -760,8 +777,14 @@ export class CloudTextDomain {
         await this.ctx.storage.deleteStoredFile(relPath).catch(() => {})
       }
       if (err instanceof HttpError && err.code === 'file_not_found') {
+        if (await isSpaceFileUserMemory(this.ctx.pool, fileId)) {
+          throw createUserMemoryReadOnlyError()
+        }
         const mounted = await this.ctx.findMountedExternalRefFileById?.(projectId, fileId)
         if (mounted) {
+          if (isUserMemoryPath(mounted.file.path) || isUserMemoryPath(mounted.file.filename)) {
+            throw createUserMemoryReadOnlyError()
+          }
           throw new HttpError(
             403,
             'readonly_external_ref',

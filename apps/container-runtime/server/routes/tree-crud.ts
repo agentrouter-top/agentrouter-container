@@ -294,6 +294,13 @@ export async function tryRouteProjectTreeCrud(
     return true
   }
 
+  if (method === 'POST' && rest === '/external-refs/attach') {
+    const rawBody = await readJsonBody(req)
+    const result = await store.externalRefs.attachSourceProjectFiles(projectId, access, rawBody)
+    sendJson(res, result.attachedCount > 0 ? 201 : 200, result)
+    return true
+  }
+
   const extRefMatch = rest.match(/^\/external-refs\/([^/]+)$/)
   if (method === 'DELETE' && extRefMatch) {
     const refId = decodePathParam(extRefMatch[1]!)

@@ -8,6 +8,7 @@ import {
   BridgeSpaceWriteTextResponseSchema,
   PromoteProjectFileResponseSchema,
   SandboxManifestResponseSchema,
+  SpacesIndexResponseSchema,
   TrafficSummaryResponseSchema,
   UploadSandboxFileResponseSchema,
   type BridgePromoteSpaceFileRequest,
@@ -21,11 +22,12 @@ import {
   type BridgeSpaceWriteTextResponse,
   type PromoteProjectFileResponse,
   type SandboxManifestResponse,
+  type SpacesIndexResponse,
   type TrafficSummaryResponse,
   type UploadSandboxFileResponse,
 } from '@agentrouter-top/container-protocol'
 import type { BridgeClientTransport } from './transport.ts'
-import type { UploadFileInput } from './types.ts'
+import { BridgeHttpError, type UploadFileInput } from './types.ts'
 
 export async function getSandbox(
   transport: BridgeClientTransport,
@@ -47,6 +49,30 @@ export async function getProjectSpaces(
     `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/spaces`,
     BridgeProjectSpacesResponseSchema,
   )
+}
+
+export async function getSpacesIndex(
+  transport: BridgeClientTransport,
+  projectId: string,
+  options: { limit?: number } = {},
+): Promise<SpacesIndexResponse | null> {
+  const params = new URLSearchParams()
+  if (options.limit !== undefined && Number.isFinite(options.limit)) {
+    params.set('limit', String(Math.floor(options.limit)))
+  }
+  const qs = params.toString()
+  try {
+    return await transport.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/spaces-index${qs ? `?${qs}` : ''}`,
+      SpacesIndexResponseSchema,
+    )
+  } catch (err) {
+    if (err instanceof BridgeHttpError && err.status === 404) {
+      return null
+    }
+    throw err
+  }
 }
 
 export async function downloadSpaceFile(

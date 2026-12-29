@@ -12,6 +12,7 @@ import {
   type HandoffContextResponse,
   type Project,
   type ProjectEvent,
+  type SpacesIndexResponse,
 } from '@agentrouter-top/container-protocol'
 import { sanitizeSegment } from '../path-safety.ts'
 import {
@@ -37,6 +38,13 @@ import {
 import { formatCloudHandoffContextSection } from './handoff.ts'
 import { appendImSenderContextSection } from './im-context.ts'
 import { formatMeetingHandoffHintBlock } from './meeting-handoff-hint.ts'
+import {
+  formatSpacesIndexPromptSection,
+  formatUserMemoryPromptSection,
+  formatWorkerScopedPreferencesSection,
+  resolveProjectKindDefensive,
+  type PromptUserMemoryInput,
+} from './memory-envelope.ts'
 import {
   formatMeshInboxPromptSection,
   type PendingMeshInboxItem,
@@ -138,6 +146,9 @@ interface SharedTurnEnvelopeInput {
   slashDirective?: { command: WatchDirectiveSlashCommand; focusText?: string } | null
   voiceAttachments?: VoiceAttachmentPromptItem[]
   handoffContext?: HandoffContextResponse | null
+  userMemory?: PromptUserMemoryInput | null
+  spacesIndex?: SpacesIndexResponse | null
+  spacesIndexChanged?: boolean
   platformReplies?: PendingPlatformReplyItem[]
   meshItems?: PendingMeshInboxItem[]
   uploadSoftHint?: UploadSoftHintResult | null
@@ -442,8 +453,24 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
       `- Synced Files: ${input.syncResult.downloaded.length} new, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} Vault items`,
     )
   }
-  if (!isFastGreeting) {
-    appendDownloadedDeltaLines(lines, input.syncResult, isCloudMode)
+
+  // Layer 1 (Low-Frequency Read-Only USER_MEMORY): AFTER static prefix, BEFORE desk memory & turn events
+  const effectiveUserMemory =
+    input.userMemory !== undefined
+      ? input.userMemory
+      : !isResuming
+        ? (input.handoffContext?.userMemory ?? null)
+        : null
+  lines.push(...formatUserMemoryPromptSection(effectiveUserMemory))
+
+  // Layer 2 (Current Desk): Main Assistant read-only spaces-index projection (strictly kind === 'main')
+  if (resolveProjectKindDefensive(input.project) === 'main') {
+    lines.push(
+      ...formatSpacesIndexPromptSection(input.spacesIndex, {
+        isResuming,
+        changed: input.spacesIndexChanged,
+      }),
+    )
   }
 
   const dirIndexBlock = formatDirectoryIndexPromptBlock(input.directoryIndex)
@@ -454,6 +481,10 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
     appendColdSessionMetadata(lines, input)
   } else if (dirIndexBlock) {
     lines.push('', dirIndexBlock)
+  }
+
+  if (!isFastGreeting) {
+    appendDownloadedDeltaLines(lines, input.syncResult, isCloudMode)
   }
 
   appendPreviewContextSection(lines, input.project.id, input.newCustomerEvents)
@@ -556,8 +587,24 @@ export function buildFrontdeskPrompt(
       `- Synced Files: ${input.syncResult.downloaded.length} new, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} Vault items`,
     )
   }
-  if (!isFastGreeting) {
-    appendDownloadedDeltaLines(lines, input.syncResult, isCloudMode)
+
+  // Layer 1 (Low-Frequency Read-Only USER_MEMORY): AFTER static prefix, BEFORE desk memory & turn events
+  const effectiveFrontdeskUserMemory =
+    input.userMemory !== undefined
+      ? input.userMemory
+      : !isResuming
+        ? (input.handoffContext?.userMemory ?? null)
+        : null
+  lines.push(...formatUserMemoryPromptSection(effectiveFrontdeskUserMemory))
+
+  // Layer 2 (Current Desk): Main Assistant read-only spaces-index projection (strictly kind === 'main')
+  if (resolveProjectKindDefensive(input.project) === 'main') {
+    lines.push(
+      ...formatSpacesIndexPromptSection(input.spacesIndex, {
+        isResuming,
+        changed: input.spacesIndexChanged,
+      }),
+    )
   }
 
   const dirIndexBlock = formatDirectoryIndexPromptBlock(input.directoryIndex)
@@ -577,6 +624,10 @@ export function buildFrontdeskPrompt(
     appendColdSessionMetadata(lines, input)
   } else if (dirIndexBlock) {
     lines.push('', dirIndexBlock)
+  }
+
+  if (!isFastGreeting) {
+    appendDownloadedDeltaLines(lines, input.syncResult, isCloudMode)
   }
 
   appendPreviewContextSection(lines, input.project.id, input.newCustomerEvents)
@@ -671,6 +722,7 @@ export function buildWorkerPrompt(input: {
   customInstructions: string | null
   collaborationMode?: CollaborationMode
   entitlementNotice?: string | null
+  scopedUserPreferences?: string | null
 }): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
@@ -730,6 +782,8 @@ export function buildWorkerPrompt(input: {
   if (!isResuming && Object.keys(input.project.intakeData).length > 0) {
     lines.push('', '## Project Intake Data', '```json', JSON.stringify(input.project.intakeData, null, 2), '```')
   }
+  // Workers NEVER receive full USER_MEMORY by default; only explicitly task-scoped excerpts when supplied.
+  lines.push(...formatWorkerScopedPreferencesSection(input.scopedUserPreferences))
 
   appendCollaborationModeSection(lines, effectiveCollaborationMode)
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
