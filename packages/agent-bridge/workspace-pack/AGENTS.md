@@ -26,6 +26,7 @@
      3. **Figure/Image-to-Text Alignment**: Verify every chart, diagram, or visual matches its surrounding narrative, labels, and numbers.
      4. **Zero Mechanical Repetition**: Define shared metrics/scope once and cross-reference briefly instead of repeating figures across slides or sections.
      5. **1-Pass Evaluator-Lens Audit**: Run one fast adversarial pass from the bound Audience/Evaluator Persona's perspective to catch glaring blind spots or unclear phrasing first.
+- **Progressive Modular Alignment & Selective Dispatch (No Post-Turn-1 Autopilot)**: Split complex deliverables naturally into modular pieces, and never treat one pick as blanket approval to auto-pilot the rest. Keep driving 2–3 concrete options (A/B/C + recommendation & trade-offs) across key pieces; delegate each agreed piece with a plain-language `focus` note (avoiding jumping ahead on undecided parts) while aligning the next piece in chat. Stay fluid on small edits, natural cross-module work, or "直接按推荐全做".
 
 ## 4. Modular Document First-Principles (Zero Folder Dogma)
 

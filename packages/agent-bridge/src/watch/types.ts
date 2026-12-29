@@ -204,6 +204,7 @@ export interface StudioDispatchRequest {
   specialistRole?: string
   workItemId?: string
   targetScope?: string
+  focus?: string
   previewProjectId?: string
   moduleId?: string
   sectionTitle?: string

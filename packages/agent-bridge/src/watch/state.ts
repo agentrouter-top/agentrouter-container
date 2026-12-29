@@ -4,6 +4,7 @@ import path from 'node:path'
 import type { ProjectEvent } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from '../client.ts'
 import { resolveSafeSandboxPath, sanitizeSegment } from '../path-safety.ts'
+import { sanitizeDispatchFocus } from './progressive-alignment.ts'
 import { getProjectSandboxDir, type SandboxDirOptions } from '../sandbox.ts'
 import {
   MAX_EVENT_PAGES,
@@ -482,6 +483,7 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
       typeof parsed.targetScope === 'string' && parsed.targetScope.trim()
         ? parsed.targetScope.trim()
         : undefined
+    const focus = sanitizeDispatchFocus(parsed.focus)
     const previewProjectId =
       typeof parsed.previewProjectId === 'string' && parsed.previewProjectId.trim()
         ? parsed.previewProjectId.trim()
@@ -521,6 +523,7 @@ export function parseStudioDispatchContent(raw: string): StudioDispatchRequest |
       ...(specialistRole ? { specialistRole } : {}),
       ...(workItemId ? { workItemId } : {}),
       ...(targetScope ? { targetScope } : {}),
+      ...(focus ? { focus } : {}),
       ...(previewProjectId ? { previewProjectId } : {}),
       ...(moduleId ? { moduleId } : {}),
       ...(sectionTitle ? { sectionTitle } : {}),
