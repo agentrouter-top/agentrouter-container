@@ -64,6 +64,11 @@ class MiniEl {
     return out
   }
   findByTestId(tid: string): MiniEl | null { return this.findAllByTestId(tid)[0] ?? null }
+  findById(id: string): MiniEl | null {
+    if (this.id === id) return this
+    for (const c of this.childNodes) { if (c.nodeType === 1) { const hit = (c as MiniEl).findById(id); if (hit) return hit } }
+    return null
+  }
 }
 
 function createDom() {
@@ -201,6 +206,52 @@ describe('XuZhang Personal Space 1-Click Quick-Mount & Modular Split', () => {
     await vi.waitFor(() => expect(toasts.at(-1)?.tone).toBe('warn'))
     expect(toasts.at(-1)?.msg).toContain('网络超时')
     expect(env.mount.findByTestId('ps-quick-mount-folder')?.disabled).toBe(false)
+  })
+
+  it('2b. Preserves styled fault/resolved strip classes, file_too_large/message reasons, and empty-workspace drag veil', async () => {
+    const env = createDom()
+    const retryFile = new File(['x'], 'retry.pdf')
+    let attempt = 0
+    const ctrl = createPersonalSpaceViewController({
+      viewportMountEl: env.mount, doc: env.doc, win: env.win,
+      personalApi: {
+        listPersonalSpaceFiles: vi.fn(async () => attempt >= 2 ? { files: [{ id: 'spf_ok', path: 'retry.pdf', filename: 'retry.pdf', bytes: 128 }], groups: [], looseFiles: [{ id: 'spf_ok', path: 'retry.pdf', filename: 'retry.pdf', bytes: 128 }], totalBytes: 128 } : { files: [], groups: [], looseFiles: [], totalBytes: 0 }),
+        uploadPersonalSpaceFiles: vi.fn(async () => {
+          attempt += 1
+          if (attempt === 1) {
+            return {
+              uploaded: [],
+              errors: [
+                { id: 'e_big', filename: 'huge.zip', code: 'file_too_large', retryable: false, bytes: 60 * 1024 * 1024 },
+                { id: 'e_msg', filename: 'retry.pdf', message: '临时限流', retryable: true, file: retryFile, bytes: 128 },
+              ],
+            }
+          }
+          return { uploaded: [{ id: 'spf_ok', filename: 'retry.pdf' }], errors: [] }
+        }),
+      },
+      onDataChanged: () => ctrl.renderPersonalSpace(env.mount),
+    })
+
+    ctrl.setDragVeilForTest(true, 4)
+    ctrl.renderEmptyWorkspace(env.mount)
+    expect(env.mount.findById('v5-personal-drop-veil')?.textContent).toContain('4 份')
+    ctrl.setDragVeilForTest(false)
+
+    await ctrl.uploadFiles([retryFile])
+    const strip = env.mount.findById('v5-upload-fault-strip')!
+    expect(strip.textContent).toContain('超过单文件上限 (50 MB)')
+    expect(strip.textContent).toContain('临时限流')
+    expect(env.mount.findById('v5-btn-upload-retry-all')?.className).toContain('v5-uf-retry-all')
+    expect(env.mount.findById('v5-btn-upload-dismiss-all')?.className).toContain('v5-uf-dismiss')
+
+    ctrl.removeUploadError('e_big')
+    await ctrl.retryUploadError(null)
+    ctrl.renderPersonalSpace(env.mount)
+    const resolved = env.mount.findById('v5-upload-fault-strip')
+    expect(resolved?.className).toContain('is-resolved')
+    expect(resolved?.textContent).toContain('收起')
+    ctrl.destroy()
   })
 
   it('3. Enforces <350L modularity, zero innerHTML/backdrop-filter/window.confirm, and clean esbuild bundle', async () => {

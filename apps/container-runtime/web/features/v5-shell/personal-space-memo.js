@@ -50,9 +50,11 @@ export function renderUploadFaultStrip(d, {
 }) {
   if (uploadErrors.length === 0) {
     if (!resolvedBannerVisible) return null
-    return h('div', { id: 'v5-upload-resolved-banner', class: 'v5-upload-resolved-banner', role: 'status' }, [
-      h('span', { class: 'v5-chk-ok', 'aria-hidden': 'true', text: '✓' }, [], d),
-      h('span', { text: '全部原件已入库至个人资料空间' }, [], d),
+    return h('div', { id: 'v5-upload-fault-strip', class: 'v5-upload-fault-strip is-resolved', role: 'status' }, [
+      h('div', { class: 'v5-uf-head' }, [
+        h('span', { class: 'v5-uf-summary', text: '✓ 上传异常项已全部处理完成' }, [], d),
+        h('button', { type: 'button', class: 'v5-uf-dismiss', text: '收起', on: { click: () => onDismissAll?.() } }, [], d),
+      ], d),
     ], d)
   }
 
@@ -61,19 +63,21 @@ export function renderUploadFaultStrip(d, {
   const headActs = []
   if (retryableCount > 0) {
     headActs.push(h('button', {
-      id: 'v5-btn-upload-retry-all', type: 'button', class: 'v5-uf-btn is-primary',
-      disabled: uploadingInProgress, text: uploadingInProgress ? '正在重试…' : `全部重试 (${retryableCount})`,
+      id: 'v5-btn-upload-retry-all', type: 'button', class: 'v5-uf-retry-all',
+      disabled: uploadingInProgress, text: uploadingInProgress ? '正在重试…' : '全部重试',
       on: { click: () => void onRetryAll?.() },
     }, [], d))
   }
   headActs.push(h('button', {
-    id: 'v5-btn-upload-dismiss-all', type: 'button', class: 'v5-uf-btn', text: '忽略失败项',
+    id: 'v5-btn-upload-dismiss-all', type: 'button', class: 'v5-uf-dismiss', text: '忽略',
     on: { click: () => onDismissAll?.() },
   }, [], d))
 
   const rows = uploadErrors.map((errItem) => {
     const canRetry = errItem.retryable !== false && Boolean(errItem.file)
-    const reasonText = errItem.reason || errItem.error?.message || '网络中断'
+    const reasonText = errItem.code === 'file_too_large'
+      ? '超过单文件上限 (50 MB)'
+      : errItem.reason || errItem.message || errItem.error?.message || '网络中断'
     const actionBtn = canRetry
       ? h('button', { type: 'button', class: 'v5-uf-link', disabled: uploadingInProgress, text: '重试', on: { click: () => void onRetryOne?.(errItem.id) } }, [], d)
       : h('button', { type: 'button', class: 'v5-uf-link is-muted', text: '移除', on: { click: () => onRemoveOne?.(errItem.id) } }, [], d)

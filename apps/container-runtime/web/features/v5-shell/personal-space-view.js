@@ -234,8 +234,13 @@ export function createPersonalSpaceViewController({
   })
 
   function renderEmptyWorkspace(targetEl = viewportMountEl) {
+    if (dragVeil.isActive()) {
+      dragVeil.renderDropVeil(targetEl)
+      return
+    }
     renderEmptyWorkspaceSheet(targetEl, {
       doc: getDoc(),
+      uploading: uploadingInProgress,
       onPickFiles: () => triggerFilePicker({ directory: false }),
       onPickFolder: () => triggerFilePicker({ directory: true }),
       onStartZeroFile,
