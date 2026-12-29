@@ -1,6 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { redactSecrets } from '../edge-filter.ts'
+import { BRIDGE_MCP_TOOL_COUNT } from '../tools.ts'
+import {
+  CLOUD_WORKSPACE_AGENTS_END_MARKER,
+  CLOUD_WORKSPACE_AGENTS_MD_FILENAME,
+  CLOUD_WORKSPACE_AGENTS_START_MARKER,
+} from './workspace-agents-md.ts'
 import {
   buildAgyWarmFrontdeskCommand,
   buildInlinePromptArg,
@@ -18,6 +27,35 @@ import {
   type WatchConfig,
 } from './types.ts'
 
+export const DEFAULT_WARM_CAPABILITY_COMPACT_TIMEOUT_MS = 15_000
+
+/**
+ * Deterministic capability fingerprint combining native MCP tool count and the SHA-256 of the
+ * managed `AGENTS.md` guide block in `sandboxDir`. Fail-open if `AGENTS.md` is absent.
+ */
+export function computeWarmCapabilityFingerprint(
+  sandboxDir: string,
+  mcpToolCount: number = BRIDGE_MCP_TOOL_COUNT,
+): string {
+  let managedBlock = ''
+  try {
+    const raw = readFileSync(path.join(sandboxDir, CLOUD_WORKSPACE_AGENTS_MD_FILENAME), 'utf8').replace(/\r\n/g, '\n')
+    const startIdx = raw.indexOf(CLOUD_WORKSPACE_AGENTS_START_MARKER)
+    const endIdx =
+      startIdx !== -1
+        ? raw.indexOf(CLOUD_WORKSPACE_AGENTS_END_MARKER, startIdx + CLOUD_WORKSPACE_AGENTS_START_MARKER.length)
+        : -1
+    managedBlock =
+      startIdx !== -1 && endIdx !== -1
+        ? raw.slice(startIdx, endIdx + CLOUD_WORKSPACE_AGENTS_END_MARKER.length)
+        : raw
+  } catch {
+    // Missing or unreadable AGENTS.md — fail-open with empty guide hash
+  }
+  const agentsSha = createHash('sha256').update(managedBlock, 'utf8').digest('hex').slice(0, 16)
+  return `mcp:${mcpToolCount}:agents:${agentsSha}`
+}
+
 interface WarmFrontdeskSession {
   projectId: string
   sandboxDir: string
@@ -26,6 +64,7 @@ interface WarmFrontdeskSession {
   isolationProfileId: string | undefined
   strictIsolation: boolean
   assetLockSha256: string | null
+  capabilityFingerprint: string
   child: ChildProcess
   conversationId: string | null
   buffer: string
@@ -51,6 +90,8 @@ export class AgyWarmFrontdeskPool {
   private readonly config: WatchConfig
   private readonly secretsToRedact: readonly string[]
   private readonly idleTtlMs: number
+  private readonly compactTimeoutMs: number
+  private readonly capabilityFingerprintResolver: (sandboxDir: string) => string
   private readonly onLog?: (
     level: 'INFO' | 'WARN' | 'ERROR',
     event: string,
@@ -62,6 +103,8 @@ export class AgyWarmFrontdeskPool {
     config: WatchConfig
     secretsToRedact?: readonly string[]
     idleTtlMs?: number
+    compactTimeoutMs?: number
+    capabilityFingerprintResolver?: (sandboxDir: string) => string
     onLog?: (
       level: 'INFO' | 'WARN' | 'ERROR',
       event: string,
@@ -71,11 +114,20 @@ export class AgyWarmFrontdeskPool {
     this.config = options.config
     this.secretsToRedact = options.secretsToRedact ?? []
     this.idleTtlMs = options.idleTtlMs ?? options.config.frontdeskWarmTtlMs ?? DEFAULT_FRONTDESK_WARM_TTL_MS
+    this.compactTimeoutMs = options.compactTimeoutMs ?? DEFAULT_WARM_CAPABILITY_COMPACT_TIMEOUT_MS
+    this.capabilityFingerprintResolver =
+      options.capabilityFingerprintResolver ?? ((sandboxDir) => computeWarmCapabilityFingerprint(sandboxDir))
     this.onLog = options.onLog
   }
 
   getWarmProjectIds(): string[] {
     return [...this.sessions.keys()]
+  }
+
+  hasStaleCapability(projectId: string, sandboxDir?: string): boolean {
+    const session = this.sessions.get(projectId)
+    if (!session || session.closed) return false
+    return session.capabilityFingerprint !== this.capabilityFingerprintResolver(sandboxDir ?? session.sandboxDir)
   }
 
   async runTurn(
@@ -91,8 +143,9 @@ export class AgyWarmFrontdeskPool {
     const effectiveProfile = req.isolationProfileId ?? this.config.isolationProfileId
     const effectiveStrict = Boolean(req.strictIsolation ?? this.config.strictIsolation)
     const effectiveAssetLockSha256 = req.assetLockSha256 ?? null
+    const effectiveCapabilityFingerprint = this.capabilityFingerprintResolver(req.sandboxDir)
     const existing = this.sessions.get(req.project.id)
-    const canReuse =
+    const coreCompatible =
       existing &&
       !existing.closed &&
       !existing.activeTurn &&
@@ -105,6 +158,7 @@ export class AgyWarmFrontdeskPool {
       existing.child.exitCode === null &&
       !existing.child.killed &&
       Boolean(existing.child.stdin?.writable)
+    const canReuse = Boolean(coreCompatible && existing && existing.capabilityFingerprint === effectiveCapabilityFingerprint)
 
     let spawnReq = req
     if (canReuse && existing) {
@@ -117,6 +171,21 @@ export class AgyWarmFrontdeskPool {
       if (preservedConvId && preservedConvId !== req.conversationId) {
         spawnReq = { ...req, conversationId: preservedConvId }
       }
+      this.closeProject(req.project.id)
+    } else if (coreCompatible && existing && existing.capabilityFingerprint !== effectiveCapabilityFingerprint) {
+      // Soft native /compact refresh before rebinding refreshed MCP tools & managed AGENTS.md (fail-open!)
+      const compactSucceeded = await this.runNativeCompactBestEffort(existing, req.signal)
+      const preservedConvId = req.conversationId ?? existing.conversationId
+      if (preservedConvId && preservedConvId !== req.conversationId) {
+        spawnReq = { ...req, conversationId: preservedConvId }
+      }
+      this.onLog?.('INFO', 'frontdesk_warm_capability_compact_refresh', {
+        projectId: req.project.id,
+        previousFingerprint: existing.capabilityFingerprint,
+        nextFingerprint: effectiveCapabilityFingerprint,
+        compactSucceeded,
+        conversationId: preservedConvId ?? 'new',
+      })
       this.closeProject(req.project.id)
     } else if (existing) {
       // Effort or metadata transition: preserve exact --conversation <id> & --model across single clean recycle!
@@ -144,7 +213,7 @@ export class AgyWarmFrontdeskPool {
       this.closeProject(req.project.id)
     }
 
-    const fresh = this.spawnSession(spawnReq, effectiveModel, effectiveEffort)
+    const fresh = this.spawnSession(spawnReq, effectiveModel, effectiveEffort, effectiveCapabilityFingerprint)
     const res = await this.dispatchToSession(fresh, spawnReq, false, hooks)
     return res.result
   }
@@ -153,6 +222,7 @@ export class AgyWarmFrontdeskPool {
     req: RunnerTurnRequest,
     effectiveModel: string | undefined,
     effectiveEffort: string | undefined,
+    capabilityFingerprint: string,
   ): WarmFrontdeskSession {
     const built = buildAgyWarmFrontdeskCommand(this.config, req)
     const child = spawn(built.command, built.args, {
@@ -171,6 +241,7 @@ export class AgyWarmFrontdeskPool {
       isolationProfileId: req.isolationProfileId ?? this.config.isolationProfileId,
       strictIsolation: Boolean(req.strictIsolation ?? this.config.strictIsolation),
       assetLockSha256: req.assetLockSha256 ?? null,
+      capabilityFingerprint,
       child,
       conversationId: req.conversationId,
       buffer: '',
@@ -359,6 +430,60 @@ export class AgyWarmFrontdeskPool {
         : undefined,
       stderrSummary: stderrSummary || undefined,
       errorMessage: failed ? errText || stderrSummary || `Warm frontdesk reported status=${status}` : undefined,
+    })
+  }
+
+  /**
+   * Send native `agy` CLI `/compact` on an idle warm session before rebinding a refreshed MCP/guide
+   * process. Strictly fail-open (bounded timeout, swallows unsupported-runner errors) so customer turns
+   * are never blocked or lost.
+   */
+  private async runNativeCompactBestEffort(
+    session: WarmFrontdeskSession,
+    parentSignal?: AbortSignal,
+  ): Promise<boolean> {
+    if (session.closed || session.activeTurn || !session.child.stdin?.writable || parentSignal?.aborted) {
+      return false
+    }
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const done = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        parentSignal?.removeEventListener('abort', onAbort)
+        if (session.activeTurn?.resolve === onTurnResolve) {
+          session.activeTurn = null
+        }
+        resolve(ok)
+      }
+      const onAbort = () => done(false)
+      const timer = setTimeout(() => done(false), Math.max(100, this.compactTimeoutMs))
+      timer.unref()
+      parentSignal?.addEventListener('abort', onAbort, { once: true })
+
+      const onTurnResolve = (result: RunnerTurnResult) => done(result.exitCode === 0)
+      session.activeTurn = {
+        startedAt: Date.now(),
+        cleanup: () => {
+          clearTimeout(timer)
+          parentSignal?.removeEventListener('abort', onAbort)
+        },
+        resolve: onTurnResolve,
+      }
+
+      try {
+        const payload = `${JSON.stringify({ event: 'user', message: { content: '/compact' } })}\n`
+        session.child.stdin!.write(payload, 'utf8', (err) => {
+          if (err) done(false)
+        })
+      } catch {
+        done(false)
+      }
     })
   }
 
