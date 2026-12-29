@@ -1,7 +1,22 @@
-// Fast-path detector & zero-read direct-reply directive for trivial conversational greeting turns.
-import type { ProjectEvent } from '@agentrouter-top/container-protocol'
+// Pure fast-path detector, zero-jargon reply builder, eligibility gate, and fallback LLM directive for trivial greetings.
+import type {
+  BridgeAgentProfileResponse,
+  ContainerDefinition,
+  Project,
+  ProjectEvent,
+} from '@agentrouter-top/container-protocol'
 import { extractPreviewContextsFromEvent } from './prompt-safety.ts'
-import { hasNonVoiceInputFiles, type PromptSyncResult } from './types.ts'
+import type {
+  analyzeCustomerBatchSlashIsolation,
+  WatchDirectiveSlashCommand,
+} from './slash-isolation.ts'
+import {
+  hasNonVoiceInputFiles,
+  resolveCoordinatorLabel,
+  resolveTeamSpecialists,
+  type PromptSyncResult,
+  type WatchLane,
+} from './types.ts'
 
 const MAX_GREETING_NORMALIZED_CHARS = 24
 const MAX_GREETING_TOKENS = 3
@@ -60,9 +75,27 @@ const PURE_GREETING_TOKENS = new Set([
   'test',
 ])
 
+const SYSTEM_INTAKE_METADATA_KEYS = new Set([
+  'entry',
+  'recipeFamily',
+  'recipeId',
+  'starterFileId',
+  'starterFilePath',
+  'starterFilename',
+  'starterTemplateId',
+  'starterTemplateFileId',
+  'starterTemplateVersion',
+  'templateId',
+  'source',
+  'channel',
+])
+
 const STRIP_DECORATION_RE =
   /[\u200b-\u200d\ufeff!！。.~～?？·…\p{Extended_Pictographic}\uFE0F]/gu
 const SPLIT_SEGMENT_RE = /[\s,，、;；:：/]+/
+const FORBIDDEN_GREETING_COPY_RE = /免费|¥0|0元|\bfree\b/i
+const CJK_CHAR_RE = /[\u3400-\u9fff]/
+const LATIN_CHAR_RE = /[a-z]/i
 
 export interface TrivialGreetingCheckInput {
   reason: string
@@ -111,8 +144,159 @@ export function isTrivialGreetingTurn(input: TrivialGreetingCheckInput): boolean
 }
 
 /**
- * Append a crisp zero-read direct-reply directive for trivial greetings so Frontdesk replies
- * in ONE fast step (<10s) without wasting turns/credits reading pre-seeded starter boilerplate.
+ * Returns true when `intakeData` contains customer-supplied answers beyond system starter metadata.
+ */
+export function hasCustomerIntakeAnswers(
+  intakeData: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!intakeData || typeof intakeData !== 'object') return false
+  for (const [key, value] of Object.entries(intakeData)) {
+    if (SYSTEM_INTAKE_METADATA_KEYS.has(key)) continue
+    if (value === null || value === undefined) continue
+    if (typeof value === 'string') {
+      if (value.trim().length > 0) return true
+      continue
+    }
+    if (Array.isArray(value)) {
+      if (value.length > 0) return true
+      continue
+    }
+    if (typeof value === 'object') {
+      if (Object.keys(value as Record<string, unknown>).length > 0) return true
+      continue
+    }
+    return true
+  }
+  return false
+}
+
+function isEnglishOnlyGreeting(events: readonly ProjectEvent[]): boolean {
+  let hasLatin = false
+  for (const evt of events) {
+    if (evt.payload.kind !== 'text') continue
+    if (CJK_CHAR_RE.test(evt.payload.body)) return false
+    if (LATIN_CHAR_RE.test(evt.payload.body)) hasLatin = true
+  }
+  return hasLatin
+}
+
+function extractShortWorkspaceName(container: ContainerDefinition | null | undefined): string {
+  const raw = (container?.branding?.title || container?.name || '').trim()
+  if (!raw) return ''
+  const [head] = raw.split(/\s*·\s*|\s+[|—–-]\s+/)
+  return (head || raw).trim().slice(0, 40)
+}
+
+function sanitizeCapabilitySummary(
+  container: ContainerDefinition | null | undefined,
+  agentProfile: BridgeAgentProfileResponse | null | undefined,
+  useEnglish: boolean,
+): string {
+  const subtitle = (container?.branding?.subtitle || '').trim()
+  if (subtitle && subtitle.length <= 100 && !FORBIDDEN_GREETING_COPY_RE.test(subtitle)) {
+    return subtitle
+  }
+  const hasCustomSpecialists = Boolean(
+    container?.agentProfile?.specialists?.length || agentProfile?.specialists?.length,
+  )
+  if (hasCustomSpecialists) {
+    const labels = resolveTeamSpecialists(container, agentProfile)
+      .map((s) => s.label?.trim())
+      .filter((l): l is string => Boolean(l) && !FORBIDDEN_GREETING_COPY_RE.test(l))
+      .slice(0, 4)
+    if (labels.length > 0) return useEnglish ? labels.join(', ') : labels.join('、')
+  }
+  return ''
+}
+
+export interface InstantGreetingReplyInput {
+  container?: ContainerDefinition | null
+  agentProfile?: BridgeAgentProfileResponse | null
+  newCustomerEvents: readonly ProjectEvent[]
+}
+
+/**
+ * Build a crisp, warm, zero-jargon greeting dynamically from declarative ContainerDefinition & AgentProfile metadata.
+ */
+export function buildInstantGreetingReply(input: InstantGreetingReplyInput): string {
+  const locale = (input.container?.branding?.locale ?? '').trim().toLowerCase()
+  const englishGreeting = isEnglishOnlyGreeting(input.newCustomerEvents)
+  const useEnglish = englishGreeting && (locale === '' || locale.startsWith('en'))
+
+  const workspaceName = extractShortWorkspaceName(input.container)
+  const rawCoord = resolveCoordinatorLabel(input.container, input.agentProfile).trim()
+  const customCoord = rawCoord && rawCoord !== 'Coordinator' ? rawCoord : ''
+  const capabilities = sanitizeCapabilitySummary(input.container, input.agentProfile, useEnglish)
+
+  if (useEnglish) {
+    const intro = workspaceName
+      ? `Hello! Welcome to ${workspaceName}${customCoord ? ` — I'm ${customCoord}` : ''}.`
+      : `Hello!${customCoord ? ` I'm ${customCoord},` : ''} ready to help.`
+    const scope = capabilities ? `We can help with ${capabilities}. ` : ''
+    return `${intro}\n\n${scope}Tell me what you'd like to work on, or upload any relevant files, and we'll get started right away.`
+  }
+
+  const intro = workspaceName
+    ? `你好！欢迎来到${workspaceName}${customCoord ? `，我是${customCoord}` : ''}。`
+    : `你好！${customCoord ? `我是${customCoord}，` : ''}很高兴为你服务。`
+  const scope = capabilities ? `这里支持${capabilities}。` : ''
+  return `${intro}\n\n${scope}直接告诉我这次想做什么、核心目标或需要处理的问题，也可以随时上传相关资料，我们马上开始。`
+}
+
+export interface InstantGreetingEligibilityInput {
+  disableEnv?: string
+  lane: WatchLane
+  currentConversationId: string | null
+  turnCount: number
+  compactSeedPromptText: string | null
+  slashBatch: ReturnType<typeof analyzeCustomerBatchSlashIsolation>
+  effectiveSlashDirective: { command: WatchDirectiveSlashCommand; focusText?: string } | null
+  claimedProject: Project
+  activeWorkerCount: number
+  hasPostEvent: boolean
+  reason: string
+  newCustomerEvents: readonly ProjectEvent[]
+  preTurnReplies: readonly unknown[]
+  preTurnMeshItems: readonly unknown[]
+}
+
+/** Pure synchronous pre-flight gate for the zero-LLM instant first-turn greeting path. */
+export function canTryInstantFirstTurnGreeting(input: InstantGreetingEligibilityInput): boolean {
+  if (input.disableEnv === '1') return false
+  if (input.lane !== 'frontdesk' && input.lane !== 'single') return false
+  if (input.currentConversationId || input.turnCount > 0) return false
+  if (input.compactSeedPromptText) return false
+  if (
+    input.slashBatch.allEventsBlocked ||
+    input.slashBatch.controlCommand ||
+    input.slashBatch.directiveCommand
+  ) {
+    return false
+  }
+  if (input.claimedProject.deliveryReleaseMode === 'manual_release') return false
+  if (input.claimedProject.workflowMode === 'consult' && !input.claimedProject.uploadUnlocked) {
+    return false
+  }
+  if (input.claimedProject.studioStatus?.state === 'running') return false
+  if (input.activeWorkerCount > 0) return false
+  if ((input.claimedProject.handoffSummarySeq ?? 0) > 0) return false
+  if (input.claimedProject.handoffSummary?.trim()) return false
+  if (hasCustomerIntakeAnswers(input.claimedProject.intakeData)) return false
+  if (!input.hasPostEvent) return false
+
+  return isTrivialGreetingTurn({
+    reason: input.reason,
+    newCustomerEvents: input.newCustomerEvents,
+    syncResult: { downloaded: [], skipped: [] },
+    slashDirective: input.effectiveSlashDirective,
+    platformReplies: input.preTurnReplies,
+    meshItems: input.preTurnMeshItems,
+  })
+}
+
+/**
+ * Append a crisp zero-read direct-reply directive for trivial greetings when the LLM runner is invoked
+ * (e.g., Turn 2+ greetings, projects with customer intake data, or when instant greeting is disabled).
  */
 export function appendFastGreetingDirectiveSection(
   lines: string[],
