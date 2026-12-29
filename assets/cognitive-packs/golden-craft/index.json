@@ -1,0 +1,124 @@
+{
+  "$schema": "./schema.json",
+  "artifactKind": "golden_craft_index",
+  "corpusVersion": "1.0.0",
+  "packId": "golden-craft",
+  "title": "说人话 / 反写飘 商业文书黄金对照语料与自检资产包",
+  "description": "面向中文高价值政企与商业文书交付的权威Bad-vs-Good对照语料与交付前自检包，覆盖5大领域、15组精标对照样本、7类反空话缺陷分类、32项AI套话改写对照与14项专业术语白名单。",
+  "schemaPath": "schema.json",
+  "checklist": {
+    "jsonPath": "self-audit-checklist.json",
+    "markdownPath": "self-audit-checklist.md"
+  },
+  "summary": {
+    "domainCount": 5,
+    "totalPairs": 15,
+    "taxonomyCount": 7,
+    "clicheRewriteCount": 32,
+    "domainTermExemptionCount": 14,
+    "auditStepCount": 5
+  },
+  "failureModesCovered": [
+    "ai_slop_buzzwords",
+    "ungrounded_promise",
+    "jargon_overload",
+    "numeric_contradiction",
+    "mechanical_repetition",
+    "missing_owner_deadline",
+    "broken_structure_leak"
+  ],
+  "canonicalPersonaSlugs": [
+    "gov-bid-evaluator",
+    "ndrc-feasibility-reviewer",
+    "industrial-dd-partner",
+    "group-legal-risk-director",
+    "enterprise-decision-sponsor"
+  ],
+  "domains": [
+    {
+      "domain": "gov-bidding",
+      "titleZh": "政企招投标技术与商务应答",
+      "personaSlug": "gov-bid-evaluator",
+      "path": "domains/gov-bidding.json",
+      "pairCount": 3,
+      "pairIds": ["GC-BID-01", "GC-BID-02", "GC-BID-03"],
+      "failureModesCovered": [
+        "ai_slop_buzzwords",
+        "ungrounded_promise",
+        "jargon_overload",
+        "numeric_contradiction",
+        "mechanical_repetition",
+        "missing_owner_deadline",
+        "broken_structure_leak"
+      ]
+    },
+    {
+      "domain": "park-feasibility",
+      "titleZh": "发改委与园区项目可行性研究报告",
+      "personaSlug": "ndrc-feasibility-reviewer",
+      "path": "domains/park-feasibility.json",
+      "pairCount": 3,
+      "pairIds": ["GC-PRK-01", "GC-PRK-02", "GC-PRK-03"],
+      "failureModesCovered": [
+        "ai_slop_buzzwords",
+        "ungrounded_promise",
+        "jargon_overload",
+        "numeric_contradiction",
+        "mechanical_repetition",
+        "missing_owner_deadline",
+        "broken_structure_leak"
+      ]
+    },
+    {
+      "domain": "enterprise-digital-bp",
+      "titleZh": "企业数字化转型商业计划书与立项报告",
+      "personaSlug": "industrial-dd-partner",
+      "path": "domains/enterprise-digital-bp.json",
+      "pairCount": 3,
+      "pairIds": ["GC-DIG-01", "GC-DIG-02", "GC-DIG-03"],
+      "failureModesCovered": [
+        "ai_slop_buzzwords",
+        "ungrounded_promise",
+        "jargon_overload",
+        "numeric_contradiction",
+        "mechanical_repetition",
+        "missing_owner_deadline",
+        "broken_structure_leak"
+      ]
+    },
+    {
+      "domain": "legal-compliance-memo",
+      "titleZh": "集团法务与风控合规审查备忘录",
+      "personaSlug": "group-legal-risk-director",
+      "path": "domains/legal-compliance-memo.json",
+      "pairCount": 3,
+      "pairIds": ["GC-LGL-01", "GC-LGL-02", "GC-LGL-03"],
+      "failureModesCovered": [
+        "ai_slop_buzzwords",
+        "ungrounded_promise",
+        "jargon_overload",
+        "numeric_contradiction",
+        "mechanical_repetition",
+        "missing_owner_deadline",
+        "broken_structure_leak"
+      ]
+    },
+    {
+      "domain": "executive-decision-brief",
+      "titleZh": "大客户高层决策汇报与项目纠偏备忘",
+      "personaSlug": "enterprise-decision-sponsor",
+      "path": "domains/executive-decision-brief.json",
+      "pairCount": 3,
+      "pairIds": ["GC-EXC-01", "GC-EXC-02", "GC-EXC-03"],
+      "failureModesCovered": [
+        "ai_slop_buzzwords",
+        "ungrounded_promise",
+        "jargon_overload",
+        "numeric_contradiction",
+        "mechanical_repetition",
+        "missing_owner_deadline",
+        "broken_structure_leak"
+      ]
+    }
+  ]
+}

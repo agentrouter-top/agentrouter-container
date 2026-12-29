@@ -1,0 +1,41 @@
+{
+  "catalogVersion": "1.0.0",
+  "name": "xuzhang-cognitive-packs",
+  "title": "AgentRouter XuZhang Cognitive Asset Packs",
+  "description": "Versioned, schema-validated, anonymized non-code cognitive assets for Chinese high-stakes commercial and public-sector document delivery.",
+  "packs": [
+    {
+      "id": "industry-evaluator-personas",
+      "kind": "persona_pack",
+      "version": "1.0.0",
+      "indexPath": "personas/index.json",
+      "schemaPath": "personas/schema.json",
+      "readmePath": "personas/README.md",
+      "itemCount": 5,
+      "slugs": [
+        "gov-bid-evaluator",
+        "ndrc-feasibility-reviewer",
+        "industrial-dd-partner",
+        "group-legal-risk-director",
+        "enterprise-decision-sponsor"
+      ]
+    },
+    {
+      "id": "golden-craft-corpus",
+      "kind": "craft_corpus",
+      "version": "1.0.0",
+      "indexPath": "golden-craft/index.json",
+      "schemaPath": "golden-craft/schema.json",
+      "readmePath": "golden-craft/README.md",
+      "itemCount": 15,
+      "domains": [
+        "gov-bidding",
+        "park-feasibility",
+        "enterprise-digital-bp",
+        "legal-compliance-memo",
+        "executive-decision-brief"
+      ]
+    }
+  ],
+  "benchmarkSuitePath": "../../evals/xuzhang-bench/README.md"
+}

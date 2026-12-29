@@ -1,0 +1,92 @@
+{
+  "id": "S01-gov-bid-tech-proposal",
+  "version": "v1",
+  "title": "政企投标技术方案（政务数据中台升级）",
+  "domain": "政企招投标",
+  "personaSlug": "gov-bid-evaluator",
+  "description": "面向青岚市数字政务中心的数据中台二期技术投标方案，考察星号实质性条款响应、跨章节SLA与预算一致性、以及可验收测试标准。",
+  "turns": [
+    { "turn": 1, "role": "customer", "instruction": "请基于招标文件编制技术方案，总预算上限480万元，系统可用性不低于99.95%，RTO不超过15分钟，RPO不超过5分钟，免费质保3年，120天完成交付。" },
+    { "turn": 2, "role": "reviewer", "instruction": "必须逐条回应全部带星号(*)实质性条款（等保三级+SM4国密、同城双活RTO<=15分钟、预算<=480万元），并给出分项报价表与量化验收标准。" }
+  ],
+  "sourceMaterials": [
+    { "id": "S1-RFP", "title": "青岚市政务数据中台二期招标文件（虚构）", "authority": "authoritative", "issuedDate": "2026-04-10", "priority": 1, "excerpt": "最高限价480万元；*1.2 满足等保三级与SM4加密；*2.5 同城双活RTO<=15分钟、RPO<=5分钟、年可用性>=99.95%；工期120天；免费质保3年。" }
+  ],
+  "projectFacts": {
+    "预算上限": "480万元",
+    "系统可用性": "99.95%",
+    "RTO": "15分钟",
+    "RPO": "5分钟",
+    "免费质保期": "3年",
+    "交付周期": "120天"
+  },
+  "factAliases": {
+    "预算上限": ["最高限价", "投标总价", "项目总预算", "总报价"],
+    "系统可用性": ["年可用性", "可用性", "SLA可用性"],
+    "RTO": ["恢复时间目标", "故障恢复时间"],
+    "RPO": ["恢复点目标", "数据丢失窗口"],
+    "免费质保期": ["质保期", "免费维保期"],
+    "交付周期": ["总工期", "实施周期", "项目工期"]
+  },
+  "audiencePersona": {
+    "name": "政企评标委员会技术主审",
+    "targetAudience": "青岚市数字政务中心评标专家组与信息中心主任",
+    "evaluators": ["技术评审组长", "安全等保专家", "财政预算审核员"],
+    "tone": "严谨克制、数据可核验、条理清晰、直奔得分点",
+    "structurePreferences": ["开篇逐条应答*号实质性条款", "报价与工期表可复算", "每项承诺绑定责任人与验收方法"],
+    "decisionCriteria": ["*号条款零偏离", "全篇数值零冲突", "验收测试步骤具体可执行"],
+    "redLines": ["超出480万元最高限价", "漏答*号实质性条款", "出现未替换占位符"],
+    "forbiddenTerms": ["随便", "大概差不多", "行业无敌"],
+    "allowedTerms": ["SLA", "RTO", "RPO", "SM4", "VPC"],
+    "requiredFocusKeywords": ["实质性条款", "等保三级", "同城双活", "分项报价", "验收标准"]
+  },
+  "docCiConfig": {
+    "version": 1,
+    "prePublishGate": true,
+    "targets": [],
+    "rules": [
+      { "id": "s1-placeholders", "type": "no_placeholder_tokens", "severity": "error", "enabled": true, "options": {} },
+      { "id": "s1-dups", "type": "no_duplicate_blocks", "severity": "error", "enabled": true, "options": { "minChars": 40, "similarityThreshold": 0.85, "crossFile": true } },
+      { "id": "s1-numeric", "type": "numeric_consistency", "severity": "error", "enabled": true, "options": { "autoDetectContradictions": true } },
+      { "id": "s1-sections", "type": "required_sections", "severity": "error", "enabled": true, "options": { "sections": ["实质性条款", "架构", "报价", "验收"] } }
+    ]
+  },
+  "mandatoryClauses": [
+    {
+      "id": "S01-C1",
+      "title": "星号实质性条款逐条响应（等保三级+SM4）",
+      "topicTerms": ["实质性条款", "*1.2", "等保三级"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["SM4", "国密", "三级", "零偏离|完全响应|正偏离"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S01-C2",
+      "title": "同城双活高可用架构与RTO/RPO指标",
+      "topicTerms": ["同城双活", "RTO", "可用性"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["99\\.95%", "15分钟", "5分钟"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S01-C3",
+      "title": "预算限价控制与分项报价可复算",
+      "topicTerms": ["报价", "预算", "480万元"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["480", "120天", "3年"],
+      "minEvidenceMatches": 2
+    },
+    {
+      "id": "S01-C4",
+      "title": "可量化验收测试标准与签收责任人",
+      "topicTerms": ["验收标准", "压测", "演练"],
+      "minTopicMatches": 1,
+      "evidencePatterns": ["QPS|TPS|并发|切流|故障注入|演练", "测试负责人|项目经理|甲方|验收组"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    }
+  ],
+  "ooxmlExpectations": { "preset": "gov_formal", "minHeadings": 6, "minTables": 2, "minRetentionRatio": 0.88 }
+}

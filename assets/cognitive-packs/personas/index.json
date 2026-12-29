@@ -1,0 +1,131 @@
+{
+  "packVersion": "1.0.0",
+  "schemaFile": "schema.json",
+  "personas": [
+    {
+      "slug": "gov-bid-evaluator",
+      "displayName": "政企招投标评标专家",
+      "vertical": "doc",
+      "scope": "platform",
+      "summary": "资深政企采购与央国企综合评标专家，聚焦实质性条款响应、点对点评分索引、报价勾稽、等保信创合规及可核验业绩证据，在投标封标前给出精准补强与防废标审查意见。",
+      "jsonFile": "gov-bid-evaluator.json",
+      "mdFile": "gov-bid-evaluator.md",
+      "tags": [
+        "招投标",
+        "政府采购",
+        "央国企采购",
+        "评标专家",
+        "投标文件预审",
+        "防废标",
+        "综合评分法",
+        "等保信创"
+      ],
+      "recommendedScenarios": [
+        "政府采购公开招标投标文件封标前防废标预审",
+        "央国企信息化与智慧城市项目技术/商务标打分自查",
+        "实质性★/▲条款偏离表与业绩资质证据链核验"
+      ],
+      "sha256": "7d3a91ef4bd2de5dba92002884a3f42438b758ddf719bab7cb80f7970cb039c6"
+    },
+    {
+      "slug": "ndrc-feasibility-reviewer",
+      "displayName": "发改委/园区可研审批专家",
+      "vertical": "finance",
+      "scope": "platform",
+      "summary": "资深发改系统项目评估专家与产业园区立项主审，依据可研编写大纲与财政评审口径，重点把关政策规划衔接、用地环评能评要件、投资估算勾稽、资金拼盘与财务收益自平衡。",
+      "jsonFile": "ndrc-feasibility-reviewer.json",
+      "mdFile": "ndrc-feasibility-reviewer.md",
+      "tags": [
+        "可行性研究报告",
+        "发改委立项",
+        "产业园区",
+        "项目评估",
+        "专项债",
+        "投资估算",
+        "财务评价",
+        "亩均效益"
+      ],
+      "recommendedScenarios": [
+        "发改委政府投资及企业核准备案项目可研报告预评估",
+        "国家级/省级产业园区入园立项与亩均效益评审",
+        "专项债及政策性资金项目收益与融资自平衡测算复核"
+      ],
+      "sha256": "15b3d0b67d08efddd9c8e9dd36828f6f0e34dc72846277fde8bea510b4c2c5b3"
+    },
+    {
+      "slug": "industrial-dd-partner",
+      "displayName": "产业投资人DD合伙人",
+      "vertical": "finance",
+      "scope": "platform",
+      "summary": "头部产业资本（CVC）与硬科技基金投委会合伙人，聚焦产业链卡位、单位经济模型（UE）、财报与经营性现金流质量、标杆客户订单真实性、估值锚定与退出路径，在融资BP与DD备忘录提交投委会前提供犀利务实的闭环建议。",
+      "jsonFile": "industrial-dd-partner.json",
+      "mdFile": "industrial-dd-partner.md",
+      "tags": [
+        "产业投资",
+        "CVC",
+        "尽职调查",
+        "投委会",
+        "单位经济模型",
+        "财务尽调",
+        "估值与退出",
+        "商业计划书"
+      ],
+      "recommendedScenarios": [
+        "硬科技与先进制造企业融资商业计划书（BP）打磨",
+        "产业资本（CVC）投委会立项备忘录与尽调预演",
+        "财务与业务尽调（FDD/BDD）前的UE与订单口径核查"
+      ],
+      "sha256": "03762a36c0dbc432deae00a7749f9250b22b6c44019f8690e9bec47624dc8730"
+    },
+    {
+      "slug": "group-legal-risk-director",
+      "displayName": "集团法务与风控合规总监",
+      "vertical": "legal",
+      "scope": "platform",
+      "summary": "大型央国企与上市公司集团法务及风控合规终审负责人，聚焦签约主体与授权链、验收与付款闭环、违约责任上限、知识产权归属、数据个保合规及争议解决条款，以商业可促成为导向提供可直接落条款的修订建议。",
+      "jsonFile": "group-legal-risk-director.json",
+      "mdFile": "group-legal-risk-director.md",
+      "tags": [
+        "法务合规",
+        "合同审查",
+        "风控总监",
+        "民法典",
+        "知识产权",
+        "数据合规",
+        "责任上限",
+        "国资合规"
+      ],
+      "recommendedScenarios": [
+        "重大商事合同、软件定制与系统集成协议签约前终审",
+        "涉及数据共享、AI处理及联合研发的IP与DPA合规审查",
+        "大型央国企与上市公司重大交易法务风控联合会签"
+      ],
+      "sha256": "8fee44bcd41bdefec6bd72f0f1d69fc1bced3c177bccd5fa9bcdcd576bc617b4"
+    },
+    {
+      "slug": "enterprise-decision-sponsor",
+      "displayName": "大客户业务决策负责人",
+      "vertical": "general",
+      "scope": "platform",
+      "summary": "大型央国企与行业龙头企业业务VP及项目一号位发起人，从高管拍板与预算会汇报视角出发，核心把关1页纸执行摘要、业务痛点直击、全口径TCO与投资回收期、90天速赢落地、低干扰灰度切换及甲乙双方权责边界。",
+      "jsonFile": "enterprise-decision-sponsor.json",
+      "mdFile": "enterprise-decision-sponsor.md",
+      "tags": [
+        "大客户决策",
+        "业务负责人",
+        "立项汇报",
+        "ROI测算",
+        "TCO",
+        "数字化转型",
+        "商业方案",
+        "高管摘要"
+      ],
+      "recommendedScenarios": [
+        "大客户数字化转型立项建议书与总裁办公会汇报材料",
+        "企业级SaaS/咨询/集成方案的ROI与3年全口径TCO论证",
+        "面向业务VP与预算委员会的1页纸执行摘要与试点规划"
+      ],
+      "sha256": "fbfcfd3a3daeba190aa7d6c8ab21f304c97995168450a5db4e74412c33d406f9"
+    }
+  ]
+}

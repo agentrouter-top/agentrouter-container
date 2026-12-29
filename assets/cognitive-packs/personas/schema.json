@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentrouter.top/schemas/cognitive-packs/persona-pack.v1.json",
+  "title": "XuZhang Industry Evaluator Persona Pack",
+  "description": "Structured cognitive asset schema for Chinese commercial and public-sector high-stakes deliverable evaluator personas. Compatible with AudiencePersonaCardSchema (Doc-CI / Persona Drawer) and Persona Registry contracts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "registryMeta",
+    "audiencePersona",
+    "evaluationDimensions",
+    "vetoRedlines",
+    "reviewVoice",
+    "starterDocCiRules",
+    "bodyMdFile"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "registryMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slug", "scope", "vertical", "displayName", "summary", "tags"],
+      "properties": {
+        "slug": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+        "scope": { "type": "string", "enum": ["platform", "account", "project"] },
+        "vertical": { "type": "string", "enum": ["doc", "finance", "legal", "general"] },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "tags": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1, "maxLength": 40 }
+        }
+      }
+    },
+    "audiencePersona": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "targetAudience",
+        "evaluators",
+        "tone",
+        "structurePreferences",
+        "decisionCriteria",
+        "redLines",
+        "forbiddenTerms",
+        "allowedTerms",
+        "requiredFocusKeywords"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "targetAudience": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "evaluators": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 160 }
+        },
+        "tone": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "structurePreferences": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 240 }
+        },
+        "decisionCriteria": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 240 }
+        },
+        "redLines": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 240 }
+        },
+        "forbiddenTerms": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+        },
+        "allowedTerms": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+        },
+        "requiredFocusKeywords": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+        }
+      }
+    },
+    "evaluationDimensions": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 6,
+      "description": "Weighted review rubric dimensions. Weights across all dimensions MUST sum to exactly 100.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "weight",
+          "whatGoodLooksLike",
+          "commonFailurePatterns",
+          "evidenceRequired"
+        ],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "weight": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "whatGoodLooksLike": { "type": "string", "minLength": 10, "maxLength": 500 },
+          "commonFailurePatterns": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 8,
+            "items": { "type": "string", "minLength": 4, "maxLength": 240 }
+          },
+          "evidenceRequired": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 8,
+            "items": { "type": "string", "minLength": 2, "maxLength": 200 }
+          }
+        }
+      }
+    },
+    "vetoRedlines": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title",
+          "severity",
+          "description",
+          "triggerSignals",
+          "remediationGuidance"
+        ],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "title": { "type": "string", "minLength": 4, "maxLength": 160 },
+          "severity": { "type": "string", "enum": ["veto", "major"] },
+          "description": { "type": "string", "minLength": 10, "maxLength": 400 },
+          "triggerSignals": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 6,
+            "items": { "type": "string", "minLength": 2, "maxLength": 200 }
+          },
+          "remediationGuidance": { "type": "string", "minLength": 10, "maxLength": 400 }
+        }
+      }
+    },
+    "reviewVoice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stance",
+        "openingStyle",
+        "phrasingGuidelines",
+        "sampleConstructiveComments",
+        "avoidPhrasing"
+      ],
+      "properties": {
+        "stance": { "type": "string", "minLength": 10, "maxLength": 300 },
+        "openingStyle": { "type": "string", "minLength": 10, "maxLength": 300 },
+        "phrasingGuidelines": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 8,
+          "items": { "type": "string", "minLength": 6, "maxLength": 240 }
+        },
+        "sampleConstructiveComments": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 4,
+          "items": { "type": "string", "minLength": 20, "maxLength": 400 }
+        },
+        "avoidPhrasing": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 8,
+          "items": { "type": "string", "minLength": 4, "maxLength": 200 }
+        }
+      }
+    },
+    "starterDocCiRules": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 12,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "type", "severity", "enabled", "options"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "type": {
+            "type": "string",
+            "enum": [
+              "no_duplicate_blocks",
+              "required_sections",
+              "terminology_consistency",
+              "numeric_consistency",
+              "no_placeholder_tokens",
+              "vault_ref_integrity",
+              "audience_persona_check",
+              "custom_regex"
+            ]
+          },
+          "severity": { "type": "string", "enum": ["error", "warn", "off"] },
+          "enabled": { "type": "boolean" },
+          "options": { "type": "object" }
+        }
+      }
+    },
+    "bodyMdFile": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}\\.md$"
+    }
+  }
+}
