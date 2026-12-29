@@ -239,10 +239,19 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     })
     expect(wrongStream.status).toBe(401)
 
-    // Valid BRIDGE_TOKEN, ADMIN_TOKEN Bearer, and X-Admin-Token all succeed
-    expect((await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: bridgeAuth })).status).toBe(
-      200,
+    // Container-wide signal reads require ADMIN/OPERATOR token; BRIDGE_TOKEN must scope with X-Bridge-Project-Id
+    const bridgeWide = await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: bridgeAuth })
+    expect(bridgeWide.status).toBe(403)
+    expect(((await bridgeWide.json()) as { error: { code: string } }).error.code).toBe(
+      'operator_forbidden',
     )
+    expect(
+      (
+        await fetch(`${baseUrl}/api/bridge/v1/signals`, {
+          headers: { ...bridgeAuth, 'X-Bridge-Project-Id': 'prj_scope_check' },
+        })
+      ).status,
+    ).toBe(200)
     expect(
       (await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: adminBearerAuth })).status,
     ).toBe(200)
@@ -332,12 +341,12 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
   })
 
   it('atomically emits user.feedback signal on POST /api/container/v1/feedback, rating, and bridge feedback and pushes live via zero-polling SSE', async () => {
-    const { baseUrl, bridgeAuth, adminHeaderAuth } = await startTestRuntime()
+    const { baseUrl, bridgeAuth, adminBearerAuth, adminHeaderAuth } = await startTestRuntime()
 
     // Open SSE stream BEFORE posting feedback (SSE_POLL_INTERVAL_MS is 60s; zero DB polling used!)
     const sse = await openSseReader(
       `${baseUrl}/api/bridge/v1/signals/stream?topics=user.feedback`,
-      bridgeAuth,
+      adminBearerAuth,
     )
     cleanups.push(async () => sse.close())
 
@@ -451,7 +460,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
   })
 
   it('supports Last-Event-ID / afterSeq catch-up, ack/resolve monotonic idempotency, live update push & server_restarting', async () => {
-    const { baseUrl, bridgeAuth, runtime } = await startTestRuntime()
+    const { baseUrl, bridgeAuth, adminBearerAuth, runtime } = await startTestRuntime()
 
     // Emit 3 signals across different topics
     const sigs: Array<{ seq: number; id: string }> = []
@@ -474,7 +483,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     // Cursor pagination with afterSeq + topics filter
     const page1 = await fetch(
       `${baseUrl}/api/bridge/v1/signals?afterSeq=${sigs[0]!.seq}&topics=agent.custom`,
-      { headers: bridgeAuth },
+      { headers: adminBearerAuth },
     )
     expect(page1.status).toBe(200)
     const page1Json = (await page1.json()) as { signals: Array<{ id: string }>; lastSeq: number }
@@ -483,7 +492,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
 
     // SSE reconnect with Last-Event-ID catches up ONLY seq > sigs[0].seq
     const sse = await openSseReader(`${baseUrl}/api/bridge/v1/signals/stream`, {
-      ...bridgeAuth,
+      ...adminBearerAuth,
       'Last-Event-ID': String(sigs[0]!.seq),
     })
     cleanups.push(async () => sse.close())
@@ -500,7 +509,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     const ack1 = await fetch(`${baseUrl}/api/bridge/v1/signals/${sigs[1]!.id}/ack`, {
       method: 'POST',
       headers: {
-        ...bridgeAuth,
+        ...adminBearerAuth,
         'Content-Type': 'application/json',
         'X-Agent-Id': 'triage-bot',
       },
@@ -523,7 +532,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     // Repeat ack -> idempotent no-op (changed=false)
     const ack2 = await fetch(`${baseUrl}/api/bridge/v1/signals/${sigs[1]!.id}/ack`, {
       method: 'POST',
-      headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+      headers: { ...adminBearerAuth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: 'acked' }),
     })
     expect(ack2.status).toBe(200)
@@ -532,7 +541,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     // Advance acked -> resolved (changed=true)
     const res1 = await fetch(`${baseUrl}/api/bridge/v1/signals/${sigs[1]!.id}/ack`, {
       method: 'POST',
-      headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+      headers: { ...adminBearerAuth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: 'resolved', actorId: 'op_alice', note: 'Fixed in #99' }),
     })
     expect(res1.status).toBe(200)
@@ -548,7 +557,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     // Downgrade resolved -> acked MUST be a no-op (changed=false, status stays resolved)
     const downgrade = await fetch(`${baseUrl}/api/bridge/v1/signals/${sigs[1]!.id}/ack`, {
       method: 'POST',
-      headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+      headers: { ...adminBearerAuth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: 'acked' }),
     })
     expect(downgrade.status).toBe(200)
@@ -559,7 +568,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     // Unknown signal ID -> 404
     const notFound = await fetch(`${baseUrl}/api/bridge/v1/signals/sig_missing/ack`, {
       method: 'POST',
-      headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+      headers: { ...adminBearerAuth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: 'acked' }),
     })
     expect(notFound.status).toBe(404)
@@ -573,9 +582,9 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
   })
 
   it('supports bidirectional threads with richBlocks, isExplicitOperator 403 guards, and anti-self-loop platform_agent replies', async () => {
-    const { baseUrl, bridgeAuth } = await startTestRuntime()
+    const { baseUrl, adminBearerAuth } = await startTestRuntime()
 
-    const sse = await openSseReader(`${baseUrl}/api/bridge/v1/signals/stream`, bridgeAuth)
+    const sse = await openSseReader(`${baseUrl}/api/bridge/v1/signals/stream`, adminBearerAuth)
     cleanups.push(async () => sse.close())
     await sse.readUntil((frames) => frames.some((f) => f.event === 'server_hello'))
 
@@ -730,14 +739,14 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     })
     expect(badIterMsg.status).toBe(403)
 
-    // 3. platform_agent replies via Bridge token -> MUST NOT create self-loop pending signal!
-    const beforeCountRes = await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: bridgeAuth })
+    // 3. platform_agent replies via Admin/Operator token -> MUST NOT create self-loop pending signal!
+    const beforeCountRes = await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: adminBearerAuth })
     const beforeCount = ((await beforeCountRes.json()) as { signals: unknown[] }).signals.length
 
     const agentReplyRes = await fetch(`${baseUrl}/api/container/v1/threads/${thread.id}/messages`, {
       method: 'POST',
       headers: {
-        ...bridgeAuth,
+        ...adminBearerAuth,
         'Content-Type': 'application/json',
         'X-Agent-Id': 'platform-copilot-1',
       },
@@ -780,7 +789,7 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     expect(updatedThread.unreadByUserCount).toBe(1)
 
     // Verify ZERO new signals were inserted in DB (anti-self-loop invariant)
-    const afterCountRes = await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: bridgeAuth })
+    const afterCountRes = await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: adminBearerAuth })
     const afterCount = ((await afterCountRes.json()) as { signals: unknown[] }).signals.length
     expect(afterCount).toBe(beforeCount)
 
@@ -879,14 +888,14 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
 
   it('emits ops.supply_alert platform_signals from Store Outbox webhook intake (excluding webhook_test and duplicates)', async () => {
     const webhookSecret = 'whsec-signal-bus-intake-test'
-    const { baseUrl, bridgeAuth } = await startTestRuntime({
+    const { baseUrl, adminBearerAuth } = await startTestRuntime({
       CONTAINER_RECIPE: SUPPLY_OPS_RECIPE_V1.id,
       SIGNAL_WEBHOOK_SECRET: webhookSecret,
     })
 
     const sse = await openSseReader(
       `${baseUrl}/api/bridge/v1/signals/stream?topics=ops.supply_alert`,
-      bridgeAuth,
+      adminBearerAuth,
     )
     cleanups.push(async () => sse.close())
     await sse.readUntil((frames) => frames.some((f) => f.event === 'server_hello'))
@@ -957,13 +966,13 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     expect(opsSig.idempotencyKey).toBe('intake:evt_ops_live_1')
     expect(opsSig.untrustedTelemetry).toBe(true)
 
-    const listRes = await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: bridgeAuth })
+    const listRes = await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: adminBearerAuth })
     const listJson = (await listRes.json()) as { signals: unknown[] }
     expect(listJson.signals).toHaveLength(1)
   })
 
   it('handles SSE gap catch-up in strict seq ASC order, message idempotency, operator scope=all & projectId ownership guard', async () => {
-    const { baseUrl, bridgeAuth, runtime } = await startTestRuntime()
+    const { baseUrl, bridgeAuth, adminBearerAuth, runtime } = await startTestRuntime()
 
     // Create a project owned by cust_a
     const projRes = await fetch(`${baseUrl}/api/container/v1/projects`, {
@@ -1034,12 +1043,12 @@ describe('Universal Signal Bus & Bidirectional Platform Threads (v1)', () => {
     // Verify SSE gap catch-up: open stream at current head, insert 1 row directly into PG (bypassing bus),
     // then emit next signal via HTTP (creating a seq gap of +2 on the bus) -> SSE catches up BOTH in order!
     const currentList = (await (
-      await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: bridgeAuth })
+      await fetch(`${baseUrl}/api/bridge/v1/signals`, { headers: adminBearerAuth })
     ).json()) as { lastSeq: number }
 
     const sse = await openSseReader(
       `${baseUrl}/api/bridge/v1/signals/stream?afterSeq=${currentList.lastSeq}`,
-      bridgeAuth,
+      adminBearerAuth,
     )
     cleanups.push(async () => sse.close())
     await sse.readUntil((frames) => frames.some((f) => f.event === 'server_hello'))

@@ -1,18 +1,20 @@
 // Provenance-Backed Project Facts Ledger Storage & Flat-Facts Interop (`facts-ledger/store.ts`).
-// Provides atomic JSON persistence, bounded 10-revision value history, querying, and
-// 100% compatible `facts.json` export for `doc-project.json` (`factsFiles`) + `doc_assemble` + `doc_ci`.
+// Provides atomic JSON persistence with serialized in-process mutex + cross-process lockfile,
+// bounded 10-revision value history, querying, and 100% compatible `facts.json` export for
+// `doc-project.json` (`factsFiles`) + `doc_assemble` + `doc_ci`.
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
 import { resolveSafeSandboxFile } from '../doc-assembler.ts'
 import { DOC_PROJECT_FILENAME } from '../doc-engineering-types.ts'
+import { renameFileWithRetry } from '../fetch-cache.ts'
 import { isPathSafelyInsideRoot } from '../path-safety.ts'
+export { withFactsLedgerLock } from './lock.ts'
 
 export const DEFAULT_FACTS_LEDGER_PATH = 'facts-ledger.json'
 export const DEFAULT_FLAT_FACTS_PATH = 'facts.json'
 const MAX_HISTORY_REVISIONS = 10
-
 export const FactAuthoritySchema = z.enum([
   'official_issued',
   'client_confirmed',
@@ -59,7 +61,8 @@ export const FactInputSchema = z.object({
   unit: z.string().trim().min(1).max(40).optional(),
   category: z.string().trim().min(1).max(64).optional(),
   aliases: z.array(z.string().trim().min(1).max(120)).max(30).optional(),
-  authority: FactAuthoritySchema.default('working_assumption'),
+  // Optional on input so partial updates preserve existing authority instead of silently downgrading.
+  authority: FactAuthoritySchema.optional(),
   source: FactSourceSchema.optional(),
   notes: z.string().max(500).optional(),
 })
@@ -95,8 +98,13 @@ export interface ExportFlatFactsResult {
 async function writeAtomicJson(absPath: string, payload: unknown): Promise<void> {
   await mkdir(path.dirname(absPath), { recursive: true })
   const tmpPath = `${absPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}`
-  await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-  await rename(tmpPath, absPath)
+  try {
+    await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+    await renameFileWithRetry(tmpPath, absPath)
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {})
+    throw err
+  }
 }
 
 export async function loadFactsLedger(
@@ -182,7 +190,7 @@ export function upsertFactsInLedger(
         ...(parsed.unit ? { unit: parsed.unit } : {}),
         ...(parsed.category ? { category: parsed.category } : {}),
         ...(parsed.aliases && parsed.aliases.length > 0 ? { aliases: [...new Set(parsed.aliases)] } : {}),
-        authority: parsed.authority,
+        authority: parsed.authority ?? 'working_assumption',
         source: cleanSource,
         updatedAt: now,
         ...(parsed.notes ? { notes: parsed.notes } : {}),
@@ -221,7 +229,7 @@ export function upsertFactsInLedger(
         : existing.aliases
           ? { aliases: existing.aliases }
           : {}),
-      authority: parsed.authority,
+      authority: parsed.authority ?? existing.authority,
       source: cleanSource,
       updatedAt: now,
       ...(parsed.notes !== undefined ? { notes: parsed.notes } : existing.notes ? { notes: existing.notes } : {}),

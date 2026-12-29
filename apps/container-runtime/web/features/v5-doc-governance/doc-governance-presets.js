@@ -6,7 +6,7 @@ export const DOC_CI_RULE_CATALOG = Object.freeze([
     type: 'no_placeholder_tokens',
     defaultId: 'no-placeholder-tokens',
     title: '未替换占位符清理',
-    subtitle: '拦截 TODO / TBD / FIXME / {{...}} / [待补充] 等未完成残留',
+    subtitle: '拦截 [待补充]、TODO、TBD 等未完成占位残留',
     defaultSeverity: 'error',
     defaultOptions: { tokens: [] },
   },
@@ -45,8 +45,8 @@ export const DOC_CI_RULE_CATALOG = Object.freeze([
   {
     type: 'vault_ref_integrity',
     defaultId: 'vault-ref-integrity',
-    title: '个人空间只读引用校验',
-    subtitle: '校验 ref://vault/<id> 引用有效、只读快照完整、不误引内部草稿',
+    title: '个人资料库只读引用校验',
+    subtitle: '校验个人资料库只读引用是否有效、快照完整，防止误引内部草稿',
     defaultSeverity: 'error',
     defaultOptions: { forbidDraftCitation: true, verifyLocalSnapshot: true },
   },
@@ -66,8 +66,8 @@ export const DOC_CI_RULE_CATALOG = Object.freeze([
   {
     type: 'custom_regex',
     defaultId: 'custom-regex-rule',
-    title: '自定义正则质检规则',
-    subtitle: '按项目自定义禁止或必须包含的正则表达式，无需改动平台代码',
+    title: '自定义文本匹配规则',
+    subtitle: '按项目自定义禁止出现或必须包含的关键词或匹配规则，无需改动平台配置',
     defaultSeverity: 'warn',
     defaultOptions: {
       pattern: '内部草稿|机密未审',

@@ -5,7 +5,11 @@ import {
   ModelTokenRequestSchema,
   estimateContainerPricing,
 } from '@agentrouter-top/container-protocol'
-import { isAuthorizedOperator } from '../auth.ts'
+import { isAuthorizedOperator, type CustomerIdentity } from '../auth.ts'
+import {
+  buildOidcErrorRedirectLocation,
+  mapOidcCallbackErrorCode,
+} from '../domains/auth/oidc-helpers.ts'
 import { resolveEffectiveReleaseMode } from '../config.ts'
 import {
   loadSubjectAutoReleaseOverride,
@@ -308,33 +312,73 @@ export async function tryRoutePublicAuth(
     }
 
     if (method === 'GET' && pathname === '/api/container/v1/auth/oidc/login') {
-      const { redirectUrl, setCookie } = await auth.buildOidcLoginRedirect(req)
+      const rawReturnTo = url.searchParams.get('returnTo') ?? url.searchParams.get('return_to')
+      const { redirectUrl, setCookie } = await auth.buildOidcLoginRedirect(req, rawReturnTo)
       res.writeHead(302, {
         Location: redirectUrl,
         'Set-Cookie': setCookie,
+        'Cache-Control': 'no-store',
       })
       res.end()
       return true
     }
 
     if (method === 'GET' && pathname === '/api/container/v1/auth/oidc/callback') {
-      const code = url.searchParams.get('code') ?? ''
-      const state = url.searchParams.get('state') ?? ''
-      if (!code || !state) {
-        throw new HttpError(400, 'invalid_oidc_callback', 'Missing code or state parameter')
+      if (auth.authMode !== 'oidc' || !auth.oidc?.clientId) {
+        throw new HttpError(400, 'oidc_login_unavailable', 'OIDC callback is not configured')
       }
-      const { setCookies } = await auth.handleOidcCallback(req, code, state)
-      res.writeHead(302, {
-        Location: '/',
-        'Set-Cookie': setCookies,
-      })
-      res.end()
-      return true
+      const redirectOidcError = (errorCode: string): true => {
+        res.writeHead(302, {
+          Location: buildOidcErrorRedirectLocation(errorCode),
+          'Set-Cookie': auth.clearOidcTransactionCookieHeader(),
+          'Cache-Control': 'no-store',
+        })
+        res.end()
+        return true
+      }
+      const providerError = url.searchParams.get('error')?.trim()
+      if (providerError) {
+        return redirectOidcError(mapOidcCallbackErrorCode({ providerError }))
+      }
+      const code = url.searchParams.get('code')?.trim() ?? ''
+      const state = url.searchParams.get('state')?.trim() ?? ''
+      if (!code || !state) {
+        return redirectOidcError('oidc_invalid_callback')
+      }
+      try {
+        const { setCookies, returnTo } = await auth.handleOidcCallback(req, code, state)
+        res.writeHead(302, {
+          Location: returnTo,
+          'Set-Cookie': setCookies,
+          'Cache-Control': 'no-store',
+        })
+        res.end()
+        return true
+      } catch (err) {
+        if (err instanceof HttpError && err.code === 'oidc_login_unavailable') {
+          throw err
+        }
+        return redirectOidcError(mapOidcCallbackErrorCode({ err }))
+      }
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/model-tokens') {
-      if (!auth.isBridgeRequest(req)) {
-        await auth.requireCustomerIdentity(req)
+      const opEval = auth.isExplicitOperatorTokenRequest(req)
+      const isOperatorToken = opEval.matched && !opEval.isBridgeToken
+      const isBridge = auth.isBridgeRequest(req) && !(opEval.isBridgeToken && opEval.hadExplicitTokenHeader)
+      let identity: CustomerIdentity | null = null
+      let isGuest = false
+      let isExplicitOperator = false
+      if (!isBridge && !isOperatorToken) {
+        if (opEval.hadExplicitTokenHeader) {
+          throw new HttpError(401, 'unauthorized', 'Invalid operator or admin token')
+        }
+        identity = await auth.requireCustomerIdentity(req)
+        isGuest = await computeIsGuest(ctx, identity)
+        isExplicitOperator = isAuthorizedOperator(identity, isGuest, config.operatorSubjects, {
+          workspaceAccess: store.getWorkspaceAccess(),
+          authMode: auth.authMode,
+        })
       }
       const body = ModelTokenRequestSchema.parse(await readJsonBody(req))
       const modelComputeEnabled = config.container.primitives.some(
@@ -345,6 +389,20 @@ export async function tryRoutePublicAuth(
           403,
           'primitive_disabled',
           'Primitive "model_compute" is disabled for this container',
+        )
+      }
+      if (!isBridge && !isOperatorToken && !isExplicitOperator) {
+        if (isGuest || identity?.subject.startsWith('gst_')) {
+          throw new HttpError(
+            403,
+            'guest_model_token_forbidden',
+            'Guest sessions cannot retrieve shared model gateway credentials',
+          )
+        }
+        throw new HttpError(
+          403,
+          'model_token_operator_required',
+          'Shared model gateway credentials are restricted to authenticated bridge and operator callers',
         )
       }
       if (!config.modelGateway) {
@@ -365,11 +423,16 @@ export async function tryRoutePublicAuth(
           `Requested model "${body.model}" is not in allowedModels`,
         )
       }
-      sendJson(res, 200, {
-        baseUrl: config.modelGateway.baseUrl,
-        apiKey: config.modelGateway.apiKey,
-        allowedModels: config.modelGateway.allowedModels,
-      })
+      sendJson(
+        res,
+        200,
+        {
+          baseUrl: config.modelGateway.baseUrl,
+          apiKey: config.modelGateway.apiKey,
+          allowedModels: config.modelGateway.allowedModels,
+        },
+        { 'Cache-Control': 'no-store' },
+      )
       return true
     }
 

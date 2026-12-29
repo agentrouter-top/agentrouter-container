@@ -5,11 +5,10 @@ import { isActiveProjectLimitError } from '../kit/preview-switcher-kit.js'
 import { setActiveLeftTab, setActiveSpace, state, syncChatAndPreviewProject } from '../modules/state.js'
 import { selectReturningUserState } from '../modules/storefront.js'
 import {
-  STARTER_TEMPLATES,
-  buildStarterTemplateSeed,
-  countTemplatePlaceholders,
-  getStarterTemplateById,
-} from '../modules/templates.js'
+  STARTER_TEMPLATE_CATALOG,
+  getStarterTemplateCatalogById,
+  loadStarterTemplateSeed,
+} from '../modules/templates-loader.js'
 import { stopActiveVoicePlayback } from '../modules/voice-bubble.js'
 import { el, loadRememberedProjectId, rememberActiveProjectId } from './shell-ui.js'
 
@@ -105,8 +104,8 @@ export function createWelcomeView(ctx) {
 
     const items =
       activeCategory === 'all'
-        ? STARTER_TEMPLATES
-        : STARTER_TEMPLATES.filter((t) => t.categoryKey === activeCategory)
+        ? STARTER_TEMPLATE_CATALOG
+        : STARTER_TEMPLATE_CATALOG.filter((t) => t.categoryKey === activeCategory)
 
     gridEl.replaceChildren()
 
@@ -158,7 +157,7 @@ export function createWelcomeView(ctx) {
 
     for (const tpl of items) {
       const isLaunching = state.launchingTemplateId === tpl.id
-      const placeholderCount = countTemplatePlaceholders(tpl.contentMarkdown)
+      const placeholderCount = Number(tpl.placeholderCount) || 0
 
       const card = document.createElement('button')
       card.type = 'button'
@@ -318,7 +317,7 @@ export function createWelcomeView(ctx) {
 
   async function startProjectFromTemplate(templateOrId) {
     const tpl =
-      typeof templateOrId === 'string' ? getStarterTemplateById(templateOrId) : templateOrId
+      typeof templateOrId === 'string' ? getStarterTemplateCatalogById(templateOrId) : templateOrId
     if (!tpl || state.launchingTemplateId) return
     if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
       await ctx.workspaceCanvas.flushUnsavedDraft()
@@ -328,11 +327,16 @@ export function createWelcomeView(ctx) {
     renderWelcomeTemplateGallery()
 
     try {
-      await ctx.ensureGuestAuthenticated()
-      const starterTemplate = buildStarterTemplateSeed(tpl)
+      const [, starterTemplate] = await Promise.all([
+        ctx.ensureGuestAuthenticated(),
+        loadStarterTemplateSeed(templateOrId),
+      ])
+      if (!starterTemplate) {
+        throw new Error('未找到对应范本，请重试')
+      }
 
       const created = await api.createProject({
-        title: tpl.title,
+        title: starterTemplate.templateTitle || tpl.title,
         workflowMode: 'direct',
         intakeData: { entry: 'template_first' },
         starterTemplate,

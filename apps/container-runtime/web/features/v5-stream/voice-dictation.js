@@ -5,6 +5,14 @@
 import { isVoiceCaptureSupported, negotiateAudioMimeType } from '../../modules/voice-recorder.js'
 import { createEl } from './dom-svg.js'
 import {
+  createVoiceMicSwitcherUi,
+  formatHumSuspectedToast,
+  getPreferredMicDeviceId,
+  HUM_SUSPECTED_TOAST,
+  resolveActiveTrackDeviceInfo,
+  setPreferredMicDeviceId,
+} from './voice-mic-devices.js'
+import {
   acquireVoiceMediaStream,
   classifyVoiceCapturePrecheck,
   closeAudioContextSafely,
@@ -30,6 +38,8 @@ export {
   MIC_TRACK_ENDED_TOAST,
   MIC_TRACK_MUTED_TOAST,
   SILENT_MIC_TOAST,
+  HUM_SUSPECTED_TOAST,
+  formatHumSuspectedToast,
 }
 export const MIN_DICTATION_DURATION_MS = 500
 export const MAX_DICTATION_DURATION_MS = 60_000
@@ -61,11 +71,7 @@ export function insertTextAtTextareaCursor(inputEl, rawText, savedSelection = nu
   inputEl.value = nextValue
 
   if (typeof inputEl.setSelectionRange === 'function') {
-    try {
-      inputEl.setSelectionRange(caretPos, caretPos)
-    } catch {
-      // ignore if browser disallows selection update before focus
-    }
+    try { inputEl.setSelectionRange(caretPos, caretPos) } catch { /* ignore */ }
   } else {
     inputEl.selectionStart = caretPos
     inputEl.selectionEnd = caretPos
@@ -84,11 +90,7 @@ export function insertTextAtTextareaCursor(inputEl, rawText, savedSelection = nu
   if (!inputEl.disabled && typeof inputEl.focus === 'function') {
     inputEl.focus()
     if (typeof inputEl.setSelectionRange === 'function') {
-      try {
-        inputEl.setSelectionRange(caretPos, caretPos)
-      } catch {
-        // ignore
-      }
+      try { inputEl.setSelectionRange(caretPos, caretPos) } catch { /* ignore */ }
     }
   }
 
@@ -166,7 +168,11 @@ export function createVoiceDictationController({
   cancelBtn.title = '取消录音 (Esc)'
   cancelBtn.setAttribute('aria-label', '取消录音')
 
-  root.append(voiceBtn, cancelBtn)
+  const micUi = createVoiceMicSwitcherUi({
+    doc, win, createElFn: createEl, hostEl: whisperHostEl || root,
+    onSelected: (dev) => { showToast(`已切换麦克风：「${dev.label}」`, 'info') },
+  })
+  root.append(voiceBtn, cancelBtn, micUi.switchBtn)
 
   // Non-intrusive inline porcelain whisper toast above C3 pill
   let toastEl = null
@@ -185,7 +191,7 @@ export function createVoiceDictationController({
     closeBtn.type = 'button'
     closeBtn.setAttribute('aria-label', '关闭提示')
     closeBtn.addEventListener('click', () => hideToast())
-    toastEl.append(left, closeBtn)
+    toastEl.append(left, micUi.toastSwitchBtn, closeBtn)
     whisperHostEl.appendChild(toastEl)
   }
 
@@ -207,10 +213,12 @@ export function createVoiceDictationController({
     toastEl?.classList.add('hidden')
   }
 
-  function showToast(message, tone = 'warn') {
+  function showToast(message, tone = 'warn', { showMicSwitch = false } = {}) {
     const text = String(message || '').trim()
     if (!text) return
     onNotice?.(text, tone)
+    if (showMicSwitch) { micUi.flagIssue(true); void micUi.refreshDevices() }
+    else micUi.toastSwitchBtn.classList.add('hidden')
     if (!toastEl || !toastMsgEl) return
     if (toastTimer) clearTimeout(toastTimer)
     toastMsgEl.textContent = text
@@ -269,11 +277,7 @@ export function createVoiceDictationController({
   function cleanupSessionAudio(session) {
     if (!session) return
     if (session.audioCapture) {
-      try {
-        session.audioCapture.dispose()
-      } catch {
-        // ignore audio capture dispose error
-      }
+      try { session.audioCapture.dispose() } catch { /* ignore */ }
       session.audioCapture = null
     }
     if (session.prewarmedAudioCtx) {
@@ -314,7 +318,8 @@ export function createVoiceDictationController({
 
     if (mode === 'recording') {
       voiceBtn.disabled = false
-      voiceBtn.title = '点击结束并转写（Esc 取消）'
+      const micLbl = micUi.getActiveLabel()
+      voiceBtn.title = micLbl ? `正在使用「${micLbl}」录音 · 点击结束并转写（Esc 取消）` : '点击结束并转写（Esc 取消）'
       voiceBtn.setAttribute('aria-label', '结束录音并转写')
       if (!labelEl.textContent) {
         labelEl.textContent = '0:00 / 1:00'
@@ -343,18 +348,14 @@ export function createVoiceDictationController({
     onStateChange?.(mode)
   }
 
-  async function submitTranscription(blob, mimeType, durationMs, projectId) {
+  async function submitTranscription(blob, mimeType, durationMs, projectId, deviceLabel = '') {
     if (destroyed || !isEnabled() || isDisabled() || getProjectId() !== projectId) {
       if (mode !== 'idle') setMode('idle')
       return
     }
     const seq = (activeTranscribeSeq += 1)
     if (activeAbortController) {
-      try {
-        activeAbortController.abort()
-      } catch {
-        // ignore
-      }
+      try { activeAbortController.abort() } catch { /* ignore */ }
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null
     activeAbortController = controller
@@ -385,7 +386,9 @@ export function createVoiceDictationController({
       }
       const text = typeof res?.text === 'string' ? res.text.trim() : ''
       if (!text) {
-        showToast(EMPTY_ASR_TOAST, 'info')
+        const lbl = String(deviceLabel || micUi.getActiveLabel() || '').trim()
+        const msg = lbl ? `${EMPTY_ASR_TOAST}（当前麦克风「${lbl}」，可点击切换麦克风）` : EMPTY_ASR_TOAST
+        showToast(msg, 'info', { showMicSwitch: true })
         return
       }
 
@@ -439,7 +442,7 @@ export function createVoiceDictationController({
     const precheck = classifyVoiceCapturePrecheck(wav)
     if (!precheck.ok) {
       setMode('idle')
-      showToast(precheck.toast, 'warn')
+      showToast(precheck.toast, 'warn', { showMicSwitch: precheck.reason === 'mic_hum' || precheck.reason === 'mic_silent' })
       return
     }
 
@@ -452,10 +455,8 @@ export function createVoiceDictationController({
       return
     }
     void submitTranscription(
-      uploadBlob,
-      uploadMime,
-      Math.min(maxDurationMs, durationMs),
-      session.projectId,
+      uploadBlob, uploadMime, Math.min(maxDurationMs, durationMs),
+      session.projectId, wav?.deviceLabel || session.deviceLabel || micUi.getActiveLabel(),
     )
   }
 
@@ -557,9 +558,15 @@ export function createVoiceDictationController({
     setMode('recording')
 
     try {
-      const stream = await acquireVoiceMediaStream(navigator.mediaDevices)
+      const preferredDeviceId = getPreferredMicDeviceId(win)
+      const stream = await acquireVoiceMediaStream(navigator.mediaDevices, { deviceId: preferredDeviceId })
       session.stream = stream
       session.initializing = false
+      const devInfo = resolveActiveTrackDeviceInfo(stream, micUi.getDevices())
+      session.deviceId = devInfo.deviceId
+      session.deviceLabel = devInfo.deviceLabel
+      if (devInfo.deviceLabel) micUi.setActiveLabel(devInfo.deviceLabel)
+      void micUi.refreshDevices()
 
       const isCurrent = activeSession === session
       if (
@@ -708,11 +715,7 @@ export function createVoiceDictationController({
     activeTranscribeSeq += 1
     cancelRecording({ silent: true })
     if (activeAbortController) {
-      try {
-        activeAbortController.abort()
-      } catch {
-        // ignore
-      }
+      try { activeAbortController.abort() } catch { /* ignore */ }
       activeAbortController = null
     }
     if (mode !== 'idle') {
@@ -755,7 +758,12 @@ export function createVoiceDictationController({
     btnEl: voiceBtn,
     meterEl,
     cancelBtnEl: cancelBtn,
+    micSwitchBtnEl: micUi.switchBtn,
+    micMenuEl: micUi.menuEl,
     toastEl,
+    getActiveMicLabel: () => micUi.getActiveLabel(),
+    refreshMicDevices: () => micUi.refreshDevices(),
+    selectMicDevice: (id) => setPreferredMicDeviceId(id, win),
     sync: syncUi,
     getState: () => mode,
     startRecording,
@@ -778,6 +786,7 @@ export function createVoiceDictationController({
       inputEl?.removeEventListener?.('keyup', handleCaptureCursor)
       inputEl?.removeEventListener?.('mouseup', handleCaptureCursor)
       inputEl?.removeEventListener?.('blur', handleCaptureCursor)
+      micUi.destroy()
       toastEl?.remove?.()
     },
   }

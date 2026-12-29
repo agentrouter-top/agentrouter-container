@@ -1,24 +1,18 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { ABP_PROTOCOL_VERSION, type ProjectStatus } from '@agentrouter-top/container-protocol'
 import {
-  ABP_PROTOCOL_VERSION,
-  SandboxAreaSchema,
-  type ProjectStatus,
-} from '@agentrouter-top/container-protocol'
-import {
-  dispatchCanvasFocus,
-  emitFeedbackTraceEvent,
-} from '../domains/feedback/canvas-focus-service.ts'
-import { createBridgeFeedback } from '../domains/feedback/feedback-repo.ts'
-import {
-  normalizeSafeUploadRelativePath,
-  validateSafeNodeName,
-} from '../domains/spaces/tree-crud-schemas.ts'
+  tryRouteBridgeProjectFeedback,
+  tryRouteBridgeTopFeedback,
+} from './bridge-feedback.ts'
+import { evaluateAndRefreshDocCiForPublish } from '../domains/projects/doc-governance-publish-hook.ts'
 import { HttpError } from '../errors.ts'
 import { getTelemetrySummary } from '../telemetry.ts'
 import { tryRouteBridgeArtifacts } from './artifacts.ts'
 import {
-  contentDisposition,
-  decodeHeaderValue,
+  tryRouteBridgeProjectFiles,
+  tryRouteBridgeSpaceFileDownload,
+} from './bridge-files.ts'
+import {
   decodePathParam,
   extractExecutorHeaders,
   extractLeaseEpochHeader,
@@ -29,7 +23,6 @@ import {
   parseTrafficQuery,
   readJsonBody,
   readJsonBodyWithBytes,
-  readRawBody,
   sendJson,
   sendJsonAndMeter,
   type RouteContext,
@@ -97,46 +90,7 @@ export async function routeBridge(
       return
     }
 
-    if (method === 'POST' && pathname === '/api/bridge/v1/feedback') {
-      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
-      const bodyObj =
-        rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
-          ? (rawBody as Record<string, unknown>)
-          : null
-      const candidateProjectId =
-        typeof bodyObj?.projectId === 'string' && bodyObj.projectId.trim()
-          ? bodyObj.projectId.trim()
-          : null
-      const resolvedProject = candidateProjectId
-        ? await store.getProjectOrThrow(candidateProjectId).catch(() => null)
-        : null
-      const result = await createBridgeFeedback(store.pool, {
-        rawBody,
-        agentId,
-        subject: resolvedProject?.subject ?? null,
-      })
-      const event =
-        !result.deduplicated && !result.silent && resolvedProject
-          ? await emitFeedbackTraceEvent(store, {
-              projectId: resolvedProject.id,
-              feedbackId: result.feedback.id,
-              agentId,
-            })
-          : null
-      if (resolvedProject) {
-        await store.recordProjectTrafficAsync(resolvedProject.id, {
-          bridgeEventsBytesIn: reqBytes,
-        })
-      }
-      sendJson(res, result.deduplicated ? 200 : 201, {
-        ok: true,
-        feedback: result.feedback,
-        event,
-        deduplicated: result.deduplicated,
-      })
-      return
-    }
+    if (await tryRouteBridgeTopFeedback(ctx, method, pathname, req, res)) return
 
     if (method === 'GET' && pathname === '/api/bridge/v1/projects') {
       const execMeta = extractExecutorHeaders(req)
@@ -158,20 +112,7 @@ export async function routeBridge(
       return
     }
 
-    const bridgeSpaceFileMatch = pathname.match(/^\/api\/bridge\/v1\/spaces\/files\/([^/]+)\/content$/)
-    if (method === 'GET' && bridgeSpaceFileMatch) {
-      const fileId = decodePathParam(bridgeSpaceFileMatch[1]!)
-      const { meta, bytes } = await store.getSpaceFileForBridge(fileId)
-      res.writeHead(200, {
-        'Content-Type': meta.mimeType,
-        'Content-Length': String(bytes.byteLength),
-        'X-Content-Sha256': meta.sha256,
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Disposition': contentDisposition(meta.filename),
-      })
-      res.end(Buffer.from(bytes))
-      return
-    }
+    if (await tryRouteBridgeSpaceFileDownload(ctx, method, pathname, res)) return
 
     const match = pathname.match(/^\/api\/bridge\/v1\/projects\/([^/]+)(\/.*)?$/)
     if (!match) {
@@ -273,177 +214,7 @@ export async function routeBridge(
       )
     }
 
-    if (method === 'GET' && rest === '/sandbox') {
-      const manifest = await store.getSandboxManifest(projectId)
-      await sendJsonAndMeter(res, 200, manifest, (outBytes) =>
-        store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes }),
-      )
-      return
-    }
-
-    if (method === 'GET' && rest === '/spaces') {
-      const spaces = await store.getProjectSpacesForBridge(projectId)
-      await sendJsonAndMeter(res, 200, spaces, (outBytes) =>
-        store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes }),
-      )
-      return
-    }
-
-    if (method === 'POST' && rest === '/spaces/promote') {
-      const result = await store.promoteProjectFileFromBridge(
-        projectId,
-        await readJsonBody(req),
-        config.maxUploadBytes,
-      )
-      sendJson(res, result.deduplicated ? 200 : 201, result)
-      return
-    }
-
-    const spaceTextReadMatch = rest.match(/^\/space\/files\/([^/]+)\/text$/)
-    if (method === 'GET' && spaceTextReadMatch) {
-      const fileId = decodePathParam(spaceTextReadMatch[1]!)
-      const startLineRaw = url.searchParams.get('startLine')
-      const endLineRaw = url.searchParams.get('endLine')
-      const startLine = startLineRaw ? Number(startLineRaw) : undefined
-      const endLine = endLineRaw ? Number(endLineRaw) : undefined
-      const result = await store.readCloudSpaceTextFile(projectId, fileId, {
-        ...(startLine !== undefined && Number.isFinite(startLine) ? { startLine } : {}),
-        ...(endLine !== undefined && Number.isFinite(endLine) ? { endLine } : {}),
-      })
-      await sendJsonAndMeter(res, 200, result, (outBytes) =>
-        store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes }),
-      )
-      return
-    }
-
-    if (method === 'PUT' && rest === '/space/files') {
-      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const agentLane = headerStr(req, 'x-agent-lane')?.trim() || undefined
-      const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
-      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
-      const result = await store.writeCloudSpaceTextFile(
-        projectId,
-        agentId,
-        rawBody,
-        config.maxUploadBytes,
-        agentLane,
-        config.maxProjectStorageBytes,
-      )
-      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
-      sendJson(res, result.created ? 201 : 200, result)
-      return
-    }
-
-    if (method === 'POST' && rest === '/space/organize') {
-      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
-      const result = await store.organizeProjectFiles(projectId, agentId, rawBody)
-      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
-      sendJson(res, 200, result)
-      return
-    }
-
-    const spaceTextPatchMatch = rest.match(/^\/space\/files\/([^/]+)$/)
-    if (method === 'PATCH' && spaceTextPatchMatch) {
-      const fileId = decodePathParam(spaceTextPatchMatch[1]!)
-      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const agentLane = headerStr(req, 'x-agent-lane')?.trim() || undefined
-      const jsonLimit = Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 8 * 1024 * 1024))
-      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req, jsonLimit)
-      const result = await store.patchCloudSpaceTextFile(
-        projectId,
-        fileId,
-        agentId,
-        rawBody,
-        config.maxUploadBytes,
-        agentLane,
-        config.maxProjectStorageBytes,
-      )
-      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: reqBytes })
-      sendJson(res, 200, result)
-      return
-    }
-
-    const extRefContentMatch = rest.match(/^\/external-refs\/([^/]+)\/files\/([^/]+)\/content$/)
-    if (method === 'GET' && extRefContentMatch) {
-      const refId = decodePathParam(extRefContentMatch[1]!)
-      const fileId = decodePathParam(extRefContentMatch[2]!)
-      const { meta, bytes } = await store.externalRefs.getExternalRefDownload(
-        projectId,
-        refId,
-        fileId,
-      )
-      await store.recordProjectTrafficAsync(projectId, { fileBytesOut: bytes.byteLength })
-      res.writeHead(200, {
-        'Content-Type': meta.mimeType,
-        'Content-Length': String(bytes.byteLength),
-        'X-Content-Sha256': meta.sha256,
-        'X-External-Ref-ReadOnly': '1',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Disposition': contentDisposition(meta.filename),
-      })
-      res.end(Buffer.from(bytes))
-      return
-    }
-
-    const fileContentMatch =
-      rest.match(/^\/sandbox\/files\/([^/]+)\/content$/) ??
-      rest.match(/^\/files\/([^/]+)\/(?:content|download)$/)
-    if (method === 'GET' && fileContentMatch) {
-      const fileId = decodePathParam(fileContentMatch[1]!)
-      const { meta, bytes } = await store.getFileForDownload(projectId, fileId)
-      await store.recordProjectTrafficAsync(projectId, { fileBytesOut: bytes.byteLength })
-      res.writeHead(200, {
-        'Content-Type': meta.mimeType,
-        'Content-Length': String(bytes.byteLength),
-        'X-Content-Sha256': meta.sha256,
-        'Content-Disposition': contentDisposition(meta.filename),
-      })
-      res.end(Buffer.from(bytes))
-      return
-    }
-
-    if (method === 'POST' && (rest === '/sandbox/files' || rest === '/files')) {
-      const bytes = await readRawBody(req, config.maxUploadBytes)
-      const area = SandboxAreaSchema.parse(headerStr(req, 'x-sandbox-area') ?? 'deliverables')
-      const rawPathHeader = decodeHeaderValue(headerStr(req, 'x-sandbox-path') ?? '')
-      const rawFilenameHeader = decodeHeaderValue(headerStr(req, 'x-sandbox-filename') ?? '').trim()
-      const validatedFilenameHeader = rawFilenameHeader
-        ? validateSafeNodeName(rawFilenameHeader, 256)
-        : undefined
-      const relPath = normalizeSafeUploadRelativePath(rawPathHeader, validatedFilenameHeader)
-      const filename =
-        validatedFilenameHeader ?? validateSafeNodeName(relPath.split('/').pop() || 'file', 256)
-      const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
-      const versionHeader = headerStr(req, 'x-sandbox-version')
-      const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
-
-      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const meta = await store.uploadFile({
-        projectId,
-        area,
-        relativePath: relPath,
-        filename,
-        mimeType,
-        version: versionHeader ? decodeHeaderValue(versionHeader) : undefined,
-        uploadedBy: 'agent',
-        agentId,
-        data: bytes,
-        expectedSha256,
-        maxProjectStorageBytes: config.maxProjectStorageBytes,
-      })
-
-      await store.recordProjectTrafficAsync(projectId, { fileBytesIn: bytes.byteLength })
-      const { unchanged, created, ...fileMeta } = meta
-      sendJson(res, unchanged || created === false ? 200 : 201, {
-        file: {
-          ...fileMeta,
-          downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/sandbox/files/${encodeURIComponent(fileMeta.id)}/content`,
-        },
-        ...(unchanged ? { unchanged: true } : {}),
-      })
-      return
-    }
+    if (await tryRouteBridgeProjectFiles(ctx, projectId, method, rest, url, req, res)) return
 
     if (method === 'GET' && rest === '/events') {
       const afterSeq = parseCursor(url, req)
@@ -465,46 +236,7 @@ export async function routeBridge(
       return
     }
 
-    if (method === 'POST' && rest === '/canvas-focus') {
-      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
-      const result = await dispatchCanvasFocus(store, {
-        projectId,
-        agentId,
-        rawBody,
-      })
-      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
-      sendJson(res, 200, result)
-      return
-    }
-
-    if (method === 'POST' && rest === '/feedback') {
-      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
-      const project = await store.getProjectOrThrow(projectId)
-      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
-      const result = await createBridgeFeedback(store.pool, {
-        rawBody,
-        urlProjectId: projectId,
-        agentId,
-        subject: project.subject,
-      })
-      const event =
-        !result.deduplicated && !result.silent
-          ? await emitFeedbackTraceEvent(store, {
-              projectId: project.id,
-              feedbackId: result.feedback.id,
-              agentId,
-            })
-          : null
-      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
-      sendJson(res, result.deduplicated ? 200 : 201, {
-        ok: true,
-        feedback: result.feedback,
-        event,
-        deduplicated: result.deduplicated,
-      })
-      return
-    }
+    if (await tryRouteBridgeProjectFeedback(ctx, projectId, method, rest, req, res)) return
 
     if (method === 'POST' && rest === '/events') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
@@ -526,11 +258,12 @@ export async function routeBridge(
     if (method === 'POST' && rest === '/deliverables') {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const docCiSummary = await evaluateAndRefreshDocCiForPublish(store, { projectId, rawBody })
       const result = await store.publishDeliverables(projectId, agentId, rawBody)
       await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       accessGate.clearTurnInFlight(projectId)
       businessSyncReporter.notifyMutation()
-      sendJson(res, 201, result)
+      sendJson(res, 201, docCiSummary ? { ...result, docCiSummary } : result)
       return
     }
 

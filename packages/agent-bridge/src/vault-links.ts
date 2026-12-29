@@ -39,6 +39,10 @@ const DRAFT_AUTHORITY_RE =
 const OFFICIAL_AUTHORITY_RE =
   /(?:^|[\s/_\-.])(official|official_issued|issued|final|policy|standard|iso[-_]?\d+|gb[-_/]?\d+)(?:$|[\s/_\-.])|正式版|印发|定稿|规范|管理制度|标准/i
 
+export interface UpsertVaultLinkOptions {
+  forceOverwrite?: boolean
+}
+
 /** Validate a relative sandbox path lexically (no traversal, no absolute/drive prefix, no NUL). */
 export function assertCleanSandboxRelPath(raw: string): string {
   const trimmed = raw.trim()
@@ -77,22 +81,62 @@ export function computeSha256Hex(data: Uint8Array | string): string {
   return createHash('sha256').update(data).digest('hex')
 }
 
-/** Deterministically slugify a candidate string into a valid `VaultLinkEntry.id`. */
+/**
+ * Deterministically slugify a candidate string into a valid `VaultLinkEntry.id`.
+ * Whenever non-ASCII characters (e.g. CJK) were stripped, always append `-${hash8}` so distinct
+ * filenames sharing ASCII digits/tokens (like `"2026年A.pdf"` vs `"2026年B.pdf"`) never collide.
+ */
 export function slugifyVaultLinkId(raw: string): string {
   const trimmed = raw.trim()
   const base = path.posix.basename(trimmed.replace(/\\/g, '/'))
   const withoutExt = base.replace(/\.[A-Za-z0-9]{1,10}$/, '')
+  const hasNonAscii = /[^\x00-\x7f]/.test(withoutExt)
   const ascii = withoutExt
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^[-_.]+|[-_.]+$/g, '')
     .slice(0, 80)
 
+  const hash8 = computeSha256Hex(trimmed || randomUUID()).slice(0, 8)
   if (ascii && VAULT_LINK_ID_RE.test(ascii)) {
+    if (hasNonAscii) {
+      const prefix = ascii.slice(0, 71).replace(/[-_.]+$/, '')
+      return prefix ? `${prefix}-${hash8}` : `vault-${hash8}`
+    }
     return ascii
   }
-  const hash8 = computeSha256Hex(trimmed || randomUUID()).slice(0, 8)
   return `vault-${hash8}`
+}
+
+/** Determine whether two vault link entries refer to distinct underlying files/paths. */
+export function isDifferentVaultSource(
+  existing: Pick<VaultLinkEntry, 'vaultFileId' | 'vaultPath'>,
+  incoming: Pick<VaultLinkEntry, 'vaultFileId' | 'vaultPath'>,
+): boolean {
+  if (existing.vaultFileId || incoming.vaultFileId) {
+    if (existing.vaultFileId !== incoming.vaultFileId) return true
+  }
+  if (existing.vaultPath && incoming.vaultPath && existing.vaultPath !== incoming.vaultPath) {
+    return true
+  }
+  if (
+    !existing.vaultFileId &&
+    !incoming.vaultFileId &&
+    (existing.vaultPath || incoming.vaultPath) &&
+    existing.vaultPath !== incoming.vaultPath
+  ) {
+    return true
+  }
+  return false
+}
+
+export function formatVaultSourceLabel(
+  entry: Pick<VaultLinkEntry, 'vaultFileId' | 'vaultPath'>,
+): string {
+  const parts: string[] = []
+  if (entry.vaultFileId) parts.push(`vaultFileId=${entry.vaultFileId}`)
+  if (entry.vaultPath) parts.push(`vaultPath=${entry.vaultPath}`)
+  return parts.length > 0 ? parts.join(', ') : '(unspecified source)'
 }
 
 /** Map tool-level vault scopes to `VaultLinkEntrySchema['vaultScope']`. */
@@ -252,6 +296,7 @@ export async function upsertVaultLinkEntry(
   sandboxDir: string,
   rawEntry: VaultLinkEntry,
   vaultLinksPath = VAULT_LINKS_FILENAME,
+  options?: UpsertVaultLinkOptions,
 ): Promise<{ vaultLinksPath: string; manifest: VaultLinksFile; entry: VaultLinkEntry; replaced: boolean }> {
   const entry = VaultLinkEntrySchema.parse({ ...rawEntry, readOnly: true })
   const root = path.resolve(sandboxDir)
@@ -260,6 +305,12 @@ export async function upsertVaultLinkEntry(
   const existingIdx = nextLinks.findIndex((item) => item.id === entry.id)
   const replaced = existingIdx >= 0
   if (replaced) {
+    const existing = nextLinks[existingIdx]!
+    if (!options?.forceOverwrite && isDifferentVaultSource(existing, entry)) {
+      throw new Error(
+        `Refusing to overwrite existing vault link "${entry.id}" pointing to a different source (${formatVaultSourceLabel(existing)} vs ${formatVaultSourceLabel(entry)}). Pass forceOverwrite: true or choose a distinct id.`,
+      )
+    }
     nextLinks[existingIdx] = entry
   } else {
     nextLinks.push(entry)

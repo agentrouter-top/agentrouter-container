@@ -1,7 +1,9 @@
 // Frontmatter extractor and deterministic inline Markdown run parser.
 // Supports **bold**, *italic*, ***bold+italic***, ~~strike~~, `code`, [label](url),
-// and backslash escapes without catastrophic regex backtracking.
+// inline `<br>` / `<br/>` hard breaks, and backslash escapes without regex backtracking.
 import type { FrontmatterMeta, InlineRun } from './types.ts'
+
+const HTML_BR_RE = /^<br\s*\/?>/i
 
 function unquoteYamlValue(raw: string): string {
   const trimmed = raw.trim()
@@ -89,13 +91,21 @@ function pushTextRun(out: InlineRun[], text: string, flags: InlineStyleFlags, co
   })
 }
 
+function trimTrailingSpacesBeforeBreak(out: InlineRun[]): void {
+  const prev = out[out.length - 1]
+  if (!prev || prev.kind !== 'text' || prev.code) return
+  const trimmed = prev.text.replace(/[ \t]+$/, '')
+  if (trimmed.length === 0) out.pop()
+  else prev.text = trimmed
+}
+
 export function parseInlineRuns(text: string, flags: InlineStyleFlags = {}): InlineRun[] {
   const out: InlineRun[] = []
   let i = 0
   const len = text.length
 
   while (i < len) {
-    if (text[i] === '\\' && i + 1 < len && /[\\`*_{}[\]()#+\-.!~|]/.test(text[i + 1]!)) {
+    if (text[i] === '\\' && i + 1 < len && /[\\`*_{}[\]()#+\-.!~|<>]/.test(text[i + 1]!)) {
       pushTextRun(out, text[i + 1]!, flags)
       i += 2
       continue
@@ -106,6 +116,17 @@ export function parseInlineRuns(text: string, flags: InlineStyleFlags = {}): Inl
       if (end > i + 1) {
         pushTextRun(out, text.slice(i + 1, end), flags, true)
         i = end + 1
+        continue
+      }
+    }
+
+    if (text[i] === '<') {
+      const brMatch = HTML_BR_RE.exec(text.slice(i, i + 12))
+      if (brMatch) {
+        trimTrailingSpacesBeforeBreak(out)
+        out.push({ kind: 'break' })
+        i += brMatch[0].length
+        while (i < len && (text[i] === ' ' || text[i] === '\t')) i += 1
         continue
       }
     }
@@ -178,5 +199,5 @@ export function parseInlineRuns(text: string, flags: InlineStyleFlags = {}): Inl
 }
 
 export function runsToPlainText(runs: readonly InlineRun[]): string {
-  return runs.map((r) => r.text).join('')
+  return runs.map((r) => (r.kind === 'break' ? '\n' : r.text)).join('')
 }

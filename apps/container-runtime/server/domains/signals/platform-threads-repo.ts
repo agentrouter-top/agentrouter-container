@@ -65,6 +65,17 @@ export interface ThreadCallerContext {
   projectAccess?: ProjectAccessContext
 }
 
+function assertThreadCallerPrivilege(caller: ThreadCallerContext): boolean {
+  if (caller.mode === 'bridge_admin' && !caller.isExplicitOperator) {
+    throw new HttpError(
+      403,
+      'operator_forbidden',
+      'Explicit operator/admin authorization is required for privileged platform thread operations',
+    )
+  }
+  return caller.isExplicitOperator === true
+}
+
 // ---- List Threads ---------------------------------------------------------------------------------------
 
 export async function listPlatformThreads(
@@ -74,7 +85,7 @@ export async function listPlatformThreads(
 ): Promise<ListPlatformThreadsResponse> {
   await ensureSignalBusSchema(pool)
 
-  const isPrivileged = caller.isExplicitOperator || caller.isAdminOrBridge
+  const isPrivileged = assertThreadCallerPrivilege(caller)
   if (!isPrivileged) {
     if (query.scope === 'all' || (query.subject && query.subject !== caller.subject)) {
       throw new HttpError(
@@ -101,8 +112,8 @@ export async function listPlatformThreads(
     conditions.push(CUSTOMER_VISIBLE_THREAD_SQL)
   } else if (query.subject) {
     conditions.push(`subject = ${pushParam(query.subject)}`)
-    viewingPlatformInbox = caller.isAdminOrBridge || query.subject !== caller.subject
-  } else if (query.scope === 'all' || (caller.isAdminOrBridge && query.scope !== 'mine')) {
+    viewingPlatformInbox = (isPrivileged && caller.isAdminOrBridge) || query.subject !== caller.subject
+  } else if (query.scope === 'all' || (isPrivileged && caller.isAdminOrBridge && query.scope !== 'mine')) {
     viewingPlatformInbox = true
   } else {
     conditions.push(`subject = ${pushParam(caller.subject)}`)
@@ -154,7 +165,7 @@ export async function createPlatformThread(
 ): Promise<CreatePlatformThreadResponse> {
   const { caller } = options
   const parsed = CreatePlatformThreadRequestSchema.parse(options.rawBody)
-  const isPrivileged = caller.isExplicitOperator || caller.isAdminOrBridge
+  const isPrivileged = assertThreadCallerPrivilege(caller)
 
   // Strict Operator Gate (CONTRACT.md §2.3)
   const requiresOperator =
@@ -442,14 +453,14 @@ export async function getPlatformThreadMessages(
   }
 
   const threadSubject = String(threadRow.subject)
-  const isPrivileged = caller.isExplicitOperator || caller.isAdminOrBridge
+  const isPrivileged = assertThreadCallerPrivilege(caller)
   if (!isPrivileged) {
     await assertCustomerCanReadThread(pool, threadRow, caller.subject)
   }
 
   if (query.markRead) {
     let updateSql: string
-    if (caller.isAdminOrBridge || (caller.isExplicitOperator && caller.subject !== threadSubject)) {
+    if ((isPrivileged && caller.isAdminOrBridge) || (caller.isExplicitOperator && caller.subject !== threadSubject)) {
       updateSql = `UPDATE platform_threads
                    SET unread_by_platform_count = 0, updated_at = date_trunc('milliseconds', NOW())
                    WHERE id = $1 RETURNING *`
@@ -502,7 +513,7 @@ export async function postPlatformThreadMessage(
 ): Promise<PostPlatformThreadMessageResponse> {
   const { caller, threadId } = options
   const parsed = PostPlatformThreadMessageRequestSchema.parse(options.rawBody)
-  const isPrivileged = caller.isExplicitOperator || caller.isAdminOrBridge
+  const isPrivileged = assertThreadCallerPrivilege(caller)
 
   // Strict RBAC guard for non-operator customers (CONTRACT.md §2.1 & §4)
   if (!isPrivileged) {

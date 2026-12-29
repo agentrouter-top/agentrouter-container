@@ -14,6 +14,14 @@ import {
   SILENT_MIC_PEAK_RMS,
   stopMediaStreamTracks,
 } from '../v5-stream/voice-pcm-capture.js'
+import {
+  analyzeSpeechVsHumSignal,
+  getPreferredMicDeviceId,
+  publishMeetingMicState,
+  registerMeetingMicSwitcher,
+  resolveActiveTrackDeviceInfo,
+  setPreferredMicDeviceId,
+} from '../v5-stream/voice-mic-devices.js'
 
 export const DEFAULT_CHUNK_DURATION_SEC = 45
 export const DEFAULT_SILENCE_ALERT_SEC = 10
@@ -48,8 +56,12 @@ export function createMeetingAudioEngine({
   initialOffsetMs = 0,
   onChunkReady = null,
   onLevel = null,
+  deviceId = '',
   onSilenceWarning = null,
   onSilenceCleared = null,
+  onHumWarning = null,
+  onHumCleared = null,
+  onDeviceChange = null,
   onInterrupted = null,
   onError = null,
 } = {}) {
@@ -78,6 +90,14 @@ export function createMeetingAudioEngine({
   let latestRmsAt = 0
   let silenceAccumMs = 0
   let silenceAlertActive = false
+  let preferredDeviceId = String(deviceId || '').trim()
+  let activeDeviceId = ''
+  let activeDeviceLabel = ''
+  let humWindowBuffers = []
+  let humWindowSamples = 0
+  let lastHumCheckAt = 0
+  let humAlertActive = false
+  let unregisterSwitcher = null
   let lastMeterTs = 0
   let meterRafId = null
   let meterTimerId = null
@@ -159,10 +179,78 @@ export function createMeetingAudioEngine({
     return enqueueEmitChunk(buffers, emitSeq, emitOffsetMs, sampleRate, reason)
   }
 
+  function resetHumDetector({ clearPublished = false } = {}) {
+    humWindowBuffers = []
+    humWindowSamples = 0
+    lastHumCheckAt = 0
+    if (humAlertActive) {
+      humAlertActive = false
+      onHumCleared?.()
+    }
+    if (clearPublished) publishMeetingMicState({ humSuspected: false, zcrPerSec: 0 })
+  }
+
+  function inspectHumWindow(rawFrame) {
+    if (state !== 'recording' || !rawFrame || rawFrame.length === 0) return
+    const copy = new Float32Array(rawFrame.length)
+    copy.set(rawFrame)
+    humWindowBuffers.push(copy)
+    humWindowSamples += copy.length
+    const maxSamples = Math.max(sampleRate * 3, Math.round(sampleRate * 3.5))
+    while (humWindowSamples > maxSamples && humWindowBuffers.length > 1) {
+      const dropped = humWindowBuffers.shift()
+      humWindowSamples -= dropped.length
+    }
+    const minAnalyzeSamples = Math.round(sampleRate * 2.0)
+    const now = Date.now()
+    if (humWindowSamples < minAnalyzeSamples || (lastHumCheckAt > 0 && now - lastHumCheckAt < 1200)) return
+    lastHumCheckAt = now
+    const analysis = analyzeSpeechVsHumSignal(humWindowBuffers, sampleRate, { minDurationSec: 1.8 })
+    if (analysis.humSuspected) {
+      const wasActive = humAlertActive
+      humAlertActive = true
+      publishMeetingMicState({
+        active: true, deviceId: activeDeviceId, deviceLabel: activeDeviceLabel,
+        humSuspected: true, zcrPerSec: analysis.zcrPerSec,
+      })
+      if (!wasActive) {
+        onHumWarning?.({ ...analysis, deviceId: activeDeviceId, deviceLabel: activeDeviceLabel })
+        onSilenceWarning?.({
+          silentSeconds: Math.max(1, Math.round(analysis.durationSec)),
+          trackMuted: Boolean(audioTrack?.muted),
+          humSuspected: true, zcrPerSec: analysis.zcrPerSec,
+          deviceId: activeDeviceId, deviceLabel: activeDeviceLabel, reason: 'low_zcr_hum',
+        })
+      }
+    } else if (humAlertActive && latestRms >= SILENT_MIC_PEAK_RMS) {
+      humAlertActive = false
+      publishMeetingMicState({ humSuspected: false, zcrPerSec: analysis.zcrPerSec })
+      onHumCleared?.()
+      if (!silenceAlertActive) onSilenceCleared?.()
+    }
+  }
+
+  function resolveEffectiveDeviceId(overrideId = '') {
+    return String(overrideId || preferredDeviceId || getPreferredMicDeviceId(w) || '').trim()
+  }
+
+  function syncActiveTrackInfo(stream) {
+    const info = resolveActiveTrackDeviceInfo(stream)
+    activeDeviceId = info.deviceId || resolveEffectiveDeviceId()
+    activeDeviceLabel = info.deviceLabel
+    publishMeetingMicState({
+      active: state === 'recording' || state === 'paused',
+      deviceId: activeDeviceId, deviceLabel: activeDeviceLabel,
+      humSuspected: humAlertActive,
+    })
+    onDeviceChange?.({ deviceId: activeDeviceId, deviceLabel: activeDeviceLabel })
+  }
+
   function ingestPcmFrame(rawFrame) {
     if ((!acceptingPcm && state !== 'recording') || !rawFrame || rawFrame.length === 0) return
     latestRms = computeRmsAndPeak(rawFrame).rms
     latestRmsAt = Date.now()
+    inspectHumWindow(rawFrame)
     let cursor = 0
     while (cursor < rawFrame.length) {
       const take = Math.min(targetInputSamples - pendingSamples, rawFrame.length - cursor)
@@ -231,7 +319,10 @@ export function createMeetingAudioEngine({
         }
       } else {
         silenceAccumMs = 0
-        if (silenceAlertActive) { silenceAlertActive = false; onSilenceCleared?.() }
+        if (silenceAlertActive) {
+          silenceAlertActive = false
+          if (!humAlertActive) onSilenceCleared?.()
+        }
       }
     }
 
@@ -339,20 +430,26 @@ export function createMeetingAudioEngine({
     ctx.onstatechange = () => { if (ctx.state === 'interrupted') handleRuntimeInterrupt('audio_interrupted') }
   }
 
-  async function start({ prewarmedCtx = null, seqOverride = null, offsetMsOverride = null } = {}) {
+  async function start({ prewarmedCtx = null, seqOverride = null, offsetMsOverride = null, deviceId: startDeviceId = '' } = {}) {
     if (state === 'recording') return true
+    if (startDeviceId) preferredDeviceId = String(startDeviceId).trim()
     if (Number.isFinite(Number(seqOverride))) nextSeq = Math.max(0, Math.floor(Number(seqOverride)))
     if (Number.isFinite(Number(offsetMsOverride))) totalOffsetMs = Math.max(0, Math.round(Number(offsetMsOverride)))
     const ctx = prewarmedCtx || prewarmAudioContext(w)
     if (!ctx) throw new Error('当前浏览器不支持网页录音，请改用「导入手机录音」')
     try {
       const mediaDevices = w?.navigator?.mediaDevices || globalThis.navigator?.mediaDevices
-      const stream = await acquireVoiceMediaStream(mediaDevices)
+      const targetDeviceId = resolveEffectiveDeviceId(startDeviceId)
+      const stream = await acquireVoiceMediaStream(mediaDevices, { deviceId: targetDeviceId })
       audioCtx = ctx
       streamHolder = { stream }
       if (audioCtx.state === 'suspended') await audioCtx.resume?.().catch(() => {})
       silenceAccumMs = 0; silenceAlertActive = false; latestRms = 0; latestRmsAt = 0; acceptingPcm = true; state = 'recording'
+      resetHumDetector({ clearPublished: true })
       await attachGraph(audioCtx, stream)
+      syncActiveTrackInfo(stream)
+      unregisterSwitcher?.()
+      unregisterSwitcher = registerMeetingMicSwitcher(switchDevice)
       bindLifecycle()
       void acquireWakeLock()
       startMeterLoop()
@@ -367,6 +464,7 @@ export function createMeetingAudioEngine({
   async function pause() {
     if (state !== 'recording') return false
     state = 'pausing'; silenceAccumMs = 0
+    resetHumDetector({ clearPublished: true })
     if (silenceAlertActive) { silenceAlertActive = false; onSilenceCleared?.() }
     stopMeterLoop()
     await drainWorklet('pause', 120)
@@ -385,11 +483,12 @@ export function createMeetingAudioEngine({
       const freshCtx = prewarmAudioContext(w)
       if (!freshCtx) throw new Error('无法恢复麦克风连接，请刷新后继续录音')
       const mediaDevices = w?.navigator?.mediaDevices || globalThis.navigator?.mediaDevices
-      const stream = await acquireVoiceMediaStream(mediaDevices)
+      const stream = await acquireVoiceMediaStream(mediaDevices, { deviceId: resolveEffectiveDeviceId() })
       audioCtx = freshCtx; streamHolder = { stream }
       if (audioCtx.state === 'suspended') await audioCtx.resume?.().catch(() => {})
       acceptingPcm = true; state = 'recording'
       await attachGraph(audioCtx, stream)
+      syncActiveTrackInfo(stream)
     } else {
       if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') await audioCtx.resume?.().catch(() => {})
       acceptingPcm = true; state = 'recording'
@@ -410,13 +509,47 @@ export function createMeetingAudioEngine({
     acceptingPcm = false; state = 'stopped'
     await releaseWakeLock()
     const pendingDone = flushPendingBuffer({ force: true, reason: 'stop' })
+    unregisterSwitcher?.(); unregisterSwitcher = null
+    resetHumDetector({ clearPublished: true })
+    publishMeetingMicState({ active: false, humSuspected: false })
     teardownGraph({ closeContext: true, stopTracks: true })
     await pendingDone
     return { emittedChunks: nextSeq, totalOffsetMs }
   }
 
+  async function switchDevice(nextDeviceId) {
+    preferredDeviceId = setPreferredMicDeviceId(nextDeviceId, w)
+    if (state !== 'recording') {
+      publishMeetingMicState({ deviceId: preferredDeviceId })
+      return true
+    }
+    const mediaDevices = w?.navigator?.mediaDevices || globalThis.navigator?.mediaDevices
+    const nextStream = await acquireVoiceMediaStream(mediaDevices, { deviceId: preferredDeviceId })
+    const prevStreamHolder = streamHolder
+    streamHolder = { stream: nextStream }
+    if (audioTrack) audioTrack.onended = null
+    disconnectSafe(sourceNode); sourceNode = null
+    stopMediaStreamTracks(prevStreamHolder)
+    if (audioCtx && audioCtx.state !== 'closed') {
+      sourceNode = audioCtx.createMediaStreamSource(nextStream)
+      if (analyser) sourceNode.connect(analyser)
+      if (workletNode) sourceNode.connect(workletNode)
+      else if (scriptNode) sourceNode.connect(scriptNode)
+    }
+    audioTrack = (typeof nextStream.getAudioTracks === 'function' ? nextStream.getAudioTracks()[0] : null) || null
+    if (audioTrack) audioTrack.onended = () => handleRuntimeInterrupt('track_ended')
+    silenceAccumMs = 0
+    if (silenceAlertActive) { silenceAlertActive = false; onSilenceCleared?.() }
+    resetHumDetector({ clearPublished: true })
+    syncActiveTrackInfo(nextStream)
+    return true
+  }
+
   function destroy() {
     acceptingPcm = false; state = 'stopped'; pendingBuffers = []; pendingSamples = 0
+    unregisterSwitcher?.(); unregisterSwitcher = null
+    resetHumDetector({ clearPublished: true })
+    publishMeetingMicState({ active: false, humSuspected: false })
     unbindLifecycle(); void releaseWakeLock(); teardownGraph({ closeContext: true, stopTracks: true })
   }
 
@@ -425,6 +558,9 @@ export function createMeetingAudioEngine({
     getState: () => state,
     getNextSeq: () => nextSeq,
     getElapsedMs: () => totalOffsetMs + (pendingSamples > 0 ? Math.round((pendingSamples / sampleRate) * 1000) : 0),
+    switchDevice,
+    getActiveDevice: () => ({ deviceId: activeDeviceId, deviceLabel: activeDeviceLabel }),
+    getHumAlertActive: () => humAlertActive,
     getSilenceAlertActive: () => silenceAlertActive,
   }
 }

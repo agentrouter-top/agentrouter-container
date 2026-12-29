@@ -12,12 +12,70 @@ import { docCiMessages as msg } from './messages.ts'
 import {
   FENCE_RE,
   NUMERIC_ASSERTION_RE,
+  extractUnitHintFromLabel,
   makeSnippet,
   normalizeNumericValue,
+  numericValuesEqual,
   pushDocCiFinding,
+  stripMarkdownInlineForScan,
+  stripPlaceholderTokens,
   type DocCiRuleContext,
   type NormalizedDocCiDocument,
 } from './shared.ts'
+
+const MD_TABLE_ROW_RE = /^\s*\|(.+)\|\s*$/
+const MD_TABLE_SEP_RE = /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/
+const BARE_NUMBER_RE = /^-?\d+(?:,\d{3})*(?:\.\d+)?$/
+const SINGLE_NUMERIC_CELL_RE =
+  /^-?\d+(?:,\d{3})*(?:\.\d+)?\s*(?:万元|亿元|人民币元|元|%|个?工作日|自然日|个月|个|台|套|项|天|小时|ms|s|GB|TB|MB|Mbps|Gbps|年|月|人)?$/
+
+function extractLineAssertions(
+  scanLine: string,
+  tableHeaders: readonly string[] | null,
+): Array<{ label: string; rawVal: string }> {
+  const pairs: Array<{ label: string; rawVal: string }> = []
+
+  const tableMatch = MD_TABLE_ROW_RE.exec(scanLine)
+  if (tableMatch) {
+    const cells = tableMatch[1]!.split('|').map((c) => c.trim())
+    for (let c = 0; c < cells.length; c += 1) {
+      const cell = cells[c]!
+      if (!cell) continue
+      for (const m of cell.matchAll(NUMERIC_ASSERTION_RE)) {
+        const label = (m[1] ?? '').trim()
+        const parenHint = m[2] ? extractUnitHintFromLabel(`(${m[2]})`) : null
+        let rawVal = (m[3] ?? '').trim()
+        if (parenHint && BARE_NUMBER_RE.test(rawVal)) rawVal = `${rawVal}${parenHint}`
+        if (label && rawVal) pairs.push({ label, rawVal })
+      }
+      if (c + 1 < cells.length) {
+        const nextCell = cells[c + 1]!
+        if (
+          /^[\u4e00-\u9fffA-Za-z][A-Za-z0-9_\-\u4e00-\u9fff（）()\s]{1,28}$/.test(cell) &&
+          SINGLE_NUMERIC_CELL_RE.test(nextCell)
+        ) {
+          const cleanLabel = cell.replace(/[（(][^）)]*[）)]/g, '').trim()
+          const labelUnit = extractUnitHintFromLabel(cell)
+          const colUnit = tableHeaders?.[c + 1] ? extractUnitHintFromLabel(tableHeaders[c + 1]!) : null
+          const unitHint = labelUnit ?? colUnit
+          const effectiveVal =
+            unitHint && BARE_NUMBER_RE.test(nextCell) ? `${nextCell}${unitHint}` : nextCell
+          if (cleanLabel) pairs.push({ label: cleanLabel, rawVal: effectiveVal })
+        }
+      }
+    }
+    return pairs
+  }
+
+  for (const m of scanLine.matchAll(NUMERIC_ASSERTION_RE)) {
+    const label = (m[1] ?? '').trim()
+    const parenHint = m[2] ? extractUnitHintFromLabel(`(${m[2]})`) : null
+    let rawVal = (m[3] ?? '').trim()
+    if (parenHint && BARE_NUMBER_RE.test(rawVal)) rawVal = `${rawVal}${parenHint}`
+    if (label && rawVal) pairs.push({ label, rawVal })
+  }
+  return pairs
+}
 
 export function runNumericConsistency(
   ruleId: string,
@@ -57,19 +115,36 @@ export function runNumericConsistency(
 
   for (const f of files) {
     let inFence = false
+    let activeTableHeaders: string[] | null = null
+
     for (let i = 0; i < f.lines.length; i += 1) {
       const lineNo = i + 1
       const line = f.lines[i]!
       if (FENCE_RE.test(line)) {
         inFence = !inFence
+        activeTableHeaders = null
         continue
       }
       if (inFence) continue
 
-      for (const m of line.matchAll(NUMERIC_ASSERTION_RE)) {
-        const label = (m[1] ?? '').trim()
-        const rawVal = (m[2] ?? '').trim()
-        if (!label || !rawVal) continue
+      // Strip placeholders BEFORE numeric scanning so `[待替换：15人]` vs `[待替换：2026年]`
+      // never triggers hallucinated contradictions, and normalize Markdown bold/emphasis.
+      const scanLine = stripMarkdownInlineForScan(stripPlaceholderTokens(line))
+
+      if (MD_TABLE_SEP_RE.test(scanLine)) continue
+      const rowMatch = MD_TABLE_ROW_RE.exec(scanLine)
+      if (rowMatch) {
+        const nextLine = f.lines[i + 1]
+        if (nextLine !== undefined && MD_TABLE_SEP_RE.test(nextLine)) {
+          activeTableHeaders = rowMatch[1]!.split('|').map((c) => c.trim())
+          continue
+        }
+      } else {
+        activeTableHeaders = null
+      }
+
+      const assertions = extractLineAssertions(scanLine, activeTableHeaders)
+      for (const { label, rawVal } of assertions) {
         const normVal = normalizeNumericValue(rawVal)
 
         // Exact key match first, then suffix match for CJK prose without spaces (e.g. "本方案预算上限：520万元")
@@ -86,7 +161,7 @@ export function runNumericConsistency(
         }
 
         if (expected !== undefined) {
-          if (normVal !== normalizeNumericValue(expected)) {
+          if (!numericValuesEqual(rawVal, expected)) {
             pushDocCiFinding(findings, ctx, {
               ruleId,
               rule: 'numeric_consistency',
@@ -113,7 +188,7 @@ export function runNumericConsistency(
             file: f.label,
             line: lineNo,
           })
-        } else if (prior.normValue !== normVal) {
+        } else if (!numericValuesEqual(prior.rawValue, rawVal)) {
           pushDocCiFinding(findings, ctx, {
             ruleId,
             rule: 'numeric_consistency',

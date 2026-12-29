@@ -162,7 +162,7 @@ export function buildInlineImageDrawingXml(opts: {
 
   return (
     `<w:p>` +
-    `<w:pPr><w:jc w:val="center"/><w:keepNext/><w:spacing w:before="140" w:after="60"/></w:pPr>` +
+    `<w:pPr><w:keepNext/><w:keepLines/><w:widowControl/><w:spacing w:before="140" w:after="60"/><w:jc w:val="center"/></w:pPr>` +
     `<w:r><w:drawing>` +
     `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
     `<wp:extent cx="${opts.widthEmu}" cy="${opts.heightEmu}"/>` +

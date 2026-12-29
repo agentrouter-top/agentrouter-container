@@ -714,8 +714,15 @@ export async function ackPlatformSignal(
   pool: Pool,
   signalId: string,
   rawBody: unknown,
-  options: { defaultActorId?: string; eventsBus?: EventEmitter } = {},
+  options: { defaultActorId?: string; eventsBus?: EventEmitter; callerAuth?: SignalCallerAuth } = {},
 ): Promise<AckPlatformSignalResponse> {
+  if (options.callerAuth === 'bridge') {
+    throw new HttpError(
+      403,
+      'operator_forbidden',
+      'BRIDGE_TOKEN callers cannot acknowledge or resolve platform signals',
+    )
+  }
   const parsed = AckPlatformSignalRequestSchema.parse(rawBody)
   await ensureSignalBusSchema(pool)
 

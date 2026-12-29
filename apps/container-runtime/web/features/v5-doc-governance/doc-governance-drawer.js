@@ -1,79 +1,21 @@
-// XuZhang Studio Document Governance 3-Tab Solid-Porcelain Drawer/Modal (`#v5-docgov-overlay`).
-// Tabs:
-//   1. persona — 目标受众洞悉卡 (Audience Persona + Personal Space Template Import / Save)
-//   2. rules   — 项目 CI 规则 (.docci.json Visual 8-Rule Composer + 3 Starter Packs)
-//   3. report  — 质检报告 & 个人空间引用 (One-Click Run CI + Clickable Findings + Read-Only Vault Links)
+// XuZhang Studio Document Compliance 3-Tab Solid-Porcelain Drawer/Modal (`#v5-docgov-overlay`).
 // Pure safe DOM builders only, solid porcelain surface, zero blur filters, Esc closes cleanly.
 
-import { clearEl, createCloseSvg, h, resolveDoc, resolveWin } from '../v5-shell/dom-utils.js'
+import { clearEl, h, resolveDoc, resolveWin } from '../v5-shell/dom-utils.js'
+import { deleteVaultAudiencePersona, fetchProjectDocGovernance, listVaultAudiencePersonas, runProjectDocCi, saveProjectDocGovernance, saveVaultAudiencePersona } from './api-doc-governance.js'
 import {
-  deleteVaultAudiencePersona,
-  fetchProjectDocGovernance,
-  listVaultAudiencePersonas,
-  runProjectDocCi,
-  saveProjectDocGovernance,
-  saveVaultAudiencePersona,
-} from './api-doc-governance.js'
+  buildDocGovernanceModalShell,
+  buildGovernanceSavePayload,
+  buildPersonaPayload,
+  createEmptyPersonaDraft,
+  DOC_GOVERNANCE_TABS,
+  formatDocCheckRunToast,
+  hydratePersonaDraft,
+  renderDocGovernanceFooter,
+  renderDocGovernanceTabsBar,
+} from './doc-governance-drawer-draft.js'
 import { cloneRuleOptions, normalizeRulesStateFromDocCi } from './doc-governance-presets.js'
-import {
-  renderAudiencePersonaTab,
-  renderCiRulesTab,
-  renderReportAndVaultTab,
-} from './doc-governance-tabs.js'
-
-const TABS = Object.freeze([
-  { id: 'persona', label: '目标受众洞悉卡' },
-  { id: 'rules', label: '项目 CI 规则' },
-  { id: 'report', label: '质检报告与引用' },
-])
-
-function createEmptyPersonaDraft() {
-  return {
-    name: '',
-    targetAudience: '',
-    evaluators: [],
-    tone: '',
-    structurePreferences: [],
-    decisionCriteria: [],
-    redLines: [],
-    forbiddenTerms: [],
-    allowedTerms: [],
-    requiredFocusKeywords: [],
-  }
-}
-
-function hydratePersonaDraft(card) {
-  if (!card || typeof card !== 'object') return createEmptyPersonaDraft()
-  return {
-    name: String(card.name || ''),
-    targetAudience: String(card.targetAudience || ''),
-    evaluators: Array.isArray(card.evaluators) ? [...card.evaluators] : [],
-    tone: String(card.tone || ''),
-    structurePreferences: Array.isArray(card.structurePreferences) ? [...card.structurePreferences] : [],
-    decisionCriteria: Array.isArray(card.decisionCriteria) ? [...card.decisionCriteria] : [],
-    redLines: Array.isArray(card.redLines) ? [...card.redLines] : [],
-    forbiddenTerms: Array.isArray(card.forbiddenTerms) ? [...card.forbiddenTerms] : [],
-    allowedTerms: Array.isArray(card.allowedTerms) ? [...card.allowedTerms] : [],
-    requiredFocusKeywords: Array.isArray(card.requiredFocusKeywords) ? [...card.requiredFocusKeywords] : [],
-  }
-}
-
-function buildPersonaPayload(draft) {
-  const targetAudience = String(draft.targetAudience || '').trim()
-  if (!targetAudience) return null
-  return {
-    ...(String(draft.name || '').trim() ? { name: String(draft.name).trim() } : {}),
-    targetAudience,
-    evaluators: draft.evaluators || [],
-    ...(String(draft.tone || '').trim() ? { tone: String(draft.tone).trim() } : {}),
-    structurePreferences: draft.structurePreferences || [],
-    decisionCriteria: draft.decisionCriteria || [],
-    redLines: draft.redLines || [],
-    forbiddenTerms: draft.forbiddenTerms || [],
-    allowedTerms: draft.allowedTerms || [],
-    requiredFocusKeywords: draft.requiredFocusKeywords || [],
-  }
-}
+import { renderAudiencePersonaTab, renderCiRulesTab, renderReportAndVaultTab } from './doc-governance-tabs.js'
 
 export function createDocGovernanceDrawerController({
   doc = null,
@@ -103,11 +45,7 @@ export function createDocGovernanceDrawerController({
   let draftTargets = []
   let draftRules = normalizeRulesStateFromDocCi(null)
 
-  let overlayEl = null
-  let titleEl = null
-  let tabsHostEl = null
-  let bodyHostEl = null
-  let footHostEl = null
+  let overlayEl = null, titleEl = null, tabsHostEl = null, bodyHostEl = null, footHostEl = null
   let mousedownOnOverlay = false
 
   function syncDraftFromSnapshot(snap) {
@@ -132,144 +70,21 @@ export function createDocGovernanceDrawerController({
     if (!d?.body) return false
     if (overlayEl && overlayEl.parentNode === d.body) return true
 
-    titleEl = h('div', { id: 'v5-docgov-title', class: 'v5-dg-title', text: '项目文档治理与质检' }, [], d)
-    tabsHostEl = h('div', {
-      id: 'v5-docgov-tabs',
-      class: 'v5-dg-tabs',
-      role: 'tablist',
-      'aria-label': '文档治理分组',
-    }, [], d)
-    bodyHostEl = h('div', {
-      id: 'v5-docgov-body',
-      class: 'v5-dg-body',
-      role: 'tabpanel',
-    }, [], d)
-    footHostEl = h('div', { id: 'v5-docgov-foot', class: 'v5-dg-foot' }, [], d)
-
-    const closeBtn = h('button', {
-      id: 'v5-docgov-close-btn',
-      type: 'button',
-      class: 'v5-dg-close',
-      'aria-label': '关闭文档治理面板',
-      title: '关闭 (Esc)',
-      on: { click: () => close() },
-    }, [createCloseSvg('v5-dg-close-ico', d)], d)
-
-    const headEl = h('header', { class: 'v5-dg-head' }, [
-      h('div', { class: 'v5-dg-head-top' }, [
-        h('div', { class: 'v5-dg-head-copy' }, [
-          titleEl,
-          h('div', {
-            class: 'v5-dg-subtitle',
-            text: '目标群体洞悉卡 · 声明式项目 CI 规则 (.docci.json) · 个人空间只读引用',
-          }, [], d),
-        ], d),
-        closeBtn,
-      ], d),
-      tabsHostEl,
-    ], d)
-
-    const modalEl = h('section', {
-      id: 'v5-docgov-modal',
-      class: 'v5-dg-modal',
-      role: 'dialog',
-      'aria-modal': 'true',
-      'aria-label': '项目文档治理与质检',
-    }, [headEl, bodyHostEl, footHostEl], d)
-
-    overlayEl = h('div', {
-      id: 'v5-docgov-overlay',
-      class: 'v5-dg-overlay',
-      on: {
-        mousedown: (e) => { mousedownOnOverlay = e.target === overlayEl },
-        click: (e) => {
-          if (mousedownOnOverlay && e.target === overlayEl) close()
-          mousedownOnOverlay = false
-        },
+    const refs = buildDocGovernanceModalShell(d, {
+      onClose: () => close(),
+      onOverlayMouseDown: (e, ov) => { mousedownOnOverlay = e.target === ov },
+      onOverlayClick: (e, ov) => {
+        if (mousedownOnOverlay && e.target === ov) close()
+        mousedownOnOverlay = false
       },
-    }, [modalEl], d)
-
+    })
+    ;({ overlayEl, titleEl, tabsHostEl, bodyHostEl, footHostEl } = refs)
     d.body.appendChild(overlayEl)
     return true
   }
 
-  function renderTabsBar() {
-    const d = getDoc()
-    if (!d || !tabsHostEl) return
-    clearEl(tabsHostEl)
-    const run = snapshot?.lastCiRun
-    const findingCount = Number(run?.summary?.total || 0) || 0
-
-    for (const t of TABS) {
-      const isActive = t.id === activeTab
-      const badge =
-        t.id === 'report' && findingCount > 0
-          ? h('span', {
-              class: `v5-dg-tab-badge${(run?.errorCount || 0) > 0 ? ' is-error' : ' is-warn'}`,
-              text: String(findingCount),
-            }, [], d)
-          : null
-
-      tabsHostEl.appendChild(
-        h('button', {
-          id: `v5-docgov-tab-${t.id}`,
-          type: 'button',
-          role: 'tab',
-          'aria-selected': String(isActive),
-          class: `v5-dg-tab${isActive ? ' is-active' : ''}`,
-          dataset: { dgTab: t.id },
-          on: {
-            click: () => {
-              activeTab = t.id
-              render()
-            },
-          },
-        }, [h('span', { text: t.label }, [], d), badge], d),
-      )
-    }
-  }
-
   function renderFooter() {
-    const d = getDoc()
-    if (!d || !footHostEl) return
-    clearEl(footHostEl)
-
-    const statusText = saving
-      ? '正在保存项目配置…'
-      : runningCi
-        ? '正在运行确定性文档 CI 质检…'
-        : dirty
-          ? '有未保存的规则或洞悉卡修改'
-          : '配置已与当前工程同步'
-
-    footHostEl.appendChild(
-      h('span', {
-        id: 'v5-docgov-dirty-status',
-        class: `v5-dg-foot-status${dirty ? ' is-dirty' : ''}`,
-        text: statusText,
-      }, [], d),
-    )
-
-    footHostEl.appendChild(
-      h('div', { class: 'v5-dg-foot-actions' }, [
-        h('button', {
-          id: 'v5-docgov-btn-save',
-          type: 'button',
-          class: 'v5-dg-btn v5-dg-btn-secondary',
-          disabled: saving || loading,
-          text: saving ? '保存中…' : '保存配置',
-          on: { click: () => void handleSave() },
-        }, [], d),
-        h('button', {
-          id: 'v5-docgov-btn-save-run',
-          type: 'button',
-          class: 'v5-dg-btn v5-dg-btn-primary',
-          disabled: saving || runningCi || loading,
-          text: runningCi ? '质检中…' : dirty ? '保存并运行 CI' : '立即运行文档 CI',
-          on: { click: () => void handleRunCi({ saveFirstIfDirty: true }) },
-        }, [], d),
-      ], d),
-    )
+    renderDocGovernanceFooter(getDoc(), footHostEl, { saving, runningCi, loading, dirty, onSave: () => void handleSave(), onRunCheck: () => void handleRunCi({ saveFirstIfDirty: true }) })
   }
 
   function renderBody() {
@@ -278,7 +93,7 @@ export function createDocGovernanceDrawerController({
 
     if (loading && !snapshot) {
       clearEl(bodyHostEl)
-      bodyHostEl.appendChild(h('div', { class: 'v5-dg-loading', text: '正在读取当前工程的文档治理配置…' }, [], d))
+      bodyHostEl.appendChild(h('div', { class: 'v5-dg-loading', text: '正在读取项目文档合规质检配置…' }, [], d))
       return
     }
 
@@ -291,10 +106,11 @@ export function createDocGovernanceDrawerController({
         vaultBusy,
         onToggleVaultPicker: () => void handleToggleVaultPicker(),
         onApplyVaultTemplate: (tpl) => {
-          draftPersona = hydratePersonaDraft(tpl.persona)
+          draftPersona = hydratePersonaDraft(tpl?.persona)
+          if (!draftPersona.name && tpl?.title) draftPersona.name = tpl.title
           dirty = true
           vaultPickerOpen = false
-          onShowToast?.(`已套用模板「${tpl.title}」，点击保存即可生效`, 'ok', 2800)
+          onShowToast?.(`已套用个人空间模板「${tpl?.title || '洞悉卡'}」`, 'ok', 2600)
           render()
         },
         onDeleteVaultTemplate: (tpl) => void handleDeleteVaultTemplate(tpl),
@@ -320,21 +136,13 @@ export function createDocGovernanceDrawerController({
         targets: draftTargets,
         availableDocuments: snapshot?.availableDocuments || [],
         rules: draftRules,
-        onTogglePrePublishGate: (val) => {
-          draftPrePublishGate = Boolean(val)
-          dirty = true
-          renderFooter()
-        },
-        onChangeTargets: (list) => {
-          draftTargets = list
-          dirty = true
-          renderFooter()
-        },
+        onTogglePrePublishGate: (val) => { draftPrePublishGate = Boolean(val); dirty = true; renderFooter() },
+        onChangeTargets: (list) => { draftTargets = list; dirty = true; renderFooter() },
         onApplyStarterPack: (pack) => {
           draftPrePublishGate = Boolean(pack.prePublishGate)
           draftRules = normalizeRulesStateFromDocCi({ version: 1, rules: pack.rules })
           dirty = true
-          onShowToast?.(`已载入「${pack.name}」规则包，点击保存即可写入 .docci.json`, 'ok', 2800)
+          onShowToast?.(`已载入「${pack.name}」规则包，点击保存即可写入项目质检规则`, 'ok', 2800)
           render()
         },
         onToggleRule: (type, enabled) => {
@@ -375,9 +183,13 @@ export function createDocGovernanceDrawerController({
     if (!openState) return
     ensureMounted()
     if (titleEl) {
-      titleEl.textContent = activeProjectTitle ? `文档治理与质检 · ${activeProjectTitle}` : '项目文档治理与质检'
+      titleEl.textContent = activeProjectTitle ? `文档合规质检 · ${activeProjectTitle}` : '项目文档合规质检'
     }
-    renderTabsBar()
+    renderDocGovernanceTabsBar(getDoc(), tabsHostEl, {
+      activeTab,
+      lastCiRun: snapshot?.lastCiRun || null,
+      onSelectTab: (tabId) => { activeTab = tabId; render() },
+    })
     renderBody()
     renderFooter()
   }
@@ -408,15 +220,10 @@ export function createDocGovernanceDrawerController({
     render()
     try {
       const saved = await saveVaultAudiencePersona(
-        {
-          title: persona.name || persona.targetAudience.slice(0, 48),
-          persona,
-        },
+        { title: persona.name || persona.targetAudience.slice(0, 48), persona },
         { fetchImpl },
       )
-      if (saved) {
-        vaultTemplates = [saved, ...vaultTemplates.filter((x) => x.id !== saved.id)]
-      }
+      if (saved) vaultTemplates = [saved, ...vaultTemplates.filter((x) => x.id !== saved.id)]
       onShowToast?.(`已保存到个人空间模板库「${saved?.title || persona.name || '洞悉卡'}」`, 'ok', 3000)
     } catch (err) {
       onShowToast?.(err?.message || '保存个人空间模板失败', 'warn', 3400)
@@ -447,26 +254,7 @@ export function createDocGovernanceDrawerController({
     saving = true
     renderFooter()
     try {
-      const personaPayload = buildPersonaPayload(draftPersona)
-      const activeRulesPayload = draftRules
-        .filter((r) => r.enabled)
-        .map((r) => ({
-          id: r.id,
-          type: r.type,
-          severity: r.severity === 'warn' ? 'warn' : 'error',
-          enabled: true,
-          options: cloneRuleOptions(r.options),
-        }))
-
-      const payload = {
-        docCi: {
-          version: 1,
-          prePublishGate: draftPrePublishGate,
-          targets: draftTargets,
-          rules: activeRulesPayload,
-        },
-        audiencePersona: personaPayload,
-      }
+      const payload = buildGovernanceSavePayload({ draftPersona, draftPrePublishGate, draftTargets, draftRules })
       const res = await saveProjectDocGovernance(activeProjectId, payload, { fetchImpl })
       if (res?.snapshot) {
         syncDraftFromSnapshot(res.snapshot)
@@ -474,7 +262,7 @@ export function createDocGovernanceDrawerController({
       } else {
         dirty = false
       }
-      onShowToast?.('文档治理与 CI 规则已保存', 'ok', 2600)
+      onShowToast?.('项目质检规则与洞悉卡已保存', 'ok', 2600)
       render()
       return true
     } catch (err) {
@@ -501,16 +289,11 @@ export function createDocGovernanceDrawerController({
         snapshot = { ...snapshot, lastCiRun: report }
         onSnapshotUpdated?.(snapshot)
       }
-      const msg =
-        report.errorCount > 0
-          ? `文档 CI 发现 ${report.errorCount} 项阻断问题`
-          : report.warnCount > 0
-            ? `文档 CI 通过，存在 ${report.warnCount} 项告警提示`
-            : '文档 CI 全部规则质检通过'
-      onShowToast?.(msg, report.errorCount > 0 ? 'warn' : 'ok', 3200)
+      const feedback = formatDocCheckRunToast(report)
+      onShowToast?.(feedback.text, feedback.tone, 3200)
       return report
     } catch (err) {
-      onShowToast?.(err?.message || '运行文档 CI 失败', 'warn', 3600)
+      onShowToast?.(err?.message || '运行文档合规质检失败', 'warn', 3600)
       return null
     } finally {
       runningCi = false
@@ -523,16 +306,12 @@ export function createDocGovernanceDrawerController({
     if (!pid) return false
     activeProjectId = pid
     activeProjectTitle = String(projectTitle || '')
-    if (tab && TABS.some((t) => t.id === tab)) activeTab = tab
-    if (initialSnapshot && initialSnapshot.projectId === pid) {
-      syncDraftFromSnapshot(initialSnapshot)
-    } else {
-      snapshot = null
-    }
+    if (tab && DOC_GOVERNANCE_TABS.some((t) => t.id === tab)) activeTab = tab
+    if (initialSnapshot && initialSnapshot.projectId === pid) syncDraftFromSnapshot(initialSnapshot)
+    else snapshot = null
     openState = true
     ensureMounted()
-    const w = getWin()
-    w?.addEventListener?.('keydown', handleKeydownCapture, true)
+    getWin()?.addEventListener?.('keydown', handleKeydownCapture, true)
     render()
 
     loading = true
@@ -544,7 +323,7 @@ export function createDocGovernanceDrawerController({
         onSnapshotUpdated?.(fresh)
       }
     } catch (err) {
-      onShowToast?.(err?.message || '加载文档治理配置失败', 'warn', 3400)
+      onShowToast?.(err?.message || '加载文档合规质检配置失败', 'warn', 3400)
     } finally {
       loading = false
       if (openState && activeProjectId === pid) render()
@@ -556,15 +335,10 @@ export function createDocGovernanceDrawerController({
     if (!openState) return
     openState = false
     vaultPickerOpen = false
-    const w = getWin()
-    w?.removeEventListener?.('keydown', handleKeydownCapture, true)
+    getWin()?.removeEventListener?.('keydown', handleKeydownCapture, true)
     if (overlayEl) {
       overlayEl.remove?.()
-      overlayEl = null
-      titleEl = null
-      tabsHostEl = null
-      bodyHostEl = null
-      footHostEl = null
+      overlayEl = titleEl = tabsHostEl = bodyHostEl = footHostEl = null
     }
   }
 
@@ -574,7 +348,7 @@ export function createDocGovernanceDrawerController({
     isOpen: () => openState,
     getActiveTab: () => activeTab,
     switchTab: (tabId) => {
-      if (TABS.some((t) => t.id === tabId)) {
+      if (DOC_GOVERNANCE_TABS.some((t) => t.id === tabId)) {
         activeTab = tabId
         if (openState) render()
       }

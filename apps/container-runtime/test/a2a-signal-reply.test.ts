@@ -316,7 +316,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
   })
 
   it('isolates agent_only messages from Customer Comms Modal and promotes visibility on customer-visible reply', async () => {
-    const { bridgeAuth, postJson, getJson, createProject } = await startTestRuntime()
+    const { bridgeAuth, adminAuth, postJson, getJson, createProject } = await startTestRuntime()
     const proj = await createProject('cust_alpha', 'Isolation Check')
 
     const fb = await postJson<{ feedback: { threadId: string } }>(
@@ -334,7 +334,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
 
     const sigList = await getJson<{ signals: Array<{ id: string }> }>(
       `/api/bridge/v1/signals?threadId=${thrId}`,
-      bridgeAuth,
+      adminAuth,
     )
     const sourceSigId = sigList.json.signals[0]!.id
 
@@ -370,7 +370,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     const internalReply = await postJson(
       `/api/bridge/v1/signals/${sourceSigId}/reply`,
       { message: 'Internal triage: inspect footnote index', audience: 'agent_only', notifyCustomer: 'internal_only' },
-      bridgeAuth,
+      adminAuth,
     )
     expect(internalReply.status).toBe(201)
     const parsedInternal = ReplyPlatformSignalResponseSchema.parse(internalReply.json)
@@ -382,7 +382,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     const publicReply = await postJson(
       `/api/bridge/v1/signals/${sourceSigId}/reply`,
       { message: '表格脚注排版已修复，刷新页面即可看到最新效果。', audience: 'all', notifyCustomer: 'when_idle' },
-      bridgeAuth,
+      adminAuth,
     )
     expect(publicReply.status).toBe(201)
     const parsedPublic = ReplyPlatformSignalResponseSchema.parse(publicReply.json)
@@ -432,7 +432,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
 
     const sse = await openSseReader(
       `${baseUrl}/api/bridge/v1/signals/stream?topics=platform.agent_reply`,
-      bridgeAuth,
+      adminAuth,
     )
     cleanups.push(async () => sse.close())
     await sse.readUntil((frames) => frames.some((f) => f.event === 'server_hello'))
@@ -448,7 +448,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
       idempotencyKey: 'reply-legacy-idem-1',
     }
     const r1 = await postJson('/api/bridge/v1/signals/sig_legacy_0001/reply', replyBody, {
-      ...bridgeAuth,
+      ...adminAuth,
       'X-Agent-Id': 'ops-coord',
     })
     expect(r1.status).toBe(201)
@@ -497,7 +497,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     const r2 = await postJson(
       '/api/bridge/v1/signals/sig_legacy_0001/reply',
       { message: '长回复说明。'.repeat(220), status: 'acked' },
-      bridgeAuth,
+      adminAuth,
     )
     expect(r2.status).toBe(201)
     const p2 = ReplyPlatformSignalResponseSchema.parse(r2.json)
@@ -508,11 +508,11 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     expect(Array.from(p2.message.body).length).toBe(1320)
     expect(Array.from(p2.replySignal.summary).length).toBeLessThanOrEqual(1000)
 
-    expect((await postJson('/api/bridge/v1/signals/sig_missing/reply', { message: 'x' }, bridgeAuth)).status).toBe(404)
+    expect((await postJson('/api/bridge/v1/signals/sig_missing/reply', { message: 'x' }, adminAuth)).status).toBe(404)
   })
 
   it('supports notifyProjectAgent on POST /api/container/v1/threads/:id/messages and blocks non-privileged abuse', async () => {
-    const { bridgeAuth, postJson, createProject } = await startTestRuntime()
+    const { adminAuth, postJson, createProject } = await startTestRuntime()
     const proj = await createProject('cust_alpha', 'Thread Notify Project')
 
     const thr = await postJson<{ thread: { id: string } }>(
@@ -541,7 +541,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     const noNotify = await postJson<{ signal: unknown; thread: { unreadByUserCount: number } }>(
       `/api/container/v1/threads/${thrId}/messages`,
       { authorRole: 'platform_agent', body: 'Standard visible update' },
-      bridgeAuth,
+      adminAuth,
     )
     expect(noNotify.status).toBe(201)
     expect(noNotify.json.signal).toBeNull()
@@ -561,7 +561,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
         notifyProjectAgent: true,
         deliveryPolicy: { notifyCustomer: 'next_turn', expectAgentReply: true },
       },
-      { ...bridgeAuth, 'X-Agent-Id': 'ops-helper' },
+      { ...adminAuth, 'X-Agent-Id': 'ops-helper' },
     )
     expect(notify.status).toBe(201)
     expect(notify.json.thread.unreadByUserCount).toBe(1)
@@ -579,9 +579,11 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
   })
 
   it('enforces project-scoped Frontdesk thread access, 3-hop cap (429), expectAgentReply clamping, and role/topic boundaries', async () => {
-    const { bridgeAuth, postJson, getJson, createProject } = await startTestRuntime()
+    const { bridgeAuth, adminAuth, postJson, getJson, createProject } = await startTestRuntime()
     const projA = await createProject('cust_alpha', 'Project Alpha')
     const projB = await createProject('cust_beta', 'Project Beta')
+    const bridgeProjA = { ...bridgeAuth, 'X-Bridge-Project-Id': projA.id }
+    const bridgeProjB = { ...bridgeAuth, 'X-Bridge-Project-Id': projB.id }
 
     // Unauthenticated bridge requests -> 401
     expect((await getJson(`/api/bridge/v1/projects/${projA.id}/threads`)).status).toBe(401)
@@ -606,7 +608,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     )
     const thrA = fbA.json.feedback.threadId
     const sigA = (
-      await getJson<{ signals: Array<{ id: string }> }>(`/api/bridge/v1/signals?threadId=${thrA}`, bridgeAuth)
+      await getJson<{ signals: Array<{ id: string }> }>(`/api/bridge/v1/signals?threadId=${thrA}`, bridgeProjA)
     ).json.signals[0]!.id
 
     const fbB = await postJson<{ feedback: { threadId: string } }>(
@@ -618,23 +620,23 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
 
     // Project list & cross-project isolation
     const listA = ProjectPlatformThreadsListResponseSchema.parse(
-      (await getJson(`/api/bridge/v1/projects/${projA.id}/threads`, bridgeAuth)).json,
+      (await getJson(`/api/bridge/v1/projects/${projA.id}/threads`, bridgeProjA)).json,
     )
     expect(listA.projectId).toBe(projA.id)
     expect(listA.threads.map((t) => t.id)).toEqual([thrA])
 
-    expect((await getJson(`/api/bridge/v1/projects/${projB.id}/threads/${thrA}`, bridgeAuth)).status).toBe(403)
+    expect((await getJson(`/api/bridge/v1/projects/${projB.id}/threads/${thrA}`, bridgeProjB)).status).toBe(403)
     const crossReply = await postJson<{ error: { code: string } }>(
       `/api/bridge/v1/projects/${projB.id}/threads/${thrA}/reply`,
       { message: 'Cross-tenant attempt' },
-      bridgeAuth,
+      bridgeProjB,
     )
     expect(crossReply.status).toBe(403)
     expect(crossReply.json.error.code).toBe('thread_project_mismatch')
 
     // Detail + hops 1 -> 2 -> 3 -> retry 3 (200) -> hop 4 (429)
     const detail0 = ProjectPlatformThreadDetailResponseSchema.parse(
-      (await getJson(`/api/bridge/v1/projects/${projA.id}/threads/${thrA}`, bridgeAuth)).json,
+      (await getJson(`/api/bridge/v1/projects/${projA.id}/threads/${thrA}`, bridgeProjA)).json,
     )
     expect(detail0).toMatchObject({ hopCount: 0, maxAutoHops: 3, remainingAutoHops: 3, untrustedTelemetry: true })
 
@@ -646,7 +648,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
           evidence: { step: hop, api_key: 'dropped-secret' },
           idempotencyKey: `fd-hop-${hop}`,
         },
-        { ...bridgeAuth, 'X-Agent-Id': 'frontdesk-a' },
+        { ...bridgeProjA, 'X-Agent-Id': 'frontdesk-a' },
       )
       expect(r.status).toBe(201)
       const p = ReplyProjectPlatformThreadResponseSchema.parse(r.json)
@@ -664,7 +666,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     const retryHop3 = await postJson<{ deduplicated: boolean }>(
       `/api/bridge/v1/projects/${projA.id}/threads/${thrA}/reply`,
       { message: 'Retry hop 3', idempotencyKey: 'fd-hop-3' },
-      bridgeAuth,
+      bridgeProjA,
     )
     expect(retryHop3.status).toBe(200)
     expect(retryHop3.json.deduplicated).toBe(true)
@@ -672,7 +674,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     const hop4 = await postJson<{ error: { code: string } }>(
       `/api/bridge/v1/projects/${projA.id}/threads/${thrA}/reply`,
       { message: 'Hop 4 must fail' },
-      bridgeAuth,
+      bridgeProjA,
     )
     expect(hop4.status).toBe(429)
     expect(hop4.json.error.code).toBe('a2a_hop_limit_exceeded')
@@ -683,7 +685,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
         await postJson(
           `/api/bridge/v1/signals/${sigA}/reply`,
           { message: 'Ops reply after cap', expectAgentReply: true },
-          bridgeAuth,
+          adminAuth,
         )
       ).json,
     )
@@ -703,7 +705,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
         notifyProjectAgent: true,
         deliveryPolicy: { notifyCustomer: 'when_idle', expectAgentReply: true },
       },
-      bridgeAuth,
+      adminAuth,
     )
     expect(clampedThr.json.signal.payload.deliveryPolicy.expectAgentReply).toBe(false)
 
@@ -716,7 +718,7 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     const iterDenied = await postJson<{ error: { code: string } }>(
       `/api/bridge/v1/projects/${projA.id}/threads/${iterThr.json.thread.id}/reply`,
       { message: 'Blocked' },
-      bridgeAuth,
+      bridgeProjA,
     )
     expect(iterDenied.status).toBe(403)
     expect(iterDenied.json.error.code).toBe('iteration_thread_forbidden')
@@ -729,12 +731,12 @@ describe('A2A Bidirectional Signal Reply & Project Frontdesk Thread Channel', ()
     await postJson(
       `/api/container/v1/threads/${archThr.json.thread.id}/messages`,
       { body: 'Archiving', threadStatus: 'archived' },
-      bridgeAuth,
+      adminAuth,
     )
     const archDenied = await postJson<{ error: { code: string } }>(
       `/api/bridge/v1/projects/${projA.id}/threads/${archThr.json.thread.id}/reply`,
       { message: 'Archived' },
-      bridgeAuth,
+      bridgeProjA,
     )
     expect(archDenied.status).toBe(409)
     expect(archDenied.json.error.code).toBe('thread_archived')

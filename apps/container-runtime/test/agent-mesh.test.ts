@@ -276,7 +276,7 @@ describe('AgentEvents Universal Agent-to-Agent Mesh (PR-M1)', () => {
     // 7. Live SSE stream receives A -> B mesh signal in real time + secret scrubbing works
     const sse = await openSseReader(
       `${baseUrl}/api/bridge/v1/signals/stream?topics=agent.mesh_message,agent.mesh_reply`,
-      { Authorization: `Bearer ${bridgeToken}` },
+      { Authorization: `Bearer ${operatorToken}` },
     )
     cleanups.push(() => sse.close())
     await sse.waitForFrame((f) => f.event === 'server_hello')
@@ -636,7 +636,7 @@ describe('AgentEvents Universal Agent-to-Agent Mesh (PR-M1)', () => {
   })
 
   it('wires ExternalIngest HTTP routes and emits live untrusted_external external.ingest.batch onto AgentEvents SSE', async () => {
-    const { runtime, bridgeToken } = await bootRuntime({
+    const { runtime, operatorToken } = await bootRuntime({
       EXTERNAL_INGEST_BATCH_POLL_MS: '0',
     })
     const baseUrl = runtime.baseUrl
@@ -673,10 +673,10 @@ describe('AgentEvents Universal Agent-to-Agent Mesh (PR-M1)', () => {
     const eps = ((await listEpRes.json()) as { endpoints: Array<{ id: string }> }).endpoints
     expect(eps.some((e) => e.id === ep.id)).toBe(true)
 
-    // 2. Open live bridge SSE stream for external.ingest.batch
+    // 2. Open live operator SSE stream for external.ingest.batch
     const sse = await openSseReader(
       `${baseUrl}/api/bridge/v1/signals/stream?topics=external.ingest.batch`,
-      { Authorization: `Bearer ${bridgeToken}` },
+      { Authorization: `Bearer ${operatorToken}` },
     )
     cleanups.push(() => sse.close())
     await sse.waitForFrame((f) => f.event === 'server_hello')

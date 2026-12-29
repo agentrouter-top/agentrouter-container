@@ -17,6 +17,18 @@ import {
   SILENT_MIC_TOAST,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/features/v5-stream/voice-dictation.js'
+import {
+  analyzeSpeechVsHumSignal,
+  formatHumSuspectedToast,
+  getPreferredMicDeviceId,
+  listAudioInputDevices,
+  PREFERRED_MIC_STORAGE_KEY,
+  publishMeetingMicState,
+  setPreferredMicDeviceId,
+// @ts-expect-error Untyped browser ESM module tested in Node
+} from '../web/features/v5-stream/voice-mic-devices.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { createMeetingAudioEngine } from '../web/features/v5-meetings/meeting-audio-engine.js'
 
 class MiniTextNode {
   textContent: string
@@ -652,5 +664,402 @@ describe('Voice Capture Reliability — MIME Negotiation, Web Audio 16kHz PCM WA
     expect(liveTracks.size).toBe(0)
 
     ctrl.destroy()
+  })
+})
+
+describe('Wave 11 Track B — Mic Switcher, Device Fallback & Low-ZCR Electrical Hum Detector', () => {
+  afterEach(() => {
+    publishMeetingMicState({ active: false, deviceId: '', deviceLabel: '', humSuspected: false, zcrPerSec: 0 })
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('selects preferred deviceId in acquireVoiceMediaStream and falls back cleanly on OverconstrainedError / NotFoundError', async () => {
+    const fakeStream = { getAudioTracks: () => [{ id: 't1', label: 'USB Headset Mic', getSettings: () => ({ deviceId: 'mic-usb' }), stop: vi.fn() }] }
+    const gumOk = vi.fn().mockResolvedValue(fakeStream)
+    await acquireVoiceMediaStream({ getUserMedia: gumOk }, { deviceId: 'mic-usb' })
+    expect(gumOk).toHaveBeenCalledTimes(1)
+    expect(gumOk.mock.calls[0]![0]).toMatchObject({ audio: { deviceId: { exact: 'mic-usb' }, echoCancellation: true } })
+
+    // Preferred device unplugged -> OverconstrainedError -> falls back to default device constraints
+    const gumOver = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('Overconstrained'), { name: 'OverconstrainedError' }))
+      .mockResolvedValueOnce(fakeStream)
+    const s1 = await acquireVoiceMediaStream({ getUserMedia: gumOver }, { deviceId: 'mic-gone' })
+    expect(s1).toBe(fakeStream)
+    expect(gumOver).toHaveBeenCalledTimes(2)
+    expect(gumOver.mock.calls[1]![0].audio.deviceId).toBeUndefined()
+
+    // Preferred device vanished -> NotFoundError -> falls back to default device
+    const gumNotFound = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('NotFound'), { name: 'NotFoundError' }))
+      .mockResolvedValueOnce(fakeStream)
+    const s2 = await acquireVoiceMediaStream({ getUserMedia: gumNotFound }, { deviceId: 'mic-unplugged' })
+    expect(s2).toBe(fakeStream)
+    expect(gumNotFound).toHaveBeenCalledTimes(2)
+
+    // Permission denied must NOT swallow NotAllowedError
+    const gumDenied = vi.fn().mockRejectedValue(Object.assign(new Error('Denied'), { name: 'NotAllowedError' }))
+    await expect(acquireVoiceMediaStream({ getUserMedia: gumDenied }, { deviceId: 'mic-usb' })).rejects.toMatchObject({ name: 'NotAllowedError' })
+    expect(gumDenied).toHaveBeenCalledTimes(1)
+  })
+
+  it('persists preferred mic deviceId via localStorage and deduplicates Windows default/communications entries', async () => {
+    const store = new Map<string, string>()
+    const fakeWin = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v) },
+        removeItem: (k: string) => { store.delete(k) },
+      },
+    }
+    expect(getPreferredMicDeviceId(fakeWin)).toBe('')
+    setPreferredMicDeviceId('mic-array-2', fakeWin)
+    expect(store.get(PREFERRED_MIC_STORAGE_KEY)).toBe('mic-array-2')
+    expect(getPreferredMicDeviceId(fakeWin)).toBe('mic-array-2')
+    setPreferredMicDeviceId('default', fakeWin)
+    expect(getPreferredMicDeviceId(fakeWin)).toBe('')
+
+    const list = await listAudioInputDevices({
+      enumerateDevices: async () => [
+        { kind: 'audioinput', deviceId: 'default', groupId: 'grp-1', label: '默认 - Realtek Mic' },
+        { kind: 'audioinput', deviceId: 'communications', groupId: 'grp-1', label: '通讯 - Realtek Mic' },
+        { kind: 'audioinput', deviceId: 'hw-realtek', groupId: 'grp-1', label: 'Realtek Front Mic' },
+        { kind: 'audioinput', deviceId: 'hw-usb', groupId: 'grp-2', label: 'Shure MV7 USB' },
+        { kind: 'audiooutput', deviceId: 'spk-1', groupId: 'grp-3', label: 'Speakers' },
+      ],
+    })
+    expect(list.map((d: { deviceId: string }) => d.deviceId)).toEqual(['hw-realtek', 'hw-usb'])
+    expect(list[0].isDefault).toBe(true)
+    expect(list[1].label).toBe('Shure MV7 USB')
+  })
+
+  it('analyzeSpeechVsHumSignal separates 90Hz mains hum & decaying capacitor pop from modulated speech', () => {
+    const sr = 16_000
+    // 1. Pure steady 90Hz electrical mains hum (ZCR = 180/sec)
+    const steadyHum = new Float32Array(sr * 3)
+    for (let i = 0; i < steadyHum.length; i += 1) {
+      steadyHum[i] = 0.22 * Math.sin((2 * Math.PI * 90 * i) / sr)
+    }
+    const steadyRes = analyzeSpeechVsHumSignal(steadyHum, sr)
+    expect(steadyRes.humSuspected).toBe(true)
+    expect(steadyRes.reason).toBe('low_zcr_hum')
+    expect(steadyRes.zcrPerSec).toBeGreaterThanOrEqual(170)
+    expect(steadyRes.zcrPerSec).toBeLessThanOrEqual(190)
+
+    // 2. Live customer repro (mtg_f43b8d5f9948): 13.4s 90Hz hum + capacitor pop exponential decay 0.36 -> 0.047
+    const decayingHum = new Float32Array(Math.round(sr * 13.4))
+    for (let i = 0; i < decayingHum.length; i += 1) {
+      const t = i / sr
+      const env = 0.36 * Math.exp(-t * 0.15)
+      decayingHum[i] = env * Math.sin((2 * Math.PI * 90 * i) / sr) + 0.03 * Math.exp(-t * 4)
+    }
+    const decayRes = analyzeSpeechVsHumSignal(decayingHum, sr)
+    expect(decayRes.humSuspected).toBe(true)
+    expect(decayRes.zcrPerSec).toBeGreaterThanOrEqual(170)
+    expect(decayRes.zcrPerSec).toBeLessThanOrEqual(195)
+    expect(decayRes.syllableRebounds).toBe(0)
+
+    // 3. Realistic modulated speech: bursty syllables + multi-formant energy (ZCR > 800/sec)
+    const speech = new Float32Array(sr * 3)
+    for (let i = 0; i < speech.length; i += 1) {
+      const t = i / sr
+      const syllable = Math.max(0, Math.sin(2 * Math.PI * 3.5 * t))
+      const env = syllable > 0.25 ? syllable : 0.01
+      speech[i] = env * (
+        0.16 * Math.sin(2 * Math.PI * 480 * t) +
+        0.12 * Math.sin(2 * Math.PI * 1150 * t) +
+        0.08 * Math.sin(2 * Math.PI * 2300 * t)
+      )
+    }
+    const speechRes = analyzeSpeechVsHumSignal(speech, sr)
+    expect(speechRes.humSuspected).toBe(false)
+    expect(speechRes.zcrPerSec).toBeGreaterThan(800)
+    expect(speechRes.syllableRebounds).toBeGreaterThanOrEqual(2)
+  })
+
+  it('voice-dictation surfaces Chinese hum toast with active mic label and switches preferred mic in 1 click', async () => {
+    vi.useFakeTimers()
+    let now = 50_000
+    const store = new Map<string, string>()
+
+    class HumAudioCtx {
+      state = 'running'
+      sampleRate = 16_000
+      destination = {}
+      private timer: ReturnType<typeof setInterval> | null = null
+      resume = vi.fn().mockResolvedValue(undefined)
+      close = vi.fn(() => { if (this.timer) clearInterval(this.timer); this.state = 'closed'; return Promise.resolve() })
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() })
+      createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() })
+      createAnalyser = () => ({
+        fftSize: 256, smoothingTimeConstant: 0.55, disconnect: vi.fn(),
+        getFloatTimeDomainData: (arr: Float32Array) => {
+          for (let i = 0; i < arr.length; i += 1) arr[i] = 0.2 * Math.sin((2 * Math.PI * 90 * i) / 16_000)
+        },
+      })
+      createScriptProcessor = () => {
+        let idx = 0
+        const self = this
+        return {
+          connect: vi.fn(), disconnect: vi.fn(),
+          set onaudioprocess(fn: ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null) {
+            if (self.timer) { clearInterval(self.timer); self.timer = null }
+            if (fn) {
+              self.timer = setInterval(() => {
+                const buf = new Float32Array(4096)
+                for (let i = 0; i < buf.length; i += 1) {
+                  buf[i] = 0.25 * Math.sin((2 * Math.PI * 90 * (idx * 4096 + i)) / 16_000)
+                }
+                idx += 1
+                fn({ inputBuffer: { getChannelData: () => buf } })
+              }, 200)
+            }
+          },
+          get onaudioprocess() { return null },
+        }
+      }
+    }
+
+    class MiniRecorder {
+      static isTypeSupported = () => true
+      state = 'inactive'
+      mimeType = 'audio/webm'
+      ondataavailable: ((e: { data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      start() { this.state = 'recording' }
+      stop() {
+        this.state = 'inactive'
+        this.ondataavailable?.({ data: new Blob([new Uint8Array(600).fill(2)], { type: this.mimeType }) })
+        this.onstop?.()
+      }
+    }
+
+    const gumSpy = vi.fn().mockImplementation(async (constraints: { audio?: { deviceId?: { exact?: string } } }) => {
+      const id = constraints?.audio?.deviceId?.exact || 'hw-bad-line'
+      const label = id === 'hw-good-usb' ? 'Shure USB Mic' : 'Realtek Line-In (Unplugged)'
+      return {
+        getAudioTracks: () => [{ id, label, muted: false, readyState: 'live', getSettings: () => ({ deviceId: id }), stop: vi.fn() }],
+        getTracks: () => [{ stop: vi.fn() }],
+      }
+    })
+
+    const fakeWin = {
+      MediaRecorder: MiniRecorder,
+      AudioContext: HumAudioCtx,
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v) },
+        removeItem: (k: string) => { store.delete(k) },
+      },
+      navigator: {
+        mediaDevices: {
+          getUserMedia: gumSpy,
+          enumerateDevices: vi.fn().mockResolvedValue([
+            { kind: 'audioinput', deviceId: 'hw-bad-line', groupId: 'g1', label: 'Realtek Line-In (Unplugged)' },
+            { kind: 'audioinput', deviceId: 'hw-good-usb', groupId: 'g2', label: 'Shure USB Mic' },
+          ]),
+        },
+      },
+    }
+    vi.stubGlobal('window', fakeWin)
+    vi.stubGlobal('MediaRecorder', MiniRecorder)
+    vi.stubGlobal('AudioContext', HumAudioCtx)
+    vi.stubGlobal('navigator', { userAgent: 'Chrome/130', mediaDevices: fakeWin.navigator.mediaDevices })
+
+    const transcribeSpy = vi.fn().mockResolvedValue({ text: '不应该被上传' })
+    const ctrl = createVoiceDictationController({
+      doc: makeFakeDoc(),
+      win: fakeWin,
+      inputEl: new MiniEl('textarea'),
+      whisperHostEl: new MiniEl('div'),
+      getProjectId: () => 'prj_hum',
+      isEnabled: () => true,
+      isDisabled: () => false,
+      transcribeAudio: transcribeSpy,
+      nowFn: () => now,
+    })
+
+    // Record 2.0s of pure 90Hz electrical hum -> blocked pre-upload with clear Chinese toast naming the active mic!
+    ctrl.btnEl.click()
+    await flushMicrotasks()
+    now += 2000
+    vi.advanceTimersByTime(1400)
+    ctrl.stopRecording()
+    await flushMicrotasks()
+
+    expect(transcribeSpy).not.toHaveBeenCalled()
+    expect(ctrl.toastEl!.textContent).toContain(formatHumSuspectedToast('Realtek Line-In (Unplugged)'))
+    expect(ctrl.micSwitchBtnEl.classList.contains('hidden')).toBe(false)
+
+    // Click mic switcher button -> choose Shure USB Mic -> stored in localStorage & used on next recording!
+    ctrl.micSwitchBtnEl.click()
+    await flushMicrotasks()
+    expect(ctrl.micMenuEl.classList.contains('hidden')).toBe(false)
+    const usbOpt = ctrl.micMenuEl.children.find(
+      (c: MiniEl | MiniTextNode) => c instanceof MiniEl && c.dataset.micDeviceId === 'hw-good-usb',
+    ) as MiniEl | undefined
+    expect(usbOpt).toBeDefined()
+    usbOpt!.click()
+    expect(store.get(PREFERRED_MIC_STORAGE_KEY)).toBe('hw-good-usb')
+
+    ctrl.btnEl.click()
+    await flushMicrotasks()
+    expect(gumSpy).toHaveBeenLastCalledWith({
+      audio: expect.objectContaining({ deviceId: { exact: 'hw-good-usb' } }),
+    })
+    ctrl.cancelRecording()
+    ctrl.destroy()
+  })
+
+  it('meeting-audio-engine warns immediately on sustained 90Hz hum and hot-swaps mic via switchDevice()', async () => {
+    const humWarnings: Array<{ zcrPerSec: number; deviceLabel: string }> = []
+    const silenceWarnings: Array<{ humSuspected?: boolean; deviceLabel?: string }> = []
+    const stopTrack1 = vi.fn()
+    const stopTrack2 = vi.fn()
+    const gumSpy = vi.fn()
+      .mockResolvedValueOnce({
+        getAudioTracks: () => [{ id: 't1', label: 'Broken Jack Mic', muted: false, readyState: 'live', getSettings: () => ({ deviceId: 'mic-1' }), stop: stopTrack1 }],
+        getTracks: () => [{ stop: stopTrack1 }],
+      })
+      .mockResolvedValueOnce({
+        getAudioTracks: () => [{ id: 't2', label: 'USB Conference Mic', muted: false, readyState: 'live', getSettings: () => ({ deviceId: 'mic-2' }), stop: stopTrack2 }],
+        getTracks: () => [{ stop: stopTrack2 }],
+      })
+
+    const fakeCtx = {
+      state: 'running',
+      sampleRate: 16_000,
+      destination: {},
+      resume: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      createMediaStreamSource: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() })),
+      createGain: () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createAnalyser: () => ({ fftSize: 256, smoothingTimeConstant: 0.55, getFloatTimeDomainData: (a: Float32Array) => a.fill(0.1), disconnect: vi.fn() }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+    }
+    const store = new Map<string, string>([[PREFERRED_MIC_STORAGE_KEY, 'mic-1']])
+    const fakeWin = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v) },
+        removeItem: (k: string) => { store.delete(k) },
+      },
+      navigator: { mediaDevices: { getUserMedia: gumSpy } },
+    }
+
+    const eng = createMeetingAudioEngine({
+      win: fakeWin,
+      onHumWarning: (info: { zcrPerSec: number; deviceLabel: string }) => humWarnings.push(info),
+      onSilenceWarning: (info: { humSuspected?: boolean; deviceLabel?: string }) => silenceWarnings.push(info),
+    })
+
+    await eng.start({ prewarmedCtx: fakeCtx })
+    expect(gumSpy).toHaveBeenCalledWith({ audio: expect.objectContaining({ deviceId: { exact: 'mic-1' } }) })
+    expect(eng.getActiveDevice()).toEqual({ deviceId: 'mic-1', deviceLabel: 'Broken Jack Mic' })
+
+    // Feed 2.5s of pure 90Hz hum -> immediate hum alert!
+    const humBuf = new Float32Array(16_000 * 2.5)
+    for (let i = 0; i < humBuf.length; i += 1) humBuf[i] = 0.25 * Math.sin((2 * Math.PI * 90 * i) / 16_000)
+    eng.ingestPcmFrame(humBuf)
+    expect(eng.getHumAlertActive()).toBe(true)
+    expect(humWarnings.length).toBe(1)
+    expect(humWarnings[0]!.deviceLabel).toBe('Broken Jack Mic')
+    expect(silenceWarnings[0]).toMatchObject({ humSuspected: true, deviceLabel: 'Broken Jack Mic' })
+
+    // Hot-swap mic mid-recording -> stops old track, acquires mic-2, clears hum alert!
+    await eng.switchDevice('mic-2')
+    expect(stopTrack1).toHaveBeenCalledTimes(1)
+    expect(gumSpy).toHaveBeenLastCalledWith({ audio: expect.objectContaining({ deviceId: { exact: 'mic-2' } }) })
+    expect(eng.getActiveDevice()).toEqual({ deviceId: 'mic-2', deviceLabel: 'USB Conference Mic' })
+    expect(eng.getHumAlertActive()).toBe(false)
+
+    eng.destroy()
+  })
+
+  it('meeting-audio-engine accumulates sustained 90Hz hum across 128ms chunks while tickSample runs every 80ms', async () => {
+    vi.useFakeTimers()
+    const humWarnings: Array<{ zcrPerSec: number; deviceLabel: string }> = []
+    const humCleared = vi.fn()
+    const silenceWarnings: Array<{ humSuspected?: boolean; deviceLabel?: string }> = []
+    const levels: number[] = []
+
+    const gumSpy = vi.fn().mockResolvedValue({
+      getAudioTracks: () => [{ id: 't1', label: 'Front Jack Mic', muted: false, readyState: 'live', getSettings: () => ({ deviceId: 'mic-jack' }), stop: vi.fn() }],
+      getTracks: () => [{ stop: vi.fn() }],
+    })
+    const fakeCtx = {
+      state: 'running',
+      sampleRate: 16_000,
+      destination: {},
+      resume: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      createMediaStreamSource: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() })),
+      createGain: () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.55,
+        getFloatTimeDomainData: (arr: Float32Array) => {
+          for (let i = 0; i < arr.length; i += 1) arr[i] = 0.22 * Math.sin((2 * Math.PI * 90 * i) / 16_000)
+        },
+        disconnect: vi.fn(),
+      }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+    }
+    const fakeWin = {
+      navigator: { mediaDevices: { getUserMedia: gumSpy } },
+    }
+    vi.stubGlobal('requestAnimationFrame', undefined)
+
+    const eng = createMeetingAudioEngine({
+      win: fakeWin,
+      onLevel: (lvl: number) => levels.push(lvl),
+      onHumWarning: (info: { zcrPerSec: number; deviceLabel: string }) => humWarnings.push(info),
+      onHumCleared: humCleared,
+      onSilenceWarning: (info: { humSuspected?: boolean; deviceLabel?: string }) => silenceWarnings.push(info),
+    })
+
+    await eng.start({ prewarmedCtx: fakeCtx })
+
+    // Stream 24 realistic 128ms chunks (~3.07s total) of 90Hz hum while tickSample fires every 80ms!
+    const sr = 16_000
+    const chunkLen = Math.round(sr * 0.128) // 2048 samples = 128ms
+    let sampleCursor = 0
+    for (let c = 0; c < 24; c += 1) {
+      const chunk = new Float32Array(chunkLen)
+      for (let i = 0; i < chunkLen; i += 1) {
+        chunk[i] = 0.22 * Math.sin((2 * Math.PI * 90 * (sampleCursor + i)) / sr)
+      }
+      sampleCursor += chunkLen
+      eng.ingestPcmFrame(chunk)
+      vi.advanceTimersByTime(128)
+    }
+
+    // tickSample MUST have fired many times (>25) without wiping humWindowBuffers or humAlertActive!
+    expect(levels.length).toBeGreaterThanOrEqual(25)
+    expect(eng.getHumAlertActive()).toBe(true)
+    expect(humWarnings.length).toBe(1)
+    expect(humWarnings[0]!.zcrPerSec).toBeGreaterThanOrEqual(170)
+    expect(humWarnings[0]!.zcrPerSec).toBeLessThanOrEqual(190)
+    expect(silenceWarnings[0]).toMatchObject({ humSuspected: true, deviceLabel: 'Front Jack Mic' })
+    expect(humCleared).not.toHaveBeenCalled()
+
+    // Once real modulated speech arrives across >3.5s, hum alert clears cleanly!
+    for (let c = 0; c < 30; c += 1) {
+      const chunk = new Float32Array(chunkLen)
+      for (let i = 0; i < chunkLen; i += 1) {
+        const t = (sampleCursor + i) / sr
+        const syl = Math.max(0, Math.sin(2 * Math.PI * 3.5 * t))
+        const env = syl > 0.25 ? syl : 0.01
+        chunk[i] = env * (0.16 * Math.sin(2 * Math.PI * 480 * t) + 0.12 * Math.sin(2 * Math.PI * 1200 * t) + 0.08 * Math.sin(2 * Math.PI * 2400 * t))
+      }
+      sampleCursor += chunkLen
+      eng.ingestPcmFrame(chunk)
+      vi.advanceTimersByTime(128)
+    }
+    expect(eng.getHumAlertActive()).toBe(false)
+    expect(humCleared).toHaveBeenCalledTimes(1)
+
+    eng.destroy()
   })
 })

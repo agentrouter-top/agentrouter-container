@@ -4,12 +4,17 @@
 // contradictory figures before publishing.
 import { lstat, readFile } from 'node:fs/promises'
 import path from 'node:path'
+import {
+  extractUnitHintFromLabel,
+  normalizeNumericValue,
+  numericValuesEqual,
+  stripMarkdownInlineForScan,
+} from '@agentrouter-top/container-protocol'
 import { resolveSafeSandboxFile } from '../doc-assembler.ts'
 import {
   extractDocxBlocks,
   extractNumericTokens,
   extractXlsxSheets,
-  normalizeMetricValue,
 } from '../doc-diff/index.ts'
 import { isPathSafelyInsideRoot } from '../path-safety.ts'
 import type { FactAuthority, FactRecord } from './store.ts'
@@ -35,6 +40,9 @@ interface TextScanUnit {
 }
 
 const FENCE_RE = /^\s*(```|~~~)/
+const MD_TABLE_ROW_RE = /^\s*\|(.+)\|\s*$/
+const MD_TABLE_SEP_RE = /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/
+const BARE_NUMBER_RE = /^-?\d+(?:,\d{3})*(?:\.\d+)?$/
 
 function makeSnippet(text: string, maxLen = 110): string {
   const compact = text.replace(/\s+/g, ' ').trim()
@@ -45,21 +53,21 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function normalizeForComparison(raw: string): string {
-  return normalizeMetricValue(raw).toLowerCase()
+function attachUnitIfBare(rawVal: string, unitHint: string | null): string {
+  const trimmed = rawVal.trim()
+  if (unitHint && BARE_NUMBER_RE.test(trimmed)) return `${trimmed}${unitHint}`
+  return trimmed
 }
 
 function valuesContradict(canonicalValue: string, foundValue: string, unit?: string): boolean {
-  const normCanon = normalizeForComparison(canonicalValue)
-  const normFound = normalizeForComparison(foundValue)
-  if (!normFound) return false
-  if (normCanon === normFound) return false
+  const trimmedFound = foundValue.trim()
+  if (!trimmedFound) return false
+  if (numericValuesEqual(canonicalValue, trimmedFound)) return false
 
-  // If canonical value has a unit (e.g. "480万元") and found is bare number ("480") in an XLSX cell,
-  // check canonical without unit before flagging a false positive.
-  if (unit) {
-    const normUnit = normalizeForComparison(unit)
-    if (normCanon === `${normFound}${normUnit}` || `${normCanon}${normUnit}` === normFound) {
+  // If canonical value has a unit (e.g. "480万元") and found is a bare number ("480") without an
+  // explicit conflicting unit (e.g. from an XLSX cell without a unit header), check with unit attached.
+  if (unit && BARE_NUMBER_RE.test(trimmedFound)) {
+    if (numericValuesEqual(canonicalValue, `${trimmedFound}${unit}`)) {
       return false
     }
   }
@@ -70,16 +78,71 @@ function extractMarkdownUnits(content: string): TextScanUnit[] {
   const lines = content.replace(/\r\n/g, '\n').split('\n')
   const units: TextScanUnit[] = []
   let inFence = false
+  let activeHeaders: string[] | null = null
+
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!
-    if (FENCE_RE.test(line)) {
+    const rawLine = lines[i]!
+    if (FENCE_RE.test(rawLine)) {
       inFence = !inFence
+      activeHeaders = null
       continue
     }
     if (inFence) continue
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    units.push({ locator: `L${i + 1}`, text: trimmed })
+
+    const trimmed = rawLine.trim()
+    if (!trimmed) {
+      activeHeaders = null
+      continue
+    }
+
+    const cleaned = stripMarkdownInlineForScan(trimmed)
+    const locator = `L${i + 1}`
+
+    if (MD_TABLE_SEP_RE.test(cleaned)) continue
+    const tableMatch = MD_TABLE_ROW_RE.exec(cleaned)
+    if (tableMatch) {
+      const cells = tableMatch[1]!.split('|').map((c) => c.trim())
+      const nextLine = lines[i + 1]
+      if (nextLine !== undefined && MD_TABLE_SEP_RE.test(nextLine.trim())) {
+        activeHeaders = cells
+        continue
+      }
+
+      for (let c = 0; c < cells.length; c += 1) {
+        const cellText = cells[c]!
+        if (!cellText) continue
+        units.push({ locator, text: cellText })
+
+        const colHeader = activeHeaders?.[c]
+        if (colHeader) {
+          const headerUnit = extractUnitHintFromLabel(colHeader)
+          const effectiveCell = attachUnitIfBare(cellText, headerUnit)
+          units.push({
+            locator,
+            text: `${colHeader}：${effectiveCell}`,
+            directValue: effectiveCell,
+          })
+        }
+
+        if (c + 1 < cells.length && cells[c + 1]) {
+          const nextCell = cells[c + 1]!
+          const labelUnit = extractUnitHintFromLabel(cellText)
+          const nextColUnit = activeHeaders?.[c + 1]
+            ? extractUnitHintFromLabel(activeHeaders[c + 1]!)
+            : null
+          const effectiveNext = attachUnitIfBare(nextCell, labelUnit ?? nextColUnit)
+          units.push({
+            locator,
+            text: `${cellText}：${effectiveNext}`,
+            directValue: effectiveNext,
+          })
+        }
+      }
+      continue
+    }
+
+    activeHeaders = null
+    units.push({ locator, text: cleaned })
   }
   return units
 }
@@ -89,23 +152,27 @@ function extractDocxUnits(buf: Buffer): TextScanUnit[] {
   const units: TextScanUnit[] = []
   for (const b of blocks) {
     if (b.kind === 'paragraph' && b.text) {
-      units.push({ locator: `P${b.paragraphIndex ?? 1}`, text: b.text })
+      units.push({ locator: `P${b.paragraphIndex ?? 1}`, text: stripMarkdownInlineForScan(b.text) })
     } else if (b.kind === 'table' && b.rows) {
+      const headerRow = b.rows[0] ?? []
       for (let r = 0; r < b.rows.length; r += 1) {
         const row = b.rows[r]!
         for (let c = 0; c < row.length; c += 1) {
-          const cellText = row[c] ?? ''
+          const cellText = stripMarkdownInlineForScan(row[c] ?? '').trim()
           if (!cellText) continue
           units.push({
             locator: `Table #${b.tableIndex ?? 1} [${r + 1}, ${c + 1}]`,
             text: cellText,
           })
-          // Also pair label cell (col c) with adjacent value cell (col c+1)
           if (c + 1 < row.length && row[c + 1]) {
+            const nextRaw = stripMarkdownInlineForScan(row[c + 1]!).trim()
+            const labelUnit = extractUnitHintFromLabel(cellText)
+            const colUnit = r > 0 && headerRow[c + 1] ? extractUnitHintFromLabel(headerRow[c + 1]!) : null
+            const effectiveNext = attachUnitIfBare(nextRaw, labelUnit ?? colUnit)
             units.push({
               locator: `Table #${b.tableIndex ?? 1} [${r + 1}, ${c + 2}]`,
-              text: `${cellText}：${row[c + 1]}`,
-              directValue: row[c + 1]!,
+              text: `${cellText}：${effectiveNext}`,
+              directValue: effectiveNext,
             })
           }
         }
@@ -137,24 +204,27 @@ function extractXlsxUnits(buf: Buffer): TextScanUnit[] {
       )
       for (let i = 0; i < rowCells.length; i += 1) {
         const cur = rowCells[i]!
-        // Standalone cell containing "label: value"
         units.push({ locator: `${sheet.name}!${cur.ref}`, text: cur.value })
-        // Column header (row 1) + current cell value
         const colHeader = rowNum > 1 ? sheet.cells.get(`${cur.col}1`)?.value : undefined
         if (colHeader) {
+          const effectiveVal = attachUnitIfBare(cur.value, extractUnitHintFromLabel(colHeader))
           units.push({
             locator: `${sheet.name}!${cur.ref}`,
-            text: `${colHeader}：${cur.value}`,
-            directValue: cur.value,
+            text: `${colHeader}：${effectiveVal}`,
+            directValue: effectiveVal,
           })
         }
-        // Adjacent cell on the right (label in cur, value in next)
         if (i + 1 < rowCells.length) {
           const next = rowCells[i + 1]!
+          const nextColHeader = rowNum > 1 ? sheet.cells.get(`${next.col}1`)?.value : undefined
+          const unitHint =
+            extractUnitHintFromLabel(cur.value) ??
+            (nextColHeader ? extractUnitHintFromLabel(nextColHeader) : null)
+          const effectiveNext = attachUnitIfBare(next.value, unitHint)
           units.push({
             locator: `${sheet.name}!${next.ref}`,
-            text: `${cur.value}：${next.value}`,
-            directValue: next.value,
+            text: `${cur.value}：${effectiveNext}`,
+            directValue: effectiveNext,
           })
         }
       }
@@ -170,35 +240,33 @@ function extractCandidateValueNearName(
   directValue?: string,
 ): string | null {
   const escaped = escapeRegExp(name)
-  // Match name followed by separator (: ： = 为 是 达 约 至 共 |) and a trailing segment
   const re = new RegExp(
-    `${escaped}(?:\\s*[（(][^）)]{1,20}[）)])?\\s*(?:[:：=为是约达至共|｜]|不超过|不少于|共计)\\s*([^，。,;；\\n\\r|｜]{1,48})`,
+    `${escaped}(?:\\s*[（(]([^）)]{1,20})[）)])?\\s*(?:[:：=为是约达至共|｜]|不超过|不少于|共计)\\s*([^，。,;；\\n\\r|｜]{1,48})`,
     'i',
   )
   const m = re.exec(text)
-  if (!m?.[1]) return null
+  if (!m?.[2]) return null
 
-  const candidateSegment = m[1].trim()
+  const parenUnit = m[1] ? extractUnitHintFromLabel(`(${m[1]})`) : null
+  const candidateSegment = stripMarkdownInlineForScan(m[2]).trim()
   const canonicalIsNumeric = /\d/.test(canonicalValue)
+
   if (directValue !== undefined) {
-    const trimmedDirect = directValue.trim()
+    const trimmedDirect = stripMarkdownInlineForScan(directValue).trim()
     const tokens = extractNumericTokens(trimmedDirect)
     if (tokens.length > 0) return tokens[0]!.raw
-    if (/^-?\d+(?:,\d{3})*(?:\.\d+)?$/.test(trimmedDirect)) return trimmedDirect
-    // When canonical fact is numeric/dated, ignore purely non-numeric adjacent labels (e.g. row titles)
+    if (BARE_NUMBER_RE.test(trimmedDirect)) return attachUnitIfBare(trimmedDirect, parenUnit)
     if (canonicalIsNumeric) return null
     return trimmedDirect
   }
 
-  // Extract first structured metric token from the candidate segment
   const tokens = extractNumericTokens(candidateSegment)
   if (tokens.length > 0) {
     return tokens[0]!.raw
   }
 
-  // Fallback for bare numeric token right after separator
   const bareNum = candidateSegment.match(/^(-?\d+(?:,\d{3})*(?:\.\d+)?)/)
-  if (bareNum?.[1]) return bareNum[1]
+  if (bareNum?.[1]) return attachUnitIfBare(bareNum[1], parenUnit)
 
   return null
 }
@@ -260,7 +328,7 @@ export async function scanFactsConflicts(
           if (!found) continue
           if (!valuesContradict(fact.value, found, fact.unit)) break
 
-          const dedupeKey = `${cleanRel}|${unit.locator}|${fact.key}|${normalizeForComparison(found)}`
+          const dedupeKey = `${cleanRel}|${unit.locator}|${fact.key}|${normalizeNumericValue(found)}`
           if (dedupe.has(dedupeKey)) break
           dedupe.add(dedupeKey)
 
