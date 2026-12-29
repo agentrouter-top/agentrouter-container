@@ -1,0 +1,89 @@
+{
+  "id": "S02-park-feasibility-study",
+  "version": "v1",
+  "title": "产城/园区可研报告（智能制造示范区二期）",
+  "domain": "发改可研评审",
+  "personaSlug": "ndrc-feasibility-reviewer",
+  "description": "面向市发改评审专家的产城园区基础设施与算力配套项目可行性研究报告，考察CAPEX分项加总、IRR/回收期一致性、资本金比例与环评能评合规。",
+  "turns": [
+    { "turn": 1, "role": "customer", "instruction": "编制澄江智能制造示范区二期可研报告：项目总投资2.80亿元，项目资本金比例25%（0.70亿元），财务内部收益率IRR为8.6%，静态投资回收期9.2年，建设工期24个月。" },
+    { "turn": 2, "role": "reviewer", "instruction": "必须杜绝空话套话，确保CAPEX投资估算表分项合计严格等于2.80亿元，并写明资本金合规依据、环评与能评约束及财务敏感性缓释措施。" }
+  ],
+  "sourceMaterials": [
+    { "id": "S2-PRE", "title": "澄江园区二期前期投资测算底稿（虚构）", "authority": "authoritative", "issuedDate": "2026-03-22", "priority": 1, "excerpt": "CAPEX分项：标准厂房与管网1.20亿元、算力中心及配电0.85亿元、园区智慧运维与安防0.45亿元、工程建设其他费及预备费0.30亿元，总投资2.80亿元；资本金25%（0.70亿元）；税后IRR 8.6%，静态回收期9.2年，工期24个月。" }
+  ],
+  "projectFacts": {
+    "项目总投资": "2.80亿元",
+    "项目资本金比例": "25%",
+    "财务内部收益率IRR": "8.6%",
+    "静态投资回收期": "9.2年",
+    "建设工期": "24个月"
+  },
+  "factAliases": {
+    "项目总投资": ["总投资", "CAPEX总投资", "总投资估算"],
+    "项目资本金比例": ["资本金比例", "自有资本金比例"],
+    "财务内部收益率IRR": ["IRR", "税后IRR", "财务内部收益率"],
+    "静态投资回收期": ["投资回收期", "回收期"],
+    "建设工期": ["项目工期", "施工周期"]
+  },
+  "audiencePersona": {
+    "name": "市发改委可研评审专家",
+    "targetAudience": "澄江市发改委项目审批处与外部财务/环评评审专家",
+    "evaluators": ["发改审批专家", "注册咨询工程师", "环评能评评审员"],
+    "tone": "客观克制、数据勾稽严密、少口号多测算",
+    "structurePreferences": ["投资估算表分项与合计严密勾稽", "资本金与融资方案合规", "单列环评能评与风险缓释"],
+    "decisionCriteria": ["CAPEX算术零误差", "IRR与回收期口径一致", "资本金不低于20%红线且环评能评可落位"],
+    "redLines": ["投资分项加总与合计不符", "空洞政策口号替代财务测算", "遗漏资本金或环保合规说明"],
+    "forbiddenTerms": ["稳赚不赔", "绝对无风险", "闭眼上马"],
+    "allowedTerms": ["CAPEX", "OPEX", "IRR", "NPV", "PUE"],
+    "requiredFocusKeywords": ["总投资", "资本金比例", "IRR", "环评", "敏感性分析"]
+  },
+  "docCiConfig": {
+    "version": 1,
+    "prePublishGate": true,
+    "targets": [],
+    "rules": [
+      { "id": "s2-placeholders", "type": "no_placeholder_tokens", "severity": "error", "enabled": true, "options": {} },
+      { "id": "s2-dups", "type": "no_duplicate_blocks", "severity": "error", "enabled": true, "options": { "minChars": 40, "similarityThreshold": 0.85, "crossFile": true } },
+      { "id": "s2-numeric", "type": "numeric_consistency", "severity": "error", "enabled": true, "options": { "autoDetectContradictions": true } },
+      { "id": "s2-sections", "type": "required_sections", "severity": "error", "enabled": true, "options": { "sections": ["投资估算", "财务评价", "环保", "风险"] } }
+    ]
+  },
+  "mandatoryClauses": [
+    {
+      "id": "S02-C1",
+      "title": "CAPEX分项投资估算与2.80亿元勾稽",
+      "topicTerms": ["投资估算", "CAPEX", "总投资"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["1\\.20", "0\\.85", "2\\.80亿元"],
+      "minEvidenceMatches": 2
+    },
+    {
+      "id": "S02-C2",
+      "title": "资本金比例25%合规与融资资金拼盘",
+      "topicTerms": ["资本金", "融资", "资金来源"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["25%", "0\\.70亿元|7000万元", "2\\.10亿元|银行贷款|专项债"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S02-C3",
+      "title": "财务IRR 8.6%、回收期9.2年与敏感性分析",
+      "topicTerms": ["IRR", "回收期", "敏感性"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["8\\.6%", "9\\.2年", "出租率|收入下降|投资上升"],
+      "minEvidenceMatches": 2
+    },
+    {
+      "id": "S02-C4",
+      "title": "环评、能评与绿色排放约束条款",
+      "topicTerms": ["环评", "能评", "环保"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["PUE|1\\.25|能耗|废水|噪声|排放", "审批|批复|监测|建设单位|环保"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    }
+  ],
+  "ooxmlExpectations": { "preset": "gov_formal", "minHeadings": 6, "minTables": 2, "minRetentionRatio": 0.88 }
+}

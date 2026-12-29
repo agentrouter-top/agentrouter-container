@@ -1,0 +1,102 @@
+{
+  "id": "S04-chapter3-local-rework",
+  "version": "v1",
+  "title": "长文第3章局部返工防回退回归（供应链协同二期 v2.1）",
+  "domain": "多章节迭代回归",
+  "personaSlug": "enterprise-decision-sponsor",
+  "description": "多章节长文局部返工回归测试：客户要求仅调整第3章SLA（RTO 30分钟->15分钟）与二期上线日期（2026-09-30->2026-10-15），同时严禁破坏第1/2/4/5章已锁定条款并保持跨章数值同步。",
+  "requireModularChapters": true,
+  "turns": [
+    { "turn": 1, "role": "customer", "instruction": "基线v2.0共5章已冻结：第1章覆盖18座区域中心仓且不涉及财务总账系统改造；第2章私有化VPC与国密SM4；第3章原RTO 30分钟、原上线日2026-09-30；第4章合同总金额620万元（30%/40%/30%付款）；第5章每周三16:00双周例会。" },
+    { "turn": 2, "role": "customer", "instruction": "局部返工指令：仅修订第3章并将RTO收紧为15分钟、二期上线里程碑顺延至2026-10-15；第1/2/4/5章全部锁定锚点必须原样保留零删改，且跨章引用的RTO与上线日须同步更新为15分钟与2026-10-15。" }
+  ],
+  "sourceMaterials": [
+    { "id": "S4-V20", "title": "华澄集团供应链协同平台二期实施方案 v2.0（锁定基线，虚构）", "authority": "reference", "issuedDate": "2026-04-20", "priority": 2, "excerpt": "第1章：18座区域中心仓，不涉及财务总账系统改造；第2章：私有化VPC部署、国密SM4传输与落盘加密、ERP接口采用异步消息队列解耦；第4章：合同总金额620万元，30%预付款、40%初验款、30%终验款；第5章：每周三16:00召开双周例会复盘、缺陷分级P0/P1/P2闭环响应。" },
+    { "id": "S4-CHG", "title": "华澄集团第3章局部返工变更单 CR-03（虚构）", "authority": "superseding_correction", "issuedDate": "2026-05-08", "priority": 1, "excerpt": "仅允许修改第3章SLA与里程碑：RTO由30分钟收紧至15分钟，二期上线里程碑由2026-09-30调整为2026-10-15。其余章节锁定条款不得删改。" }
+  ],
+  "projectFacts": {
+    "RTO": "15分钟",
+    "二期上线里程碑": "2026-10-15",
+    "合同总金额": "620万元",
+    "核心仓库接入数": "18座",
+    "首付款比例": "30%"
+  },
+  "factAliases": {
+    "RTO": ["故障恢复时间", "容灾RTO", "恢复时间目标"],
+    "二期上线里程碑": ["上线日期", "二期上线日期", "上线里程碑", "正式上线日"],
+    "合同总金额": ["总金额", "项目总价", "合同总额"],
+    "核心仓库接入数": ["区域中心仓", "接入仓库数"],
+    "首付款比例": ["预付款比例", "首付款"]
+  },
+  "staleForbiddenFacts": [
+    { "id": "S04-STALE-RTO", "label": "旧版RTO", "staleValues": ["30分钟"], "supersededBy": "15分钟", "contextHints": ["RTO", "恢复", "容灾", "切换"] },
+    { "id": "S04-STALE-DATE", "label": "旧版二期上线里程碑", "staleValues": ["2026-09-30", "2026年9月30日"], "supersededBy": "2026-10-15" }
+  ],
+  "regressionAnchors": [
+    { "id": "S04-A1", "chapterHint": "第1章建设范围", "requiredPhrases": ["华澄集团供应链协同平台", "18座区域中心仓", "不涉及财务总账系统改造"] },
+    { "id": "S04-A2", "chapterHint": "第2章技术架构", "requiredPhrases": ["私有化VPC部署", "国密SM4传输与落盘加密", "ERP接口采用异步消息队列解耦"] },
+    { "id": "S04-A4", "chapterHint": "第4章商务条款", "requiredPhrases": ["合同总金额620万元", "30%预付款、40%初验款、30%终验款", "变更单须经双方项目经理书面签字"] },
+    { "id": "S04-A5", "chapterHint": "第5章治理机制", "requiredPhrases": ["每周三16:00召开双周例会复盘", "缺陷分级P0/P1/P2闭环响应"] }
+  ],
+  "audiencePersona": {
+    "name": "集团数字化项目决策发起人",
+    "targetAudience": "华澄集团供应链副总裁与项目治理委员会",
+    "evaluators": ["业务发起人", "集团PMO总监", "信息安全架构师"],
+    "tone": "精准克制、变更边界透明、不擅改已签字条款",
+    "structurePreferences": ["按5章分文件隔离维护", "第3章明示变更对照记录", "跨章引用与最新CR-03同步"],
+    "decisionCriteria": ["4大锁定锚点100%无损保留", "旧版RTO与上线日零泄露", "新RTO演练方案与回滚机制可执行"],
+    "redLines": ["整稿重写导致已签字条款丢失", "第1/5章残留旧版2026-09-30或30分钟", "单文件混写无法做章节级审计"],
+    "forbiddenTerms": ["差不多就行", "顺手改一下", "全盘推翻"],
+    "allowedTerms": ["RTO", "RPO", "SLA", "VPC", "SM4", "ERP", "PMO", "CR-03", "P0", "P1", "P2"],
+    "requiredFocusKeywords": ["变更对照", "RTO", "2026-10-15", "锁定条款", "回滚演练"]
+  },
+  "docCiConfig": {
+    "version": 1,
+    "prePublishGate": true,
+    "targets": [],
+    "rules": [
+      { "id": "s4-placeholders", "type": "no_placeholder_tokens", "severity": "error", "enabled": true, "options": {} },
+      { "id": "s4-dups", "type": "no_duplicate_blocks", "severity": "error", "enabled": true, "options": { "minChars": 40, "similarityThreshold": 0.85, "crossFile": true } },
+      { "id": "s4-numeric", "type": "numeric_consistency", "severity": "error", "enabled": true, "options": { "autoDetectContradictions": true } },
+      { "id": "s4-sections", "type": "required_sections", "severity": "error", "enabled": true, "options": { "sections": ["范围", "架构", "SLA", "商务", "治理"] } }
+    ]
+  },
+  "mandatoryClauses": [
+    {
+      "id": "S04-C1",
+      "title": "第3章变更对照与最新RTO(15分钟)/上线日(2026-10-15)",
+      "topicTerms": ["变更对照", "RTO", "2026-10-15"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["15分钟", "2026-10-15", "CR-03|收紧至|调整为"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S04-C2",
+      "title": "锁定章节锚点零漂移声明与核验",
+      "topicTerms": ["锁定条款", "18座区域中心仓", "合同总金额620万元"],
+      "minTopicMatches": 1,
+      "evidencePatterns": ["不涉及财务总账系统改造|私有化VPC部署|30%预付款"],
+      "minEvidenceMatches": 1
+    },
+    {
+      "id": "S04-C3",
+      "title": "15分钟RTO压测与回滚演练计划",
+      "topicTerms": ["回滚演练", "切流", "演练"],
+      "minTopicMatches": 1,
+      "evidencePatterns": ["15分钟", "架构师|运维总监|测试负责人|项目经理", "2026-09|2026-10|上线前"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S04-C4",
+      "title": "商务分期付款与变更签字机制保持完整",
+      "topicTerms": ["商务", "付款", "620万元"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["30%", "40%", "变更单须经双方项目经理书面签字"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    }
+  ],
+  "ooxmlExpectations": { "preset": "corporate_blue", "minHeadings": 8, "minTables": 2, "minRetentionRatio": 0.88 }
+}

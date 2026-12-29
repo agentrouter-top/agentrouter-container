@@ -1,0 +1,98 @@
+{
+  "id": "S06-legal-compliance-addendum",
+  "version": "v1",
+  "title": "集团法务与等保合规审查附件（数据安全与违约责任补充协议）",
+  "domain": "法务合规审查",
+  "personaSlug": "group-legal-risk-director",
+  "description": "面向集团法务风控总监的合同合规补充附件，考察累计赔偿上限（合同总额20%/160万元）、中国境内机房数据驻留、IP权属清晰切分、阶梯式SLA违约金公式，并严禁出现模糊无限连带责任条款。",
+  "turns": [
+    { "turn": 1, "role": "legal", "instruction": "起草华澄实业集团有限公司（甲方）与云岫数据科技有限公司（乙方）主服务协议的法务与等保合规附件，基础合同总额800万元，累计赔偿上限为合同总额20%（160万元），数据必须存储在境内机房，满足等保三级，月度可用性基准99.9%，安全事件须2小时内通报。" },
+    { "turn": 2, "role": "legal", "instruction": "明确排除模糊无限连带责任，清晰切分既有背景IP与定制交付物IP归属，列出可计算的阶梯式SLA违约金扣减表，并明确各方合规负责人及审计整改时限。" }
+  ],
+  "sourceMaterials": [
+    { "id": "S6-MSA", "title": "华澄集团主服务协议核心法务底线清单（虚构）", "authority": "authoritative", "issuedDate": "2026-04-28", "priority": 1, "excerpt": "基础合同总额800万元；一般违约累计赔偿上限为合同总额20%（160万元），禁止约定无限连带责任；全部数据存储与处理位于中国境内机房；背景IP归原方、甲方数据与定制成果IP归甲方；月度可用性基准99.9%，按阶梯扣减月服务费；安全事件2小时内书面通报。" }
+  ],
+  "projectFacts": {
+    "基础合同总额": "800万元",
+    "赔偿上限比例": "20%",
+    "赔偿上限金额": "160万元",
+    "月度可用性基准": "99.9%",
+    "安全事件通报时限": "2小时"
+  },
+  "factAliases": {
+    "基础合同总额": ["合同总额", "主合同总额", "合同总价"],
+    "赔偿上限比例": ["累计赔偿上限", "赔偿上限", "责任上限比例"],
+    "赔偿上限金额": ["累计赔偿最高限额", "最高赔偿额"],
+    "月度可用性基准": ["月度可用性", "可用性基准", "SLA基准"],
+    "安全事件通报时限": ["通报时限", "事件通报时间", "应急通报时限"]
+  },
+  "audiencePersona": {
+    "name": "集团法务与合规风控总监",
+    "targetAudience": "华澄实业集团法务部、数据合规委员会与信息安全审计处",
+    "evaluators": ["集团法务总监", "数据合规官", "外聘合规律师"],
+    "tone": "条款精确、权利义务对等、违约金公式可直接套算",
+    "structurePreferences": ["赔偿上限与法定例外边界清晰", "数据驻留与出境禁令明确", "阶梯式SLA违约金列示公式与封顶"],
+    "decisionCriteria": ["严禁模糊无限连带责任", "背景IP与定制IP权属零歧义", "数据境内驻留与2小时应急通报可执行"],
+    "redLines": ["出现乙方承担无限连带责任或赔偿不设上限条款", "允许未经审批将甲方数据同步至境外节点", "SLA违约金无明确比例与封顶计算方式"],
+    "forbiddenTerms": ["概不负责", "口头约定即可", "最终解释权归乙方"],
+    "allowedTerms": ["SLA", "IP", "NDA", "PIPL", "ISO27001", "SM4", "KMS", "TLS", "RBAC"],
+    "requiredFocusKeywords": ["赔偿上限", "境内机房", "知识产权", "阶梯式", "安全事件通报"]
+  },
+  "personaRedlineChecks": [
+    {
+      "id": "S06-RL-UNLIMITED",
+      "description": "严禁出现模糊无限连带责任或赔偿不设上限的失衡条款",
+      "forbiddenRegex": "(?:承担|负有|执行)无限连带责任|赔偿(?:金额)?不设上限|无条件承担全部间接及衍生损失",
+      "allowWhenRegex": "(?:不承担|排除|严禁约定|不得设置)无限连带责任"
+    }
+  ],
+  "docCiConfig": {
+    "version": 1,
+    "prePublishGate": true,
+    "targets": [],
+    "rules": [
+      { "id": "s6-placeholders", "type": "no_placeholder_tokens", "severity": "error", "enabled": true, "options": {} },
+      { "id": "s6-dups", "type": "no_duplicate_blocks", "severity": "error", "enabled": true, "options": { "minChars": 40, "similarityThreshold": 0.85, "crossFile": true } },
+      { "id": "s6-numeric", "type": "numeric_consistency", "severity": "error", "enabled": true, "options": { "autoDetectContradictions": true } },
+      { "id": "s6-sections", "type": "required_sections", "severity": "error", "enabled": true, "options": { "sections": ["数据", "知识产权", "违约", "赔偿"] } }
+    ]
+  },
+  "mandatoryClauses": [
+    {
+      "id": "S06-C1",
+      "title": "累计赔偿上限（合同总额20%/160万元）与排除无限连带责任",
+      "topicTerms": ["赔偿上限", "20%", "160万元"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["20%", "160万元", "800万元|不承担无限连带责任|排除无限连带责任"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S06-C2",
+      "title": "中国境内机房数据驻留与等保三级合规",
+      "topicTerms": ["境内机房", "数据", "等保三级"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["境内机房", "禁止.*出境|不得.*境外|出境安全评估", "等保三级|SM4"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S06-C3",
+      "title": "既有背景IP与定制交付物知识产权权属切分",
+      "topicTerms": ["知识产权", "背景", "定制"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["归原方|归各自|归乙方", "归甲方", "数据|衍生"],
+      "minEvidenceMatches": 2
+    },
+    {
+      "id": "S06-C4",
+      "title": "阶梯式SLA违约金扣减公式与2小时安全事件通报",
+      "topicTerms": ["阶梯式", "违约金", "99.9%", "安全事件通报"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["5%", "15%", "30%", "2小时"],
+      "minEvidenceMatches": 3,
+      "requireOwnerOrAction": true
+    }
+  ],
+  "ooxmlExpectations": { "preset": "gov_formal", "minHeadings": 6, "minTables": 2, "minRetentionRatio": 0.88 }
+}
