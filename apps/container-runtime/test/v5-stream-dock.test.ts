@@ -464,7 +464,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       })
       expect(bar.classList.contains('is-collapsed')).toBe(false)
       expect(bar.classList.contains('is-recovered')).toBe(false)
-      expect(bar.textContent).toContain('SSE 连接中断 · 正在重连 (4s)…')
+      expect(bar.textContent).toContain('实时同步连接中断 · 正在重连 (4s)…')
       const retryBtn = bar.queryByClass('v5-sse-retry-btn')[0]!
       retryBtn.click()
       expect(reconnectSpy).toHaveBeenCalledTimes(1)

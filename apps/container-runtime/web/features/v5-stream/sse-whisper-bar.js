@@ -128,9 +128,9 @@ export function createSseWhisperBar({
             ? Math.max(1, Math.ceil(Number(detail.delayMs) / 1000))
             : null
       if (rem !== null) {
-        setMessageParts('SSE 连接中断 · 正在重连 (', rem, ')…')
+        setMessageParts('实时同步连接中断 · 正在重连 (', rem, ')…')
       } else {
-        setMessageParts('SSE 连接中断 · 正在重连…')
+        setMessageParts('实时同步连接中断 · 正在重连…')
       }
       syncUpdateWhisperVisibility()
       return
@@ -152,7 +152,7 @@ export function createSseWhisperBar({
       bar.dataset.sseState = 'recovered'
       bar.classList.remove('is-collapsed')
       bar.classList.add('is-recovered')
-      setMessageParts('连接已恢复 · 已自动补齐断点事件流')
+      setMessageParts('连接已恢复 · 已自动补齐最新进展')
       syncUpdateWhisperVisibility()
       collapseTimer = setTimeout(() => {
         collapseTimer = null
