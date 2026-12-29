@@ -347,7 +347,7 @@ describe('Track B: Shared Vault Compounding Assets & Co-Located Module SKILL.md'
     expect(skillsAfter404.entries.some((e) => e.path === VAULT_ASSETS_SKILLS_ENTRY_PATH)).toBe(true)
   })
 
-  it('4. container_vault_search enriches assetCategory/moduleId/isColocatedSkill, filters by assetCategories, and preserves exact 69-tool budget', async () => {
+  it('4. container_vault_search enriches assetCategory/moduleId/isColocatedSkill, filters by assetCategories, and preserves exact 72-tool budget', async () => {
     const workDir = await makeTempDir('ar-vault-search-assets-')
     const f1 = makeSpaceFile({ id: 'sf_c1', path: 'assets/charts/waterfall.py', content: 'plot()' })
     const f2 = makeSpaceFile({ id: 'sf_m1', path: 'assets/modules/risk-matrix/SKILL.md', content: '# Risk commentary' })
@@ -383,7 +383,7 @@ describe('Track B: Shared Vault Compounding Assets & Co-Located Module SKILL.md'
       workDir,
       heartbeats: {} as HeartbeatManager,
     })
-    expect(tools).toHaveLength(69)
+    expect(tools).toHaveLength(72)
 
     const searchTool = tools.find((t) => t.name === 'container_vault_search')!
     const allAssets = (await searchTool.execute({

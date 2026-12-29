@@ -153,6 +153,7 @@ export const TOOL_GROUP_METADATA: readonly ToolGroupMetadata[] = [
     tools: [
       'container_mp_preview', 'container_mp_upload',
       'container_ops_inspect', 'container_ops_logs', 'container_ops_execute',
+      'container_ssh_workspace', 'container_web_deploy', 'container_git_workspace',
     ],
   },
   {
@@ -220,6 +221,7 @@ export const TOOL_PROFILE_ALLOWLISTS: Record<
     'container_report_feedback', 'container_list_projects', 'container_get_events',
     'container_mp_preview', 'container_mp_upload',
     'container_ops_inspect', 'container_ops_logs', 'container_ops_execute',
+    'container_ssh_workspace', 'container_web_deploy', 'container_git_workspace',
     'container_tool_catalog',
   ]),
 }

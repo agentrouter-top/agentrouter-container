@@ -158,15 +158,15 @@ function createMockClient(events: ProjectEvent[] = []) {
 }
 
 describe('Mini-Program CI Tools & Registration (PR 2)', () => {
-  it('registers all 5 tools in BRIDGE_MCP_TOOL_COUNT=69, ops profile, and MCP JSON-RPC', async () => {
+  it('registers all 5 tools in BRIDGE_MCP_TOOL_COUNT=72, ops profile, and MCP JSON-RPC', async () => {
     const workDir = await makeTempDir()
     const { client } = createMockClient()
     const fullTools = createBridgeTools(
       { client, heartbeats: {}, workDir } as unknown as BridgeToolContext,
       { profile: 'full' },
     )
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(69)
-    expect(fullTools).toHaveLength(69)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(72)
+    expect(fullTools).toHaveLength(72)
 
     const opsTools = createBridgeTools(
       { client, heartbeats: {}, workDir } as unknown as BridgeToolContext,
