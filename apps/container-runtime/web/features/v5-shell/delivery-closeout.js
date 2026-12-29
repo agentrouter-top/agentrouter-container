@@ -104,6 +104,7 @@ export function createDeliveryCloseoutController({
   onConfirmRespondCard = null,
   onShowToast = null,
   onStateChange = null,
+  showPreExportGuard = undefined,
 } = {}) {
   const confirmedByProject = new Map()
   let busy = false
@@ -229,26 +230,42 @@ export function createDeliveryCloseoutController({
       ),
     ]
 
+    const placeholderContext = {
+      events: state.events,
+      governanceSnapshot: govState.snapshot,
+    }
+    const guardOpt = typeof showPreExportGuard === 'function' ? { showPreExportGuard } : {}
+    const w = getWin()
+
     const exportRows = buildDeliveryExportRows({
       doc: d,
+      win: w,
       project,
       deliverableFiles,
       latestState,
       readme,
       versionLabel,
       previewMasterDocAvailable: Boolean(state.previewMasterDoc?.available),
+      previewMasterDoc: state.previewMasterDoc,
+      placeholderContext,
+      ...guardOpt,
       onCompileMasterDoc: (pid) => triggerCompileMasterDoc(pid, { doc: d, onShowToast }),
       onDownloadReadme: (proj, rm) => triggerReadmeDownload(proj, rm, { doc: d }),
     })
 
     const footEl = buildDeliveryFooter({
       doc: d,
+      win: w,
       project,
       versionLabel,
       confirmed,
       busy,
       deliverableFiles,
+      latestState,
       previewMasterDocAvailable: Boolean(state.previewMasterDoc?.available),
+      previewMasterDoc: state.previewMasterDoc,
+      placeholderContext,
+      ...guardOpt,
       onBackToBrief,
       onConfirmDelivery: confirmDelivery,
       onRecheck: (pid) => {
