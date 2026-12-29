@@ -21,6 +21,11 @@ import {
   seedFinanceStarterProjectFiles,
   type PreparedFinanceStarterBundle,
 } from '../../../recipes/finance-copilot.ts'
+import {
+  buildMiniprogramStarterIntake, prepareMiniprogramStarterFiles,
+  seedMiniprogramStarterProjectFiles, shouldSeedMiniprogramStarter,
+  type PreparedMiniprogramStarterBundle,
+} from '../../../recipes/miniprogram-devops.ts'
 import { enqueueTelemetryEvent } from '../../../telemetry.ts'
 import type { EntitlementsService } from '../../billing/entitlements-service.ts'
 import {
@@ -69,11 +74,13 @@ export async function createProject(
     ctx.container.id === 'finance-copilot-v1' &&
     body.intakeData?.entry === 'finance_starter' &&
     !tpl
+  const isMiniprogramStarter = shouldSeedMiniprogramStarter(ctx.container.id, Boolean(tpl), body.intakeData)
   const id = `prj_${randomUUID().slice(0, 12)}`
   const starterFileId = tpl ? `fil_${randomUUID().slice(0, 12)}` : null
 
   let storedStarter: { storageRelPath: string; bytes: number; sha256: string } | null = null
   let preparedFinanceStarter: PreparedFinanceStarterBundle | null = null
+  let preparedMiniprogramStarter: PreparedMiniprogramStarterBundle | null = null
   if (tpl && sanitizedTpl && starterFileId) {
     const contentBytes = Buffer.from(tpl.contentMarkdown, 'utf8')
     storedStarter = await ctx.storage.writeProjectFile({
@@ -86,6 +93,8 @@ export async function createProject(
     })
   } else if (isFinanceStarter) {
     preparedFinanceStarter = await prepareFinanceStarterFiles(ctx.storage, subject, id)
+  } else if (isMiniprogramStarter) {
+    preparedMiniprogramStarter = await prepareMiniprogramStarterFiles(ctx.storage, subject, id)
   }
 
   const policy = ctx.getUsageQuotaPolicy()
@@ -194,7 +203,9 @@ export async function createProject(
                 starterFilename: preparedFinanceStarter.primaryFilename,
                 starterFilePath: `deliverables/${preparedFinanceStarter.primaryFilename}`,
               }
-            : body.intakeData
+            : preparedMiniprogramStarter
+              ? buildMiniprogramStarterIntake(body.intakeData, preparedMiniprogramStarter)
+              : body.intakeData
 
       const dbAutoRelease = await loadSubjectAutoReleaseOverride(client, subject)
       const defaultReleaseMode = resolveSubjectEffectiveReleaseModeWithOverride({
@@ -278,6 +289,13 @@ export async function createProject(
         starterFile = seeded.primaryFile
         openingEvent = seeded.openingEvent
         projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
+      } else if (preparedMiniprogramStarter) {
+        const seeded = await seedMiniprogramStarterProjectFiles({
+          client, projectId: id, subject, prepared: preparedMiniprogramStarter,
+          appendEvent: (txClient, projId, actor, payload) => ctx.appendEventTx(txClient, projId, actor, payload),
+        })
+        starterFile = seeded.primaryFile; openingEvent = seeded.openingEvent
+        projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
       }
 
       const overlay: ProjectBillingOverlay = {
@@ -316,14 +334,12 @@ export async function createProject(
       return { project, starterFile, openingEvent }
     })
   } catch (err) {
-    if (storedStarter) {
-      await ctx.storage.deleteStoredFile(storedStarter.storageRelPath).catch(() => {})
-    }
-    if (preparedFinanceStarter) {
-      for (const rel of preparedFinanceStarter.storageRelPaths) {
-        await ctx.storage.deleteStoredFile(rel).catch(() => {})
-      }
-    }
+    const rollbackPaths = [
+      ...(storedStarter ? [storedStarter.storageRelPath] : []),
+      ...(preparedFinanceStarter?.storageRelPaths ?? []),
+      ...(preparedMiniprogramStarter?.storageRelPaths ?? []),
+    ]
+    for (const rel of rollbackPaths) await ctx.storage.deleteStoredFile(rel).catch(() => {})
     throw err
   }
 

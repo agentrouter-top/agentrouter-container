@@ -11,6 +11,7 @@ import {
   type ContainerDefinition,
 } from '@agentrouter-top/container-protocol'
 import { FINANCE_AGENT_INSTRUCTIONS_MD } from '../recipes/finance-copilot.ts'
+import { MINIPROGRAM_DEVOPS_AGENT_INSTRUCTIONS_MD } from '../recipes/miniprogram-devops.ts'
 import { parseOptionalEnvInt } from './env-helpers.ts'
 import type { EnvMap, ExecutionMode } from './types.ts'
 
@@ -76,7 +77,11 @@ export function loadAgentProfile(
   const maxConcurrentSpecialists = maxSpecEnv ?? maxSpecJson
 
   const defaultRecipeInstructions =
-    container.id === 'finance-copilot-v1' ? FINANCE_AGENT_INSTRUCTIONS_MD : null
+    container.id === 'finance-copilot-v1'
+      ? FINANCE_AGENT_INSTRUCTIONS_MD
+      : container.id === 'miniprogram-devops-v1'
+        ? MINIPROGRAM_DEVOPS_AGENT_INSTRUCTIONS_MD
+        : null
 
   const instructionsMarkdown =
     instructionsFromFile ??
