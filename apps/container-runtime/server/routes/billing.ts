@@ -60,16 +60,29 @@ export async function tryRoutePreAuthBilling(
             isExplicitOperator,
           })
         : null
-      const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({
-        returnUrl: config.publicBaseUrl || resolveRequestBaseUrl(req),
-      }) ?? null
+      const returnUrl = config.publicBaseUrl || resolveRequestBaseUrl(req)
+      const creditsPerYuan = config.container.pricingPolicy?.creditsPerYuan ?? 100
+      const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({ returnUrl }) ?? null
+      const localPlans = store.getEntitlementPlans()
+      const useStoreCatalog =
+        config.billingAuthorityMode === 'platform_shared' ||
+        (config.billingAuthorityMode === 'hybrid' && localPlans.length === 0)
+      const liveCatalog = useStoreCatalog
+        ? await store.billingAuthority?.getLiveStoreCatalog?.({
+            subject: identity?.subject ?? null,
+            isGuest,
+            returnUrl,
+            creditsPerYuan,
+          }) ?? null
+        : null
       sendJson(res, 200, {
         billingMode: config.container.pricingPolicy?.billingMode ?? 'outcome_hybrid',
         billingAuthorityMode: config.billingAuthorityMode,
         currency: config.container.pricingPolicy?.currency ?? 'CNY',
-        creditsPerYuan: config.container.pricingPolicy?.creditsPerYuan ?? 100,
-        plans: store.getEntitlementPlans(),
-        planCatalog: store.getPlanCatalog(),
+        creditsPerYuan,
+        catalogSource: liveCatalog ? 'store_live' : 'local',
+        plans: liveCatalog ? liveCatalog.plans : localPlans,
+        planCatalog: liveCatalog ? liveCatalog.planCatalog : store.getPlanCatalog(),
         entitlementDefinitions: store.getEntitlementDefinitions(),
         defaultEntitlements: store.getDefaultEntitlements(),
         entitlements,
@@ -308,17 +321,30 @@ export async function tryRouteCustomerBilling(
         isExplicitOperator: customer.isExplicitOperator,
         billingAccountId: summary.activeAccount.id,
       })
-      const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({
-        returnUrl: config.publicBaseUrl || resolveRequestBaseUrl(req),
-      }) ?? null
+      const returnUrl = config.publicBaseUrl || resolveRequestBaseUrl(req)
+      const creditsPerYuan = config.container.pricingPolicy?.creditsPerYuan ?? 100
+      const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({ returnUrl }) ?? null
+      const localPlans = store.getEntitlementPlans()
+      const useStoreCatalog =
+        config.billingAuthorityMode === 'platform_shared' ||
+        (config.billingAuthorityMode === 'hybrid' && localPlans.length === 0)
+      const liveCatalog = useStoreCatalog
+        ? await store.billingAuthority?.getLiveStoreCatalog?.({
+            subject,
+            isGuest: customer.isGuest,
+            returnUrl,
+            creditsPerYuan,
+          }) ?? null
+        : null
       sendJson(res, 200, {
         ...summary,
         billingAuthorityMode: config.billingAuthorityMode,
         billingSnapshot,
         ...(storeCheckout ? { storeCheckout } : {}),
+        catalogSource: liveCatalog ? 'store_live' : 'local',
         projectUsage: Array.isArray(summary.projectUsage) ? summary.projectUsage : [],
-        monthlyPlans: store.getEntitlementPlans(),
-        planCatalog: store.getPlanCatalog(),
+        monthlyPlans: liveCatalog ? liveCatalog.plans : localPlans,
+        planCatalog: liveCatalog ? liveCatalog.planCatalog : store.getPlanCatalog(),
         entitlementDefinitions: store.getEntitlementDefinitions(),
         entitlements,
         topupConfig: {

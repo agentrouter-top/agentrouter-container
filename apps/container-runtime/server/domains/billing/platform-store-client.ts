@@ -5,6 +5,8 @@
 import type { BillingQuotaPool, BillingSnapshot, ObjectiveMeterObservation } from '@agentrouter-top/container-protocol'
 
 export const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 15_000
+export const DEFAULT_CATALOG_CACHE_TTL_MS = 60_000
+const CATALOG_PROBE_ACCOUNT = 'acc_catalog_probe'
 export const DEFAULT_DEGRADED_GRACE_MAX_AGE_MS = 60_000
 export const DEFAULT_FRONTDESK_FLOOR_MAX_AGE_MS = 300_000
 export const DEFAULT_DEBIT_TIMEOUT_MS = 2_000
@@ -186,6 +188,7 @@ export class PlatformStoreClient {
   private readonly fetchImpl: typeof fetch
   private readonly nowMs: () => number
   private readonly snapshotCache = new Map<string, CacheEntry>()
+  private cachedCatalog: { offers: unknown[]; cachedAtMs: number } | null = null
 
   constructor(options: PlatformStoreClientOptions) {
     this.baseUrl = options.baseUrl.trim().replace(/\/+$/, '')
@@ -232,7 +235,7 @@ export class PlatformStoreClient {
   }
 
   invalidateAccount(account: string): boolean { return this.snapshotCache.delete(account.trim()) }
-  clearCache(): void { this.snapshotCache.clear() }
+  clearCache(): void { this.snapshotCache.clear(); this.cachedCatalog = null }
 
   peekCachedSnapshot(account: string): { snapshot: StoreBillingSnapshotResponse; cachedAtMs: number; freshness: StoreSnapshotFreshness } | null {
     const entry = this.snapshotCache.get(account.trim())
@@ -251,7 +254,9 @@ export class PlatformStoreClient {
         return { ok: true, snapshot: cached.snapshot, cacheHit: true, cachedAtMs: cached.cachedAtMs, freshness: this.freshnessFor(ageMs) }
       }
     }
-    const qs = options.includeCatalog ? '?includeCatalog=1' : ''
+    const catalogFresh = Boolean(this.cachedCatalog && Math.max(0, this.nowMs() - this.cachedCatalog.cachedAtMs) <= DEFAULT_CATALOG_CACHE_TTL_MS)
+    const wantCatalog = Boolean(options.includeCatalog || !catalogFresh)
+    const qs = wantCatalog ? '?includeCatalog=1' : ''
     const url = `${this.baseUrl}/api/agentrouter/v1/metered-apps/${encodeURIComponent(this.appId)}/accounts/${encodeURIComponent(cleanAccount)}/snapshot${qs}`
     let errText: string
     try {
@@ -263,7 +268,12 @@ export class PlatformStoreClient {
       if (res.ok) {
         const snapshot = (await res.json()) as StoreBillingSnapshotResponse
         const fetchedAtMs = this.nowMs()
-        this.snapshotCache.set(cleanAccount, { snapshot, cachedAtMs: fetchedAtMs })
+        if (cleanAccount !== CATALOG_PROBE_ACCOUNT) {
+          this.snapshotCache.set(cleanAccount, { snapshot, cachedAtMs: fetchedAtMs })
+        }
+        if (wantCatalog) {
+          this.cachedCatalog = { offers: Array.isArray(snapshot.catalog) ? snapshot.catalog : [], cachedAtMs: fetchedAtMs }
+        }
         return { ok: true, snapshot, cacheHit: false, cachedAtMs: fetchedAtMs, freshness: this.freshnessFor(0) }
       }
       errText = (await this.parseStoreError(res, 'SNAPSHOT_FETCH_FAILED')).message
@@ -279,6 +289,27 @@ export class PlatformStoreClient {
       return { ok: false, snapshot: null, cacheHit: false, cachedAtMs: cached.cachedAtMs, freshness, error: errText }
     }
     return { ok: false, snapshot: null, cacheHit: false, cachedAtMs: null, freshness: this.freshnessFor(Number.POSITIVE_INFINITY), error: errText }
+  }
+
+  async getLiveCatalog(
+    account?: string | null,
+    options: { bypassCache?: boolean; requestId?: string } = {},
+  ): Promise<unknown[] | null> {
+    if (!options.bypassCache && this.cachedCatalog) {
+      const ageMs = Math.max(0, this.nowMs() - this.cachedCatalog.cachedAtMs)
+      if (ageMs <= DEFAULT_CATALOG_CACHE_TTL_MS) return this.cachedCatalog.offers
+    }
+    const clean = account?.trim()
+    const targetAccount = clean && /^acc_[a-zA-Z0-9._-]+$/.test(clean) ? clean : CATALOG_PROBE_ACCOUNT
+    const res = await this.getAccountSnapshot(targetAccount, {
+      bypassCache: true,
+      includeCatalog: true,
+      requestId: options.requestId,
+    })
+    if (res.ok && Array.isArray(res.snapshot?.catalog)) {
+      return res.snapshot.catalog
+    }
+    return this.cachedCatalog?.offers ?? null
   }
 
   async debitUsage(request: StoreUsageDebitRequest, options: { timeoutMs?: number; requestId?: string } = {}): Promise<StoreUsageDebitResponse> {

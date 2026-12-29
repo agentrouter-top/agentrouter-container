@@ -33,6 +33,7 @@ import {
 } from './domains/pulse/pulse-worker.ts'
 import { startTrashReaperWorker, type TrashReaperWorker } from './domains/spaces/trash-reaper.ts'
 import { createRetentionPruner, type RetentionPruner } from './domains/ops/retention-pruner.ts'
+import { TurnSlaWatchdog } from './domains/signals/turn-sla-watchdog.ts'
 
 export interface RunningContainerRuntime {
   config: RuntimeConfig
@@ -300,6 +301,18 @@ export async function startContainerRuntime(
       isVitestDefaultRetention ? { ...env, RETENTION_PRUNE_INTERVAL_MS: '0' } : env,
     )
     retentionPruner.start()
+    const turnSlaPollEnv = Number(env.TURN_SLA_WATCHDOG_INTERVAL_MS ?? '')
+    const turnSlaStalledEnv = Number(env.TURN_SLA_STALLED_MS ?? '')
+    const turnSlaWatchdog = new TurnSlaWatchdog({
+      pool,
+      eventsBus: store.eventsBus,
+      executorOnlineTtlMs: config.executorOnlineTtlMs,
+      ...(Number.isFinite(turnSlaPollEnv) && turnSlaPollEnv > 0 ? { pollIntervalMs: turnSlaPollEnv } : {}),
+      ...(Number.isFinite(turnSlaStalledEnv) && turnSlaStalledEnv > 0 ? { stalledThresholdMs: turnSlaStalledEnv } : {}),
+    })
+    if (!(process.env.VITEST === 'true' && env.TURN_SLA_WATCHDOG_INTERVAL_MS === undefined)) {
+      turnSlaWatchdog.start()
+    }
     const isVitestDefaultMeetingPoll =
       process.env.VITEST === 'true' && env.MEETING_WORKER_POLL_MS === undefined
     const meetingWorker = startMeetingWorker({
@@ -407,6 +420,7 @@ export async function startContainerRuntime(
         officeVerifyNudgeRef = null
         accessGate.stop()
         trashReaper.stop()
+        await turnSlaWatchdog.stop().catch(() => {})
         await retentionPruner.stop().catch(() => {})
         await agentPulseWorker.stop().catch(() => {})
         await officeVerifyWorker.stop().catch(() => {})

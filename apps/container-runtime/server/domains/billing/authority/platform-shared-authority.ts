@@ -27,6 +27,7 @@ import {
   enqueueBillingDebitTx,
   type BillingOutboxDeliveryResult,
 } from '../billing-debit-outbox.ts'
+import { fetchMappedStoreCatalog, type MappedStoreCatalogResult } from '../store-catalog-mapper.ts'
 import type {
   PlatformStoreClient,
   StoreCheckoutLinks,
@@ -133,8 +134,9 @@ export class PlatformSharedBillingAuthority extends StandaloneBillingAuthority {
     return out
   }
 
-  override getCheckoutLinks(input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null }): StoreCheckoutLinks | null {
-    return this.storeClient ? this.storeClient.buildCheckoutLinks(input) : null
+  override getCheckoutLinks(input?: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null }): StoreCheckoutLinks | null { return this.storeClient ? this.storeClient.buildCheckoutLinks(input) : null }
+  override getLiveStoreCatalog(input: { subject?: string | null; isGuest?: boolean; returnUrl?: string | null; creditsPerYuan?: number; bypassCache?: boolean } = {}): Promise<MappedStoreCatalogResult | null> {
+    return fetchMappedStoreCatalog(this.storeClient, { storeAccountId: input.subject ? this.resolveStoreAccountId(input.subject, null, input.isGuest) : null, returnUrl: input.returnUrl, creditsPerYuan: input.creditsPerYuan, bypassCache: input.bypassCache })
   }
 
   override invalidateStoreAccountCache(account: string): void { this.storeClient?.invalidateAccount(account) }
