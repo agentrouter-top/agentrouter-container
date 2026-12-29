@@ -117,6 +117,7 @@ export const ContainerDocCiRunInputSchema = z.object({
   paths: z.array(z.string().trim().min(1).max(512)).min(1).max(50).optional(),
   rules: z.array(DocCiRuleConfigSchema).max(100).optional(),
   failOnWarn: z.boolean().default(false),
+  initBaseline: z.boolean().default(false),
 })
 export type ContainerDocCiRunInput = z.input<typeof ContainerDocCiRunInputSchema>
 
@@ -233,7 +234,7 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
 
     defineTool(
       'container_doc_ci_run',
-      'Run the declarative project-level Document CI rule suite (`.docci.json`, backward-compatible with `.doc-ci.json`) deterministically with zero heavy platform blacklists. Supports composable opt-in rules: `no_duplicate_blocks`, `required_sections`, `terminology_consistency`, `numeric_consistency`, `no_placeholder_tokens`, `vault_ref_integrity`, `audience_persona_check`, and `custom_regex`. Returns structured `error`/`warn` findings used by the pre-publish gate.',
+      'Run the declarative project-level Document CI rule suite (`.docci.json`, backward-compatible with `.doc-ci.json`) deterministically with zero heavy platform blacklists. Supports composable opt-in rules: `no_duplicate_blocks`, `required_sections`, `terminology_consistency`, `numeric_consistency`, `no_placeholder_tokens`, `vault_ref_integrity`, `audience_persona_check`, and `custom_regex`. Set `initBaseline: true` to atomically bootstrap a clean zero-blacklist starter `.docci.json` (`no_placeholder_tokens`, `no_duplicate_blocks`, `numeric_consistency`, `vault_ref_integrity`) if none exists yet (never overwrites an existing config). Returns structured `error`/`warn` findings used by the pre-publish gate.',
       ContainerDocCiRunInputSchema,
       async (args) => {
         const sandboxDir = getProjectSandboxDir(ctx.workDir, args.projectId, sandboxOpts)
@@ -243,6 +244,7 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
           paths: args.paths,
           rulesOverride: args.rules,
           failOnWarn: args.failOnWarn,
+          initBaseline: args.initBaseline,
         })
       },
     ),

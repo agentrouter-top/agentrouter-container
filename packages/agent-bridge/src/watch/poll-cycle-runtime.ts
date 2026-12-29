@@ -15,7 +15,6 @@ import {
 } from './sse-signal-runtime.ts'
 import {
   hasPendingDispatchFile,
-  isLeaseExpired,
   readStudioStatus,
   writeStudioStatusAtomic,
 } from './state.ts'
@@ -87,11 +86,13 @@ export async function runWatchPollOnce(
   )
   ctx.rt.peerDrainingCache = { fetchedAt: nowMs, projectIds: drainingOtherProjects }
 
+  const seenProjectIds = new Set<string>()
   const activeWatchableIds = new Set<string>()
   const launchedFrontdesk: Promise<void>[] = []
   const launchedWorkers: Promise<void>[] = []
 
   for (const project of projects) {
+    seenProjectIds.add(project.id)
     ctx.knownProjects.set(project.id, project)
   }
 
@@ -122,6 +123,7 @@ export async function runWatchPollOnce(
     }
 
     if (TERMINAL_PROJECT_STATUSES.has(project.status)) {
+      ctx.leaseManager.clearStealCooldown(project.id)
       ctx.heartbeats.stop(project.id)
       ctx.frontdeskRetryState.delete(project.id)
       ctx.workerRetryState.delete(project.id)
@@ -133,21 +135,18 @@ export async function runWatchPollOnce(
 
     const stealEval = ctx.leaseManager.canAttemptLeaseSteal(project, nowMs)
     if (!stealEval.allowed) {
+      ctx.leaseManager.clearStealCooldown(project.id)
       stopSseSubscription(ctx, project.id)
       summary.skippedOtherAgent.push(project.id)
       continue
     }
-    if (stealEval.isSteal) {
-      ctx.log('INFO', 'watch_lease_steal_candidate', {
-        projectId: project.id,
-        workerId: ctx.executorId,
-        previousHolder: stealEval.previousHolder ?? 'unknown',
-        previousLeaseExpiresAt: stealEval.previousLeaseExpiresAt ?? 'none',
-      })
+    if (!stealEval.isSteal) {
+      ctx.leaseManager.clearStealCooldown(project.id)
     }
 
     // Concierge ignition guard: manual_release projects NEVER trigger unsolicited Frontdesk/Worker auto-replies
     if (project.deliveryReleaseMode === 'manual_release') {
+      ctx.leaseManager.clearStealCooldown(project.id)
       ctx.heartbeats.stop(project.id)
       stopSseSubscription(ctx, project.id)
       ctx.warmFrontdeskPool.closeProject(project.id)
@@ -163,6 +162,7 @@ export async function runWatchPollOnce(
     // Quota guard #1: skip quota-blocked projects cleanly, close warm frontdesk pool,
     // and leave `.ar-studio-dispatch.json` / `.ar-studio-dispatches/*.json` untouched so auto-unblock resumes pending work.
     if (isProjectQuotaBlocked(project)) {
+      ctx.leaseManager.clearStealCooldown(project.id)
       ctx.heartbeats.stop(project.id)
       stopSseSubscription(ctx, project.id)
       ctx.warmFrontdeskPool.closeProject(project.id)
@@ -170,12 +170,29 @@ export async function runWatchPollOnce(
       continue
     }
 
-    if (project.status !== 'draft') {
+    // Expired dead-worker lease candidates: skip non-actionable `draft` projects and apply
+    // per-project exponential cooldown backoff on idle/failed steal candidates so old expired
+    // projects never storm logs or repeat disk/SSE work every 4s (instantly bypassed if
+    // `lastEventSeq`, `status`, or lease metadata changes).
+    if (stealEval.isSteal) {
+      if (project.status === 'draft') {
+        summary.idle.push(project.id)
+        continue
+      }
+      const stealCooldown = ctx.leaseManager.checkStealCooldown(project, stealEval, nowMs)
+      if (stealCooldown.inCooldown) {
+        summary.idle.push(project.id)
+        continue
+      }
+    }
+
+    if (!stealEval.isSteal && project.status !== 'draft') {
       activeWatchableIds.add(project.id)
     }
 
     // In dual mode, also pick up any pending/queued `.ar-studio-dispatch.json` or `.ar-studio-dispatches/*.json` independently of Lane 1!
     // Hard execution guard: when `collaborationMode === 'chat_first'`, NEVER dispatch background Studio Workers.
+    let workerTriggered = false
     if (ctx.mode === 'dual' && project.status !== 'draft') {
       if (isChatFirstAlignmentActive(project)) {
         const sandboxDir = ctx.resolveProjectSandboxDir(project.id)
@@ -190,14 +207,17 @@ export async function runWatchPollOnce(
       } else {
         const workerLaunched = await maybeLaunchPendingWorker(ctx, project, nowMs)
         if (workerLaunched) {
+          workerTriggered = true
           launchedWorkers.push(...workerLaunched.promises)
           summary.workerTriggered.push(project.id)
         }
       }
     }
 
-    // Reconcile stale remote `studioStatus: 'running'` if no local worker job is active and no pending dispatch exists
+    // Reconcile stale remote `studioStatus: 'running'` if we own/claimed the project (or it is unclaimed)
+    // and no local worker job is active and no pending dispatch exists
     if (
+      (!stealEval.isSteal || workerTriggered) &&
       !ctx.rt.stopping &&
       !ctx.rt.draining &&
       project.studioStatus?.state === 'running' &&
@@ -242,10 +262,53 @@ export async function runWatchPollOnce(
       summary.idle.push(project.id)
     }
 
+    if (stealEval.isSteal) {
+      const hasActionableWork = workerTriggered || outcome.status === 'triggered'
+      if (hasActionableWork) {
+        ctx.log('INFO', 'watch_lease_steal_candidate', {
+          projectId: project.id,
+          workerId: ctx.executorId,
+          previousHolder: stealEval.previousHolder ?? 'unknown',
+          previousLeaseExpiresAt: stealEval.previousLeaseExpiresAt ?? 'none',
+        })
+        if (project.status !== 'draft') {
+          activeWatchableIds.add(project.id)
+        }
+      } else if (outcome.status === 'in_flight') {
+        if (project.status !== 'draft') {
+          activeWatchableIds.add(project.id)
+        }
+      } else {
+        const caughtUp =
+          outcome.sseCursor === undefined || outcome.sseCursor >= project.lastEventSeq
+        const frontdeskSaturated =
+          ctx.frontdeskActiveRuns.size >= ctx.getMaxConcurrentFrontdesk()
+        if (caughtUp || !frontdeskSaturated) {
+          const backoff = ctx.leaseManager.recordStealNoAction(project, stealEval, nowMs)
+          if (backoff.shouldLog) {
+            ctx.log('INFO', 'watch_lease_steal_deferred', {
+              projectId: project.id,
+              workerId: ctx.executorId,
+              previousHolder: stealEval.previousHolder ?? 'unknown',
+              previousLeaseExpiresAt: stealEval.previousLeaseExpiresAt ?? 'none',
+              reason: 'no_actionable_work',
+              lastEventSeq: project.lastEventSeq,
+              cooldownMs: backoff.cooldownMs,
+              attempt: backoff.attempts,
+            })
+          }
+        }
+      }
+    }
+
     if (ctx.rt.sseEnabled && activeWatchableIds.has(project.id)) {
       const cursor = outcome.sseCursor ?? project.lastEventSeq
       ensureSseSubscription(ctx, project, cursor)
     }
+  }
+
+  if (!ctx.rt.stopping && !ctx.rt.draining) {
+    ctx.leaseManager.pruneStealCooldowns(seenProjectIds)
   }
 
   // Tear down SSE subscriptions for projects no longer active

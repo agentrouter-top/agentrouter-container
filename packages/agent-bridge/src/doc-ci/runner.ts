@@ -23,7 +23,12 @@ import {
   resolveSafeSandboxFile,
 } from '../doc-assembler.ts'
 import { isPathSafelyInsideRoot } from '../path-safety.ts'
-import { collectFilesInDir, loadDocCiConfig, resolveAudiencePersona } from './config.ts'
+import {
+  collectFilesInDir,
+  initBaselineDocCiConfig,
+  loadDocCiConfig,
+  resolveAudiencePersona,
+} from './config.ts'
 
 export interface ExternalCiTextTarget {
   label: string
@@ -37,6 +42,11 @@ export interface DocCiRunOptions {
   externalTargets?: readonly ExternalCiTextTarget[]
   rulesOverride?: readonly DocCiRuleConfig[]
   failOnWarn?: boolean
+  initBaseline?: boolean
+}
+
+export interface SandboxDocCiResult extends DocCiResult {
+  baselineInitialized?: boolean
 }
 
 async function resolveLocalVaultSnapshots(
@@ -71,9 +81,14 @@ async function resolveLocalVaultSnapshots(
   return out
 }
 
-export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiResult> {
+export async function runSandboxDocCi(options: DocCiRunOptions): Promise<SandboxDocCiResult> {
   const startedAt = Date.now()
   const sandboxRoot = path.resolve(options.sandboxDir)
+  let baselineInitialized: boolean | undefined
+  if (options.initBaseline) {
+    const initRes = await initBaselineDocCiConfig(sandboxRoot, options.configPath)
+    baselineInitialized = initRes.created
+  }
   const loadedCfg = await loadDocCiConfig(sandboxRoot, options.configPath)
 
   const projectConfigPath = loadedCfg?.config.projectConfigPath
@@ -194,7 +209,7 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiRe
     }
   }
 
-  return evaluateDocCi({
+  const result = evaluateDocCi({
     configLoaded: loadedCfg !== null,
     configPath: loadedCfg?.configPath ?? null,
     config: loadedCfg?.config ?? null,
@@ -214,4 +229,5 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<DocCiRe
     skippedTargets,
     startedAtMs: startedAt,
   })
+  return baselineInitialized !== undefined ? { ...result, baselineInitialized } : result
 }
