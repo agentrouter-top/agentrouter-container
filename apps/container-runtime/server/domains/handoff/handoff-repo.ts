@@ -22,6 +22,10 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
+import {
+  MAX_USER_MEMORY_PROMPT_BYTES,
+  getBoundedOwnerPreferencesForPrompt,
+} from '../personal-space/preferences-service.ts'
 import { mapProjectEvent, toIso } from '../shared/mappers.ts'
 import type {
   ExecutorPresenceInput,
@@ -563,6 +567,13 @@ export class HandoffDomain {
       effectiveSeq = recentTurns[recentTurns.length - 1]!.seq
     }
 
+    // Bounded read-only USER_MEMORY (`偏好与规范.md`, <= 4 KB) surfaced strictly in Handoff / Turn Envelope
+    const userMemory = await getBoundedOwnerPreferencesForPrompt(
+      this.ctx,
+      project.subject,
+      MAX_USER_MEMORY_PROMPT_BYTES,
+    ).catch(() => null)
+
     return {
       projectId: project.id,
       sessionEpoch: project.sessionEpoch ?? 1,
@@ -572,6 +583,7 @@ export class HandoffDomain {
       recentTurns,
       spaceManifest,
       unresolvedAnnotations,
+      ...(userMemory ? { userMemory } : {}),
     }
   }
 

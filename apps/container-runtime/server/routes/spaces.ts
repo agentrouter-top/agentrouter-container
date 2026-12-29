@@ -2,6 +2,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { getProjectSpaceHygiene } from '../domains/spaces/space-hygiene-service.ts'
 import { HttpError } from '../errors.ts'
 import {
+  createUserMemoryReadOnlyError,
+  isSpaceFileUserMemory,
+  isUserMemoryPath,
+} from '../domains/personal-space/preferences-service.ts'
+import {
   decodePathParam,
   readJsonBody,
   readSpaceUploadPayload,
@@ -141,13 +146,19 @@ export async function tryRouteCustomerSpacesAndVault(
 
     if (method === 'POST' && pathname === '/api/container/v1/spaces/shared/files') {
       const uploaded = await readSpaceUploadPayload(req, config.maxUploadBytes)
+      if (
+        ctx.auth.isBridgeRequest(req) &&
+        (isUserMemoryPath(uploaded.relativePath) || isUserMemoryPath(uploaded.filename))
+      ) {
+        throw createUserMemoryReadOnlyError()
+      }
       const file = await store.uploadSpaceFile({
         scope: 'shared_customer',
         ownerSubject: subject,
         relativePath: uploaded.relativePath,
         filename: uploaded.filename,
         mimeType: uploaded.mimeType,
-        uploadedBy: 'customer',
+        uploadedBy: ctx.auth.isBridgeRequest(req) ? 'agent' : 'customer',
         description: uploaded.description,
         tags: uploaded.tags,
         data: uploaded.data,
@@ -244,6 +255,9 @@ export async function tryRouteCustomerSpacesAndVault(
     const sharedDeleteMatch = pathname.match(/^\/api\/container\/v1\/spaces\/shared\/files\/([^/]+)$/)
     if (method === 'DELETE' && sharedDeleteMatch) {
       const fileId = decodePathParam(sharedDeleteMatch[1]!)
+      if (ctx.auth.isBridgeRequest(req) && (await isSpaceFileUserMemory(store.pool, fileId))) {
+        throw createUserMemoryReadOnlyError()
+      }
       const result = await store.deleteSpaceFileAsCustomer(subject, fileId)
       sendJson(res, 200, result)
       return true

@@ -180,6 +180,14 @@ export async function readWatchState(
       typeof parsed.lastIndexedFilesSignature === 'string' && parsed.lastIndexedFilesSignature.trim()
         ? parsed.lastIndexedFilesSignature.trim()
         : null
+    const lastInjectedUserMemorySha256 =
+      typeof parsed.lastInjectedUserMemorySha256 === 'string' && parsed.lastInjectedUserMemorySha256.trim()
+        ? parsed.lastInjectedUserMemorySha256.trim()
+        : null
+    const lastInjectedSpacesIndexVersion =
+      typeof parsed.lastInjectedSpacesIndexVersion === 'string' && parsed.lastInjectedSpacesIndexVersion.trim()
+        ? parsed.lastInjectedSpacesIndexVersion.trim()
+        : null
 
     return {
       version: 1,
@@ -205,6 +213,8 @@ export async function readWatchState(
       transcriptCursors,
       ...(uploadHintState ? { uploadHintState } : {}),
       ...(lastIndexedFilesSignature ? { lastIndexedFilesSignature } : {}),
+      ...(lastInjectedUserMemorySha256 ? { lastInjectedUserMemorySha256 } : {}),
+      ...(lastInjectedSpacesIndexVersion ? { lastInjectedSpacesIndexVersion } : {}),
     }
   } catch {
     return null
@@ -292,6 +302,16 @@ export function mergeProjectWatchStates(
     : (keepExistingRun ? existing.lastIndexedFilesSignature : incoming.lastIndexedFilesSignature) ??
       (keepExistingRun ? incoming.lastIndexedFilesSignature : existing.lastIndexedFilesSignature) ??
       null
+  const mergedUserMemorySha = resetConv
+    ? (incoming.lastInjectedUserMemorySha256 ?? null)
+    : (keepExistingRun ? existing.lastInjectedUserMemorySha256 : incoming.lastInjectedUserMemorySha256) ??
+      (keepExistingRun ? incoming.lastInjectedUserMemorySha256 : existing.lastInjectedUserMemorySha256) ??
+      null
+  const mergedSpacesIndexVer = resetConv
+    ? (incoming.lastInjectedSpacesIndexVersion ?? null)
+    : (keepExistingRun ? existing.lastInjectedSpacesIndexVersion : incoming.lastInjectedSpacesIndexVersion) ??
+      (keepExistingRun ? incoming.lastInjectedSpacesIndexVersion : existing.lastInjectedSpacesIndexVersion) ??
+      null
 
   return {
     version: 1,
@@ -316,6 +336,8 @@ export function mergeProjectWatchStates(
     transcriptCursors: mergedCursors,
     ...(mergedUploadHint ? { uploadHintState: mergedUploadHint } : {}),
     ...(mergedIndexedSig ? { lastIndexedFilesSignature: mergedIndexedSig } : {}),
+    ...(mergedUserMemorySha ? { lastInjectedUserMemorySha256: mergedUserMemorySha } : {}),
+    ...(mergedSpacesIndexVer ? { lastInjectedSpacesIndexVersion: mergedSpacesIndexVer } : {}),
   }
 }
 

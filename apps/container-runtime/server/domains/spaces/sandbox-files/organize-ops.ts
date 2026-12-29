@@ -8,6 +8,11 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../../db.ts'
 import { HttpError } from '../../../errors.ts'
+import {
+  createUserMemoryReadOnlyError,
+  isSpaceFileUserMemory,
+  isUserMemoryPath,
+} from '../../personal-space/preferences-service.ts'
 import { mapSandboxFile } from '../../shared/mappers.ts'
 import type { StoreDomainContext } from '../../shared/types.ts'
 
@@ -181,6 +186,14 @@ export async function organizeProjectFiles(
         targetFilename: op.targetFilename,
         currentFilename: previousFilename,
       })
+      if (
+        isUserMemoryPath(previousPath) ||
+        isUserMemoryPath(previousFilename) ||
+        isUserMemoryPath(normalized.newPath) ||
+        isUserMemoryPath(normalized.finalFilename)
+      ) {
+        throw createUserMemoryReadOnlyError()
+      }
       const changed =
         normalized.newPath !== previousPath || normalized.finalFilename !== previousFilename
       const existingOriginal = row.original_relative_path
@@ -337,11 +350,17 @@ export async function organizeProjectFiles(
       err.code === 'file_not_found' &&
       typeof err.details?.missingFileId === 'string'
     ) {
+      if (await isSpaceFileUserMemory(ctx.pool, err.details.missingFileId)) {
+        throw createUserMemoryReadOnlyError()
+      }
       const mounted = await ctx.findMountedExternalRefFileById?.(
         projectId,
         err.details.missingFileId,
       )
       if (mounted) {
+        if (isUserMemoryPath(mounted.file.path) || isUserMemoryPath(mounted.file.filename)) {
+          throw createUserMemoryReadOnlyError()
+        }
         throw new HttpError(
           403,
           'readonly_external_ref',

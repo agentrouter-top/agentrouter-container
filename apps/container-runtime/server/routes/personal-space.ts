@@ -11,6 +11,7 @@ import {
   putOwnerPreferences,
   uploadPersonalSpaceItems,
   writeProjectReadme,
+  createUserMemoryReadOnlyError,
   type PersonalSpaceUploadItemInput,
 } from '../domains/personal-space/index.ts'
 import { HttpError } from '../errors.ts'
@@ -241,6 +242,16 @@ export async function tryRoutePersonalSpaceAndAliases(
   // 1. Personal Material Space (both top-level `/api/personal-space/*` & canonical `/api/container/v1/personal-space/*`)
   const psSubpath = matchPersonalSpaceSubpath(pathname)
   if (psSubpath !== null) {
+    // Hard write-gate: Bridge / Agent tokens have ZERO write/overwrite/delete permission on Personal Space / USER_MEMORY.
+    if (
+      auth.isBridgeRequest(req) &&
+      ((method === 'PUT' && psSubpath === '/preferences') ||
+        (method === 'POST' && psSubpath === '/upload') ||
+        (method === 'DELETE' && /^\/files\/[^/]+$/.test(psSubpath)))
+    ) {
+      throw createUserMemoryReadOnlyError()
+    }
+
     const customer = await resolveCustomerIdentityForRoute(ctx, req)
 
     if (method === 'GET' && psSubpath === '/preferences') {
@@ -251,7 +262,9 @@ export async function tryRoutePersonalSpaceAndAliases(
 
     if (method === 'PUT' && psSubpath === '/preferences') {
       const rawBody = await readJsonBody(req, MAX_PREFERENCES_BYTES + 64 * 1024)
-      const prefs = await putOwnerPreferences(store, customer.subject, rawBody)
+      const prefs = await putOwnerPreferences(store, customer.subject, rawBody, {
+        actorRole: 'customer',
+      })
       sendJson(res, 200, prefs)
       return true
     }

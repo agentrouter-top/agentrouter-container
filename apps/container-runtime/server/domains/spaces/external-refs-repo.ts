@@ -12,6 +12,10 @@ import {
   type StoreDomainContext,
 } from '../shared/types.ts'
 import {
+  attachSourceProjectFilesOp,
+  type AttachSourceProjectFilesResult,
+} from './external-refs-attach.ts'
+import {
   queryExternalRefCatalog,
   type ExternalRefCatalogResponse,
 } from './external-refs-catalog.ts'
@@ -24,7 +28,7 @@ import {
 } from './tree-crud-schemas.ts'
 import { isHiddenProjectFile, normalizePathWithoutAreaPrefix } from './tree-taxonomy.ts'
 
-export type { ExternalRefCatalogResponse }
+export type { AttachSourceProjectFilesResult, ExternalRefCatalogResponse }
 
 export interface ResolvedExternalRefFileMeta {
   id: string
@@ -513,6 +517,26 @@ export class ExternalRefsDomain {
       ref: this.toExternalRefDto(txRes.row, resolved),
       deduplicated: txRes.deduplicated,
     }
+  }
+
+  async attachSourceProjectFiles(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+    rawBody: unknown,
+  ): Promise<AttachSourceProjectFilesResult> {
+    return attachSourceProjectFilesOp(
+      this.ctx,
+      async (row, access) => {
+        const resolved = await this.resolveRefFilesInternal(row, {
+          hideWorkingForCustomer: true,
+          expectedAccess: access,
+        })
+        return this.toExternalRefDto(row, resolved)
+      },
+      projectId,
+      expectedAccess,
+      rawBody,
+    )
   }
 
   async removeExternalRef(

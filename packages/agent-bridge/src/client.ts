@@ -144,6 +144,9 @@ export class AgentBridgeClient {
   // --- Sandbox, Dual Spaces, Binary Transfer & Traffic Telemetry ---
   getSandbox(projectId: string) { return spacesOps.getSandbox(this.transport, projectId) }
   getProjectSpaces(projectId: string) { return spacesOps.getProjectSpaces(this.transport, projectId) }
+  getSpacesIndex(projectId: string, options?: { limit?: number }) {
+    return spacesOps.getSpacesIndex(this.transport, projectId, options)
+  }
   downloadSpaceFile(fileId: string, expectedSha256?: string) {
     return spacesOps.downloadSpaceFile(this.transport, fileId, expectedSha256)
   }

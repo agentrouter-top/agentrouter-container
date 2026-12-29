@@ -58,14 +58,23 @@ export {
 
 export {
   MAX_PREFERENCES_BYTES,
+  MAX_USER_MEMORY_PROMPT_BYTES,
   PREFERENCES_FILENAME,
   PREFERENCES_PATH,
+  USER_MEMORY_READ_ONLY_ERROR_CODE,
   UpdatePreferencesBodySchema,
+  assertUserMemoryWriteAllowed,
+  createUserMemoryReadOnlyError,
+  getBoundedOwnerPreferencesForPrompt,
   getOwnerPreferences,
   getOwnerPreferencesForProject,
   hasOwnerPreferences,
+  isSpaceFileUserMemory,
+  isUserMemoryPath,
   putOwnerPreferences,
+  truncateUtf8ToByteLimit,
   type PersonalPreferencesDoc,
+  type UserMemoryActorRole,
 } from './preferences-service.ts'
 
 export {

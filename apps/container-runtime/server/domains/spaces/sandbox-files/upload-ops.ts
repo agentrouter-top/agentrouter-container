@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto'
 import type { SandboxArea } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../../db.ts'
 import { HttpError } from '../../../errors.ts'
+import {
+  createUserMemoryReadOnlyError,
+  isUserMemoryPath,
+} from '../../personal-space/preferences-service.ts'
 import { mapSandboxFile } from '../../shared/mappers.ts'
 import type { ProjectAccessContext, StoreDomainContext } from '../../shared/types.ts'
 import { resolveBareDirectoryUploadPath, type LifecycleBucket } from '../tree-crud-schemas.ts'
@@ -57,6 +61,13 @@ export async function uploadProjectFile(
     input.area === 'deliverables'
       ? resolveBareDirectoryUploadPath(input.relativePath, input.filename)
       : input.relativePath
+
+  if (
+    input.uploadedBy === 'agent' &&
+    (isUserMemoryPath(effectiveRelativePath) || isUserMemoryPath(input.filename))
+  ) {
+    throw createUserMemoryReadOnlyError()
+  }
 
   const canInPlaceDeliverable = isDeliverableInPlaceCandidate({
     uploadedBy: input.uploadedBy,
@@ -176,6 +187,13 @@ export async function uploadProjectFileStream(
     input.area === 'deliverables'
       ? resolveBareDirectoryUploadPath(input.relativePath, input.filename)
       : input.relativePath
+
+  if (
+    input.uploadedBy === 'agent' &&
+    (isUserMemoryPath(effectiveRelativePath) || isUserMemoryPath(input.filename))
+  ) {
+    throw createUserMemoryReadOnlyError()
+  }
 
   const canInPlaceDeliverable = isDeliverableInPlaceCandidate({
     uploadedBy: input.uploadedBy,

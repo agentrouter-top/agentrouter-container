@@ -1,10 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { SandboxAreaSchema } from '@agentrouter-top/container-protocol'
 import { refreshAdvisoryDocCiOnDeliverableWrite } from '../domains/projects/doc-governance-publish-hook.ts'
+import { buildSpacesIndexForProject } from '../domains/spaces/spaces-index.ts'
 import {
   normalizeSafeUploadRelativePath,
   validateSafeNodeName,
 } from '../domains/spaces/tree-crud-schemas.ts'
+import { HttpError } from '../errors.ts'
 import {
   contentDisposition,
   decodeHeaderValue,
@@ -64,6 +66,27 @@ export async function tryRouteBridgeProjectFiles(
     const spaces = await store.getProjectSpacesForBridge(projectId)
     await sendJsonAndMeter(res, 200, spaces, (outBytes) =>
       store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes }),
+    )
+    return true
+  }
+
+  if (rest === '/spaces-index') {
+    if (method !== 'GET') {
+      throw new HttpError(
+        403,
+        'spaces_index_read_only',
+        'spaces-index.json is a runtime-derived read-only projection and cannot be modified',
+      )
+    }
+    const rawLimit = url.searchParams.get('limit')
+    const parsedLimit = rawLimit ? Number(rawLimit) : undefined
+    const indexProjection = await buildSpacesIndexForProject(store, projectId, {
+      ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+    })
+    res.setHeader('X-Spaces-Index-ReadOnly', '1')
+    res.setHeader('Cache-Control', 'no-store')
+    await sendJsonAndMeter(res, 200, indexProjection, (outBytes) =>
+      store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesOut: outBytes }),
     )
     return true
   }
