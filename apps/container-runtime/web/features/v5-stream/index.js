@@ -38,6 +38,7 @@ import {
   isStudioStatusFrontdeskRunning,
   resolveDeliveryMilestoneKey,
 } from './stream-turn-state.js'
+import { STALL_THRESHOLD_MS, deriveTurnHealthState } from './stream-turn-health.js'
 
 export {
   C3_DRAFT_DEBOUNCE_MS,
@@ -49,6 +50,7 @@ export {
   R1_AUTO_COOLDOWN_MS,
   R1_COOLDOWN_STORAGE_KEY,
   RATED_MILESTONE_STORAGE_KEY,
+  STALL_THRESHOLD_MS,
   resolveDeliveryMilestoneKey,
 }
 
@@ -66,6 +68,7 @@ export function createV5StreamDock({
   transcribeVoice = (projectId, blob, opts) => api.transcribeProjectVoice(projectId, blob, opts),
   updateCollaborationMode = (projectId, mode) => api.updateProjectCollaborationMode(projectId, mode),
   onVoiceNotice = null,
+  onSend = null,
   onSendMessage = null,
   onRespondCard = null,
   onSteerQueued = null,
@@ -75,6 +78,8 @@ export function createV5StreamDock({
   onCaptureClick = null,
   onLowRatingSubmitted = null,
   onCanvasFocus = null,
+  onOpenFileDrawer = null,
+  onQuoteMessage = null,
   onReloadForUpdate = null,
   onShowToast = null,
   fetchImpl = null,
@@ -155,13 +160,18 @@ export function createV5StreamDock({
     syncIslandHeader: (opts) =>
       islandHeader.sync({ events: state.events, sseConnectionState: state.sseConnectionState, ...opts }),
     onCanvasFocus,
+    onOpenFileDrawer,
+    onQuoteMessage,
     syncFromState: (opts) => syncFromState(opts),
   })
 
   const { sseBar, s2dStream, heartbeat, manualReleaseWhisperEl } = createStreamCoreSurfaces({
     sseMount, streamMount, layer2Mount, doc: d, win, storageOverride, fetchImpl,
     onShowToast, nowFn, onReloadForUpdate, recoveredCollapseMs, brailleTickMs, tipRotateMs,
-    emitCanvasFocus: a3Sync.emitCanvasFocus, onRespondCard, onSendMessage,
+    emitCanvasFocus: a3Sync.emitCanvasFocus,
+    emitOpenFileDrawer: a3Sync.emitOpenFileDrawer,
+    emitQuoteMessage: a3Sync.emitQuoteMessage,
+    onRespondCard, onSendMessage,
     isEngineRunning, clearStoppedLatch: () => { userStoppedTurn = false },
     syncFromState: (opts) => syncFromState(opts),
   })
@@ -200,15 +210,21 @@ export function createV5StreamDock({
   })
   const { r1Rating } = ratingCtrl
 
+  const isTurnStalled = () => {
+    if (!isEngineRunning()) return false
+    if (s2dStream?.isLiveAnchorStalled?.() || heartbeat?.isStalled?.()) return true
+    return deriveTurnHealthState(state, { nowMs: nowFn() }).isStalled
+  }
+
   const submitCtrl = createStreamSubmitController({
     doc: d, win, state, storageOverride, nowFn, composerMount,
     getComposer: () => composerCluster?.c3Composer || null,
     getRating: () => r1Rating,
     getSlashPalette: () => composerCluster?.slashPalette || null,
     getDraftStore: () => draftStore,
-    isEngineRunning, isComposerDisabled,
+    isEngineRunning, isTurnStalled, isComposerDisabled,
     setUserStopped: (flag) => { userStoppedTurn = Boolean(flag) },
-    onSendMessage, onStopGeneration, updateCollaborationMode, onShowToast, onFilesPicked,
+    onSend, onSendMessage, onStopGeneration, updateCollaborationMode, onShowToast, onFilesPicked,
     syncFromState: (opts) => syncFromState(opts),
   })
 
@@ -266,6 +282,8 @@ export function createV5StreamDock({
       r1Rating ? r1Rating.interceptComposerSubmit(rawText) : Promise.resolve({ handled: false, dismissed: false }),
     triggerInlineRating: (detail) => r1Rating?.trigger(detail),
     isEngineRunning,
+    isTurnStalled,
+    getTurnHealth: () => deriveTurnHealthState(state, { nowMs: nowFn() }),
     isManualReleaseWaiting: () => isManualReleaseWaiting(state),
     markStoppedLatch: () => { userStoppedTurn = true },
     clearStoppedLatch: () => { userStoppedTurn = false },

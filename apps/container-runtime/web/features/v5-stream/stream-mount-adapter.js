@@ -24,6 +24,8 @@ export function createStreamCoreSurfaces({
   brailleTickMs,
   tipRotateMs,
   emitCanvasFocus,
+  emitOpenFileDrawer,
+  emitQuoteMessage,
   onRespondCard,
   onSendMessage,
   isEngineRunning,
@@ -60,6 +62,8 @@ export function createStreamCoreSurfaces({
         sanitizeAgentText: (raw) =>
           sanitizeCustomerText(raw, { definition: state.definition, stripMdExt: true }),
         onCanvasFocus: (focusDetail) => emitCanvasFocus(focusDetail),
+        onOpenFileDrawer: (drawerDetail) => emitOpenFileDrawer?.(drawerDetail),
+        onQuoteMessage: (quoteDetail) => emitQuoteMessage?.(quoteDetail),
         onRespondCard: async (cardId, payload) => {
           const res = await onRespondCard?.(cardId, payload)
           syncFromState()

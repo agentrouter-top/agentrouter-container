@@ -35,6 +35,8 @@ export function collectStreamSegments({
   const seenMsgKeys = new Set()
   const cardResponsesByCardId = new Map() // cardId -> card_response payload
   const cardResponseSeqByCardId = new Map() // cardId -> card_response event seq
+  const msgBySeq = new Map() // seq -> { seq, body, role }
+  let pendingTurnFileEvents = []
 
   for (const evt of evList) {
     const p = evt?.payload
@@ -44,6 +46,29 @@ export function collectStreamSegments({
       const respSeq = Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0
       if (respSeq > 0) cardResponseSeqByCardId.set(cid, respSeq)
     }
+    if (p && p.kind === 'text' && evt.seq != null && Number.isFinite(Number(evt.seq))) {
+      msgBySeq.set(Number(evt.seq), {
+        seq: Number(evt.seq),
+        body: String(p.body || '').trim(),
+        role: evt.actor?.role || 'system',
+      })
+    }
+  }
+
+  const resolveReplyQuote = (payload) => {
+    const rawSeq = payload?.replyToSeq ?? payload?.quote?.replyToSeq ?? null
+    const replyToSeq =
+      rawSeq != null && Number.isFinite(Number(rawSeq)) && Number(rawSeq) > 0
+        ? Number(rawSeq)
+        : null
+    let replyToExcerpt = String(
+      payload?.replyToExcerpt || payload?.quote?.replyToExcerpt || '',
+    ).trim()
+    if (!replyToExcerpt && replyToSeq !== null) {
+      const refMsg = msgBySeq.get(replyToSeq)
+      if (refMsg?.body) replyToExcerpt = refMsg.body
+    }
+    return { replyToSeq, replyToExcerpt }
   }
 
   const acc = createSegmentAccumulator({
@@ -73,11 +98,19 @@ export function collectStreamSegments({
       continue
     }
 
+    // Capture real non-worker `file_updated` events for the turn's Agent reply receipt & artifact card
+    if (payloadKind === 'file_updated') {
+      const lane = String(payload.lane || evt.lane || '').trim().toLowerCase()
+      if (lane !== 'worker' && (payload.filename || payload.path)) {
+        pendingTurnFileEvents.push(evt)
+      }
+      continue
+    }
+
     // Skip non-visual telemetry frames early before any JSON.parse / regex decoding
     if (
       payloadKind === 'tool_activity' ||
       payloadKind === 'coordinator_receipt' ||
-      payloadKind === 'file_updated' ||
       payloadKind === 'swarm_board_post' ||
       payloadKind === 'agent_handoff' ||
       payloadKind === 'agent_challenge' ||
@@ -167,14 +200,25 @@ export function collectStreamSegments({
     if (payloadKind === 'text') {
       if (role === 'customer') {
         seenMsgKeys.add(key)
+        pendingTurnFileEvents = []
         acc.pushTurnBoundary(evt.seq)
-        segments.push({ type: 'user', key, evt })
+        const { replyToSeq, replyToExcerpt } = resolveReplyQuote(payload)
+        segments.push({ type: 'user', key, evt, replyToSeq, replyToExcerpt })
       } else if (role === 'agent') {
         const rawBody = String(payload.body || '').trim()
         const hasAudioAtts =
           Array.isArray(payload.attachments) && payload.attachments.some(isInlineAudioAttachment)
         if (!rawBody && !hasAudioAtts) continue
-        const bodyKey = hasAudioAtts ? `${rawBody}|a${payload.attachments.length}` : rawBody
+        const { replyToSeq, replyToExcerpt } = resolveReplyQuote(payload)
+        const turnFileEvents = pendingTurnFileEvents.length > 0 ? pendingTurnFileEvents.slice() : []
+        pendingTurnFileEvents = []
+        const receiptsSig = Array.isArray(payload.fileReceipts)
+          ? payload.fileReceipts.map((r) => `${r?.action || ''}:${r?.fileId || r?.filename || ''}`).join(',')
+          : ''
+        const fileEvtsSig = turnFileEvents
+          .map((fe) => `${fe?.payload?.fileId || fe?.payload?.filename || ''}`)
+          .join(',')
+        const bodyKey = `${rawBody}|a${hasAudioAtts ? payload.attachments.length : 0}|q${replyToSeq ?? ''}:${replyToExcerpt}|r${receiptsSig}|f${fileEvtsSig}`
         const hasCachedNode = agentNodesByKey.has(key) && agentBodyByKey.get(key) === bodyKey
         let cleanBody = ''
         let qoSpec = null
@@ -190,9 +234,19 @@ export function collectStreamSegments({
           agentBodyByKey.set(key, bodyKey)
           agentQuickOptsByKey.set(key, qoSpec)
           agentComparisonByKey.set(key, cmpSpec)
+          // Invalidate cached DOM node when body/receipt/quote metadata changed
+          agentNodesByKey.delete(key)
         }
         seenMsgKeys.add(key)
-        segments.push({ type: 'agent', key, evt, cleanBody })
+        segments.push({
+          type: 'agent',
+          key,
+          evt,
+          cleanBody,
+          replyToSeq,
+          replyToExcerpt,
+          turnFileEvents,
+        })
         if (cmpSpec) {
           segments.push({ type: 'decision', key: `cmp:${key}`, evt, spec: cmpSpec })
         }

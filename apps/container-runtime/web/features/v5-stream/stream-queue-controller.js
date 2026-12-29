@@ -33,11 +33,19 @@ export function createStreamQueueController({
           if (typeof onSteerQueued === 'function') {
             void onSteerQueued(item)
           } else {
-            void onSendMessage?.(item.body, { prioritySteer: true, quote: item.quote })
+            const replyToSeq = item.replyToSeq ?? item.quote?.replyToSeq ?? null
+            const replyToExcerpt = item.replyToExcerpt ?? item.quote?.replyToExcerpt ?? null
+            void onSendMessage?.(item.body, {
+              prioritySteer: true,
+              quote: item.quote,
+              ...(replyToSeq ? { replyToSeq } : {}),
+              ...(replyToExcerpt ? { replyToExcerpt } : {}),
+            })
           }
         },
         onEdit: (item) => {
           removeQueuedMessage(item.id, storageOverride, state)
+          if (item.quote) state.activeQuote = { ...item.quote }
           onEditInComposer(item.body)
           syncFromState()
         },
@@ -58,7 +66,14 @@ export function createStreamQueueController({
     try {
       removeQueuedMessage(next.id, storageOverride, state)
       syncFromState({ skipDrain: true })
-      await onSendMessage?.(next.body, { fromQueue: true, quote: next.quote })
+      const replyToSeq = next.replyToSeq ?? next.quote?.replyToSeq ?? null
+      const replyToExcerpt = next.replyToExcerpt ?? next.quote?.replyToExcerpt ?? null
+      await onSendMessage?.(next.body, {
+        fromQueue: true,
+        quote: next.quote,
+        ...(replyToSeq ? { replyToSeq } : {}),
+        ...(replyToExcerpt ? { replyToExcerpt } : {}),
+      })
       return true
     } finally {
       drainingQueue = false

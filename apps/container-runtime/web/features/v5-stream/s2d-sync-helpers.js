@@ -132,6 +132,9 @@ export function isIgnorableByFrontdeskS2d(evt) {
   const payload = evt.payload && typeof evt.payload === 'object' ? evt.payload : evt
   const kind = String(payload.kind || '')
   if (kind === 'text' || kind === 'card' || kind === 'card_response' || kind === 'annotation_batch') return false
+  if (kind === 'file_updated') {
+    return isWorkerEventLike(payload, evt)
+  }
   if (kind === 'team_activity') {
     const taskType = String(payload.taskType || '')
     if (!S2D_TEAM_ACTIVITY_TASK_TYPES.has(taskType)) return true
@@ -338,6 +341,8 @@ export function createSyncDeltaTracker() {
   let lastSyncFailedSig = ''
   let lastSyncTracesSig = ''
   let lastSyncProcessRowsSig = ''
+  let lastSyncTurnHealthSig = ''
+  let lastSyncProjectTitle = ''
   let lastSyncMutationVersion = -1
 
   function invalidate() {
@@ -357,8 +362,13 @@ export function createSyncDeltaTracker() {
     turnTracesById,
     processRowsById,
     processRowOrder,
+    turnHealth,
+    projectTitle,
     localMutationVersion,
   }) {
+    const turnHealthSig = turnHealth
+      ? `${turnHealth.executorOnline !== false ? '1' : '0'}|${turnHealth.isStalled ? '1' : '0'}|${turnHealth.lastServerHeartbeatAtMs ?? ''}|${turnHealth.lastConfirmedStep || ''}`
+      : ''
     return {
       evList,
       runningNow,
@@ -368,6 +378,8 @@ export function createSyncDeltaTracker() {
       failedSig: computeFailedMessagesSig(failedMessages),
       tracesSig: computeFrontdeskTracesSig(turnTracesById),
       processRowsSig: computeFrontdeskProcessRowsSig(processRowsById, processRowOrder),
+      turnHealthSig,
+      projectTitle: String(projectTitle || ''),
       localMutationVersion,
     }
   }
@@ -388,6 +400,8 @@ export function createSyncDeltaTracker() {
       snap.failedSig !== lastSyncFailedSig ||
       snap.tracesSig !== lastSyncTracesSig ||
       snap.processRowsSig !== lastSyncProcessRowsSig ||
+      snap.turnHealthSig !== lastSyncTurnHealthSig ||
+      snap.projectTitle !== lastSyncProjectTitle ||
       snap.localMutationVersion !== lastSyncMutationVersion
     ) {
       return false
@@ -412,6 +426,8 @@ export function createSyncDeltaTracker() {
     lastSyncFailedSig = snap.failedSig
     lastSyncTracesSig = snap.tracesSig
     lastSyncProcessRowsSig = snap.processRowsSig
+    lastSyncTurnHealthSig = snap.turnHealthSig
+    lastSyncProjectTitle = snap.projectTitle
     lastSyncMutationVersion = snap.localMutationVersion
   }
 

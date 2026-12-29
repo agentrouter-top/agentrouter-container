@@ -66,7 +66,17 @@ export function createCloseSvg(doc) {
   )
 }
 
-/** Whisper right-side ghost paperclip for C3 (ZERO leading `+`!). */
+/** Clean circular `+` attach icon for V6 floating pill composer (zero literal '+' text node). */
+export function createPlusSvg(doc) {
+  return createSvg(
+    doc,
+    '0 0 24 24',
+    { 'stroke-width': '1.9', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+    [{ tag: 'path', attrs: { d: 'M12 5v14M5 12h14' } }],
+  )
+}
+
+/** Whisper right-side ghost paperclip for C3 (kept for compatibility). */
 export function createPaperclipSvg(doc) {
   return createSvg(
     doc,

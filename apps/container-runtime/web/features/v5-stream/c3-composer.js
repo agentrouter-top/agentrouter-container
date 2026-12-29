@@ -5,7 +5,7 @@
 import { formatBytes } from '../../modules/state.js'
 import {
   createEl,
-  createPaperclipSvg,
+  createPlusSvg,
   createSendArrowSvg,
   getDocument,
 } from './dom-svg.js'
@@ -129,15 +129,15 @@ export function createC3Composer({
     }
   })
 
-  // Right-side whisper ghost paperclip ONLY (ZERO leading `+` button!)
-  const clipLabel = createEl(d, 'label', 'v5-ghost-clip')
-  clipLabel.title = '附入文件'
-  clipLabel.setAttribute('aria-label', '附入文件')
+  // Circular `+` attach trigger (preserves `.v5-ghost-clip` class, SVG icon with zero literal '+' text)
+  const clipLabel = createEl(d, 'label', 'v5-ghost-clip v6-composer-add')
+  clipLabel.title = '添加文件或引用资产'
+  clipLabel.setAttribute('aria-label', '添加文件')
   const fileInput = createEl(d, 'input')
   fileInput.type = 'file'
   fileInput.multiple = true
   fileInput.hidden = true
-  clipLabel.append(createPaperclipSvg(d), fileInput)
+  clipLabel.append(createPlusSvg(d), fileInput)
 
   // Fixed 32x32 zero-jump circular orb (morphs Stop ■ <-> Send/Queue ↑)
   const orbBtn = createEl(d, 'button', 'v5-c3-orb')
@@ -177,7 +177,7 @@ export function createC3Composer({
     onNotice: onVoiceNotice,
   })
 
-  row.append(editorWrap, captureBtn, clipLabel, voiceDictation.el, orbBtn)
+  row.append(clipLabel, editorWrap, captureBtn, voiceDictation.el, orbBtn)
   inner.append(quoteSlot, attStrip, row)
   pill.append(toneBar, inner)
   anchor.appendChild(pill)
@@ -484,10 +484,10 @@ export function createC3Composer({
     const valid = Boolean(
       quote &&
         typeof quote === 'object' &&
-        (quote.selectedText || quote.filename || quote.sectionTitle || quote.moduleId),
+        (quote.replyToSeq || quote.replyToExcerpt || quote.selectedText || quote.filename || quote.sectionTitle || quote.moduleId),
     )
     const nextSig = valid
-      ? `${quote.fileId || ''}|${quote.filename || ''}|${quote.sectionTitle || ''}|${quote.selectedText || ''}|${quote.moduleId || ''}`
+      ? `${quote.replyToSeq ?? ''}|${quote.replyToExcerpt || ''}|${quote.fileId || ''}|${quote.filename || ''}|${quote.sectionTitle || ''}|${quote.selectedText || ''}|${quote.moduleId || ''}`
       : '__none__'
     if (nextSig === lastQuoteSig) return
     lastQuoteSig = nextSig
@@ -499,32 +499,27 @@ export function createC3Composer({
     }
     quoteSlot.classList.remove('hidden')
 
-    const chip = createEl(d, 'div', 'v5-c3-quote-chip')
-    const mark = createEl(d, 'span', 'v5-c3-quote-mark', '❝')
+    const isMsgQuote = Boolean(activeQuote.replyToSeq || activeQuote.replyToExcerpt) && !activeQuote.filename
+    const chip = createEl(d, 'div', `v5-c3-quote-chip${isMsgQuote ? ' is-msg-quote' : ''}`)
+    if (activeQuote.replyToSeq) chip.dataset.replyToSeq = String(activeQuote.replyToSeq)
+    const mark = createEl(d, 'span', 'v5-c3-quote-mark', isMsgQuote ? '↩' : '❝')
     mark.setAttribute('aria-hidden', 'true')
 
     const filename = String(activeQuote.filename || '').trim()
     const sectionTitle = String(activeQuote.sectionTitle || '').trim()
-    const rawExcerpt = String(activeQuote.selectedText || '').replace(/\s+/g, ' ').trim()
-    const excerptChars = Array.from(rawExcerpt)
-    const excerpt =
-      excerptChars.length > 52 ? `${excerptChars.slice(0, 51).join('').trimEnd()}…` : rawExcerpt
-
+    const rawExcerpt = String(activeQuote.replyToExcerpt || activeQuote.selectedText || '').replace(/\s+/g, ' ').trim()
+    const chars = Array.from(rawExcerpt)
+    const excerpt = chars.length > 52 ? `${chars.slice(0, 51).join('').trimEnd()}…` : rawExcerpt
     const docLabel = filename ? `《${filename}》` : sectionTitle ? `《${sectionTitle}》` : ''
-    let summaryText = ''
-    if (docLabel && excerpt) {
-      summaryText = `${docLabel} · "${excerpt}"`
-    } else if (docLabel && sectionTitle && sectionTitle !== filename) {
-      summaryText = `${docLabel} · ${sectionTitle}`
-    } else if (docLabel) {
-      summaryText = docLabel
-    } else {
-      summaryText = `"${excerpt}"`
-    }
+    const sender = String(activeQuote.senderLabel || '').trim()
+    const summaryText = isMsgQuote
+      ? sender ? `${sender}：${excerpt || `#${activeQuote.replyToSeq}`}` : excerpt || `引用 #${activeQuote.replyToSeq}`
+      : docLabel && excerpt ? `${docLabel} · "${excerpt}"`
+      : docLabel && sectionTitle && sectionTitle !== filename ? `${docLabel} · ${sectionTitle}`
+      : docLabel || `"${excerpt}"`
 
     const txt = createEl(d, 'span', 'v5-c3-quote-text', summaryText)
     txt.title = summaryText
-
     const rmBtn = createEl(d, 'button', 'v5-c3-quote-rm', '×')
     rmBtn.type = 'button'
     rmBtn.setAttribute('aria-label', '取消引用')
@@ -533,7 +528,6 @@ export function createC3Composer({
       renderQuote(null)
       onClearQuote?.()
     })
-
     chip.append(mark, txt, rmBtn)
     quoteSlot.appendChild(chip)
   }

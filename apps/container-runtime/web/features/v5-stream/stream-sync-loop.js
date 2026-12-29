@@ -12,6 +12,7 @@ import {
   findLatestCustomerTurn,
   isManualReleaseWaiting,
 } from './stream-turn-state.js'
+import { deriveTurnHealthState } from './stream-turn-health.js'
 
 export function createStreamSyncLoop({
   state,
@@ -73,6 +74,14 @@ export function createStreamSyncLoop({
     const manualReleaseWaiting = isManualReleaseWaiting(state)
     const activeStats = running ? deriveActiveTurnStats(state) : null
     const heartbeatMessage = deriveHeartbeatMessage(state, activeStats)
+    const turnStartMs =
+      activeTurnStartedAtIso && Number.isFinite(Date.parse(activeTurnStartedAtIso))
+        ? Date.parse(activeTurnStartedAtIso)
+        : null
+    const turnHealth = running
+      ? deriveTurnHealthState(state, { nowMs: nowFn(), turnStartedAtMs: turnStartMs })
+      : null
+    const projectTitle = String(state.activeProject?.title || state.chatProject?.title || '').trim()
 
     islandHeader.sync({
       events: state.events,
@@ -85,6 +94,7 @@ export function createStreamSyncLoop({
     if (!state.sseCatchingUp) {
       s2dStream?.sync({
         projectId: pid,
+        projectTitle,
         events: state.events,
         processRowsById: state.s2dProcessRowsById,
         processRowOrder: state.s2dProcessRowOrder,
@@ -94,10 +104,19 @@ export function createStreamSyncLoop({
         turnStartedAt: activeTurnStartedAtIso,
         activeStats,
         activeHeadline: heartbeatMessage,
+        turnHealth,
       })
     }
 
-    heartbeat?.update({ running, message: heartbeatMessage, startedAt: activeTurnStartedAtIso })
+    heartbeat?.update({
+      running,
+      message: heartbeatMessage,
+      startedAt: activeTurnStartedAtIso,
+      lastServerHeartbeatAtMs: turnHealth?.lastServerHeartbeatAtMs ?? null,
+      executorOnline: turnHealth ? turnHealth.executorOnline !== false : true,
+      stalled: Boolean(turnHealth?.isStalled),
+      stallNotice: turnHealth?.noticeText || '',
+    })
     if (manualReleaseWhisperEl) manualReleaseWhisperEl.classList.toggle('is-collapsed', !manualReleaseWaiting)
     q3Queue?.render(queued, { visible: queued.length > 0 })
     r1Rating?.syncVisibilityContext({ isRunning: running, queuedCount: queued.length })

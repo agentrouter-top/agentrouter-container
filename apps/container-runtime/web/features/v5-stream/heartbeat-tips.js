@@ -1,7 +1,9 @@
-// Component #3: Live 85ms Braille Heartbeat + T1 4.6s GPU Vertical-Roll Rotating `└ 提示：`.
+// Component #3: Live Heartbeat Status + Honest Stall Notice + Workflow Tips.
 // Active ONLY while engine is running; collapses smoothly to 0px when settled.
+// When >=45s without backend progress or executor offline: stops fake spinner & shows calm honest notice.
 
 import { createEl, getDocument } from './dom-svg.js'
+import { HONEST_WAITING_COPY, STALL_THRESHOLD_MS, formatStallNoticeText } from './stream-turn-health.js'
 
 export const BRAILLE_FRAMES = Object.freeze(['☷', '⣷', '⣯', '⣟', '⡿', '⢿', '⣻', '⣽', '⣾'])
 export const BRAILLE_TICK_MS = 85
@@ -28,6 +30,7 @@ export function createHeartbeatTips({
   tips = DEFAULT_WORKFLOW_TIPS,
   brailleTickMs = BRAILLE_TICK_MS,
   tipRotateMs = TIP_ROTATE_MS,
+  stallThresholdMs = STALL_THRESHOLD_MS,
   nowFn = () => Date.now(),
 } = {}) {
   const d = getDocument(doc)
@@ -38,11 +41,12 @@ export function createHeartbeatTips({
   const block = createEl(d, 'div', 'v5-hb-block is-collapsed')
   block.setAttribute('aria-live', 'polite')
   block.dataset.running = 'false'
+  block.dataset.stalled = 'false'
 
   const topRow = createEl(d, 'div', 'v5-hb-top')
   const brailleEl = createEl(d, 'span', 'v5-hb-braille', BRAILLE_FRAMES[0])
   brailleEl.setAttribute('aria-hidden', 'true')
-  const msgEl = createEl(d, 'span', 'v5-hb-msg', '正在处理当前请求…')
+  const msgEl = createEl(d, 'span', 'v5-hb-msg', HONEST_WAITING_COPY)
   const secEl = createEl(d, 'span', 'v5-hb-sec', '0s')
   topRow.append(brailleEl, msgEl, secEl)
 
@@ -58,9 +62,13 @@ export function createHeartbeatTips({
   mountEl.appendChild(block)
 
   let isRunning = false
+  let isStalled = false
+  let isOffline = false
   let brailleIdx = 0
   let tipIdx = 0
   let startedAtMs = nowFn()
+  let lastHeartbeatAtMs = null
+  let activeMessage = HONEST_WAITING_COPY
   let hovered = false
   let brailleTimer = null
   let clockTimer = null
@@ -74,14 +82,10 @@ export function createHeartbeatTips({
     hovered = false
   })
 
-  function stopTimers() {
+  function stopSpinTimers() {
     if (brailleTimer) {
       clearInterval(brailleTimer)
       brailleTimer = null
-    }
-    if (clockTimer) {
-      clearInterval(clockTimer)
-      clockTimer = null
     }
     if (tipTimer) {
       clearInterval(tipTimer)
@@ -93,8 +97,16 @@ export function createHeartbeatTips({
     }
   }
 
+  function stopTimers() {
+    stopSpinTimers()
+    if (clockTimer) {
+      clearInterval(clockTimer)
+      clockTimer = null
+    }
+  }
+
   function advanceTip() {
-    if (!isRunning || hovered || tipList.length <= 1) return
+    if (!isRunning || isStalled || hovered || tipList.length <= 1) return
     slideEl.classList.add('is-exit')
     if (swapTimer) clearTimeout(swapTimer)
     swapTimer = setTimeout(() => {
@@ -103,10 +115,36 @@ export function createHeartbeatTips({
       slideEl.classList.remove('is-exit')
       slideEl.classList.add('is-enter')
       slideEl.textContent = tipList[tipIdx]
-      // Trigger layout reflow in real browsers before animating back to translateY(0)
       void slideEl.offsetHeight
       slideEl.classList.remove('is-enter')
     }, TIP_SWAP_MS)
+  }
+
+  function applyStallState(explicitStallNotice = '') {
+    const now = nowFn()
+    const silentRef =
+      lastHeartbeatAtMs !== null ? Math.max(startedAtMs, lastHeartbeatAtMs) : startedAtMs
+    const silentMs = Math.max(0, now - silentRef)
+    const nextStalled = isOffline || silentMs >= stallThresholdMs
+    isStalled = nextStalled
+
+    block.dataset.stalled = nextStalled ? 'true' : 'false'
+    block.classList.toggle('is-stalled', nextStalled)
+    tipRow.classList.toggle('hidden', nextStalled)
+
+    if (nextStalled) {
+      stopSpinTimers()
+      brailleEl.textContent = '!'
+      const notice =
+        explicitStallNotice ||
+        formatStallNoticeText({ isOffline, silentMs, stallThresholdMs })
+      if (msgEl.textContent !== notice) msgEl.textContent = notice
+    } else {
+      if (brailleEl.textContent === '!') {
+        brailleEl.textContent = BRAILLE_FRAMES[brailleIdx % BRAILLE_FRAMES.length]
+      }
+      if (msgEl.textContent !== activeMessage) msgEl.textContent = activeMessage
+    }
   }
 
   function updateClock() {
@@ -114,46 +152,68 @@ export function createHeartbeatTips({
     if (secEl.textContent !== nextText) {
       secEl.textContent = nextText
     }
+    if (isRunning) applyStallState()
   }
 
   function startTimers() {
+    if (!clockTimer) {
+      clockTimer = setInterval(updateClock, 1000)
+    }
+    if (isStalled) {
+      stopSpinTimers()
+      return
+    }
     if (!brailleTimer) {
       brailleTimer = setInterval(() => {
-        if (!isRunning) {
-          stopTimers()
+        if (!isRunning || isStalled) {
+          stopSpinTimers()
           return
         }
         brailleIdx = (brailleIdx + 1) % BRAILLE_FRAMES.length
         brailleEl.textContent = BRAILLE_FRAMES[brailleIdx]
       }, brailleTickMs)
     }
-    if (!clockTimer) {
-      clockTimer = setInterval(updateClock, 1000)
-    }
     if (!tipTimer && tipList.length > 1) {
       tipTimer = setInterval(advanceTip, tipRotateMs)
     }
   }
 
-  function update({ running = false, message = '', startedAt = null } = {}) {
+  function update({
+    running = false,
+    message = '',
+    startedAt = null,
+    lastServerHeartbeatAtMs = null,
+    executorOnline = true,
+    stalled = undefined,
+    stallNotice = '',
+  } = {}) {
     const nextRunning = Boolean(running)
-    if (message) {
-      const cleanMsg = String(message).trim()
-      if (cleanMsg && msgEl.textContent !== cleanMsg) {
-        msgEl.textContent = cleanMsg
-      }
+    const cleanMsg = String(message || '').trim()
+    if (cleanMsg) {
+      activeMessage = cleanMsg
     }
+    isOffline = executorOnline === false
+    lastHeartbeatAtMs =
+      typeof lastServerHeartbeatAtMs === 'number' && Number.isFinite(lastServerHeartbeatAtMs)
+        ? lastServerHeartbeatAtMs
+        : null
+
     if (!nextRunning) {
       if (!isRunning) {
         if (brailleTimer || clockTimer || tipTimer || swapTimer) stopTimers()
         return
       }
       isRunning = false
+      isStalled = false
       block.dataset.running = 'false'
+      block.dataset.stalled = 'false'
       block.classList.add('is-collapsed')
+      block.classList.remove('is-stalled')
+      tipRow.classList.remove('hidden')
       stopTimers()
       return
     }
+
     const parsedStart =
       typeof startedAt === 'number' && Number.isFinite(startedAt)
         ? startedAt
@@ -171,12 +231,30 @@ export function createHeartbeatTips({
     } else if (parsedStart !== null && Math.abs(parsedStart - startedAtMs) >= 1000) {
       startedAtMs = parsedStart
     }
-    updateClock()
+
+    if (stalled === true) {
+      isStalled = true
+      block.dataset.stalled = 'true'
+      block.classList.add('is-stalled')
+      tipRow.classList.add('hidden')
+      stopSpinTimers()
+      brailleEl.textContent = '!'
+      const notice =
+        stallNotice ||
+        formatStallNoticeText({ isOffline, silentMs: stallThresholdMs, stallThresholdMs })
+      if (msgEl.textContent !== notice) msgEl.textContent = notice
+    } else {
+      applyStallState(stallNotice)
+    }
+
+    const nextText = formatHeartbeatElapsed(nowFn() - startedAtMs)
+    if (secEl.textContent !== nextText) secEl.textContent = nextText
     startTimers()
   }
 
   function destroy() {
     isRunning = false
+    isStalled = false
     stopTimers()
   }
 
@@ -187,6 +265,7 @@ export function createHeartbeatTips({
     getTipIndex: () => tipIdx,
     getTips: () => tipList,
     isRunning: () => isRunning,
+    isStalled: () => isStalled,
     destroy,
   }
 }

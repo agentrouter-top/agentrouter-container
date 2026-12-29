@@ -1,11 +1,10 @@
-// Component #7: A3-L1 All-Left Multi-Primitive Single-Line Live-Action Console
-// (`art-swarm-hybrid.png`, `polish-12-agent-call-console.html`).
-// - Strictly 1 line/row, all left-aligned, borderless #F4F2FA model/schedule tokens
-// - ONLY `Swarm(...)` whole-row clickable (hover #F7F5FC + hover-only `↗`, active #F3F0FA when Left Canvas on 专家白板)
-// - `TeamWork(...)`, `Agent(...)`, `Cron(...)` strictly non-clickable (cursor: default, zero hover, zero `↗`)
-// - Fixed 4-row wheel-scrollable viewport (~100px) + purely informational non-clickable dynamic `↓ N more`
+// Component #7: V6 Single Slim Collapsible Background Task Capsule + Floating Popover
+// Matches `astra-v2-01-main-chat.png`: ONLY ONE slim centered floating capsule above the composer
+// (`||| 后台任务进度 · ▾`), clicking expands a clean floating task list popover (NEVER a bulky
+// 2-column dashboard!). Preserves Swarm-only clickability, static rows, live clocks, & scroll counter.
 
 import { createEl, getDocument } from './dom-svg.js'
+import { createChevronDownSvg, createWaveformSignalEl } from './v6-message-widgets.js'
 
 const PRIMITIVE_DISPLAY = Object.freeze({
   swarm: 'Swarm',
@@ -31,8 +30,27 @@ function dotClassForTask(task, idx) {
   if (task.primitive === 'swarm') return 'd-ind'
   if (task.primitive === 'teamwork') return 'd-cya'
   if (task.primitive === 'cron') return 'd-pin'
-  // Direct Agent rows alternate subtle twilight / glacier / amber dots
   return idx % 2 === 0 ? 'd-amb' : 'd-ind'
+}
+
+function formatCapsuleSummary(tasks) {
+  if (!Array.isArray(tasks) || tasks.length === 0) return ''
+  const active = tasks.filter((t) => t && t.state !== 'done')
+  const list = active.length > 0 ? active : tasks
+  if (list.length === 1) {
+    const t = list[0]
+    const name = String(t.name || t.taskId || '后台任务').trim()
+    const verb = String(t.actionVerb || '').trim()
+    return verb ? `后台任务进度 · ${name}（${verb}）` : `后台任务进度 · ${name}`
+  }
+  const head = list
+    .slice(0, 2)
+    .map((t) => String(t.name || t.taskId || '任务').trim())
+    .filter(Boolean)
+    .join(' · ')
+  return list.length > 2
+    ? `后台任务进度 · ${head} 等 ${list.length} 项`
+    : `后台任务进度 · ${head}`
 }
 
 export function createA3Console({
@@ -45,7 +63,29 @@ export function createA3Console({
   const d = getDocument(doc)
   if (!d || !mountEl) return null
 
-  mountEl.classList.add('v5-a3-console-host', 'is-empty')
+  mountEl.classList.add('v5-a3-console-host', 'v6-task-capsule-host', 'is-empty')
+
+  const capsuleWrap = createEl(d, 'div', 'v6-task-capsule-wrap')
+
+  const capsuleBtn = createEl(d, 'button', 'v6-task-capsule')
+  capsuleBtn.type = 'button'
+  capsuleBtn.dataset.taskCapsule = 'true'
+  capsuleBtn.setAttribute('aria-expanded', 'false')
+  capsuleBtn.setAttribute('aria-label', '展开或收起后台任务进度')
+  const signalEl = createWaveformSignalEl(d)
+  const capsuleLabelEl = createEl(d, 'span', 'v6-task-capsule-label', '后台任务进度')
+  const capsuleChevronEl = createEl(d, 'span', 'v6-task-capsule-chevron')
+  capsuleChevronEl.appendChild(createChevronDownSvg(d, 14))
+  capsuleBtn.append(signalEl, capsuleLabelEl, capsuleChevronEl)
+
+  const popover = createEl(d, 'div', 'v6-task-popover is-closed')
+  popover.setAttribute('role', 'region')
+  popover.setAttribute('aria-label', '后台任务列表')
+
+  const popHeader = createEl(d, 'div', 'v6-task-pop-head')
+  const popTitle = createEl(d, 'span', 'v6-task-pop-title', '后台任务')
+  const popCount = createEl(d, 'span', 'v6-task-pop-count', '')
+  popHeader.append(popTitle, popCount)
 
   const viewport = createEl(d, 'div', 'v5-agent-viewport is-empty')
   viewport.setAttribute('aria-label', '后台并发任务列表')
@@ -56,13 +96,47 @@ export function createA3Console({
   const moreTxt = createEl(d, 'span', 'v5-fn-more-info-txt', '')
   moreInfo.append(moreArrow, moreTxt)
 
-  mountEl.replaceChildren(viewport, moreInfo)
+  popover.append(popHeader, viewport, moreInfo)
+  capsuleWrap.append(popover, capsuleBtn)
+  mountEl.replaceChildren(capsuleWrap)
 
   let currentTasks = []
   let swarmActive = false
   let swarmPostCount = 0
+  let expanded = false
   let clockTimer = null
   let lastRenderSig = null
+
+  function setExpanded(nextOpen) {
+    const next = Boolean(nextOpen) && currentTasks.length > 0
+    if (expanded === next) return
+    expanded = next
+    capsuleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+    capsuleBtn.classList.toggle('is-open', expanded)
+    popover.classList.toggle('is-open', expanded)
+    popover.classList.toggle('is-closed', !expanded)
+    if (expanded) updateMoreCounter()
+  }
+
+  capsuleBtn.addEventListener('click', (e) => {
+    e.stopPropagation?.()
+    setExpanded(!expanded)
+  })
+
+  const handleDocClick = (e) => {
+    if (!expanded) return
+    if (e?.target && typeof capsuleWrap.contains === 'function' && capsuleWrap.contains(e.target)) {
+      return
+    }
+    setExpanded(false)
+  }
+  const handleKeyDown = (e) => {
+    if (expanded && e?.key === 'Escape') {
+      setExpanded(false)
+    }
+  }
+  d.addEventListener?.('click', handleDocClick)
+  d.addEventListener?.('keydown', handleKeyDown)
 
   function computeTasksRenderSig(tasks, activeSwarm, posts) {
     if (tasks.length === 0) return '__empty__'
@@ -210,7 +284,6 @@ export function createA3Console({
       return row
     }
 
-    // TeamWork(...) or direct Agent(...)
     if (task.model) {
       row.appendChild(createEl(d, 'span', 'v5-a3-tok', task.model))
     }
@@ -258,6 +331,7 @@ export function createA3Console({
     viewport.replaceChildren()
 
     if (currentTasks.length === 0) {
+      setExpanded(false)
       mountEl.classList.add('is-empty')
       viewport.classList.add('is-empty')
       stopClockTimer()
@@ -267,6 +341,16 @@ export function createA3Console({
 
     mountEl.classList.remove('is-empty')
     viewport.classList.remove('is-empty')
+    const activeCount = currentTasks.filter((t) => t.state !== 'done').length
+    const summaryText = formatCapsuleSummary(currentTasks)
+    if (capsuleLabelEl.textContent !== summaryText) {
+      capsuleLabelEl.textContent = summaryText
+    }
+    const countLabel = activeCount > 0 ? `${activeCount} 项运行中` : `共 ${currentTasks.length} 项`
+    if (popCount.textContent !== countLabel) {
+      popCount.textContent = countLabel
+    }
+
     const nowMs = nowFn()
     for (let i = 0; i < currentTasks.length; i += 1) {
       viewport.appendChild(buildTaskRow(currentTasks[i], i, nowMs))
@@ -292,16 +376,23 @@ export function createA3Console({
 
   function destroy() {
     lastRenderSig = null
+    expanded = false
     stopClockTimer()
+    d.removeEventListener?.('click', handleDocClick)
+    d.removeEventListener?.('keydown', handleKeyDown)
     mountEl.replaceChildren()
   }
 
   return {
     el: mountEl,
+    capsuleBtnEl: capsuleBtn,
+    popoverEl: popover,
     viewportEl: viewport,
     moreInfoEl: moreInfo,
     render,
     setSwarmActive,
+    setExpanded,
+    isExpanded: () => expanded,
     updateMoreCounter,
     getTaskCount: () => currentTasks.length,
     destroy,
