@@ -13,6 +13,12 @@ import {
 } from '../ooxml-zip-xml.ts'
 import { computeLineHunks, type MarkdownSectionDiff, type MarkdownTableCellDiff } from './markdown-diff.ts'
 import { extractNumericDeltasFromPair, type NumericDelta } from './numeric-deltas.ts'
+import {
+  alignDocxTableRows,
+  detectDocxHeadingLevel,
+  detectReorderedSections,
+  parseDocxStyleHeadingLevels,
+} from './docx-diff-helpers.ts'
 
 export interface DocxDiffResult {
   sectionsAdded: MarkdownSectionDiff[]
@@ -43,44 +49,50 @@ function extractParagraphText(pEl: XmlElement): string {
   return parts.join('').trim()
 }
 
-function detectDocxHeadingLevel(pEl: XmlElement): number | null {
-  const pPr = firstChildElement(pEl, 'pPr')
-  if (!pPr) return null
-  const pStyle = firstChildElement(pPr, 'pStyle')
-  const val = pStyle ? (getAttr(pStyle, 'val') ?? '') : ''
-  const styleMatch = val.match(/^(?:Heading|标题|Title)\s*([1-6])$/i) ?? val.match(/^([1-6])$/)
-  if (styleMatch) return Number(styleMatch[1])
-  if (/^title$/i.test(val)) return 1
-  const outlineLvl = firstChildElement(pPr, 'outlineLvl')
-  const lvlVal = outlineLvl ? getAttr(outlineLvl, 'val') : undefined
-  if (lvlVal !== undefined && /^[0-5]$/.test(lvlVal)) {
-    return Number(lvlVal) + 1
-  }
-  return null
-}
-
-function extractDocxTableRows(tblEl: XmlElement): string[][] {
+function extractTableWithNested(tblEl: XmlElement): { rows: string[][]; nestedTables: XmlElement[] } {
   const rows: string[][] = []
+  const nestedTables: XmlElement[] = []
+
+  const collectCellChildren = (container: XmlElement, cellLines: string[]): void => {
+    for (const child of childElements(container)) {
+      const local = xmlLocalName(child.name)
+      if (local === 'p') {
+        const text = extractParagraphText(child)
+        if (text.length > 0) cellLines.push(text)
+      } else if (local === 'tbl') {
+        nestedTables.push(child)
+      } else if (local === 'sdt') {
+        const sdtContent = firstChildElement(child, 'sdtContent')
+        if (sdtContent) collectCellChildren(sdtContent, cellLines)
+      }
+    }
+  }
+
   for (const tr of childElements(tblEl, 'tr')) {
     const rowCells: string[] = []
     for (const tc of childElements(tr, 'tc')) {
-      const cellLines = childElements(tc, 'p')
-        .map(extractParagraphText)
-        .filter((s) => s.length > 0)
+      const cellLines: string[] = []
+      collectCellChildren(tc, cellLines)
       rowCells.push(cellLines.join('\n'))
     }
     rows.push(rowCells)
   }
-  return rows
+  return { rows, nestedTables }
 }
 
 export function extractDocxBlocks(buf: Buffer): ExtractedDocxBlock[] {
   const entries = readZipEntries(buf)
-  const docEntry = entries.find((e) => e.name.toLowerCase() === 'word/document.xml')
-  if (!docEntry) {
+  const byLowerName = new Map<string, Buffer>()
+  for (const e of entries) byLowerName.set(e.name.replace(/\\/g, '/').toLowerCase(), e.data)
+
+  const docBuf = byLowerName.get('word/document.xml')
+  if (!docBuf) {
     throw new Error('Invalid .docx archive: missing word/document.xml')
   }
-  const root = parseXmlDocument(docEntry.data.toString('utf8'))
+  const stylesXml = byLowerName.get('word/styles.xml')?.toString('utf8')
+  const styleHeadingLevels = parseDocxStyleHeadingLevels(stylesXml)
+
+  const root = parseXmlDocument(docBuf.toString('utf8'))
   const body = firstChildElement(root, 'body') ?? root
 
   const headingStack: Array<{ level: number; title: string }> = []
@@ -91,35 +103,77 @@ export function extractDocxBlocks(buf: Buffer): ExtractedDocxBlock[] {
   const currentSectionPath = (): string =>
     headingStack.length > 0 ? headingStack.map((h) => h.title).join(' > ') : '(文档头部)'
 
-  for (const child of childElements(body)) {
-    const local = xmlLocalName(child.name)
-    if (local === 'p') {
-      const text = extractParagraphText(child)
-      const level = detectDocxHeadingLevel(child)
-      if (level !== null && text.length > 0) {
-        while (headingStack.length > 0 && headingStack[headingStack.length - 1]!.level >= level) {
-          headingStack.pop()
+  const pushTableRecursive = (tblEl: XmlElement, sectionPath: string): void => {
+    const { rows, nestedTables } = extractTableWithNested(tblEl)
+    tblIdx += 1
+    blocks.push({ sectionPath, kind: 'table', tableIndex: tblIdx, rows })
+    for (const nested of nestedTables) {
+      pushTableRecursive(nested, sectionPath)
+    }
+  }
+
+  const walkBodyContainer = (container: XmlElement): void => {
+    for (const child of childElements(container)) {
+      const local = xmlLocalName(child.name)
+      if (local === 'p') {
+        const text = extractParagraphText(child)
+        const level = detectDocxHeadingLevel(child, styleHeadingLevels)
+        if (level !== null && text.length > 0) {
+          while (headingStack.length > 0 && headingStack[headingStack.length - 1]!.level >= level) {
+            headingStack.pop()
+          }
+          headingStack.push({ level, title: text })
+          continue
         }
-        headingStack.push({ level, title: text })
+        if (text.length > 0) {
+          pIdx += 1
+          blocks.push({
+            sectionPath: currentSectionPath(),
+            kind: 'paragraph',
+            paragraphIndex: pIdx,
+            text,
+          })
+        }
+      } else if (local === 'tbl') {
+        pushTableRecursive(child, currentSectionPath())
+      } else if (local === 'sdt') {
+        const sdtContent = firstChildElement(child, 'sdtContent')
+        if (sdtContent) walkBodyContainer(sdtContent)
+      }
+    }
+  }
+
+  walkBodyContainer(body)
+
+  // Extract footnotes from word/footnotes.xml when present (skipping Word separator entries)
+  const footnotesBuf = byLowerName.get('word/footnotes.xml')
+  if (footnotesBuf) {
+    const fnRoot = parseXmlDocument(footnotesBuf.toString('utf8'))
+    for (const fnEl of childElements(fnRoot, 'footnote')) {
+      const fnType = (getAttr(fnEl, 'type') ?? '').toLowerCase()
+      const fnId = (getAttr(fnEl, 'id') ?? '').trim()
+      if (fnType === 'separator' || fnType === 'continuationseparator' || fnId === '-1' || fnId === '0') {
         continue
       }
-      if (text.length > 0) {
+      const fnLines: string[] = []
+      for (const child of childElements(fnEl)) {
+        const local = xmlLocalName(child.name)
+        if (local === 'p') {
+          const text = extractParagraphText(child)
+          if (text.length > 0) fnLines.push(text)
+        } else if (local === 'tbl') {
+          pushTableRecursive(child, '(脚注)')
+        }
+      }
+      if (fnLines.length > 0) {
         pIdx += 1
         blocks.push({
-          sectionPath: currentSectionPath(),
+          sectionPath: '(脚注)',
           kind: 'paragraph',
           paragraphIndex: pIdx,
-          text,
+          text: fnId ? `[^${fnId}] ${fnLines.join(' ')}` : fnLines.join(' '),
         })
       }
-    } else if (local === 'tbl') {
-      tblIdx += 1
-      blocks.push({
-        sectionPath: currentSectionPath(),
-        kind: 'table',
-        tableIndex: tblIdx,
-        rows: extractDocxTableRows(child),
-      })
     }
   }
 
@@ -153,11 +207,14 @@ export function diffDocxBuffers(
 
   const bMap = groupBySection(beforeBlocks)
   const aMap = groupBySection(afterBlocks)
-  const allSections = [...new Set([...bMap.keys(), ...aMap.keys()])]
+  const beforeOrder = [...bMap.keys()]
+  const afterOrder = [...aMap.keys()]
+  const allSections = [...new Set([...beforeOrder, ...afterOrder])]
 
   const sectionsAdded: MarkdownSectionDiff[] = []
   const sectionsRemoved: MarkdownSectionDiff[] = []
   const sectionsModified: MarkdownSectionDiff[] = []
+  const modifiedByPath = new Map<string, MarkdownSectionDiff>()
   const tableCellDiffs: MarkdownTableCellDiff[] = []
   let totalTableCellDiffs = 0
   const numericDeltas: NumericDelta[] = []
@@ -193,13 +250,15 @@ export function diffDocxBuffers(
     if (hunks.length > 0) {
       const rem = hunks.reduce((s, h) => s + h.removed.length, 0)
       const add = hunks.reduce((s, h) => s + h.added.length, 0)
-      sectionsModified.push({
+      const modEntry: MarkdownSectionDiff = {
         headingPath: sec,
         status: 'modified',
         hunks,
         ...(truncatedHunks > 0 ? { truncatedHunks } : {}),
         summary: `段落变更 ${hunks.length} 处（-${rem} / +${add} 段）`,
-      })
+      }
+      sectionsModified.push(modEntry)
+      modifiedByPath.set(sec, modEntry)
       for (const h of hunks) {
         numericDeltas.push(
           ...extractNumericDeltasFromPair(
@@ -219,10 +278,11 @@ export function diffDocxBuffers(
       const at = aSec.tables[t]?.rows ?? []
       const tblNum = aSec.tables[t]?.index ?? bSec.tables[t]?.index ?? t + 1
       const headers = at[0] ?? bt[0] ?? []
-      const maxRows = Math.max(bt.length, at.length)
-      for (let r = 0; r < maxRows; r += 1) {
-        const bRow = bt[r] ?? []
-        const aRow = at[r] ?? []
+      const alignedRows = alignDocxTableRows(bt, at)
+
+      for (const pair of alignedRows) {
+        const bRow = pair.beforeRow ?? []
+        const aRow = pair.afterRow ?? []
         const rowLabel = aRow[0] ?? bRow[0] ?? ''
         const maxCols = Math.max(bRow.length, aRow.length)
         for (let c = 0; c < maxCols; c += 1) {
@@ -235,7 +295,7 @@ export function diffDocxBuffers(
             tableCellDiffs.push({
               tableIndex: tblNum,
               sectionPath: sec,
-              row: r + 1,
+              row: pair.displayRowIndex,
               col: c + 1,
               ...(header ? { header } : {}),
               ...(rowLabel && c > 0 ? { rowLabel } : {}),
@@ -243,11 +303,29 @@ export function diffDocxBuffers(
               after: aVal,
             })
           }
-          const cellLoc = `${sec} / Table #${tblNum} [${r + 1}, ${c + 1}]`
+          const cellLoc = `${sec} / Table #${tblNum} [${pair.displayRowIndex}, ${c + 1}]`
           const label = [rowLabel && c > 0 ? rowLabel : '', header ?? ''].filter(Boolean).join('·') || leafTitle
           numericDeltas.push(...extractNumericDeltasFromPair(cellLoc, bVal, aVal, label, 5))
         }
       }
+    }
+  }
+
+  // Flag sections whose relative order shifted so swapped sections always report hasChanges=true
+  for (const reordered of detectReorderedSections(beforeOrder, afterOrder)) {
+    const note = `章节顺序调整（原第 ${reordered.beforePosition + 1} 位 → 现第 ${reordered.afterPosition + 1} 位）`
+    const existing = modifiedByPath.get(reordered.headingPath)
+    if (existing) {
+      existing.summary = `${existing.summary}；${note}`
+    } else {
+      const entry: MarkdownSectionDiff = {
+        headingPath: reordered.headingPath,
+        status: 'modified',
+        hunks: [],
+        summary: note,
+      }
+      sectionsModified.push(entry)
+      modifiedByPath.set(reordered.headingPath, entry)
     }
   }
 
