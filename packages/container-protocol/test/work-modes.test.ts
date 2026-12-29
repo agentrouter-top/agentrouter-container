@@ -9,24 +9,24 @@ import {
 } from '../src/index.ts'
 
 describe('Recipe Work Modes Manifest Schema & Validation (#1674)', () => {
-  it('declares 4 thin valid workModes on bid-delivery-v1 (小书桌) with progressive-alignment default', () => {
+  it('declares 4 thin valid workModes on bid-delivery-v1 (小书桌) with skeleton-blueprint default', () => {
     const res = validateContainerManifest(BID_DELIVERY_RECIPE_V1)
     expect(res.valid).toBe(true)
     expect(res.errors).toEqual([])
     const modes = BID_DELIVERY_RECIPE_V1.workModes ?? []
     expect(modes.map((m) => m.id)).toEqual([
-      'progressive-alignment',
+      'skeleton-blueprint',
       'multi-draft-batch',
       'red-blue-review',
       'swarm-delivery',
     ])
     expect(modes.map((m) => m.skillName)).toEqual([
-      'progressive-alignment',
+      'skeleton-blueprint',
       'multi-draft-batch',
       'red-blue-review',
       'swarm-delivery',
     ])
-    expect(resolveDefaultWorkMode(BID_DELIVERY_RECIPE_V1)?.id).toBe('progressive-alignment')
+    expect(resolveDefaultWorkMode(BID_DELIVERY_RECIPE_V1)?.id).toBe('skeleton-blueprint')
     expect(findWorkModeById(BID_DELIVERY_RECIPE_V1, 'swarm-delivery')?.title).toBe('蜂群模式')
     expect(findWorkModeById(BID_DELIVERY_RECIPE_V1, 'swarm-delivery')?.costTier).toBe('intensive')
     expect(findWorkModeById(BID_DELIVERY_RECIPE_V1, 'swarm-delivery')?.defaultCollabMode).toBe('swarm')
@@ -49,7 +49,7 @@ describe('Recipe Work Modes Manifest Schema & Validation (#1674)', () => {
     const opsMode = findWorkModeById(MINIPROGRAM_DEVOPS_RECIPE_V1, 'readonly-ops-diagnose')
     expect(opsMode?.policyHint).toBe('readonly_first')
     expect(opsMode?.costTier).toBe('light')
-    expect(findWorkModeById(MINIPROGRAM_DEVOPS_RECIPE_V1, 'progressive-alignment')).toBeNull()
+    expect(findWorkModeById(MINIPROGRAM_DEVOPS_RECIPE_V1, 'skeleton-blueprint')).toBeNull()
   })
 
   it('rejects duplicate mode ids, multiple isDefault flags, and malformed identifiers', () => {

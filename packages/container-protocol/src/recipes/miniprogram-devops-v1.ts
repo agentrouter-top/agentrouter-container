@@ -270,7 +270,7 @@ export const MINIPROGRAM_DEVOPS_RECIPE_V1: ContainerDefinition = ContainerDefini
     allowedFileExtensions: MINIPROGRAM_DEVOPS_ALLOWED_EXTS,
   },
   workModes: [
-    { id: 'align-iterate', title: '对齐迭代', subtitle: '快速对齐需求与技术边界，小步验证持续交付', skillName: 'align-iterate', defaultCollabMode: 'teamwork', costTier: 'standard', isDefault: true },
+    { id: 'align-iterate', title: '对齐迭代', subtitle: '边聊边定架构蓝图与模块边界，小步验证持续交付', skillName: 'align-iterate', defaultCollabMode: 'teamwork', costTier: 'standard', isDefault: true },
     { id: 'multi-prototype-race', title: '多原型视觉赛马', subtitle: '先并行产出多版可交互视觉原型，选定后再接后端', skillName: 'multi-prototype-race', defaultCollabMode: 'swarm', costTier: 'intensive' },
     { id: 'red-blue-release-audit', title: '红蓝上线审计', subtitle: '独立安全/黑盒审计 + 修复清零 P0/P1 + 上线审批', skillName: 'red-blue-release-audit', defaultCollabMode: 'swarm', costTier: 'intensive' },
     { id: 'readonly-ops-diagnose', title: '只读诊断与审批运维', subtitle: '先只读排查定位根因，任何变更/重启前发审批卡', skillName: 'readonly-ops-diagnose', defaultCollabMode: 'teamwork', costTier: 'light', policyHint: 'readonly_first' },

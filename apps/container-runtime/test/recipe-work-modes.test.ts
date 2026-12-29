@@ -66,9 +66,9 @@ describe('Recipe Work Modes Manifest, Project Persistence & Mid-Chat Switch API 
       workModes: Array<{ id: string; title: string; skillName: string; costTier: string }>
     }
     expect(meJson.recipeId).toBe('bid-delivery-v1')
-    expect(meJson.defaultWorkModeId).toBe('progressive-alignment')
+    expect(meJson.defaultWorkModeId).toBe('skeleton-blueprint')
     expect(meJson.workModes.map((m) => m.id)).toEqual([
-      'progressive-alignment',
+      'skeleton-blueprint',
       'multi-draft-batch',
       'red-blue-review',
       'swarm-delivery',
@@ -81,13 +81,13 @@ describe('Recipe Work Modes Manifest, Project Persistence & Mid-Chat Switch API 
     ).json()) as { container: { id: string; workModes?: Array<{ id: string }> } }
     expect(bridgeCat.container.id).toBe('bid-delivery-v1')
     expect(bridgeCat.container.workModes?.map((m) => m.id)).toEqual([
-      'progressive-alignment',
+      'skeleton-blueprint',
       'multi-draft-batch',
       'red-blue-review',
       'swarm-delivery',
     ])
 
-    // 2. POST /api/container/v1/projects without workModeId defaults to progressive-alignment
+    // 2. POST /api/container/v1/projects without workModeId defaults to skeleton-blueprint
     const createDefaultRes = await fetch(`${rt.baseUrl}/api/container/v1/projects`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Subject': 'alice' },
@@ -95,7 +95,7 @@ describe('Recipe Work Modes Manifest, Project Persistence & Mid-Chat Switch API 
     })
     expect(createDefaultRes.status).toBe(201)
     const defaultProj = ((await createDefaultRes.json()) as { project: { id: string; activeWorkMode: string } }).project
-    expect(defaultProj.activeWorkMode).toBe('progressive-alignment')
+    expect(defaultProj.activeWorkMode).toBe('skeleton-blueprint')
 
     // 3. POST with explicit valid workModeId persists swarm-delivery
     const createExplicitRes = await fetch(`${rt.baseUrl}/api/container/v1/projects`, {
@@ -141,7 +141,7 @@ describe('Recipe Work Modes Manifest, Project Persistence & Mid-Chat Switch API 
     expect(patchJson.event?.payload.meta).toMatchObject({
       eventType: 'mode_switched',
       workModeId: 'red-blue-review',
-      previousWorkModeId: 'progressive-alignment',
+      previousWorkModeId: 'skeleton-blueprint',
       skillName: 'red-blue-review',
       costTier: 'intensive',
       policyHint: 'default',
@@ -182,8 +182,8 @@ describe('Recipe Work Modes Manifest, Project Persistence & Mid-Chat Switch API 
         headers: { 'X-Subject': 'alice' },
       })
     ).json()) as { project: { activeWorkMode: string }; activeWorkMode: string }
-    expect(detailJson.project.activeWorkMode).toBe('progressive-alignment')
-    expect(detailJson.activeWorkMode).toBe('progressive-alignment')
+    expect(detailJson.project.activeWorkMode).toBe('skeleton-blueprint')
+    expect(detailJson.activeWorkMode).toBe('skeleton-blueprint')
   })
 
   it('exposes miniprogram-devops-v1 workModes including readonly_first policyHint on readonly-ops-diagnose', async () => {
