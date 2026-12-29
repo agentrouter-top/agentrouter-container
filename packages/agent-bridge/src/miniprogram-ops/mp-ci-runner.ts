@@ -33,7 +33,7 @@ export async function runMiniprogramPreview(
 ) {
   const resolved = await resolveWorkspaceAndConfig(ctx, input, hooks)
   if (resolved.missing.length > 0) {
-    return buildSetupChecklist(input.projectId, resolved.framework, resolved.missing)
+    return buildSetupChecklist(input.projectId, resolved.framework, resolved.missing, undefined, resolved.projectType)
   }
 
   const version = input.version ? assertSafeSemver(input.version) : '0.0.1-preview'
@@ -61,6 +61,7 @@ export async function runMiniprogramPreview(
       resolved.ciBin,
       [
         'preview',
+        '--type', resolved.projectType,
         '--pp', resolved.compileDir,
         '--pkp', resolved.privateKeyPath,
         '--appid', resolved.appId,
@@ -107,6 +108,7 @@ export async function runMiniprogramPreview(
       status: 'ready' as const,
       projectId: input.projectId,
       appId: resolved.appId,
+      projectType: resolved.projectType,
       framework: resolved.framework,
       version,
       desc,
@@ -147,6 +149,7 @@ export async function runMiniprogramUpload(
       resolved.framework,
       resolved.missing,
       approval.approvalCardId,
+      resolved.projectType,
     )
   }
 
@@ -158,6 +161,7 @@ export async function runMiniprogramUpload(
     resolved.ciBin,
     [
       'upload',
+      '--type', resolved.projectType,
       '--pp', resolved.compileDir,
       '--pkp', resolved.privateKeyPath,
       '--appid', resolved.appId,
@@ -183,9 +187,11 @@ export async function runMiniprogramUpload(
   const outputSnippet = redactOpsSecrets((cliRes.stdout || cliRes.stderr).slice(0, 600), [
     resolved.privateKeyPath,
   ])
+  const targetLabel = resolved.projectType === 'miniGame' ? '微信小游戏' : '微信小程序'
   const mpUploadReceipt = {
     projectId: input.projectId,
     appId: resolved.appId,
+    projectType: resolved.projectType,
     framework: resolved.framework,
     version,
     desc,
@@ -195,13 +201,13 @@ export async function runMiniprogramUpload(
     approvedBy: approval.approvedBy,
     status: 'uploaded' as const,
     uploadedAt,
-    summary: `已通过审批（${approval.approvalCardId}）上传微信小程序体验版 v${version}（${resolved.appId}）。`,
+    summary: `已通过审批（${approval.approvalCardId}）上传${targetLabel}体验版 v${version}（${resolved.appId}）。`,
     outputSnippet,
   }
 
   const body = [
-    '### 微信小程序体验版上传回执',
-    `- **AppID**: \`${mpUploadReceipt.appId}\`（${mpUploadReceipt.framework}）`,
+    `### ${targetLabel}体验版上传回执`,
+    `- **AppID**: \`${mpUploadReceipt.appId}\`（${resolved.projectType} / ${mpUploadReceipt.framework}）`,
     `- **版本**: \`v${mpUploadReceipt.version}\` — ${mpUploadReceipt.desc}`,
     `- **审批单**: \`${mpUploadReceipt.approvalCardId}\`（${mpUploadReceipt.approvedBy}）`,
     '- **状态**: 已上传至微信后台，请在微信公众平台版本管理设为体验版或提交审核。',

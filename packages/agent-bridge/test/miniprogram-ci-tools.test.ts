@@ -267,6 +267,7 @@ describe('Mini-Program CI Tools & Registration (PR 2)', () => {
     expect(okRes.cliOutputSnippet).not.toContain(keyFile)
     expect(uploaded[0]).toMatchObject({ projectId, area: 'deliverables', path: 'miniprogram-preview-qr.png', mimeType: 'image/png' })
     expect(calls.some((c) => c.file === 'npm' && c.args.join(' ') === 'run build:mp-weixin')).toBe(true)
+    expect(calls.find((c) => c.args[0] === 'preview')?.args.slice(0, 3)).toEqual(['preview', '--type', 'miniProgram'])
   })
 
   it('container_mp_upload hard-blocks without approved approval_gate and emits sanitized meta.mpUploadReceipt when approved', async () => {
@@ -325,5 +326,76 @@ describe('Mini-Program CI Tools & Registration (PR 2)', () => {
       kind: 'text',
       meta: { mpUploadReceipt: expect.objectContaining({ version: '1.1.0', approvalCardId: 'card_ok' }) },
     })
+  })
+
+  it('supports projectType=miniGame on preview & approval-gated upload plus Web/H5 build presets (npm:build, vite:build, next:build)', async () => {
+    const workDir = await makeTempDir()
+    const projectId = 'prj_mg_01'
+    const sandboxDir = getProjectSandboxDir(workDir, projectId)
+    await mkdir(path.join(sandboxDir, 'build', 'wechatgame'), { recursive: true })
+    const keyFile = path.join(workDir, 'private.wx9876543210fedcba.key')
+    await writeFile(keyFile, 'dummy-key', 'utf8')
+    const env = { AR_MP_APPID: 'wx9876543210fedcba', AR_MP_PRIVATE_KEY_PATH: keyFile }
+
+    const calls: Array<{ file: string; args: readonly string[] }> = []
+    const execFn: ExecFileFn = vi.fn(async (file, args) => {
+      calls.push({ file, args })
+      if (args[0] === '--version') return { exitCode: 0, stdout: '2.0.0', stderr: '' }
+      if (args[0] === 'preview') {
+        await writeFile(args[args.indexOf('--qrcode-output') + 1]!, VALID_PNG)
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '' }
+    })
+
+    // 1. miniGame preview with vite:build preset
+    const { client, posted } = createMockClient(
+      makeApprovalTimeline(projectId, 'card_mg_ok', { responses: [{ action: 'approve' }] }),
+    )
+    const tools = createMiniprogramOpsTools({ client, workDir }, { mp: { execFileFn: execFn, env } })
+    const preview = tools.find((t) => t.name === 'container_mp_preview')!
+    const upload = tools.find((t) => t.name === 'container_mp_upload')!
+
+    const pRes = (await preview.execute({
+      projectId,
+      projectType: 'miniGame',
+      framework: 'cocos',
+      buildPreset: 'vite:build',
+      version: '0.2.0',
+      desc: '休闲消消乐小游戏体验预览',
+    })) as { ok: boolean; projectType: string; framework: string }
+
+    expect(pRes.ok).toBe(true)
+    expect(pRes.projectType).toBe('miniGame')
+    expect(calls.some((c) => c.file === 'npx' && c.args.join(' ') === '--no-install vite build')).toBe(true)
+    const prevCall = calls.find((c) => c.args[0] === 'preview')!
+    expect(prevCall.args.slice(0, 3)).toEqual(['preview', '--type', 'miniGame'])
+
+    // 2. miniGame upload hard-blocks unapproved card, then succeeds with approved card & npm:build/next:build
+    await expect(
+      upload.execute({ projectId, projectType: 'miniGame', approvalCardId: 'card_missing', version: '0.2.0', desc: '小游戏提审' }),
+    ).rejects.toThrow(ApprovalGuardError)
+
+    const uRes = (await upload.execute({
+      projectId,
+      projectType: 'miniGame',
+      framework: 'cocos',
+      buildPreset: 'next:build',
+      approvalCardId: 'card_mg_ok',
+      version: '0.2.0',
+      desc: '休闲消消乐小游戏体验版',
+    })) as { ok: boolean; receipt: { projectType: string; summary: string } }
+
+    expect(uRes.ok).toBe(true)
+    expect(uRes.receipt.projectType).toBe('miniGame')
+    expect(uRes.receipt.summary).toContain('微信小游戏')
+    expect(calls.some((c) => c.file === 'npx' && c.args.join(' ') === '--no-install next build')).toBe(true)
+    const upCall = calls.find((c) => c.args[0] === 'upload')!
+    expect(upCall.args.slice(0, 3)).toEqual(['upload', '--type', 'miniGame'])
+    expect(posted[0]!.input.payload).toMatchObject({
+      kind: 'text',
+      meta: { mpUploadReceipt: expect.objectContaining({ projectType: 'miniGame', version: '0.2.0' }) },
+    })
+    await preview.execute({ projectId, projectType: 'miniGame', framework: 'cocos', buildPreset: 'npm:build', version: '0.2.1', desc: 'H5/小游戏 npm build 校验' })
+    expect(calls.some((c) => c.file === 'npm' && c.args.join(' ') === 'run build')).toBe(true)
   })
 })

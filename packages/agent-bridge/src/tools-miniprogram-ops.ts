@@ -8,6 +8,7 @@ import { z } from 'zod'
 import {
   MP_BUILD_PRESETS,
   MP_FRAMEWORKS,
+  MP_PROJECT_TYPES,
   OPS_EXECUTE_ACTIONS,
   OPS_INSPECT_CHECKS,
   OPS_TARGET_KINDS,
@@ -36,6 +37,7 @@ const SshTargetFields = {
 
 export const ContainerMpPreviewInputSchema = z.object({
   projectId: z.string().trim().min(1).max(128),
+  projectType: z.enum(MP_PROJECT_TYPES).default('miniProgram'),
   framework: z.enum(MP_FRAMEWORKS).default('native'),
   projectSubdir: z.string().trim().max(256).optional(),
   distSubdir: z.string().trim().max(256).optional(),
@@ -55,6 +57,7 @@ export const ContainerMpUploadInputSchema = z.object({
   approvalCardId: z.string().min(1).max(128),
   version: z.string().trim().min(1).max(40),
   desc: z.string().trim().min(3).max(200),
+  projectType: z.enum(MP_PROJECT_TYPES).default('miniProgram'),
   framework: z.enum(MP_FRAMEWORKS).default('native'),
   projectSubdir: z.string().trim().max(256).optional(),
   distSubdir: z.string().trim().max(256).optional(),
@@ -70,7 +73,7 @@ export type ContainerMpUploadInput = z.input<typeof ContainerMpUploadInputSchema
 export const ContainerOpsInspectInputSchema = z.object({
   ...SshTargetFields,
   projectId: z.string().trim().min(1).max(128).optional(),
-  checks: z.array(z.enum(OPS_INSPECT_CHECKS)).min(1).max(7).optional(),
+  checks: z.array(z.enum(OPS_INSPECT_CHECKS)).min(1).max(8).optional(),
   serviceUnits: z.array(z.string().trim().min(1).max(128)).max(8).optional(),
   httpHealthUrls: z.array(z.string().trim().min(1).max(1024)).max(5).optional(),
   tlsTargets: z.array(z.object({
@@ -173,19 +176,19 @@ export function createMiniprogramOpsTools(
   return [
     define(
       'container_mp_preview',
-      'Build (allowlisted preset, shell:false) and generate a WeChat Mini-Program preview QR code via miniprogram-ci, uploading the PNG into project deliverables. Returns an actionable Chinese setup_required checklist if AppID, privateKeyPath file, or miniprogram-ci is not configured. Never accepts or logs raw private key material.',
+      'Build (allowlisted Mini-Program/Mini-Game/Web H5 preset, shell:false) and generate a WeChat Mini-Program or Mini-Game (projectType: miniProgram | miniGame) preview QR code via miniprogram-ci, uploading the PNG into project deliverables. Returns an actionable Chinese setup_required checklist if AppID, privateKeyPath file, or miniprogram-ci is not configured. Never accepts or logs raw private key material.',
       ContainerMpPreviewInputSchema,
       (args) => runMiniprogramPreview(ctx, args, hooks?.mp),
     ),
     define(
       'container_mp_upload',
-      'Upload a WeChat Mini-Program experience version via miniprogram-ci. HARD-BLOCKED unless approvalCardId references a customer-approved approval_gate card in the project timeline. Emits a sanitized meta.mpUploadReceipt audit event.',
+      'Upload a WeChat Mini-Program or Mini-Game (projectType: miniProgram | miniGame) experience version via miniprogram-ci. HARD-BLOCKED unless approvalCardId references a customer-approved approval_gate card in the project timeline. Emits a sanitized meta.mpUploadReceipt audit event.',
       ContainerMpUploadInputSchema,
       (args) => runMiniprogramUpload(ctx, args, hooks?.mp),
     ),
     define(
       'container_ops_inspect',
-      'Strictly read-only customer-server health inspection (uptime, df_h, free_m, docker_ps, systemctl_status, http_health, tls_cert_expiry) over allowlisted shell:false SSH and native HTTP/TLS probes with secret redaction. Returns a structured serverHealth snapshot.',
+      'Strictly read-only customer-server health inspection (uptime, df_h, free_m, docker_ps, systemctl_status, http_health, tls_cert_expiry, nginx_test) over allowlisted shell:false SSH and native HTTP/TLS probes with secret redaction. Returns a structured serverHealth snapshot.',
       ContainerOpsInspectInputSchema,
       (args) => runServerOpsInspect(args, ctx.client, hooks?.inspect),
     ),
@@ -197,7 +200,7 @@ export function createMiniprogramOpsTools(
     ),
     define(
       'container_ops_execute',
-      'Controlled mutating customer-server action (deploy/restart/rollback for systemd, docker, or compose). HARD-BLOCKED unless BOTH approvalCardId is customer-approved AND non-empty rollbackCommand + rollbackNote are provided. Runs pre-health -> action -> post-health and posts a sanitized meta.opsReceipt audit event.',
+      'Controlled mutating customer-server action (deploy/restart/rollback for allowlisted systemd, docker, compose, nginx, or caddy static/reverse-proxy targets). HARD-BLOCKED unless BOTH approvalCardId is customer-approved AND non-empty rollbackCommand + rollbackNote are provided. Runs pre-health -> action -> post-health and posts a sanitized meta.opsReceipt audit event.',
       ContainerOpsExecuteInputSchema,
       (args) => runServerOpsExecute(ctx.client, args, hooks?.execute),
     ),

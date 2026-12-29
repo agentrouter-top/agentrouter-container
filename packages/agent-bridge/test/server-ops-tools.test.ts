@@ -287,4 +287,68 @@ describe('Customer-Server Ops Tools (PR 2)', () => {
       },
     })
   })
+
+  it('supports nginx_test read-only check and approval-gated nginx/caddy reverse-proxy reloads for Web/H5 deployments', async () => {
+    const workDir = await makeTempDir()
+    const projectId = 'prj_web_proxy_01'
+    const commands: string[] = []
+    const execFn: ExecFileFn = vi.fn(async (_file, args) => {
+      const cmd = args[args.length - 1] ?? ''
+      commands.push(cmd)
+      if (cmd === 'nginx -t') return { exitCode: 0, stdout: '', stderr: 'nginx: configuration file /etc/nginx/nginx.conf test is successful' }
+      if (cmd.startsWith('systemctl show')) return { exitCode: 0, stdout: 'active\nrunning\n', stderr: '' }
+      return { exitCode: 0, stdout: 'reloaded ok', stderr: '' }
+    })
+    const fetchImpl = vi.fn(async () => new Response('ok', { status: 200 })) as unknown as typeof fetch
+    const { client, posted } = createMockClient(makeApprovedTimeline(projectId, 'card_web_ok'))
+    const tools = createMiniprogramOpsTools(
+      { client, workDir },
+      { inspect: { execFileFn: execFn, fetchImpl }, execute: { execFileFn: execFn, fetchImpl } },
+    )
+    const inspectTool = tools.find((t) => t.name === 'container_ops_inspect')!
+    const execTool = tools.find((t) => t.name === 'container_ops_execute')!
+
+    const ins = (await inspectTool.execute({
+      host: 'web.xiaogongfang.example.com',
+      checks: ['nginx_test', 'http_health'],
+      httpHealthUrls: ['https://web.xiaogongfang.example.com/'],
+    })) as { ok: boolean; serverHealth: { status: string; checks: Array<{ check: string; ok: boolean }> } }
+    expect(ins.ok).toBe(true)
+    expect(ins.serverHealth.status).toBe('healthy')
+    expect(ins.serverHealth.checks.some((c) => c.check === 'nginx_test' && c.ok)).toBe(true)
+
+    commands.length = 0
+    const res = (await execTool.execute({
+      projectId,
+      host: 'web.xiaogongfang.example.com',
+      approvalCardId: 'card_web_ok',
+      action: 'deploy',
+      targetKind: 'nginx',
+      target: 'xiaogongfang-web',
+      rollbackCommand: 'ln -sfn /var/www/prev /var/www/current && nginx -t && systemctl reload nginx',
+      rollbackNote: '若静态站首页健康检查异常则切回上一版本并重载 Nginx',
+      httpHealthUrl: 'https://web.xiaogongfang.example.com/',
+    })) as { ok: boolean; status: string }
+    expect(res.ok).toBe(true)
+    expect(res.status).toBe('succeeded')
+    expect(commands).toContain('nginx -t && systemctl reload nginx')
+    expect(posted[0]!.input.payload).toMatchObject({
+      kind: 'text',
+      meta: { opsReceipt: expect.objectContaining({ targetKind: 'nginx', target: 'xiaogongfang-web', status: 'succeeded' }) },
+    })
+
+    commands.length = 0
+    const caddyRes = (await execTool.execute({
+      projectId,
+      host: 'web.xiaogongfang.example.com',
+      approvalCardId: 'card_web_ok',
+      action: 'deploy',
+      targetKind: 'caddy',
+      target: 'xiaogongfang-h5',
+      rollbackCommand: 'systemctl reload caddy',
+      rollbackNote: '切回上一版 Caddyfile 并重载',
+    })) as { ok: boolean; status: string }
+    expect(caddyRes.ok).toBe(true)
+    expect(commands).toContain('systemctl reload caddy')
+  })
 })

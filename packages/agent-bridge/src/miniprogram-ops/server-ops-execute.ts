@@ -29,7 +29,7 @@ import {
 export const OPS_EXECUTE_ACTIONS = ['deploy', 'restart', 'rollback'] as const
 export type OpsExecuteAction = (typeof OPS_EXECUTE_ACTIONS)[number]
 
-export const OPS_TARGET_KINDS = ['systemd', 'docker', 'compose'] as const
+export const OPS_TARGET_KINDS = ['systemd', 'docker', 'compose', 'nginx', 'caddy'] as const
 export type OpsTargetKind = (typeof OPS_TARGET_KINDS)[number]
 
 export interface OpsExecuteClient extends ApprovalEventsClient {
@@ -67,6 +67,19 @@ function buildAllowlistedActionCommand(
     const container = assertSafeContainerName(rawTarget)
     return { target: container, remoteCommand: `docker restart ${container}` }
   }
+  if (targetKind === 'nginx') {
+    const site = assertSafeUnitName(rawTarget)
+    const remoteCommand =
+      action === 'restart'
+        ? 'nginx -t && systemctl restart nginx'
+        : 'nginx -t && systemctl reload nginx'
+    return { target: site, remoteCommand }
+  }
+  if (targetKind === 'caddy') {
+    const site = assertSafeUnitName(rawTarget)
+    const remoteCommand = action === 'restart' ? 'systemctl restart caddy' : 'systemctl reload caddy'
+    return { target: site, remoteCommand }
+  }
   const composeProject = assertSafeContainerName(rawTarget)
   const remoteCommand =
     action === 'deploy'
@@ -91,6 +104,12 @@ async function runHealthProbe(
   if (targetKind === 'systemd') {
     checks.push('systemctl_status')
     serviceUnits.push(target)
+  } else if (targetKind === 'nginx') {
+    checks.push('nginx_test', 'systemctl_status')
+    serviceUnits.push('nginx.service')
+  } else if (targetKind === 'caddy') {
+    checks.push('systemctl_status')
+    serviceUnits.push('caddy.service')
   } else {
     checks.push('docker_ps')
   }
