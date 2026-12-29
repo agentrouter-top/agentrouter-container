@@ -1,8 +1,10 @@
 // Deterministic Zero-Dep Markdown Block AST Parser for Enterprise `.docx` Compilation.
 // Handles H1..H4 headings, GFM pipe tables with alignments, nested bullet/ordered lists
-// (level 0..2), blockquotes, fenced code blocks, explicit page breaks, and image references.
+// (level 0..2), blockquotes, executive callout cards (`[!NOTE|IMPORTANT|SUMMARY|TIP|WARNING|CAUTION]`),
+// visual section dividers, fenced code blocks, explicit page breaks, and image references.
 import { extractFrontmatter, parseInlineRuns, runsToPlainText } from './markdown-inline.ts'
 import type {
+  CalloutKind,
   InlineRun,
   MarkdownBlock,
   MarkdownListItem,
@@ -14,13 +16,17 @@ export { extractFrontmatter, parseInlineRuns, runsToPlainText } from './markdown
 
 const FENCE_OPEN_RE = /^\s*(```+|~~~+)\s*([A-Za-z0-9_+#.-]*)\s*$/
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/
-const IMAGE_LINE_RE = /^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/
+const IMAGE_LINE_RE = /^\s*!\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/
 const PAGEBREAK_RE = /^\s*(?:<!--\s*page-?break\s*-->|\\{1,2}pagebreak)\s*$/i
 const HR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/
-const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{1,}:?\s*\|\s*$/
+const HTML_COMMENT_OPEN_RE = /^\s*<!--/
 const BULLET_RE = /^([ \t]*)[-*+]\s+(.*)$/
 const ORDERED_RE = /^([ \t]*)\d+[.)]\s+(.*)$/
 const QUOTE_RE = /^\s*>\s?(.*)$/
+const CALLOUT_MARKER_RE = /^\[!(NOTE|IMPORTANT|SUMMARY|TIP|WARNING|CAUTION)\](?:[ \t]+(.*))?$/i
+const QUOTE_BULLET_LINE_RE = /^[-*+]\s+(.*)$/
+const QUOTE_ORDERED_LINE_RE = /^\d+[.)]\s+(.*)$/
 const CJK_BOUNDARY_RE = /[\u3000-\u9fff\uff00-\uffef]$/
 
 function splitTableRow(line: string): string[] {
@@ -80,11 +86,46 @@ function joinParagraphLines(lines: readonly string[]): string {
   return out
 }
 
+function parseQuoteBodyParagraphs(rawLines: readonly string[], splitListItems: boolean): InlineRun[][] {
+  const paragraphs: InlineRun[][] = []
+  let buf: string[] = []
+  const flush = (): void => {
+    if (buf.length === 0) return
+    const joined = joinParagraphLines(buf)
+    if (joined) paragraphs.push(parseInlineRuns(joined))
+    buf = []
+  }
+
+  for (const raw of rawLines) {
+    const inner = raw.trim()
+    if (!inner) {
+      flush()
+      continue
+    }
+    if (splitListItems) {
+      const bulletMatch = QUOTE_BULLET_LINE_RE.exec(inner)
+      if (bulletMatch) {
+        flush()
+        paragraphs.push(parseInlineRuns(`\u2022 ${bulletMatch[1]!.trim()}`))
+        continue
+      }
+      if (QUOTE_ORDERED_LINE_RE.test(inner)) {
+        flush()
+        paragraphs.push(parseInlineRuns(inner))
+        continue
+      }
+    }
+    buf.push(inner)
+  }
+  flush()
+  return paragraphs
+}
+
 function isBlockStarter(lines: readonly string[], idx: number): boolean {
   const line = lines[idx]!
   if (!line.trim()) return true
   if (FENCE_OPEN_RE.test(line) || HEADING_RE.test(line)) return true
-  if (PAGEBREAK_RE.test(line) || HR_RE.test(line) || IMAGE_LINE_RE.test(line)) return true
+  if (PAGEBREAK_RE.test(line) || HTML_COMMENT_OPEN_RE.test(line) || HR_RE.test(line) || IMAGE_LINE_RE.test(line)) return true
   if (QUOTE_RE.test(line) || BULLET_RE.test(line) || ORDERED_RE.test(line)) return true
   if (line.includes('|') && idx + 1 < lines.length && TABLE_SEP_RE.test(lines[idx + 1]!)) {
     return true
@@ -115,8 +156,14 @@ export function parseMarkdownToAst(
       continue
     }
 
+    if (HTML_COMMENT_OPEN_RE.test(line)) {
+      while (i < lines.length && !lines[i]!.includes('-->')) i += 1
+      if (i < lines.length) i += 1
+      continue
+    }
+
     if (HR_RE.test(line)) {
-      if (hrAsPageBreak) blocks.push({ kind: 'pagebreak' })
+      blocks.push(hrAsPageBreak ? { kind: 'pagebreak' } : { kind: 'divider' })
       i += 1
       continue
     }
@@ -153,7 +200,7 @@ export function parseMarkdownToAst(
 
     const imgMatch = IMAGE_LINE_RE.exec(line)
     if (imgMatch) {
-      blocks.push({ kind: 'image', alt: imgMatch[1]!.trim(), src: imgMatch[2]!.trim() })
+      blocks.push({ kind: 'image', alt: imgMatch[1]!.replace(/\\([\\[\]])/g, '$1').trim(), src: imgMatch[2]!.trim() })
       i += 1
       continue
     }
@@ -177,23 +224,35 @@ export function parseMarkdownToAst(
     }
 
     if (QUOTE_RE.test(line)) {
-      const quoteParagraphs: InlineRun[][] = []
-      let buf: string[] = []
+      const rawQuoteLines: string[] = []
       while (i < lines.length && QUOTE_RE.test(lines[i]!)) {
-        const inner = QUOTE_RE.exec(lines[i]!)![1]!.trim()
-        if (!inner) {
-          if (buf.length > 0) {
-            quoteParagraphs.push(parseInlineRuns(joinParagraphLines(buf)))
-            buf = []
-          }
-        } else {
-          buf.push(inner)
-        }
+        rawQuoteLines.push(QUOTE_RE.exec(lines[i]!)![1]!.trim())
         i += 1
       }
-      if (buf.length > 0) quoteParagraphs.push(parseInlineRuns(joinParagraphLines(buf)))
-      if (quoteParagraphs.length > 0) {
-        blocks.push({ kind: 'blockquote', paragraphs: quoteParagraphs })
+      const firstNonEmptyIdx = rawQuoteLines.findIndex((l) => l.length > 0)
+      if (firstNonEmptyIdx !== -1) {
+        const calloutMatch = CALLOUT_MARKER_RE.exec(rawQuoteLines[firstNonEmptyIdx]!)
+        if (calloutMatch) {
+          const calloutType = calloutMatch[1]!.toLowerCase() as CalloutKind
+          const customTitleRaw = (calloutMatch[2] ?? '').trim()
+          const titleRuns = customTitleRaw ? parseInlineRuns(customTitleRaw) : undefined
+          const title = titleRuns ? runsToPlainText(titleRuns) : undefined
+          const bodyParagraphs = parseQuoteBodyParagraphs(
+            rawQuoteLines.slice(firstNonEmptyIdx + 1),
+            true,
+          )
+          blocks.push({
+            kind: 'callout',
+            calloutType,
+            ...(title ? { title, titleRuns } : {}),
+            paragraphs: bodyParagraphs,
+          })
+          continue
+        }
+        const quoteParagraphs = parseQuoteBodyParagraphs(rawQuoteLines, false)
+        if (quoteParagraphs.length > 0) {
+          blocks.push({ kind: 'blockquote', paragraphs: quoteParagraphs })
+        }
       }
       continue
     }

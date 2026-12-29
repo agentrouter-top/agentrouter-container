@@ -33,6 +33,7 @@ export interface PresetStyleTokens {
   codeEastAsia: string
   bodySizeHalfPt: number
   lineSpacingTwips: number
+  lineRule: 'auto' | 'exact'
   headingColor: string
   h2Color: string
   accentColor: string
@@ -40,12 +41,21 @@ export interface PresetStyleTokens {
   mutedColor: string
   tableHeaderFill: string
   tableHeaderText: string
+  tableHeaderBottomBorder: string
   tableZebraFill: string
   tableBorderColor: string
   quoteFill: string
   quoteBorderColor: string
   codeFill: string
   codeBorderColor: string
+  coverBandFill: string
+  coverBandText: string
+  coverRuleColor: string
+  coverCardFill: string
+  coverCardBorder: string
+  coverCardAccentBorder: string
+  coverCardDivider: string
+  dividerColor: string
   defaultPageLayout: PageLayoutConfig
 }
 
@@ -61,6 +71,7 @@ const PRESET_TOKENS: Record<DocBuildPreset, PresetStyleTokens> = {
     codeEastAsia: 'Microsoft YaHei',
     bodySizeHalfPt: 21, // 10.5pt
     lineSpacingTwips: 276, // 1.15x
+    lineRule: 'auto',
     headingColor: '1B365D',
     h2Color: '1E3A8A',
     accentColor: '2563EB',
@@ -68,12 +79,21 @@ const PRESET_TOKENS: Record<DocBuildPreset, PresetStyleTokens> = {
     mutedColor: '64748B',
     tableHeaderFill: '1B365D',
     tableHeaderText: 'FFFFFF',
+    tableHeaderBottomBorder: '1B365D',
     tableZebraFill: 'F4F7FB',
     tableBorderColor: 'CBD5E1',
     quoteFill: 'EFF6FF',
     quoteBorderColor: '2563EB',
     codeFill: 'F8FAFC',
     codeBorderColor: 'CBD5E1',
+    coverBandFill: '1B365D',
+    coverBandText: 'F8FAFC',
+    coverRuleColor: '2563EB',
+    coverCardFill: 'F4F7FB',
+    coverCardBorder: 'CBD5E1',
+    coverCardAccentBorder: '1B365D',
+    coverCardDivider: 'DCE4EF',
+    dividerColor: '94A3B8',
     defaultPageLayout: {
       widthTwips: 11906,
       heightTwips: 16838,
@@ -94,8 +114,9 @@ const PRESET_TOKENS: Record<DocBuildPreset, PresetStyleTokens> = {
     quoteEastAsia: '楷体',
     codeAscii: 'Consolas',
     codeEastAsia: '仿宋',
-    bodySizeHalfPt: 24, // 小四 12pt
-    lineSpacingTwips: 360, // 1.5x formal line spacing
+    bodySizeHalfPt: 32, // 三号 16pt (GB/T 9704 仿宋正文)
+    lineSpacingTwips: 560, // 28pt fixed line spacing (GB/T 9704)
+    lineRule: 'exact',
     headingColor: '111827',
     h2Color: '111827',
     accentColor: '374151',
@@ -103,12 +124,21 @@ const PRESET_TOKENS: Record<DocBuildPreset, PresetStyleTokens> = {
     mutedColor: '4B5563',
     tableHeaderFill: 'F3F4F6',
     tableHeaderText: '111827',
+    tableHeaderBottomBorder: '111827',
     tableZebraFill: 'F9FAFB',
     tableBorderColor: '6B7280',
     quoteFill: 'F9FAFB',
     quoteBorderColor: '374151',
     codeFill: 'F9FAFB',
     codeBorderColor: '9CA3AF',
+    coverBandFill: 'FFFFFF',
+    coverBandText: 'C00000',
+    coverRuleColor: 'C00000',
+    coverCardFill: 'F9FAFB',
+    coverCardBorder: '9CA3AF',
+    coverCardAccentBorder: '374151',
+    coverCardDivider: 'D1D5DB',
+    dividerColor: '6B7280',
     defaultPageLayout: {
       widthTwips: 11906,
       heightTwips: 16838,
@@ -131,6 +161,7 @@ const PRESET_TOKENS: Record<DocBuildPreset, PresetStyleTokens> = {
     codeEastAsia: 'Microsoft YaHei',
     bodySizeHalfPt: 21,
     lineSpacingTwips: 300,
+    lineRule: 'auto',
     headingColor: '0F172A',
     h2Color: '1E293B',
     accentColor: '0284C7',
@@ -138,12 +169,21 @@ const PRESET_TOKENS: Record<DocBuildPreset, PresetStyleTokens> = {
     mutedColor: '64748B',
     tableHeaderFill: 'F1F5F9',
     tableHeaderText: '0F172A',
+    tableHeaderBottomBorder: '0F172A',
     tableZebraFill: 'F8FAFC',
     tableBorderColor: 'E2E8F0',
     quoteFill: 'F8FAFC',
     quoteBorderColor: '0F172A',
     codeFill: 'F1F5F9',
     codeBorderColor: 'E2E8F0',
+    coverBandFill: 'F1F5F9',
+    coverBandText: '334155',
+    coverRuleColor: '0284C7',
+    coverCardFill: 'F8FAFC',
+    coverCardBorder: 'E2E8F0',
+    coverCardAccentBorder: '0F172A',
+    coverCardDivider: 'E2E8F0',
+    dividerColor: 'CBD5E1',
     defaultPageLayout: {
       widthTwips: 11906,
       heightTwips: 16838,
@@ -161,8 +201,15 @@ export function getPresetStyleTokens(preset: DocBuildPreset): PresetStyleTokens 
   return PRESET_TOKENS[preset]
 }
 
+// Strip XML 1.0 illegal control characters (preserve \t, \n, \r) before XML entity escaping.
+const XML10_ILLEGAL_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g
+
+export function stripXmlControlChars(raw: string): string {
+  return raw.replace(XML10_ILLEGAL_CTRL_RE, '')
+}
+
 export function escapeXml(raw: string): string {
-  return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return stripXmlControlChars(raw).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
 export function escapeXmlAttr(raw: string): string {
