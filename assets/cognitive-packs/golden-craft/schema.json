@@ -1,0 +1,391 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentrouter.top/schemas/cognitive-packs/golden-craft/v1/schema.json",
+  "title": "Golden Craft Cognitive Pack Schema",
+  "description": "JSON Schema (Draft 2020-12) covering the golden-craft index manifest, the plain-Chinese anti-fluff self-audit checklist, and domain bad-vs-good paired craft corpora.",
+  "oneOf": [
+    { "$ref": "#/$defs/corpusIndex" },
+    { "$ref": "#/$defs/selfAuditChecklist" },
+    { "$ref": "#/$defs/domainCorpus" }
+  ],
+  "$defs": {
+    "semver": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "failureMode": {
+      "type": "string",
+      "enum": [
+        "ai_slop_buzzwords",
+        "ungrounded_promise",
+        "jargon_overload",
+        "numeric_contradiction",
+        "mechanical_repetition",
+        "missing_owner_deadline",
+        "broken_structure_leak"
+      ]
+    },
+    "personaSlug": {
+      "type": "string",
+      "enum": [
+        "gov-bid-evaluator",
+        "ndrc-feasibility-reviewer",
+        "industrial-dd-partner",
+        "group-legal-risk-director",
+        "enterprise-decision-sponsor"
+      ]
+    },
+    "domainSlug": {
+      "type": "string",
+      "enum": [
+        "gov-bidding",
+        "park-feasibility",
+        "enterprise-digital-bp",
+        "legal-compliance-memo",
+        "executive-decision-brief"
+      ]
+    },
+    "taxonomyEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "labelZh",
+        "labelEn",
+        "severity",
+        "definition",
+        "symptomSignals",
+        "rewriteRule",
+        "auditCheck"
+      ],
+      "properties": {
+        "code": { "$ref": "#/$defs/failureMode" },
+        "labelZh": { "type": "string", "minLength": 2 },
+        "labelEn": { "type": "string", "minLength": 2 },
+        "severity": { "type": "string", "enum": ["critical", "high", "medium"] },
+        "definition": { "type": "string", "minLength": 10 },
+        "symptomSignals": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "type": "string", "minLength": 4 }
+        },
+        "rewriteRule": { "type": "string", "minLength": 10 },
+        "auditCheck": { "type": "string", "minLength": 10 }
+      }
+    },
+    "clicheRewrite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "cliche",
+        "category",
+        "failureMode",
+        "whyBad",
+        "plainChinesePattern",
+        "badExample",
+        "goodRewrite"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^CL-[0-9]{2}$" },
+        "cliche": { "type": "string", "minLength": 2 },
+        "category": { "type": "string", "enum": ["chinese_ai_slop", "english_leakage"] },
+        "failureMode": { "$ref": "#/$defs/failureMode" },
+        "whyBad": { "type": "string", "minLength": 8 },
+        "plainChinesePattern": { "type": "string", "minLength": 8 },
+        "badExample": { "type": "string", "minLength": 8 },
+        "goodRewrite": { "type": "string", "minLength": 10 }
+      }
+    },
+    "domainTermExemption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "term",
+        "fullName",
+        "applicableDomains",
+        "usageRule",
+        "acceptableExample",
+        "misuseWarning"
+      ],
+      "properties": {
+        "term": { "type": "string", "minLength": 2 },
+        "fullName": { "type": "string", "minLength": 4 },
+        "applicableDomains": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/domainSlug" }
+        },
+        "usageRule": { "type": "string", "minLength": 10 },
+        "acceptableExample": { "type": "string", "minLength": 10 },
+        "misuseWarning": { "type": "string", "minLength": 8 }
+      }
+    },
+    "auditStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "step",
+        "code",
+        "title",
+        "objective",
+        "targetFailureModes",
+        "checks",
+        "passGate"
+      ],
+      "properties": {
+        "step": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "code": { "type": "string", "pattern": "^STEP-[1-5]$" },
+        "title": { "type": "string", "minLength": 4 },
+        "objective": { "type": "string", "minLength": 10 },
+        "targetFailureModes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/failureMode" }
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "type": "string", "minLength": 8 }
+        },
+        "passGate": { "type": "string", "minLength": 10 }
+      }
+    },
+    "selfAuditChecklist": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactKind",
+        "corpusVersion",
+        "title",
+        "purpose",
+        "failureTaxonomy",
+        "clicheRewrites",
+        "legitimateDomainTerms",
+        "fiveStepAudit"
+      ],
+      "properties": {
+        "$schema": { "type": "string" },
+        "artifactKind": { "const": "golden_craft_checklist" },
+        "corpusVersion": { "$ref": "#/$defs/semver" },
+        "title": { "type": "string", "minLength": 4 },
+        "purpose": { "type": "string", "minLength": 16 },
+        "failureTaxonomy": {
+          "type": "array",
+          "minItems": 7,
+          "maxItems": 7,
+          "items": { "$ref": "#/$defs/taxonomyEntry" }
+        },
+        "clicheRewrites": {
+          "type": "array",
+          "minItems": 25,
+          "items": { "$ref": "#/$defs/clicheRewrite" }
+        },
+        "legitimateDomainTerms": {
+          "type": "array",
+          "minItems": 10,
+          "items": { "$ref": "#/$defs/domainTermExemption" }
+        },
+        "fiveStepAudit": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/auditStep" }
+        }
+      }
+    },
+    "diagnosticItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["defectType", "quotedSpan", "whyItFails", "reviewerImpact"],
+      "properties": {
+        "defectType": { "$ref": "#/$defs/failureMode" },
+        "quotedSpan": { "type": "string", "minLength": 2 },
+        "whyItFails": { "type": "string", "minLength": 10 },
+        "reviewerImpact": { "type": "string", "minLength": 10 }
+      }
+    },
+    "pairedExample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "domain",
+        "scenarioTitle",
+        "personaSlug",
+        "failureModes",
+        "projectFacts",
+        "badMarkdown",
+        "goodMarkdown",
+        "diagnostics",
+        "whyGoodScoresHigh"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^GC-[A-Z]{3}-[0-9]{2}$" },
+        "domain": { "$ref": "#/$defs/domainSlug" },
+        "scenarioTitle": { "type": "string", "minLength": 4 },
+        "personaSlug": { "$ref": "#/$defs/personaSlug" },
+        "failureModes": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/failureMode" }
+        },
+        "projectFacts": {
+          "type": "object",
+          "minProperties": 3,
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "badMarkdown": { "type": "string", "minLength": 180, "maxLength": 450 },
+        "goodMarkdown": { "type": "string", "minLength": 220, "maxLength": 550 },
+        "diagnostics": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/diagnosticItem" }
+        },
+        "whyGoodScoresHigh": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 5,
+          "items": { "type": "string", "minLength": 12 }
+        }
+      }
+    },
+    "domainCorpus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactKind",
+        "corpusVersion",
+        "domain",
+        "titleZh",
+        "personaSlug",
+        "summary",
+        "pairs"
+      ],
+      "properties": {
+        "$schema": { "type": "string" },
+        "artifactKind": { "const": "golden_craft_domain_corpus" },
+        "corpusVersion": { "$ref": "#/$defs/semver" },
+        "domain": { "$ref": "#/$defs/domainSlug" },
+        "titleZh": { "type": "string", "minLength": 4 },
+        "personaSlug": { "$ref": "#/$defs/personaSlug" },
+        "summary": { "type": "string", "minLength": 12 },
+        "pairs": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "$ref": "#/$defs/pairedExample" }
+        }
+      }
+    },
+    "domainIndexEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "domain",
+        "titleZh",
+        "personaSlug",
+        "path",
+        "pairCount",
+        "pairIds",
+        "failureModesCovered"
+      ],
+      "properties": {
+        "domain": { "$ref": "#/$defs/domainSlug" },
+        "titleZh": { "type": "string", "minLength": 4 },
+        "personaSlug": { "$ref": "#/$defs/personaSlug" },
+        "path": { "type": "string", "pattern": "^domains/[a-z-]+\\.json$" },
+        "pairCount": { "type": "integer", "const": 3 },
+        "pairIds": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "string", "pattern": "^GC-[A-Z]{3}-[0-9]{2}$" }
+        },
+        "failureModesCovered": {
+          "type": "array",
+          "minItems": 3,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/failureMode" }
+        }
+      }
+    },
+    "corpusIndex": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifactKind",
+        "corpusVersion",
+        "packId",
+        "title",
+        "description",
+        "schemaPath",
+        "checklist",
+        "summary",
+        "failureModesCovered",
+        "canonicalPersonaSlugs",
+        "domains"
+      ],
+      "properties": {
+        "$schema": { "type": "string" },
+        "artifactKind": { "const": "golden_craft_index" },
+        "corpusVersion": { "$ref": "#/$defs/semver" },
+        "packId": { "const": "golden-craft" },
+        "title": { "type": "string", "minLength": 4 },
+        "description": { "type": "string", "minLength": 16 },
+        "schemaPath": { "const": "schema.json" },
+        "checklist": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["jsonPath", "markdownPath"],
+          "properties": {
+            "jsonPath": { "const": "self-audit-checklist.json" },
+            "markdownPath": { "const": "self-audit-checklist.md" }
+          }
+        },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "domainCount",
+            "totalPairs",
+            "taxonomyCount",
+            "clicheRewriteCount",
+            "domainTermExemptionCount",
+            "auditStepCount"
+          ],
+          "properties": {
+            "domainCount": { "type": "integer", "const": 5 },
+            "totalPairs": { "type": "integer", "const": 15 },
+            "taxonomyCount": { "type": "integer", "const": 7 },
+            "clicheRewriteCount": { "type": "integer", "minimum": 25 },
+            "domainTermExemptionCount": { "type": "integer", "minimum": 10 },
+            "auditStepCount": { "type": "integer", "const": 5 }
+          }
+        },
+        "failureModesCovered": {
+          "type": "array",
+          "minItems": 7,
+          "maxItems": 7,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/failureMode" }
+        },
+        "canonicalPersonaSlugs": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/personaSlug" }
+        },
+        "domains": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/domainIndexEntry" }
+        }
+      }
+    }
+  }
+}
