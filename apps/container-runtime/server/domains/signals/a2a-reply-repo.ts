@@ -375,8 +375,15 @@ export async function replyToPlatformSignal(
   pool: Pool,
   signalId: string,
   rawBody: unknown,
-  options: { defaultActorId?: string; eventsBus?: EventEmitter } = {},
+  options: { defaultActorId?: string; eventsBus?: EventEmitter; callerAuth?: SignalCallerAuth } = {},
 ): Promise<ReplyPlatformSignalResponse> {
+  if (options.callerAuth === 'bridge') {
+    throw new HttpError(
+      403,
+      'operator_forbidden',
+      'BRIDGE_TOKEN callers cannot post platform operator signal replies',
+    )
+  }
   const parsed = ReplyPlatformSignalRequestSchema.parse(rawBody)
   await ensureSignalBusSchema(pool)
 
