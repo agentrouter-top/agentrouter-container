@@ -1146,6 +1146,13 @@ export class AgentWatchDaemon {
       await this.leaseManager.registerWorker()
     }
 
+    if (this.config.runner === 'agy' && !this.config.agyNoServer) {
+      this.log('WARN', 'watch_agy_shared_server_mcp_risk', {
+        runner: 'agy',
+        agyNoServer: false,
+        hint: 'Set AR_WATCH_AGY_NO_SERVER=1 (default) for multi-instance Watch MCP env isolation',
+      })
+    }
     this.storeHeartbeat?.start()
     this.startWorkerHeartbeatTimer()
     startDrainMarkerPoller(this.ctx, (drainOpts) => this.drain(drainOpts))

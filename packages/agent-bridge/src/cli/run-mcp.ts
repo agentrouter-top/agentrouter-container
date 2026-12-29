@@ -13,6 +13,21 @@ export async function runBridgeMcpServer(config: BridgeCliConfig): Promise<void>
     process.env.AR_WATCH_WORKER_ID?.trim() ||
     process.env.AGENTROUTER_WORKER_ID?.trim() ||
     undefined
+  const bindSource =
+    process.env.AR_WATCH_MCP_FORCE_ENV === '1' && process.env.AR_WATCH_BRIDGE_URL?.trim()
+      ? 'watch_forced'
+      : process.env.AR_WATCH_BRIDGE_URL?.trim()
+        ? 'watch_env'
+        : 'cli_or_env'
+  let safeOrigin = config.url
+  try {
+    safeOrigin = new URL(config.url).origin
+  } catch {
+    safeOrigin = '<invalid-url>'
+  }
+  process.stderr.write(
+    `[agent-bridge:mcp] bound url=${safeOrigin} agentId=${config.agentId} source=${bindSource} profile=${config.toolProfile}\n`,
+  )
   const client = new AgentBridgeClient({
     baseUrl: config.url,
     token: config.token,

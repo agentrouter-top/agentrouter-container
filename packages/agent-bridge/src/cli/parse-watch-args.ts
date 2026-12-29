@@ -73,6 +73,7 @@ export function tryConsumeWatchFlag(
   if (arg === '--no-coordinator-receipts') { w.emitCoordinatorReceipts = false; return i }
   if (arg === '--no-sse') { w.useSse = false; return i }
   if (arg === '--no-use-server') { w.useServer = false; return i }
+  if (arg === '--agy-shared-server') { w.agyNoServer = false; return i }
   if (arg === '--store-api-url' && argv[i + 1]) { w.storeApiUrl = argv[++i]!.trim() || undefined; return i }
   if (arg === '--store-project-id' && argv[i + 1]) { w.storeProjectId = argv[++i]!.trim() || undefined; return i }
   if (arg === '--store-telemetry-token' && argv[i + 1]) { w.storeTelemetryToken = argv[++i]!.trim() || undefined; return i }
