@@ -29,6 +29,32 @@ const GENERIC_AGENT_LABELS: Readonly<Record<string, string>> = {
   agent: '协作专员',
 }
 
+const HARSH_RED_TEAM_CJK_RE = /(?:红队|拆台|破坏|挑刺|攻击|对抗|找茬|毒舌|狙击)/
+const HARSH_BLUE_TEAM_CJK_RE = /(?:蓝队|修改官|修补官|改稿官|返工官)/
+const HARSH_INSPECTOR_CJK_RE = /(?:审核官|核验官|质检官|审查官|验收官)/
+const HARSH_RED_TEAM_ASCII_RE = /(?:red[-_]?team|breaker|adversar|sabotag|nitpick)/i
+const HARSH_BLUE_TEAM_ASCII_RE = /(?:blue[-_]?team|patcher|fixer|reviser)/i
+
+const INLINE_ROLE_MODIFIER =
+  '(?:拆台|破坏|挑刺|攻击|对抗|文档|方案|稿件|质量|合规|技术|商务|独立|主笔|复核|核验|审核|质检|修改|修补|改稿|返工|挑战|测试|专项|协作|成|人)'
+const INLINE_HARSH_ROLE_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [
+    new RegExp(
+      `(?:红队(?:${INLINE_ROLE_MODIFIER}{0,4}(?:专员|专家|官|员|手|者))?|(?:独立|文档|方案|稿件|项目|质量)?(?:拆台|破坏)${INLINE_ROLE_MODIFIER}{0,3}(?:专员|专家|官|员|手|者))`,
+      'g',
+    ),
+    '质量复核专员',
+  ],
+  [
+    new RegExp(
+      `(?:蓝队(?:${INLINE_ROLE_MODIFIER}{0,4}(?:专员|专家|官|员|手|者))?|(?:独立|文档|方案|稿件|项目|质量)?(?:修改官|修补官|改稿官|返工官))`,
+      'g',
+    ),
+    '文档精修专员',
+  ],
+  [/(?:独立|文档|项目|技术|商务|合规|质量){0,3}(?:审核官|核验官)/g, '质量核验专员'],
+]
+
 const SHELL_COMMAND_LINE_RE =
   /^\s*(?:\$|PS\s+[^>]+>|>\s*)?(?:git|npm|npx|node|pnpm|yarn|kubectl|docker|ssh|scp|curl|wget|pwsh|powershell|bash|sh|cmd|chmod|chown|mkdir|rm|cp|mv|ls|cat|grep|rg|sed|awk|python|python3|pip|vitest|tsc|gh|Get-ChildItem|Get-Content|Set-Location|Select-String|Remove-Item|Copy-Item)\b.*$/gim
 
@@ -66,6 +92,70 @@ export function sleepMs(ms: number): Promise<void> {
 
 export function stableHash(input: string): string {
   return createHash('sha256').update(input).digest('hex').slice(0, 16)
+}
+
+/**
+ * Detect predominantly English / Latin-script internal LLM reasoning text containing zero CJK.
+ * Returns `true` when 0 CJK characters are present and ASCII letters represent >= 70% of non-whitespace chars.
+ */
+export function isPureEnglishInternalText(raw: string | null | undefined): boolean {
+  const text = String(raw ?? '').trim()
+  if (!text) return false
+  if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(text)) return false
+  const nonWs = text.replace(/\s+/g, '')
+  if (!nonWs) return false
+  const asciiLetters = (nonWs.match(/[A-Za-z]/g) ?? []).length
+  if (asciiLetters < 4) return false
+  return asciiLetters / nonWs.length >= 0.7
+}
+
+/**
+ * Truncate text to at most `maxChars` code points without ever splitting an ASCII word mid-word.
+ * Trims dangling trailing punctuation/whitespace before appending `…`.
+ */
+export function truncateAtCleanBoundary(text: string, maxChars: number): string {
+  const chars = Array.from(text)
+  if (chars.length <= maxChars) return text
+  if (maxChars <= 1) return chars.slice(0, Math.max(0, maxChars)).join('')
+
+  const limit = maxChars - 1
+  let slice = chars.slice(0, limit).join('')
+  const boundaryLeft = chars[limit - 1] ?? ''
+  const boundaryRight = chars[limit] ?? ''
+
+  if (/[A-Za-z0-9_]/.test(boundaryLeft) && /[A-Za-z0-9_]/.test(boundaryRight)) {
+    const partialWordStart = slice.search(/[A-Za-z0-9_]+$/)
+    if (partialWordStart > 0) {
+      const candidate = slice
+        .slice(0, partialWordStart)
+        .replace(/[\s,.;:!?，。；：、\-–—/([（【]+$/, '')
+      if (candidate.length > 0) {
+        slice = candidate
+      }
+    }
+  }
+
+  const cleaned = slice.replace(/[\s,;:，；：、\-–—([（【]+$/, '').trimEnd()
+  return `${cleaned || chars.slice(0, limit).join('').trimEnd()}…`
+}
+
+/**
+ * Map harsh internal adversarial/inspector CJK codenames (e.g. `红队拆台破坏官`, `蓝队文档修改官`,
+ * `独立文档审核官`) to calm, professional customer-facing role titles.
+ */
+export function normalizeHarshInternalRoleLabel(rawName: string | null | undefined): string | null {
+  const clean = String(rawName ?? '')
+    .replace(/^@+/, '')
+    .trim()
+  if (!clean) return null
+  if (HARSH_RED_TEAM_CJK_RE.test(clean) || HARSH_RED_TEAM_ASCII_RE.test(clean)) {
+    return '质量复核专员'
+  }
+  if (HARSH_BLUE_TEAM_CJK_RE.test(clean) || HARSH_BLUE_TEAM_ASCII_RE.test(clean)) {
+    return '文档精修专员'
+  }
+  if (HARSH_INSPECTOR_CJK_RE.test(clean)) return '质量核验专员'
+  return null
 }
 
 /**
@@ -111,6 +201,12 @@ export function formatSwarmAgentLabel(
     return GENERIC_AGENT_LABELS[lower]!
   }
 
+  // Normalize harsh internal CJK codenames before accepting raw CJK labels
+  const normalizedHarsh = normalizeHarshInternalRoleLabel(clean)
+  if (normalizedHarsh) {
+    return normalizedHarsh
+  }
+
   // If already contains CJK characters, sanitize and keep readable display name
   if (/[\u4e00-\u9fff]/.test(clean)) {
     return sanitizeEdgeText(clean, { maxChars: 24 }) || '协作专员'
@@ -149,7 +245,6 @@ export function extractSwarmMentions(rawText: string, fromAgent?: string): strin
     const candidate = m[1]!.trim()
     const lower = candidate.toLowerCase()
     if (!candidate || lower === selfLower || seen.has(lower)) continue
-    // Skip email-like or hex-SHA mentions
     if (/^[a-f0-9]{7,40}$/i.test(candidate)) continue
     seen.add(lower)
     found.push(candidate)
@@ -168,13 +263,8 @@ export function classifySwarmPostTag(
 ): SwarmBoardPostTag {
   const text = String(rawText || '').trim()
   if (!text) return 'update'
+  if (/(?:^|\s)\[done\]/i.test(text)) return 'done'
 
-  // Explicit [done] marker (standard swarm completion convention)
-  if (/(?:^|\s)\[done\]/i.test(text)) {
-    return 'done'
-  }
-
-  // Verification / QA PASS (must not be a failure/rejection notice)
   const hasPassSignal =
     /(?:\*\*PASS\*\*|\bPASS\b|验收通过|复核通过|审核通过|质检通过|校验通过|已通过验收|cleared\s+to\s+(?:open\s+pr|merge))/i.test(
       text,
@@ -184,14 +274,8 @@ export function classifySwarmPostTag(
       text,
     )
 
-  if (hasRejectSignal) {
-    return 'challenge'
-  }
-  if (hasPassSignal) {
-    return 'verified'
-  }
-
-  // Fix / resolved response
+  if (hasRejectSignal) return 'challenge'
+  if (hasPassSignal) return 'verified'
   if (
     /(?:已修复|修复完成|已修正|已解决|已按.{0,12}(?:修改|修订|修复)|both\s+fixes|fixes?\s+(?:from|are)\s+applied|\bfixed\b|resolved\s+(?:all|the)\s+(?:issues?|findings?))/i.test(
       text,
@@ -199,13 +283,9 @@ export function classifySwarmPostTag(
   ) {
     return 'fix'
   }
-
-  // Explicit completion prose without [done]
   if (/(?:已完工|全部完成|交付完成|任务已完成|all\s+\d+\/\d+\s+.*(?:complete|passed))/i.test(text)) {
     return 'done'
   }
-
-  // Handoff / brief / delegation / review request targeting another specialist
   if (
     kind === 'brief' ||
     (toAgents.length > 0 &&
@@ -215,11 +295,9 @@ export function classifySwarmPostTag(
   ) {
     return 'handoff'
   }
-
   if (toAgents.length > 0 && !toAgents.every((a) => a.toLowerCase() === 'coordinator')) {
     return 'handoff'
   }
-
   return 'update'
 }
 
@@ -261,16 +339,17 @@ export function sanitizeSwarmPostText(
     kind?: string
     tag?: SwarmBoardPostTag
     toLabels?: readonly string[]
+    suppressPureEnglish?: boolean
   } = {},
 ): string {
   const maxChars = Math.max(24, options.maxChars ?? DEFAULT_MAX_SUMMARY_CHARS)
-  if (!raw || !String(raw).trim()) {
-    return options.tag ? defaultSummaryForTag(options.tag, options.toLabels ?? [], options.kind) : ''
-  }
+  const fallback = () =>
+    options.tag ? defaultSummaryForTag(options.tag, options.toLabels ?? [], options.kind) : ''
+
+  if (!raw || !String(raw).trim()) return fallback()
 
   let text = String(raw)
 
-  // 1. For lengthy coordinator briefs, extract only the headline / first clean title line
   if (options.kind === 'brief') {
     const firstNonEmpty = text
       .split(/\r?\n/)
@@ -279,49 +358,35 @@ export function sanitizeSwarmPostText(
     text = firstNonEmpty ?? text.slice(0, 260)
   }
 
-  // 2. Strip fenced code blocks completely (often shell commands, JSON dumps, diffs)
   text = text.replace(/```[\s\S]*?```/g, ' ')
-
-  // 3. Strip explicit shell command lines and backticked shell commands
   text = text.replace(SHELL_COMMAND_LINE_RE, ' ')
   text = text.replace(INLINE_SHELL_CMD_RE, ' ')
 
-  // 4. Redact additional credentials/tokens before general edge sanitization
   for (const re of EXTRA_SECRET_RES) {
     text = text.replace(re, '[REDACTED]')
   }
 
-  // 5. Run core edge sanitizer FIRST so full Windows/POSIX paths (`C:\Users\...\secret.env`,
-  //    `D:\AgentTeam\...\db.ts`, `/Users/.../key.pem`), <think>/<thought>, Bearer/ar_brg_/art_/sk-,
-  //    and forbidden jargon are cleanly removed as whole paths before stripping bare filenames.
   text = sanitizeEdgeText(text, { secrets: options.secrets })
 
-  // 6. Strip remaining UNC paths, .system_generated, .gemini, relative repo/code paths, and code filenames
   text = text.replace(/\\\\[A-Za-z0-9._-]+\\[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]+/g, '')
   text = text.replace(/`?[A-Za-z0-9_./\\-]*\.system_generated[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]*`?/gi, '')
   text = text.replace(/`?[A-Za-z0-9_./\\-]*\.gemini[^\s"'`<>()[\]（）【】《》，,。.;；！？!?]*`?/gi, '')
-  text = text.replace(
-    /`?(?:apps|packages|docs|scripts|server|web|src|test)\/[A-Za-z0-9_./\\*-]+`?/gi,
-    '',
-  )
+  text = text.replace(/`?(?:apps|packages|docs|scripts|server|web|src|test)\/[A-Za-z0-9_./\\*-]+`?/gi, '')
   text = text.replace(
     /`?[A-Za-z0-9_.-]+\.(?:jsonl|json|tsx|jsx|ts|js|mjs|cjs|css|html|yaml|yml|sh|ps1|bat|cmd|log|env)`?(?=$|[\s"'`<>()[\]（）【】《》，,。.;；！？!?])/gi,
     '',
   )
 
-  // 7. Strip [路径已隐藏] / [REDACTED] and leftover Bearer prefixes cleanly so user copy reads naturally
   text = text.replace(/\[路径已隐藏\]/g, '')
   text = text.replace(/\bBearer\s+\[REDACTED\]/gi, '')
   text = text.replace(/\[REDACTED\]/g, '')
   text = text.replace(/\bBearer\b/gi, '')
 
-  // 8. Strip leading @mentions and [done] tags from summary body (structured fields already carry them!)
   text = text.replace(/^(?:@[a-zA-Z0-9_\-\u4e00-\u9fff]+\s*)+/g, '')
   text = text.replace(/^\[done\]\s*/i, '')
   text = text.replace(/^\*\*PASS\*\*\s*(?:on\b)?\s*/i, '验收通过：')
   text = text.replace(/^\*\*FAIL\*\*\s*(?:on\b)?\s*/i, '发现待修复问题：')
 
-  // 9. Strip markdown headings, bold/code markup, URLs, and internal engineering jargon
   text = text.replace(/https?:\/\/[^\s)）\]>]+/gi, '')
   text = text.replace(/^#{1,6}\s+/gm, '')
   text = text.replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -329,23 +394,18 @@ export function sanitizeSwarmPostText(
   for (const re of INTERNAL_SWARM_JARGON_RES) {
     text = text.replace(re, '')
   }
+  for (const [re, replacement] of INLINE_HARSH_ROLE_REPLACEMENTS) {
+    text = text.replace(re, replacement)
+  }
 
-  // 10. Run watch customer summary normalizer for specialist role labels & internal dispatch cleanup
   text = sanitizeWatchCustomerSummary(text, undefined, options.specialists)
 
-  // 11. Collapse multi-line bullet dumps into a clean human summary, skipping lines emptied by redaction
   const cleanLines = text
     .split(/\r?\n+/)
-    .map((line) =>
-      line
-        .replace(/^[-*•\d.)\s]+/, '')
-        .replace(/\s{2,}/g, ' ')
-        .trim(),
-    )
+    .map((line) => line.replace(/^[-*•\d.)\s]+/, '').replace(/\s{2,}/g, ' ').trim())
     .filter((line) => {
       if (line.length < 4) return false
       if (/^[^\p{L}\p{N}]+$/u.test(line)) return false
-      // Skip fragment lines that were merely path/secret preambles ("读取 和 与", "凭据")
       if (/^(?:读取|查看|凭据|密钥|路径|文件|命令|执行|在|和|与|及|的|了|[:：，,。\s])+$/.test(line)) {
         return false
       }
@@ -361,12 +421,11 @@ export function sanitizeSwarmPostText(
     .trim()
 
   if (!compact || compact.length < 4 || /^[^\p{L}\p{N}]+$/u.test(compact)) {
-    return options.tag ? defaultSummaryForTag(options.tag, options.toLabels ?? [], options.kind) : ''
+    return fallback()
+  }
+  if (options.suppressPureEnglish && isPureEnglishInternalText(compact)) {
+    return fallback()
   }
 
-  const chars = Array.from(compact)
-  if (chars.length > maxChars) {
-    return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`
-  }
-  return compact
+  return truncateAtCleanBoundary(compact, maxChars)
 }
