@@ -106,6 +106,12 @@ export function buildRunnerEnv(
     AR_BRIDGE_TOKEN: config.token,
     AR_AGENT_ID: config.agentId,
     AR_WORK_DIR: config.workDir,
+    // Watch-authoritative MCP override keys immune to static AR_BRIDGE_* in global mcp_config.json
+    AR_WATCH_BRIDGE_URL: config.url,
+    AR_WATCH_BRIDGE_TOKEN: config.token,
+    AR_WATCH_AGENT_ID: config.agentId,
+    AR_WATCH_WORK_DIR: config.workDir,
+    AR_WATCH_MCP_FORCE_ENV: '1',
     AR_PROJECT_ID: req.project.id,
     AR_SANDBOX_DIR: req.sandboxDir,
     AR_PROMPT_FILE: req.promptFile,

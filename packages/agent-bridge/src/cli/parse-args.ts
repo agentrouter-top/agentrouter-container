@@ -47,17 +47,20 @@ export function parseCliArgs(
     startIdx = 1
   }
 
-  let url = env.AR_BRIDGE_URL ?? ''
-  let token = env.AR_BRIDGE_TOKEN ?? ''
+  const isMcp = subcommand === 'mcp'
+  let url = (isMcp ? env.AR_WATCH_BRIDGE_URL?.trim() : undefined) || env.AR_BRIDGE_URL || ''
+  let token = (isMcp ? env.AR_WATCH_BRIDGE_TOKEN?.trim() : undefined) || env.AR_BRIDGE_TOKEN || ''
   let agentId =
-    env.AR_AGENT_ID ??
+    (isMcp ? env.AR_WATCH_AGENT_ID?.trim() : undefined) ||
+    env.AR_AGENT_ID ||
     (subcommand === 'sidecar'
       ? `sidecar-${os.hostname()}`
       : subcommand === 'signal-wait'
         ? `wait-${os.hostname()}`
         : `local-${os.hostname()}`)
-  let workDir = env.AR_WORK_DIR
-    ? path.resolve(env.AR_WORK_DIR)
+  const defaultWorkDir = (isMcp ? env.AR_WATCH_WORK_DIR?.trim() : undefined) || env.AR_WORK_DIR
+  let workDir = defaultWorkDir
+    ? path.resolve(defaultWorkDir)
     : path.resolve(process.cwd(), 'ar-work')
   let explicitWorkDir: string | undefined
   let toolProfileRaw = env.AR_TOOL_PROFILE || undefined
@@ -138,6 +141,13 @@ export function parseCliArgs(
         maxWaitMs: watchState.drainMaxWaitMs,
       },
     }
+  }
+
+  if (isMcp && env.AR_WATCH_MCP_FORCE_ENV === '1') {
+    if (env.AR_WATCH_BRIDGE_URL?.trim()) url = env.AR_WATCH_BRIDGE_URL.trim()
+    if (env.AR_WATCH_BRIDGE_TOKEN?.trim()) token = env.AR_WATCH_BRIDGE_TOKEN.trim()
+    if (env.AR_WATCH_AGENT_ID?.trim()) agentId = env.AR_WATCH_AGENT_ID.trim()
+    if (env.AR_WATCH_WORK_DIR?.trim()) workDir = path.resolve(env.AR_WATCH_WORK_DIR.trim())
   }
 
   if (!url) throw new Error('Missing AR_BRIDGE_URL (or --url). Run with --help for usage.')

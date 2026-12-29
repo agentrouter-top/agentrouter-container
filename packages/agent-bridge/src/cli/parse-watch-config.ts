@@ -140,7 +140,7 @@ export function initWatchFlagState(env: Record<string, string | undefined>): Wat
     claudeBin: env.AR_WATCH_CLAUDE_BIN || undefined,
     codexBin: env.AR_WATCH_CODEX_BIN || undefined,
     agySkipPermissions: parseBoolEnv(env.AR_WATCH_AGY_SKIP_PERMISSIONS, true),
-    agyNoServer: parseBoolEnv(env.AR_WATCH_AGY_NO_SERVER, false),
+    agyNoServer: parseBoolEnv(env.AR_WATCH_AGY_NO_SERVER, true),
     useServer: parseBoolEnv(env.AR_WATCH_USE_SERVER, true),
     useSse: parseBoolEnv(env.AR_WATCH_USE_SSE, true),
     smartStartupSeed: !parseBoolEnv(env.AR_WATCH_NO_SEED, false),
