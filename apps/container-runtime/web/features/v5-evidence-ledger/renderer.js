@@ -194,9 +194,9 @@ function renderVaultLinkCard(doc, link, { onJumpToSnapshot }) {
   ], doc)
 }
 
-export function renderEvidenceLedgerPanel({
+export function renderEvidenceLedgerBody({
   doc, snapshot, loading, error, activeTab, searchQuery, expandedHistoryKeys,
-  onSelectTab, onSearchChange, onRefresh, onClose, onToggleHistory, onJumpToSource, onJumpToSnapshot,
+  onToggleHistory, onJumpToSource, onJumpToSnapshot,
 }) {
   const facts = Array.isArray(snapshot?.facts) ? snapshot.facts : []
   const vaultLinks = Array.isArray(snapshot?.vaultLinks) ? snapshot.vaultLinks : []
@@ -214,6 +214,64 @@ export function renderEvidenceLedgerPanel({
   const filteredLinks = vaultLinks.filter((l) =>
     matchesSearch(query, [l.title, l.id, l.version, l.vaultPath, l.localSnapshotPath, l.excerpt, l.notes]),
   )
+
+  const notices = []
+  if (error) notices.push(h('div', { class: 'v5-el-banner is-error', role: 'alert', text: error }, [], doc))
+  if (summary.draftVaultLinkCount > 0) {
+    notices.push(
+      h('div', { class: 'v5-el-banner is-warn', dataset: { testid: 'el-draft-summary-banner' } }, [
+        h('span', { text: `包含 ${summary.draftVaultLinkCount} 项「内部草稿」引用，定稿前请核对是否替换为正式发布版本。` }, [], doc),
+      ], doc),
+    )
+  }
+  for (const warn of snapshot?.warnings || []) {
+    notices.push(h('div', { class: 'v5-el-banner is-subtle', text: warn }, [], doc))
+  }
+
+  let bodyContent = null
+  if (loading && !snapshot) {
+    bodyContent = h('div', { class: 'v5-el-empty', text: '正在读取项目事实账本与只读引用…' }, [], doc)
+  } else if (activeTab === 'facts') {
+    if (facts.length === 0) {
+      bodyContent = h('div', { class: 'v5-el-empty', dataset: { testid: 'el-facts-empty' } }, [
+        h('p', { class: 'v5-el-empty-title', text: '当前项目尚未沉淀核心事实账本' }, [], doc),
+        h('p', { class: 'v5-el-empty-desc', text: '随着文档梳理与核验推进，关键数值、口径与原文件页码出处将自动汇聚于此，方便随时溯源核对。' }, [], doc),
+      ], doc)
+    } else if (filteredFacts.length === 0) {
+      bodyContent = h('div', { class: 'v5-el-empty', text: `未找到与“${query}”匹配的事实条目` }, [], doc)
+    } else {
+      bodyContent = h('div', { class: 'v5-el-card-list' }, filteredFacts.map((f) =>
+        renderFactCard(doc, f, { expandedHistoryKeys, onToggleHistory, onJumpToSource }),
+      ), doc)
+    }
+  } else if (vaultLinks.length === 0) {
+    bodyContent = h('div', { class: 'v5-el-empty', dataset: { testid: 'el-vault-empty' } }, [
+      h('p', { class: 'v5-el-empty-title', text: '当前项目暂未关联个人空间只读引用' }, [], doc),
+      h('p', { class: 'v5-el-empty-desc', text: '关联个人资料库中的标准文档或参考档案后，这里会清晰展示版本号、只读状态与「正式发布 / 内部草稿」级别。' }, [], doc),
+    ], doc)
+  } else if (filteredLinks.length === 0) {
+    bodyContent = h('div', { class: 'v5-el-empty', text: `未找到与“${query}”匹配的只读引用` }, [], doc)
+  } else {
+    bodyContent = h('div', { class: 'v5-el-card-list' }, filteredLinks.map((l) =>
+      renderVaultLinkCard(doc, l, { onJumpToSnapshot }),
+    ), doc)
+  }
+
+  return h('div', { class: 'v5-el-body' }, [...notices, bodyContent], doc)
+}
+
+export function renderEvidenceLedgerPanel({
+  doc, snapshot, loading, error, activeTab, searchQuery, expandedHistoryKeys,
+  onSelectTab, onSearchChange, onRefresh, onClose, onToggleHistory, onJumpToSource, onJumpToSnapshot,
+}) {
+  const facts = Array.isArray(snapshot?.facts) ? snapshot.facts : []
+  const vaultLinks = Array.isArray(snapshot?.vaultLinks) ? snapshot.vaultLinks : []
+  const summary = snapshot?.summary || {
+    factCount: facts.length,
+    vaultLinkCount: vaultLinks.length,
+    draftVaultLinkCount: 0,
+    hasEvidence: facts.length > 0 || vaultLinks.length > 0,
+  }
 
   const header = h('header', { class: 'v5-el-head' }, [
     h('div', { class: 'v5-el-head-copy' }, [
@@ -275,47 +333,10 @@ export function renderEvidenceLedgerPanel({
       ], doc)
     : null
 
-  const notices = []
-  if (error) notices.push(h('div', { class: 'v5-el-banner is-error', role: 'alert', text: error }, [], doc))
-  if (summary.draftVaultLinkCount > 0) {
-    notices.push(
-      h('div', { class: 'v5-el-banner is-warn', dataset: { testid: 'el-draft-summary-banner' } }, [
-        h('span', { text: `包含 ${summary.draftVaultLinkCount} 项「内部草稿」引用，定稿前请核对是否替换为正式发布版本。` }, [], doc),
-      ], doc),
-    )
-  }
-  for (const warn of snapshot?.warnings || []) {
-    notices.push(h('div', { class: 'v5-el-banner is-subtle', text: warn }, [], doc))
-  }
-
-  let bodyContent = null
-  if (loading && !snapshot) {
-    bodyContent = h('div', { class: 'v5-el-empty', text: '正在读取项目事实账本与只读引用…' }, [], doc)
-  } else if (activeTab === 'facts') {
-    if (facts.length === 0) {
-      bodyContent = h('div', { class: 'v5-el-empty', dataset: { testid: 'el-facts-empty' } }, [
-        h('p', { class: 'v5-el-empty-title', text: '当前项目尚未沉淀核心事实账本' }, [], doc),
-        h('p', { class: 'v5-el-empty-desc', text: '随着文档梳理与核验推进，关键数值、口径与原文件页码出处将自动汇聚于此，方便随时溯源核对。' }, [], doc),
-      ], doc)
-    } else if (filteredFacts.length === 0) {
-      bodyContent = h('div', { class: 'v5-el-empty', text: `未找到与“${query}”匹配的事实条目` }, [], doc)
-    } else {
-      bodyContent = h('div', { class: 'v5-el-card-list' }, filteredFacts.map((f) =>
-        renderFactCard(doc, f, { expandedHistoryKeys, onToggleHistory, onJumpToSource }),
-      ), doc)
-    }
-  } else if (vaultLinks.length === 0) {
-    bodyContent = h('div', { class: 'v5-el-empty', dataset: { testid: 'el-vault-empty' } }, [
-      h('p', { class: 'v5-el-empty-title', text: '当前项目暂未关联个人空间只读引用' }, [], doc),
-      h('p', { class: 'v5-el-empty-desc', text: '关联个人资料库中的标准文档或参考档案后，这里会清晰展示版本号、只读状态与「正式发布 / 内部草稿」级别。' }, [], doc),
-    ], doc)
-  } else if (filteredLinks.length === 0) {
-    bodyContent = h('div', { class: 'v5-el-empty', text: `未找到与“${query}”匹配的只读引用` }, [], doc)
-  } else {
-    bodyContent = h('div', { class: 'v5-el-card-list' }, filteredLinks.map((l) =>
-      renderVaultLinkCard(doc, l, { onJumpToSnapshot }),
-    ), doc)
-  }
+  const bodyEl = renderEvidenceLedgerBody({
+    doc, snapshot, loading, error, activeTab, searchQuery, expandedHistoryKeys,
+    onToggleHistory, onJumpToSource, onJumpToSnapshot,
+  })
 
   return h('aside', {
     id: 'v5-evidence-ledger-panel',
@@ -323,5 +344,5 @@ export function renderEvidenceLedgerPanel({
     role: 'region',
     'aria-label': '事实出处与只读引用',
     dataset: { testid: 'evidence-ledger-panel' },
-  }, [header, tabsRow, searchBar, h('div', { class: 'v5-el-body' }, [...notices, bodyContent], doc)], doc)
+  }, [header, tabsRow, searchBar, bodyEl], doc)
 }

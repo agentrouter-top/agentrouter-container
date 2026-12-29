@@ -315,7 +315,9 @@ describe('XuZhang Studio Evidence Ledger & Personal Vault Read-Only Links', () =
 
     const searchInput = panel.findByTestId('el-search-input')!
     searchInput.value = '106'; searchInput.emit('input')
-    expect(env.viewportHost.findByTestId('evidence-ledger-panel')!.findAllByTestId('el-fact-card')).toHaveLength(1)
+    expect(env.viewportHost.findByTestId('evidence-ledger-panel')).toBe(panel)
+    expect(panel.findByTestId('el-search-input')).toBe(searchInput)
+    expect(panel.findAllByTestId('el-fact-card')).toHaveLength(1)
 
     env.viewportHost.findByTestId('el-tab-vault')!.emit('click')
     const s2 = env.viewportHost.findByTestId('el-search-input')!

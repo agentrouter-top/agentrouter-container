@@ -7,10 +7,10 @@ import { getPreviewFiles, getPreviewProject, getPreviewProjectId, state } from '
 import { dispatchWindowEvent, resolveDoc, resolveWin } from '../v5-extras/dom-utils.js'
 import { h } from '../v5-shell/dom-utils.js'
 import { fetchProjectEvidenceLedger } from './api.js'
-import { deriveEvidencePillModel, renderEvidenceLedgerPanel } from './renderer.js'
+import { deriveEvidencePillModel, renderEvidenceLedgerBody, renderEvidenceLedgerPanel } from './renderer.js'
 
 export { fetchProjectEvidenceLedger } from './api.js'
-export { deriveEvidencePillModel, renderEvidenceLedgerPanel } from './renderer.js'
+export { deriveEvidencePillModel, renderEvidenceLedgerBody, renderEvidenceLedgerPanel } from './renderer.js'
 
 function isRepoContextActive() {
   if (state.activeSpace !== 'repo') return false
@@ -19,10 +19,7 @@ function isRepoContextActive() {
 }
 
 function normalizeTail(raw) {
-  return String(raw || '')
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-    .toLowerCase()
+  return String(raw || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
 }
 
 export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
@@ -64,14 +61,12 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
     const needle = normalizeTail(relPath)
     if (!needle) return null
     const bare = needle.replace(/^(?:inputs|working|deliverables)\//i, '')
-    return (
-      files.find((f) => {
-        if (!f) return false
-        const fp = normalizeTail(f.path || f.filename)
-        const full = normalizeTail(f.area ? `${f.area}/${f.path || f.filename}` : fp)
-        return full === needle || fp === needle || fp === bare
-      }) || null
-    )
+    return files.find((f) => {
+      if (!f) return false
+      const fp = normalizeTail(f.path || f.filename)
+      const full = normalizeTail(f.area ? `${f.area}/${f.path || f.filename}` : fp)
+      return full === needle || fp === needle || fp === bare
+    }) || null
   }
 
   function jumpToSource(source, fact = null) {
@@ -119,6 +114,39 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
     }
   }
 
+  function handleToggleHistory(key) {
+    if (expandedHistoryKeys.has(key)) expandedHistoryKeys.delete(key)
+    else expandedHistoryKeys.add(key)
+    if (!updatePanelBodyOnly()) renderPanel()
+  }
+
+  // Preserves mounted `panelEl` and `<input class="v5-el-search-input">` across keystrokes
+  // so Chinese Pinyin IME composition is never aborted mid-typing.
+  function updatePanelBodyOnly() {
+    const d = getDoc()
+    if (!d || !panelEl || !panelOpen || !isRepoContextActive()) return false
+    const oldBody = panelEl.querySelector?.('.v5-el-body') || null
+    if (!oldBody || oldBody.parentNode !== panelEl) return false
+    const pid = resolveProjectId()
+    const snapshot = pid ? snapshotByProject.get(pid) || null : null
+    const nextBody = renderEvidenceLedgerBody({
+      doc: d,
+      snapshot,
+      loading,
+      error: lastError,
+      activeTab,
+      searchQuery,
+      expandedHistoryKeys,
+      onToggleHistory: handleToggleHistory,
+      onJumpToSource: jumpToSource,
+      onJumpToSnapshot: jumpToSnapshot,
+    })
+    if (!nextBody) return false
+    panelEl.insertBefore(nextBody, oldBody)
+    panelEl.removeChild(oldBody)
+    return true
+  }
+
   function renderPanel() {
     const d = getDoc()
     if (!d || !panelOpen || !isRepoContextActive()) {
@@ -141,27 +169,11 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
       },
       onSearchChange: (val) => {
         searchQuery = String(val || '')
-        renderPanel()
-        const input = panelEl?.querySelector?.('.v5-el-search-input')
-        if (input && typeof input.focus === 'function') {
-          input.focus()
-          if (typeof input.setSelectionRange === 'function') {
-            const len = searchQuery.length
-            input.setSelectionRange(len, len)
-          }
-        }
+        if (!updatePanelBodyOnly()) renderPanel()
       },
-      onRefresh: () => {
-        void refreshEvidenceLedger(pid, { force: true })
-      },
-      onClose: () => {
-        closePanel()
-      },
-      onToggleHistory: (key) => {
-        if (expandedHistoryKeys.has(key)) expandedHistoryKeys.delete(key)
-        else expandedHistoryKeys.add(key)
-        renderPanel()
-      },
+      onRefresh: () => void refreshEvidenceLedger(pid, { force: true }),
+      onClose: () => closePanel(),
+      onToggleHistory: handleToggleHistory,
       onJumpToSource: jumpToSource,
       onJumpToSnapshot: jumpToSnapshot,
     })
@@ -180,9 +192,7 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
     if (!d) return null
     const subbarHost = d.getElementById?.('v5-shell-subbar-host')
     const ribbonRight = subbarHost?.querySelector?.('.v5-canvas-ribbon-right') || null
-    const activeRepo = isRepoContextActive()
-
-    if (!ribbonRight || !activeRepo) {
+    if (!ribbonRight || !isRepoContextActive()) {
       if (triggerBtnEl) {
         triggerBtnEl.remove?.()
         triggerBtnEl = null
@@ -192,9 +202,7 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
     }
 
     const pid = resolveProjectId()
-    const snap = pid ? snapshotByProject.get(pid) || null : null
-    const pill = deriveEvidencePillModel(snap)
-
+    const pill = deriveEvidencePillModel(pid ? snapshotByProject.get(pid) || null : null)
     const existing = ribbonRight.querySelector?.('#v5-btn-evidence-ledger-entry') || null
     if (existing && existing === triggerBtnEl) {
       existing.className = `v5-el-entry-pill is-${pill.tone}${panelOpen ? ' is-open' : ''}`
@@ -209,40 +217,27 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
     }
 
     if (existing) existing.remove?.()
-    triggerBtnEl = h(
-      'button',
-      {
-        id: 'v5-btn-evidence-ledger-entry',
-        type: 'button',
-        class: `v5-el-entry-pill is-${pill.tone}${panelOpen ? ' is-open' : ''}`,
-        'aria-expanded': String(panelOpen),
-        'aria-controls': 'v5-evidence-ledger-panel',
-        title: `事实出处与只读引用（${pill.label}）`,
-        dataset: { testid: 'v5-evidence-ledger-pill', elTone: pill.tone },
-        on: {
-          click: (e) => {
-            e?.stopPropagation?.()
-            void togglePanel()
-          },
-        },
-      },
-      [
-        h('span', { class: `v5-el-entry-dot is-${pill.tone}`, 'aria-hidden': 'true' }, [], d),
-        h('span', { class: 'v5-el-entry-label', text: pill.shortLabel }, [], d),
-      ],
-      d,
-    )
+    triggerBtnEl = h('button', {
+      id: 'v5-btn-evidence-ledger-entry',
+      type: 'button',
+      class: `v5-el-entry-pill is-${pill.tone}${panelOpen ? ' is-open' : ''}`,
+      'aria-expanded': String(panelOpen),
+      'aria-controls': 'v5-evidence-ledger-panel',
+      title: `事实出处与只读引用（${pill.label}）`,
+      dataset: { testid: 'v5-evidence-ledger-pill', elTone: pill.tone },
+      on: { click: (e) => { e?.stopPropagation?.(); void togglePanel() } },
+    }, [
+      h('span', { class: `v5-el-entry-dot is-${pill.tone}`, 'aria-hidden': 'true' }, [], d),
+      h('span', { class: 'v5-el-entry-label', text: pill.shortLabel }, [], d),
+    ], d)
 
     const anchor =
       ribbonRight.querySelector?.('#v5-btn-doc-governance-entry') ||
       ribbonRight.querySelector?.('#v5-btn-artifacts-entry') ||
       ribbonRight.querySelector?.('#v5-subbar-ver-chip') ||
       null
-    if (anchor && anchor.parentNode === ribbonRight) {
-      ribbonRight.insertBefore(triggerBtnEl, anchor)
-    } else {
-      ribbonRight.insertBefore(triggerBtnEl, ribbonRight.firstChild || null)
-    }
+    if (anchor && anchor.parentNode === ribbonRight) ribbonRight.insertBefore(triggerBtnEl, anchor)
+    else ribbonRight.insertBefore(triggerBtnEl, ribbonRight.firstChild || null)
     return triggerBtnEl
   }
 
@@ -302,10 +297,7 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
   }
 
   async function togglePanel() {
-    if (panelOpen) {
-      closePanel()
-      return false
-    }
+    if (panelOpen) { closePanel(); return false }
     return openPanel()
   }
 
@@ -336,9 +328,7 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
   }
 
   function handleKeyDown(evt) {
-    if (!destroyed && panelOpen && evt?.key === 'Escape') {
-      closePanel()
-    }
+    if (!destroyed && panelOpen && evt?.key === 'Escape') closePanel()
   }
 
   function mount() {
@@ -366,29 +356,17 @@ export function createV5EvidenceLedgerController(ctx = {}, opts = {}) {
     w?.removeEventListener?.('xuzhang:open-evidence-ledger', handleWindowEvent)
     d?.removeEventListener?.('keydown', handleKeyDown)
     removePanel()
-    if (triggerBtnEl) {
-      triggerBtnEl.remove?.()
-      triggerBtnEl = null
-    }
+    if (triggerBtnEl) { triggerBtnEl.remove?.(); triggerBtnEl = null }
   }
 
   const controller = {
-    mount,
-    destroy,
-    sync,
-    openPanel,
-    closePanel,
-    togglePanel,
+    mount, destroy, sync, openPanel, closePanel, togglePanel,
     isOpen: () => panelOpen,
     refreshEvidenceLedger,
     getSnapshot: (pid = null) => snapshotByProject.get(pid || resolveProjectId()) || null,
   }
-
   const w = getWin()
-  if (w && opts.exposeGlobal !== false) {
-    w.__v5EvidenceLedger = controller
-  }
-
+  if (w && opts.exposeGlobal !== false) w.__v5EvidenceLedger = controller
   return controller
 }
 
