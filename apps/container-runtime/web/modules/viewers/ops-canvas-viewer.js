@@ -1,5 +1,6 @@
 // Pluggable Operations Decision Canvas Viewer (`ops-canvas`) — thin lifecycle & focus controller.
 
+import { createDevopsTargetsController } from './ops-canvas/devops-targets-panel.js'
 import { renderMiniprogramCanvasContent } from './ops-canvas/miniprogram-ops-panel.js'
 import { normalizeOpsCanvasData } from './ops-canvas/normalize.js'
 import { renderApprovalGatePanel, renderPlanGrid } from './ops-canvas/plan-and-approval.js'
@@ -29,6 +30,7 @@ export const opsCanvasViewer = {
     let destroyed = false
     let loadToken = 0
     let loadedFileKey = ''
+    const getProjectId = () => String(currentCtx?.project?.id || '').trim() || null
 
     async function loadArtifactIfRealFile(ctx) {
       const token = ++loadToken
@@ -55,6 +57,12 @@ export const opsCanvasViewer = {
       searchQuery: '', onlyPassed: false, onlyRecommended: false,
       sortKey: 'realCacheHitPct', sortDir: 'desc', reasonDraft: '', submittingAction: null, errorMessage: '',
     }
+    const devopsCtrl = createDevopsTargetsController({
+      getProjectId,
+      getFetchFn: () => currentCtx?.devopsFetchFn,
+      isDestroyed: () => destroyed,
+      renderAll: () => renderAll(),
+    })
 
     const root = makeEl('div', 'ops-canvas-root')
     container.replaceChildren(root)
@@ -72,9 +80,17 @@ export const opsCanvasViewer = {
       })
       if (data.isMiniprogramDevops) {
         root.dataset.recipeFamily = 'miniprogram_devops'
-        frag.append(...renderMiniprogramCanvasContent(data, { getCurrentCtx: () => currentCtx, planGrid, approvalPanel }))
+        devopsCtrl.ensureLoaded()
+        frag.append(...renderMiniprogramCanvasContent(data, {
+          getCurrentCtx: () => currentCtx,
+          planGrid,
+          approvalPanel,
+          devopsTargetsPanel: devopsCtrl.renderPanel(),
+          devopsTargets: devopsCtrl.getTargets(),
+        }))
       } else {
         delete root.dataset.recipeFamily
+        devopsCtrl.closeModalIfOpen()
         frag.append(
           renderSecurityBar(data),
           renderSignalEvidenceCard(data, () => currentCtx),
@@ -93,7 +109,9 @@ export const opsCanvasViewer = {
       updateContext(nextCtx) {
         if (destroyed) return
         const prevFileId = currentCtx?.file?.id || null
+        const prevProjectId = getProjectId()
         currentCtx = { ...currentCtx, ...nextCtx }
+        if (prevProjectId && getProjectId() !== prevProjectId) devopsCtrl.onProjectChanged()
         const nextKey = fileIdentityKey(currentCtx?.file)
         if (nextKey !== loadedFileKey) {
           if (!nextKey || currentCtx?.file?.id !== prevFileId) parsedArtifact = null
@@ -105,6 +123,7 @@ export const opsCanvasViewer = {
         if (destroyed) return
         destroyed = true
         loadToken += 1
+        devopsCtrl.destroy()
         root.replaceChildren()
       },
     }
