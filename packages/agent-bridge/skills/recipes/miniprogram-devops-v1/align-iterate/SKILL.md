@@ -106,8 +106,9 @@ Always keep `deliverables/ops-decision.json` valid JSON preserving
 
 ## 6. Natural Collaborations & Quality Check
 
-- Offer `multi-prototype-race` when visual direction is open-ended, `red-blue-release-audit`
-  before formal launch, and `readonly-ops-diagnose` for live server troubleshooting.
+- Offer `multi-prototype-race` when visual direction is open-ended, `web-deploy-and-git-flow`
+  when iterating on a bound Git repo with remote SSH builds and hosted `agentdeploy` web previews,
+  `red-blue-release-audit` before formal launch, and `readonly-ops-diagnose` for live server troubleshooting.
 - [ ] Target mix & stack aligned (or inherited cleanly); vertical slice built and tested.
 - [ ] `deliverables/ops-decision.json` updated with valid `"recipeFamily": "miniprogram_devops"` and refreshed previews.
 - [ ] Zero secrets in files/chat; all uploads and server mutations strictly gated behind approval + rollback.

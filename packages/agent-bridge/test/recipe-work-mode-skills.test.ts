@@ -22,6 +22,7 @@ const EXPECTED_RECIPE_SKILLS: Record<string, readonly string[]> = {
     'multi-prototype-race',
     'readonly-ops-diagnose',
     'red-blue-release-audit',
+    'web-deploy-and-git-flow',
   ],
 }
 
@@ -44,6 +45,11 @@ const FORBIDDEN_UI_MODE_SWITCHER_PATTERNS: readonly RegExp[] = [
   /\bworkModes\b/,
 ]
 
+const FORBIDDEN_INTERNAL_HOST_PATTERNS: readonly RegExp[] = [
+  /\bmodpc-lan\b/i,
+  /\bDESKTOP-[A-Z0-9]+\b/,
+]
+
 function parseFrontmatter(raw: string): { name: string | null; description: string; body: string } {
   const match = raw.match(LEADING_FRONTMATTER_RE)
   if (!match) {
@@ -64,7 +70,7 @@ function parseFrontmatter(raw: string): { name: string | null; description: stri
 }
 
 describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skills-Only Architecture)', () => {
-  it('1. maintains exact recipe directory and 12-skill parity (2 customer-service-guides + 10 vertical craft skills)', async () => {
+  it('1. maintains exact recipe directory and 13-skill parity (2 customer-service-guides + 11 vertical craft skills)', async () => {
     const recipeDirs = (await readdir(RECIPE_SKILLS_ROOT, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
@@ -80,7 +86,7 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
       expect(actualSkills).toEqual([...expectedSkills].sort())
       totalSkills += actualSkills.length
     }
-    expect(totalSkills).toBe(12)
+    expect(totalSkills).toBe(13)
   })
 
   it('2. validates YAML frontmatter, valid skill names, line budget, LF endings, zero secrets, and zero UI mode-switcher wording', async () => {
@@ -114,6 +120,9 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
             switcherRe,
           )
         }
+        for (const hostRe of FORBIDDEN_INTERNAL_HOST_PATTERNS) {
+          expect(raw, `${recipeId}/${skillName}/SKILL.md leaked internal hostname ${hostRe}`).not.toMatch(hostRe)
+        }
         expect(raw, `${recipeId}/${skillName} should enforce plain-business / zero internal jargon boundary`).toMatch(
           /Zero Internal Jargon/i,
         )
@@ -145,6 +154,7 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
       'multi-prototype-race',
       'red-blue-release-audit',
       'readonly-ops-diagnose',
+      'web-deploy-and-git-flow',
     ]) {
       expect(xgfGuide, `miniprogram customer-service-guide should point to ${sibling}`).toContain(sibling)
     }
@@ -154,7 +164,7 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
     expect(xgfGuide).not.toMatch(/^- \[ \]/m)
   })
 
-  it('4. verifies core domain craft & safety invariants across all 9 vertical skills', async () => {
+  it('4. verifies core domain craft & safety invariants across vertical skills', async () => {
     const readSkill = (recipeId: string, skillName: string) =>
       readFile(path.join(RECIPE_SKILLS_ROOT, recipeId, skillName, 'SKILL.md'), 'utf8')
 
@@ -202,5 +212,20 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
     expect(readonlyOps).toContain('container_ops_execute')
     expect(readonlyOps).toContain('approval_gate')
     expect(readonlyOps).toContain('rollbackCommand')
+
+    const alignIterate = await readSkill('miniprogram-devops-v1', 'align-iterate')
+    expect(alignIterate).toContain('web-deploy-and-git-flow')
+
+    const webDeployGit = await readSkill('miniprogram-devops-v1', 'web-deploy-and-git-flow')
+    expect(webDeployGit).toContain('container_git_workspace')
+    expect(webDeployGit).toContain('container_ssh_workspace')
+    expect(webDeployGit).toContain('container_web_deploy')
+    expect(webDeployGit).toContain('agentdeploy')
+    expect(webDeployGit).toContain('protectedBranches')
+    expect(webDeployGit).toContain('create_pr')
+    expect(webDeployGit).toContain('approval_gate')
+    expect(webDeployGit).toContain('approvalCardId')
+    expect(webDeployGit).toContain('rollbackImage')
+    expect(webDeployGit).toContain('webPreviews')
   })
 })

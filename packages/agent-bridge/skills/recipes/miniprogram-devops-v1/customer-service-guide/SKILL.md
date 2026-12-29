@@ -29,6 +29,11 @@ conversation down one fixed track:
     ship small runnable vertical slices, and keep `deliverables/ops-decision.json`
     previews (`webPreviews` HTTPS links and/or `previewQr` for `miniProgram` /
     `miniGame`) fresh so the customer sees real progress immediately.
+- **Real Git Repository + Remote Build + Hosted Web Previews**:
+  - Draw on **`web-deploy-and-git-flow`** to work strictly on feature branches,
+    offload heavy builds/tests to the bound remote SSH host, publish live
+    `https://` previews on AgentRouter's Web Deployment Base (`agentdeploy`),
+    and gate PR creation and production promotion behind explicit approval cards.
 - **Open-Ended UI Look-and-Feel or New Consumer Product**:
   - Suggest **`multi-prototype-race`**: offer to build 2–3 contrasting,
     clickable visual prototypes with realistic mock data *before* wiring
