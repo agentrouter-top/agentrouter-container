@@ -52,6 +52,7 @@ import {
 
 export * from './types.ts'
 export { parseMarkdownToAst, extractFrontmatter, parseInlineRuns } from './markdown-parser.ts'
+export { computeTableColWidthsTwips, measureVisualLineUnits } from './table-layout.ts'
 
 const CONTENT_TYPES = {
   document: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml',
@@ -324,7 +325,7 @@ export async function runSandboxDocBuild(
     return { format, relId, svgFallbackRelId: fallbackId, archivePath, widthEmu, heightEmu }
   }
 
-  const { documentXml, stats } = await renderDocumentXml({
+  const { documentXml, stats, orderedListCount } = await renderDocumentXml({
     preset: opts.preset,
     blocks: parsed.blocks,
     layout,
@@ -345,7 +346,7 @@ export async function runSandboxDocBuild(
     { name: 'word/document.xml', data: Buffer.from(documentXml, 'utf8') },
     { name: 'word/_rels/document.xml.rels', data: Buffer.from(buildDocumentRelsXml(docRels), 'utf8') },
     { name: 'word/styles.xml', data: Buffer.from(buildStylesXml(opts.preset), 'utf8') },
-    { name: 'word/numbering.xml', data: Buffer.from(buildNumberingXml(opts.preset), 'utf8') },
+    { name: 'word/numbering.xml', data: Buffer.from(buildNumberingXml(opts.preset, orderedListCount), 'utf8') },
     { name: 'word/settings.xml', data: Buffer.from(buildSettingsXml({ hasToc: opts.includeToc }), 'utf8') },
     {
       name: 'docProps/core.xml',

@@ -45,6 +45,10 @@ export function buildContentTypesXml(opts: {
     ['jpeg', 'image/jpeg'],
     ['jpg', 'image/jpeg'],
     ['svg', 'image/svg+xml'],
+    ['emf', 'image/x-emf'],
+    ['wmf', 'image/x-wmf'],
+    ['gif', 'image/gif'],
+    ['webp', 'image/webp'],
   ])
   for (const extra of opts.extraDefaults ?? []) {
     defaults.set(extra.extension.toLowerCase(), extra.contentType)
@@ -109,7 +113,7 @@ function headingStyleXml(opts: {
   return (
     `  <w:style w:type="paragraph" w:styleId="${opts.id}">\n` +
     `    <w:name w:val="${opts.name}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>\n` +
-    `    <w:pPr><w:keepNext/><w:keepLines/>${pBdr}<w:spacing w:before="${opts.before}" w:after="${opts.after}"/><w:outlineLvl w:val="${opts.outlineLvl}"/></w:pPr>\n` +
+    `    <w:pPr><w:keepNext/><w:keepLines/><w:widowControl/>${pBdr}<w:spacing w:before="${opts.before}" w:after="${opts.after}" w:line="280" w:lineRule="auto"/><w:outlineLvl w:val="${opts.outlineLvl}"/></w:pPr>\n` +
     `    <w:rPr>${rFontsXml(opts.ascii, opts.eastAsia)}<w:b/><w:bCs/><w:color w:val="${opts.color}"/><w:sz w:val="${opts.sizeHalfPt}"/><w:szCs w:val="${opts.sizeHalfPt}"/></w:rPr>\n` +
     `  </w:style>`
   )
@@ -139,25 +143,25 @@ export function buildStylesXml(preset: DocBuildPreset): string {
     `${XML_HEADER}<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
     `  <w:docDefaults>\n` +
     `    <w:rPrDefault><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}<w:color w:val="${t.textColor}"/><w:sz w:val="${t.bodySizeHalfPt}"/><w:szCs w:val="${t.bodySizeHalfPt}"/><w:lang w:val="en-US" w:eastAsia="zh-CN"/></w:rPr></w:rPrDefault>\n` +
-    `    <w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="${t.lineSpacingTwips}" w:lineRule="auto"/></w:pPr></w:pPrDefault>\n` +
+    `    <w:pPrDefault><w:pPr><w:widowControl/><w:spacing w:after="${t.preset === 'gov_formal' ? 0 : 120}" w:line="${t.lineSpacingTwips}" w:lineRule="${t.lineRule}"/></w:pPr></w:pPrDefault>\n` +
     `  </w:docDefaults>\n` +
-    `  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>\n` +
+    `  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/><w:pPr><w:widowControl/></w:pPr></w:style>\n` +
     `${h1}\n${h2}\n${h3}\n${h4}\n` +
-    `  <w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:jc w:val="center"/><w:spacing w:before="240" w:after="160"/></w:pPr><w:rPr>${rFontsXml(t.headingAscii, t.headingEastAsia)}<w:b/><w:color w:val="${t.headingColor}"/><w:sz w:val="48"/><w:szCs w:val="48"/></w:rPr></w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="Subtitle"><w:name w:val="Subtitle"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:spacing w:before="60" w:after="240"/></w:pPr><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}<w:color w:val="${t.mutedColor}"/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/><w:pPr><w:pBdr><w:left w:val="single" w:sz="24" w:space="10" w:color="${t.quoteBorderColor}"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="${t.quoteFill}"/><w:ind w:left="360" w:right="200"/><w:spacing w:before="100" w:after="100"/></w:pPr><w:rPr>${rFontsXml(t.bodyAscii, t.quoteEastAsia)}<w:color w:val="${t.mutedColor}"/></w:rPr></w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="CodeBlock"><w:name w:val="Code Block"/><w:basedOn w:val="Normal"/><w:pPr><w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="${t.codeBorderColor}"/><w:left w:val="single" w:sz="4" w:space="8" w:color="${t.codeBorderColor}"/><w:bottom w:val="single" w:sz="4" w:space="4" w:color="${t.codeBorderColor}"/><w:right w:val="single" w:sz="4" w:space="8" w:color="${t.codeBorderColor}"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="${t.codeFill}"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr>${rFontsXml(t.codeAscii, t.codeEastAsia)}<w:color w:val="${t.textColor}"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:spacing w:before="60" w:after="180"/></w:pPr><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}<w:color w:val="${t.mutedColor}"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="120" w:after="160"/></w:pPr><w:rPr>${rFontsXml(t.headingAscii, t.headingEastAsia)}<w:b/><w:color w:val="${t.headingColor}"/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr></w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="60"/></w:pPr><w:rPr><w:b/></w:rPr></w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="320"/><w:spacing w:after="40"/></w:pPr></w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="TOC3"><w:name w:val="toc 3"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="640"/><w:spacing w:after="40"/></w:pPr><w:rPr><w:color w:val="${t.mutedColor}"/></w:rPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:keepLines/><w:widowControl/><w:spacing w:before="240" w:after="160" w:line="280" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:rPr>${rFontsXml(t.headingAscii, t.headingEastAsia)}<w:b/><w:bCs/><w:color w:val="${t.headingColor}"/><w:sz w:val="48"/><w:szCs w:val="48"/></w:rPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="Subtitle"><w:name w:val="Subtitle"/><w:basedOn w:val="Normal"/><w:pPr><w:keepLines/><w:widowControl/><w:spacing w:before="60" w:after="240" w:line="280" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}<w:color w:val="${t.mutedColor}"/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/><w:pPr><w:keepLines/><w:widowControl/><w:pBdr><w:left w:val="single" w:sz="24" w:space="10" w:color="${t.quoteBorderColor}"/><w:between w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="${t.quoteFill}"/><w:spacing w:before="100" w:after="100" w:line="280" w:lineRule="auto"/><w:ind w:left="360" w:right="200"/></w:pPr><w:rPr>${rFontsXml(t.bodyAscii, t.quoteEastAsia)}<w:color w:val="${t.mutedColor}"/></w:rPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="CodeBlock"><w:name w:val="Code Block"/><w:basedOn w:val="Normal"/><w:pPr><w:keepLines/><w:widowControl/><w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="${t.codeBorderColor}"/><w:left w:val="single" w:sz="4" w:space="8" w:color="${t.codeBorderColor}"/><w:bottom w:val="single" w:sz="4" w:space="4" w:color="${t.codeBorderColor}"/><w:right w:val="single" w:sz="4" w:space="8" w:color="${t.codeBorderColor}"/><w:between w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="${t.codeFill}"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr>${rFontsXml(t.codeAscii, t.codeEastAsia)}<w:color w:val="${t.textColor}"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/><w:pPr><w:keepLines/><w:widowControl/><w:spacing w:before="60" w:after="180" w:line="260" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}<w:color w:val="${t.mutedColor}"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/><w:keepLines/><w:widowControl/><w:spacing w:before="120" w:after="160" w:line="280" w:lineRule="auto"/></w:pPr><w:rPr>${rFontsXml(t.headingAscii, t.headingEastAsia)}<w:b/><w:bCs/><w:color w:val="${t.headingColor}"/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:pPr><w:keepLines/><w:widowControl/><w:spacing w:after="60" w:line="280" w:lineRule="auto"/></w:pPr><w:rPr><w:b/><w:bCs/></w:rPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:basedOn w:val="Normal"/><w:pPr><w:keepLines/><w:widowControl/><w:spacing w:after="40" w:line="280" w:lineRule="auto"/><w:ind w:left="320"/></w:pPr></w:style>\n` +
+    `  <w:style w:type="paragraph" w:styleId="TOC3"><w:name w:val="toc 3"/><w:basedOn w:val="Normal"/><w:pPr><w:keepLines/><w:widowControl/><w:spacing w:after="40" w:line="280" w:lineRule="auto"/><w:ind w:left="640"/></w:pPr><w:rPr><w:color w:val="${t.mutedColor}"/></w:rPr></w:style>\n` +
     `  <w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="${t.accentColor}"/><w:u w:val="single"/></w:rPr></w:style>\n` +
     `</w:styles>\n`
   )
 }
 
-export function buildNumberingXml(preset: DocBuildPreset): string {
+export function buildNumberingXml(preset: DocBuildPreset, orderedListCount = 1): string {
   const t = getPresetStyleTokens(preset)
   const bulletLvls = ['\u2022', '\u25E6', '\u25AA']
     .map(
@@ -177,7 +181,9 @@ export function buildNumberingXml(preset: DocBuildPreset): string {
     `  <w:abstractNum w:abstractNumId="0">\n${bulletLvls}\n  </w:abstractNum>\n` +
     `  <w:abstractNum w:abstractNumId="1">\n${decimalLvls}\n  </w:abstractNum>\n` +
     `  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>\n` +
-    `  <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>\n` +
+    Array.from({ length: Math.max(1, orderedListCount) }, (_, idx) =>
+      `  <w:num w:numId="${idx + 2}"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride><w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride><w:lvlOverride w:ilvl="2"><w:startOverride w:val="1"/></w:lvlOverride></w:num>`,
+    ).join('\n') + '\n' +
     `</w:numbering>\n`
   )
 }
@@ -195,7 +201,7 @@ export function buildHeaderXml(preset: DocBuildPreset, headerText: string): stri
   const t = getPresetStyleTokens(preset)
   return (
     `${XML_HEADER}<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
-    `  <w:p><w:pPr><w:jc w:val="right"/><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="${t.tableBorderColor}"/></w:pBdr><w:spacing w:after="0"/></w:pPr>` +
+    `  <w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="${t.tableBorderColor}"/></w:pBdr><w:spacing w:after="0"/><w:jc w:val="right"/></w:pPr>` +
     `<w:r><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}<w:color w:val="${t.mutedColor}"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">${escapeXml(headerText)}</w:t></w:r></w:p>\n` +
     `</w:hdr>\n`
   )
@@ -222,15 +228,29 @@ export function buildFooterXml(
   if (footerText) parts.push(`<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(footerText)}</w:t></w:r>`)
   if (footerText && showPageNumbers) parts.push(`<w:r>${rPr}<w:t xml:space="preserve">   |   </w:t></w:r>`)
   if (showPageNumbers) {
-    parts.push(`<w:r>${rPr}<w:t xml:space="preserve">第 </w:t></w:r>`)
-    parts.push(fieldRunXml('PAGE', '1', rPr))
-    parts.push(`<w:r>${rPr}<w:t xml:space="preserve"> 页 / 共 </w:t></w:r>`)
-    parts.push(fieldRunXml('NUMPAGES', '1', rPr))
-    parts.push(`<w:r>${rPr}<w:t xml:space="preserve"> 页</w:t></w:r>`)
+    if (preset === 'gov_formal') {
+      parts.push(`<w:r>${rPr}<w:t xml:space="preserve">— </w:t></w:r>`)
+      parts.push(fieldRunXml('PAGE', '1', rPr))
+      if (footerText) {
+        parts.push(`<w:r>${rPr}<w:t xml:space="preserve"> / </w:t></w:r>`)
+        parts.push(fieldRunXml('NUMPAGES', '1', rPr))
+      }
+      parts.push(`<w:r>${rPr}<w:t xml:space="preserve"> —</w:t></w:r>`)
+    } else {
+      parts.push(`<w:r>${rPr}<w:t xml:space="preserve">第 </w:t></w:r>`)
+      parts.push(fieldRunXml('PAGE', '1', rPr))
+      parts.push(`<w:r>${rPr}<w:t xml:space="preserve"> 页 / 共 </w:t></w:r>`)
+      parts.push(fieldRunXml('NUMPAGES', '1', rPr))
+      parts.push(`<w:r>${rPr}<w:t xml:space="preserve"> 页</w:t></w:r>`)
+    }
   }
+  const topRule =
+    preset === 'gov_formal' && !footerText
+      ? ''
+      : `<w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="${t.tableBorderColor}"/></w:pBdr>`
   return (
     `${XML_HEADER}<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
-    `  <w:p><w:pPr><w:jc w:val="center"/><w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="${t.tableBorderColor}"/></w:pBdr><w:spacing w:before="40" w:after="0"/></w:pPr>${parts.join('')}</w:p>\n` +
+    `  <w:p><w:pPr>${topRule}<w:spacing w:before="40" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>${parts.join('')}</w:p>\n` +
     `</w:ftr>\n`
   )
 }

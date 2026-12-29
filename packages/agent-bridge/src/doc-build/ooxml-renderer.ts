@@ -1,15 +1,18 @@
 // Deterministic AST -> `word/document.xml` OOXML Renderer.
-// Orchestrates cover page, TOC, H1..H4 headings, rich paragraphs, tables, multi-level lists,
-// blockquotes, shaded monospace code blocks, page breaks, and embedded SVG/PNG/JPEG drawings.
+// Orchestrates boardroom cover page, TOC, H1..H4 headings, rich paragraphs, CJK-proportioned
+// tables, multi-level lists, blockquotes, executive callout cards, visual section dividers,
+// shaded monospace code blocks, page breaks, and embedded SVG/PNG/JPEG drawings.
+import { runsToPlainText } from './markdown-inline.ts'
 import { buildInlineImageDrawingXml, type SupportedImageFormat } from './media-embed.ts'
 import {
-  renderCoverPageXml,
   renderInlineRunsXml,
   renderPageBreakXml,
   renderTableXml,
   renderTocXml,
   textTagXml,
 } from './ooxml-blocks.ts'
+import { renderCalloutXml, renderDividerXml } from './ooxml-callout.ts'
+import { renderCoverPageXml } from './ooxml-cover.ts'
 import { XML_HEADER, escapeXml, escapeXmlAttr, getPresetStyleTokens } from './presets.ts'
 import type {
   DocBuildCover,
@@ -46,6 +49,7 @@ export interface RenderDocumentOptions {
 export interface RenderDocumentOutput {
   documentXml: string
   stats: DocBuildStats
+  orderedListCount: number
 }
 
 function renderSectPrXml(opts: {
@@ -90,7 +94,7 @@ export async function renderDocumentXml(opts: RenderDocumentOptions): Promise<Re
 
   const bodyParts: string[] = []
   if (opts.cover) {
-    bodyParts.push(...renderCoverPageXml(opts.cover, tokens))
+    bodyParts.push(...renderCoverPageXml(opts.cover, tokens, contentWidthTwips))
     stats.pageBreaks += 1
   }
   if (opts.includeToc) {
@@ -101,21 +105,25 @@ export async function renderDocumentXml(opts: RenderDocumentOptions): Promise<Re
 
   let docPrCounter = 1
   let diagramCounter = 0
+  let orderedListCount = 0
 
-  for (const block of opts.blocks) {
+  for (let bIdx = 0; bIdx < opts.blocks.length; bIdx += 1) {
+    const block = opts.blocks[bIdx]!
+    const nextBlock = opts.blocks[bIdx + 1]
     switch (block.kind) {
       case 'heading': {
         stats.headings += 1
         const runsXml = renderInlineRunsXml(block.runs, tokens, opts.registerHyperlink)
         bodyParts.push(
-          `<w:p><w:pPr><w:pStyle w:val="Heading${block.level}"/><w:outlineLvl w:val="${block.level - 1}"/><w:keepNext/></w:pPr>${runsXml}</w:p>`,
+          `<w:p><w:pPr><w:pStyle w:val="Heading${block.level}"/><w:keepNext/><w:keepLines/><w:widowControl/><w:outlineLvl w:val="${block.level - 1}"/></w:pPr>${runsXml}</w:p>`,
         )
         break
       }
       case 'paragraph': {
         stats.paragraphs += 1
         const runsXml = renderInlineRunsXml(block.runs, tokens, opts.registerHyperlink)
-        bodyParts.push(`<w:p>${runsXml}</w:p>`)
+        const indXml = tokens.preset === 'gov_formal' ? '<w:ind w:firstLineChars="200"/>' : ''
+        bodyParts.push(`<w:p><w:pPr><w:widowControl/>${indXml}</w:pPr>${runsXml}</w:p>`)
         break
       }
       case 'table': {
@@ -126,11 +134,15 @@ export async function renderDocumentXml(opts: RenderDocumentOptions): Promise<Re
       }
       case 'list': {
         stats.lists += 1
-        const numId = block.ordered ? '2' : '1'
-        for (const item of block.items) {
+        const numId = block.ordered ? String(++orderedListCount + 1) : '1'
+        for (let idx = 0; idx < block.items.length; idx += 1) {
+          const item = block.items[idx]!
+          const nextItem = block.items[idx + 1]
+          const keepNext = nextItem && nextItem.level > item.level ? '<w:keepNext/>' : ''
+          const keepLines = runsToPlainText(item.runs).length <= 120 ? '<w:keepLines/>' : ''
           const runsXml = renderInlineRunsXml(item.runs, tokens, opts.registerHyperlink)
           bodyParts.push(
-            `<w:p><w:pPr><w:numPr><w:ilvl w:val="${item.level}"/><w:numId w:val="${numId}"/></w:numPr><w:spacing w:after="60"/></w:pPr>${runsXml}</w:p>`,
+            `<w:p><w:pPr>${keepNext}${keepLines}<w:widowControl/><w:numPr><w:ilvl w:val="${item.level}"/><w:numId w:val="${numId}"/></w:numPr><w:spacing w:after="60"/></w:pPr>${runsXml}</w:p>`,
           )
         }
         break
@@ -139,18 +151,36 @@ export async function renderDocumentXml(opts: RenderDocumentOptions): Promise<Re
         stats.blockquotes += 1
         for (const paraRuns of block.paragraphs) {
           const runsXml = renderInlineRunsXml(paraRuns, tokens, opts.registerHyperlink)
-          bodyParts.push(`<w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr>${runsXml}</w:p>`)
+          bodyParts.push(
+            `<w:p><w:pPr><w:pStyle w:val="Quote"/><w:keepLines/><w:widowControl/></w:pPr>${runsXml}</w:p>`,
+          )
         }
+        break
+      }
+      case 'callout': {
+        stats.blockquotes += 1
+        bodyParts.push(...renderCalloutXml(block, tokens, opts.registerHyperlink))
+        if (nextBlock && (nextBlock.kind === 'callout' || nextBlock.kind === 'blockquote')) {
+          bodyParts.push(
+            '<w:p><w:pPr><w:spacing w:before="0" w:after="60" w:line="100" w:lineRule="exact"/><w:rPr><w:sz w:val="4"/><w:szCs w:val="4"/></w:rPr></w:pPr></w:p>',
+          )
+        }
+        break
+      }
+      case 'divider': {
+        bodyParts.push(renderDividerXml(tokens))
         break
       }
       case 'code': {
         stats.codeBlocks += 1
         const codeLines = block.code.length > 0 ? block.code.split('\n') : ['']
+        const keepWholeSnippet = codeLines.length <= 12
         for (let idx = 0; idx < codeLines.length; idx += 1) {
           const before = idx === 0 ? '80' : '0'
           const after = idx === codeLines.length - 1 ? '120' : '0'
+          const keepNext = keepWholeSnippet && idx < codeLines.length - 1 ? '<w:keepNext/>' : ''
           bodyParts.push(
-            `<w:p><w:pPr><w:pStyle w:val="CodeBlock"/><w:spacing w:before="${before}" w:after="${after}" w:line="240" w:lineRule="auto"/></w:pPr>` +
+            `<w:p><w:pPr><w:pStyle w:val="CodeBlock"/>${keepNext}<w:keepLines/><w:widowControl/><w:spacing w:before="${before}" w:after="${after}" w:line="240" w:lineRule="auto"/></w:pPr>` +
               `<w:r><w:t xml:space="preserve">${escapeXml(codeLines[idx]!)}</w:t></w:r></w:p>`,
           )
         }
@@ -180,7 +210,7 @@ export async function renderDocumentXml(opts: RenderDocumentOptions): Promise<Re
             }),
           )
           bodyParts.push(
-            `<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr><w:r>${textTagXml(captionText)}</w:r></w:p>`,
+            `<w:p><w:pPr><w:pStyle w:val="Caption"/><w:keepLines/><w:widowControl/></w:pPr><w:r>${textTagXml(captionText)}</w:r></w:p>`,
           )
         } else {
           diagramCounter -= 1
@@ -207,5 +237,5 @@ export async function renderDocumentXml(opts: RenderDocumentOptions): Promise<Re
     `xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main">\n` +
     `  <w:body>\n    ${bodyParts.join('\n    ')}\n    ${sectPr}\n  </w:body>\n</w:document>\n`
 
-  return { documentXml, stats }
+  return { documentXml, stats, orderedListCount }
 }

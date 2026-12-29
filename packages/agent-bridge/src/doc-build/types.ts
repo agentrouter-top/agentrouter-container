@@ -6,6 +6,9 @@ export const DOC_BUILD_PRESETS = ['corporate_blue', 'gov_formal', 'clean_modern'
 export type DocBuildPreset = (typeof DOC_BUILD_PRESETS)[number]
 export const DocBuildPresetSchema = z.enum(DOC_BUILD_PRESETS)
 
+export const CALLOUT_KINDS = ['note', 'important', 'summary', 'tip', 'warning', 'caution'] as const
+export type CalloutKind = (typeof CALLOUT_KINDS)[number]
+
 export const DocBuildCoverSchema = z.object({
   title: z.string().trim().min(1).max(300).optional(),
   subtitle: z.string().trim().max(300).optional(),
@@ -69,7 +72,11 @@ export interface InlineLinkRun {
   strike?: boolean
 }
 
-export type InlineRun = InlineTextRun | InlineLinkRun
+export interface InlineBreakRun {
+  kind: 'break'
+}
+
+export type InlineRun = InlineTextRun | InlineLinkRun | InlineBreakRun
 
 export type TableAlign = 'left' | 'center' | 'right'
 
@@ -108,6 +115,18 @@ export interface MarkdownBlockquoteBlock {
   paragraphs: InlineRun[][]
 }
 
+export interface MarkdownCalloutBlock {
+  kind: 'callout'
+  calloutType: CalloutKind
+  title?: string
+  titleRuns?: InlineRun[]
+  paragraphs: InlineRun[][]
+}
+
+export interface MarkdownDividerBlock {
+  kind: 'divider'
+}
+
 export interface MarkdownCodeBlock {
   kind: 'code'
   language: string
@@ -130,6 +149,8 @@ export type MarkdownBlock =
   | MarkdownTableBlock
   | MarkdownListBlock
   | MarkdownBlockquoteBlock
+  | MarkdownCalloutBlock
+  | MarkdownDividerBlock
   | MarkdownCodeBlock
   | MarkdownPageBreakBlock
   | MarkdownImageBlock
