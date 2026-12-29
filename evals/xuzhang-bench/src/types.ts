@@ -86,6 +86,20 @@ export interface PersonaRedlineCheck {
   allowWhenRegex?: string
 }
 
+export interface ProgressiveAlignmentBlockSpec {
+  id: string
+  label: string
+  headingKeywords: string[]
+  minDraftCharsToFlag?: number
+}
+
+export interface ProgressiveAlignmentSpec {
+  requiredOptionCount: number
+  confirmedBlocks: ProgressiveAlignmentBlockSpec[]
+  unconfirmedForbiddenDraftBlocks: ProgressiveAlignmentBlockSpec[]
+  requireTradeoffMatrix?: boolean
+}
+
 export interface OoxmlExpectations {
   preset?: DocBuildPreset
   minHeadings: number
@@ -111,6 +125,7 @@ export interface BenchmarkScenario {
   audiencePersona: AudiencePersonaCard
   personaRedlineChecks?: PersonaRedlineCheck[]
   docCiConfig: DocCiFileConfig
+  progressiveAlignment?: ProgressiveAlignmentSpec
   mandatoryClauses: MandatoryClauseSpec[]
   ooxmlExpectations: OoxmlExpectations
 }

@@ -38,7 +38,7 @@ const RAW_MARKUP_LEAK_RE =
   /(?:<br\s*\/?>|<\/?(?:div|span|p|font|b|i|u|table|tr|td|th)\b[^>]*>|\[!(?:WARNING|NOTE|TIP|CAUTION|IMPORTANT)\])/gi
 
 const CN_PLACEHOLDER_RE =
-  /(?:\{\{[^}\r\n]{1,80}\}\}|(?<![A-Za-z0-9_])(?:TODO|TBD|FIXME|XXX)(?![A-Za-z0-9_])|XX+(?:万元|亿元|元|%|天|小时|分钟|个)?|待补充|待确认|待完善|待填写|待核实|待定|某某(?:公司|集团|单位|项目)|【待[^】]{1,24}】|\[待[^\]]{1,24}\])/g
+  /(?:\{\{[^}\r\n]{1,80}\}\}|(?<![A-Za-z0-9_])(?:TODO|TBD|FIXME|XXX)(?![A-Za-z0-9_])|XX+(?:万元|亿元|元|%|天|小时|分钟|个)?|[\[\【]\s*待(?:替换|确认|完善|核实|补充|填写|定)(?:[：:][^\]】\r\n]{1,120})?\s*[\]\】]|待补充|待确认|待完善|待填写|待核实|待替换|待定|某某(?:公司|集团|单位|项目))/g
 
 export function scoreStructuralDocCi(
   scenario: BenchmarkScenario,

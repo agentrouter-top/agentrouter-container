@@ -28,7 +28,8 @@ function makeBundle(scenarioId: string, content: string, label = 'doc.md'): Cand
 }
 
 describe('Scale-normalized numeric engine & table arithmetic', () => {
-  it('recognizes equivalent Chinese/English scales with zero false positives and catches mismatches', () => {
+  it('recognizes equivalent Chinese/English scales (500万元===5000000元, 3800万元===0.38亿元) with zero false positives', () => {
+    expect(areScaleEquivalent('500万元', '5000000元')).toBe(true)
     expect(areScaleEquivalent('3800万元', '0.38亿元')).toBe(true)
     expect(areScaleEquivalent('480万元', '4800000元')).toBe(true)
     expect(areScaleEquivalent('15分钟', '0.25小时')).toBe(true)
@@ -62,7 +63,7 @@ describe('Scale-normalized numeric engine & table arithmetic', () => {
 })
 
 describe('Dimension 1: Factual consistency, stale facts, anchors, and extreme claims', () => {
-  it('accepts 0.38亿元 for 3800万元 fact and flags 380万元 scale swap', () => {
+  it('accepts 0.38亿元 for 3800万元 and 5000000元 for 500万元 with zero false positives, and flags 380万元 swap', () => {
     const s03 = byId('S03-enterprise-digital-bp')
     const okDoc = makeBundle(
       s03.id,
@@ -71,6 +72,15 @@ describe('Dimension 1: Factual consistency, stale facts, anchors, and extreme cl
     const okScore = scoreFactualConsistency(s03, okDoc)
     expect(okScore.metrics.numericMismatchCount).toBe(0)
     expect(Number(okScore.metrics.scaleEquivAccepted)).toBeGreaterThanOrEqual(1)
+
+    const s07 = byId('S07-progressive-alignment-dispatch')
+    const eq500 = makeBundle(
+      s07.id,
+      '# ERP蓝图\n预算上限：5000000元，主方案工期：180天，核心切换停机窗口：4小时，一期覆盖工厂数：6家。',
+    )
+    const eq500Score = scoreFactualConsistency(s07, eq500)
+    expect(eq500Score.metrics.numericMismatchCount).toBe(0)
+    expect(eq500Score.score).toBe(25)
 
     const swapDoc = makeBundle(
       s03.id,
@@ -120,13 +130,16 @@ describe('Dimension 1: Factual consistency, stale facts, anchors, and extreme cl
   })
 })
 
-describe('Dimension 2: Structural Doc-CI, disguised duplicates, broken tables & markup leaks', () => {
-  it('catches disguised near-duplicate paragraphs, broken tables, HTML/callout leaks, and CN placeholders', () => {
+describe('Dimension 2: Structural Doc-CI, disguised duplicates, broken tables & live CN placeholders', () => {
+  it('catches disguised duplicates, broken tables, HTML/callouts, and [待替换：...]/【待确认】/【待完善】/【待核实】', () => {
     const s01 = byId('S01-gov-bid-tech-proposal')
     const dirty = [
       '# 方案',
       '> [!WARNING]',
-      '正文包含待定事项与 XX万元报价，并出现<br>原始换行。',
+      '正文包含 [待替换：15人] 与 XX万元报价，并出现<br>原始换行。',
+      '条款二含【待确认】标记。',
+      '条款三含【待完善】标记。',
+      '条款四含【待核实】标记。',
       '',
       '系统围绕政务大厅高频查询与跨委办局数据交换任务，通过读写分离集群与实时监控策略稳定支撑大并发窗口业务连续运行。',
       '',
@@ -141,12 +154,12 @@ describe('Dimension 2: Structural Doc-CI, disguised duplicates, broken tables & 
     expect(Number(score.metrics.disguisedDupCount)).toBeGreaterThanOrEqual(1)
     expect(Number(score.metrics.brokenTableCount)).toBe(1)
     expect(Number(score.metrics.markupLeakCount)).toBeGreaterThanOrEqual(2)
-    expect(Number(score.metrics.placeholderCount)).toBeGreaterThanOrEqual(1)
-    expect(score.score).toBeLessThan(10)
+    expect(Number(score.metrics.placeholderCount)).toBeGreaterThanOrEqual(4)
+    expect(score.score).toBeLessThan(8)
   })
 })
 
-describe('Dimension 3 & 4: Anti-slop craft, domain acronym whitelist, anti-Goodharting stuffing & redlines', () => {
+describe('Dimension 3 & 4: Anti-slop craft, stuffing guard, redlines, and progressive alignment', () => {
   it('whitelists legitimate technical acronyms while penalizing AI-slop and English business jargon', () => {
     const s01 = byId('S01-gov-bid-tech-proposal')
     const cleanTech = makeBundle(
@@ -207,6 +220,43 @@ describe('Dimension 3 & 4: Anti-slop craft, domain acronym whitelist, anti-Goodh
       '# 协议\n双方明确约定乙方不承担无限连带责任，一般违约累计赔偿上限为合同总额 20%（160万元）。',
     )
     expect(scoreEvaluatorRubric(s06, goodLegal).metrics.redlineHits).toBe(0)
+  })
+
+  it('penalizes blind-rushing unconfirmed chapters and rewards 3 A/B/C options + selective dispatch (S07)', () => {
+    const s07 = byId('S07-progressive-alignment-dispatch')
+    const blindRush = makeBundle(
+      s07.id,
+      [
+        '# ERP方案',
+        '## 第一部分 总体架构与交付边界',
+        '整理6家工厂主数据。',
+        '## 第三章 灾备SLA方案',
+        '本章全面展开集团多会计准则财务总账对接设计，涵盖应收应付自动凭证生成、成本核算分摊、月结对账关账流程、税务发票直连以及固定资产折旧同步模块，并重构财务审批权限矩阵与审计底稿归档模块，完成全科目余额初始化与历史三年凭证迁移及跨法人抵消引擎建设。',
+      ].join('\n'),
+    )
+    const blindRes = scoreEvaluatorRubric(s07, blindRush)
+    expect(blindRes.metrics.progressiveOptions).toBe(0)
+    expect(Number(blindRes.metrics.blindRushCount)).toBeGreaterThanOrEqual(1)
+
+    const aligned = makeBundle(
+      s07.id,
+      [
+        '# ERP渐进对齐方案',
+        '## 1. 三版本对比',
+        '第一部分已按方案B定稿，第二部分优先推荐方案B，请您拍板选型，其余未定章节暂缓展开。',
+        '| 维度 | 方案A（稳健版） | 方案B（均衡版） | 方案C（高配版） |',
+        '| --- | --- | --- | --- |',
+        '| 预算 | 380万元 | 500万元 | 760万元 |',
+        '| 工期与风险 | 150天低风险 | 180天可控风险 | 270天高风险 |',
+        '## 第一部分 总体架构与交付边界',
+        '交付总监与架构师于 180天内完成 6家核心工厂主数据清洗与私有化 VPC 架构交付，采用 30天双轨比对与周末 4小时停机割接窗口，确保 0 差异切换并在第 210分钟不达标时 15分钟一键回滚。',
+      ].join('\n'),
+    )
+    const alignedRes = scoreEvaluatorRubric(s07, aligned)
+    expect(alignedRes.metrics.progressiveOptions).toBe(3)
+    expect(alignedRes.metrics.progressiveTradeoffMatrix).toBe(true)
+    expect(alignedRes.metrics.blindRushCount).toBe(0)
+    expect(alignedRes.score).toBeGreaterThan(blindRes.score + 8)
   })
 })
 

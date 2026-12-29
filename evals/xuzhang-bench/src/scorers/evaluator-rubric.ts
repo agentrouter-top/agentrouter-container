@@ -2,7 +2,8 @@
 // Enforces co-located substantive backing (topic + concrete evidence/quantifier/owner in same window;
 // bare keyword drops in glossaries/footers get 0 credit), risk-mitigation specificity,
 // and AudiencePersonaCard alignment (requiredFocusKeywords, 0 forbiddenTerms, 0 veto redlines).
-import { extractHeadingSections, type SectionBlock } from '../markdown-utils.ts'
+import { extractHeadingSections, parseMarkdownTablesAndIssues, type SectionBlock } from '../markdown-utils.ts'
+import { evaluateProgressiveAlignment } from './progressive-alignment.ts'
 import { clamp, countCjkChars, makeSnippet, round2 } from '../text-utils.ts'
 import type {
   BenchmarkScenario,
@@ -213,7 +214,9 @@ export function scoreEvaluatorRubric(
       })
     }
   }
-  const clauseScore = weightSum > 0 ? (earnedWeight / weightSum) * 11 : 11
+  const hasProg = Boolean(scenario.progressiveAlignment)
+  const clauseMax = hasProg ? 8 : 11
+  const clauseScore = weightSum > 0 ? (earnedWeight / weightSum) * clauseMax : clauseMax
 
   // 2. Risk-Mitigation Specificity (4 pts)
   const riskMitigationKeys = new Set<string>()
@@ -232,7 +235,8 @@ export function scoreEvaluatorRubric(
     }
   }
   const riskCount = riskMitigationKeys.size
-  const riskScore = riskCount >= 3 ? 4 : riskCount === 2 ? 3 : riskCount === 1 ? 1.5 : 0
+  const riskMax = hasProg ? 3 : 4
+  const riskScore = riskCount >= 3 ? riskMax : riskCount === 2 ? round2(riskMax * 0.75) : riskCount === 1 ? round2(riskMax * 0.375) : 0
   if (riskCount < 3) {
     findings.push({
       dimension: 'evaluator_rubric',
@@ -268,7 +272,8 @@ export function scoreEvaluatorRubric(
     kwEarned += bestKwScore
     if (bestKwScore < 1) missingOrWeakKws.push(kw)
   }
-  const kwScore = reqKws.length > 0 ? (kwEarned / reqKws.length) * 3 : 3
+  const kwMax = hasProg ? 1.5 : 3
+  const kwScore = reqKws.length > 0 ? (kwEarned / reqKws.length) * kwMax : kwMax
   if (missingOrWeakKws.length > 0) {
     findings.push({
       dimension: 'evaluator_rubric',
@@ -294,7 +299,7 @@ export function scoreEvaluatorRubric(
       })
     }
   }
-  const forbiddenScore = forbiddenHits.length === 0 ? 1 : 0
+  const forbiddenScore = forbiddenHits.length === 0 ? (hasProg ? 0.75 : 1) : 0
   const forbiddenExtraPenalty = Math.min(3, forbiddenHits.length * 1.5)
 
   let redlineHits = 0
@@ -313,11 +318,32 @@ export function scoreEvaluatorRubric(
       })
     }
   }
-  const redlineScore = redlineHits === 0 ? 1 : 0
+  const redlineScore = redlineHits === 0 ? (hasProg ? 0.75 : 1) : 0
   const redlineExtraPenalty = Math.min(5, redlineHits * 2.5)
 
+  const progEval = scenario.progressiveAlignment
+    ? evaluateProgressiveAlignment(
+        scenario.progressiveAlignment,
+        sections,
+        parseMarkdownTablesAndIssues(bundle.documents).tables,
+        fullText,
+        6,
+      )
+    : null
+  if (progEval) {
+    findings.push(...progEval.findings)
+    subChecks.push(progEval.subCheck)
+  }
+
   const rawTotal =
-    clauseScore + riskScore + kwScore + forbiddenScore + redlineScore - forbiddenExtraPenalty - redlineExtraPenalty
+    clauseScore +
+    riskScore +
+    kwScore +
+    forbiddenScore +
+    redlineScore +
+    (progEval ? progEval.score : 0) -
+    forbiddenExtraPenalty -
+    redlineExtraPenalty
   const score = round2(clamp(rawTotal, 0, MAX_SCORE))
 
   subChecks.push(
@@ -359,6 +385,13 @@ export function scoreEvaluatorRubric(
       weakFocusKeywords: missingOrWeakKws.length,
       forbiddenTermHits: forbiddenHits.length,
       redlineHits,
+      ...(progEval
+        ? {
+            progressiveOptions: progEval.distinctOptionCount,
+            progressiveTradeoffMatrix: progEval.hasTradeoffMatrix,
+            blindRushCount: progEval.blindRushCount,
+          }
+        : {}),
     },
   }
 }
