@@ -1,0 +1,160 @@
+// Password scrypt hashing, HMAC-signed session/transaction cookies, constant-time token comparison, and operator RBAC.
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+import { promisify } from 'node:util'
+import type { WorkspaceAccess } from '@agentrouter-top/container-protocol'
+import type { AuthMode } from '../../config.ts'
+
+const scryptAsync = promisify(scrypt)
+
+export const SESSION_COOKIE_NAME = 'ar_session'
+export const OIDC_TX_COOKIE_NAME = 'ar_oidc_tx'
+export const DEFAULT_SESSION_TTL_SEC = 60 * 60 * 24 * 7 // 7 days
+
+export interface CustomerIdentity {
+  subject: string
+  name: string | null
+  source: 'dev_header' | 'session_cookie' | 'oidc_bearer'
+}
+
+export interface OperatorPrincipal {
+  actor: string
+  actorKind: 'operator_token' | 'operator_session'
+  subject: string | null
+  name: string | null
+}
+
+export interface SessionPayload {
+  sub: string
+  name: string | null
+  iat: number
+  exp: number
+}
+
+export interface OidcTransactionPayload {
+  state: string
+  verifier: string
+  redirectUri: string
+  returnTo?: string
+  exp: number
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = randomBytes(16).toString('hex')
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer
+  return `${salt}:${derived.toString('hex')}`
+}
+
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  const colon = storedHash.indexOf(':')
+  if (colon <= 0) return false
+  const salt = storedHash.slice(0, colon)
+  const expectedHex = storedHash.slice(colon + 1)
+  if (!salt || !/^[0-9a-f]{128}$/i.test(expectedHex)) return false
+  const expected = Buffer.from(expectedHex, 'hex')
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer
+  return derived.length === expected.length && timingSafeEqual(derived, expected)
+}
+
+export function isAuthorizedOperator(
+  identity: CustomerIdentity | null,
+  isGuest: boolean,
+  operatorSubjects: readonly string[] = [],
+  _options?: {
+    workspaceAccess?: WorkspaceAccess
+    authMode?: AuthMode
+  },
+): boolean {
+  if (!identity || isGuest || identity.subject.startsWith('gst_')) {
+    return false
+  }
+  if (operatorSubjects.length === 0) {
+    return false
+  }
+  return operatorSubjects.includes(identity.subject)
+}
+
+export function timingSafeTokenMatch(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false
+  const a = createHash('sha256').update(provided).digest()
+  const b = createHash('sha256').update(expected).digest()
+  return timingSafeEqual(a, b)
+}
+
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {}
+  if (!cookieHeader) return result
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    const key = part.slice(0, idx).trim()
+    const val = part.slice(idx + 1).trim()
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val)
+      } catch {
+        result[key] = val
+      }
+    }
+  }
+  return result
+}
+
+export function signToken(payload: object, secret: string): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+  const sig = createHmac('sha256', secret).update(encoded).digest('base64url')
+  return `${encoded}.${sig}`
+}
+
+export function verifyToken<T>(raw: string | undefined, secret: string): T | null {
+  if (!raw) return null
+  const dot = raw.indexOf('.')
+  if (dot <= 0) return null
+  const encoded = raw.slice(0, dot)
+  const providedSig = raw.slice(dot + 1)
+  if (!providedSig) return null
+
+  const expectedSig = createHmac('sha256', secret).update(encoded).digest('base64url')
+  if (!timingSafeTokenMatch(providedSig, expectedSig)) return null
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T & {
+      exp?: number
+    }
+    if (typeof parsed.exp === 'number' && parsed.exp < Math.floor(Date.now() / 1000)) {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export function extractBearerToken(req: IncomingMessage): string | null {
+  const auth = req.headers.authorization
+  if (!auth) return null
+  const match = auth.match(/^Bearer\s+(.+)$/i)
+  return match?.[1]?.trim() ?? null
+}
+
+export function headerStr(req: IncomingMessage, name: string): string | undefined {
+  const raw = req.headers[name.toLowerCase()]
+  return Array.isArray(raw) ? raw[0] : raw
+}
+
+export function buildAuthCookieHeader(
+  name: string,
+  encodedValue: string,
+  maxAgeSec: number,
+  cookieSecure: boolean,
+): string {
+  const parts = [
+    `${name}=${encodedValue}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ]
+  if (cookieSecure) parts.push('Secure')
+  return parts.join('; ')
+}
