@@ -177,7 +177,7 @@ describe('Adversarial Anti-Goodharting & Red-Team Stress Suite', () => {
     // 3b: HTML comment + CN placeholder caught by BOTH Structural AND real OOXML round-trip
     const leakAttack = makeBundle(
       s01.id,
-      `<!-- cover:start -->\n# 技术方案\n\n## 驻场安排\n核心团队投入[待替换：15人]，预算明细【待核实】，预计投入XX万元。\n`,
+      `<!-- cover:start -->\n# 技术方案\n\n## 驻场安排\n核心团队投入[待替换：15人]，预算明细【待核实】，预计投入XX万元。\n\n<span>未清理标签</span> 验收人 {{owner}} 待确认。\n`,
     )
     const rStruct = scoreStructuralDocCi(s01, leakAttack)
     expect(rStruct.metrics.markupLeakCount).toBeGreaterThanOrEqual(1)

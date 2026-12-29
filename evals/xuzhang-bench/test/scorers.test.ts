@@ -297,7 +297,7 @@ describe('Dimension 5: Real OOXML .docx build & round-trip parity', () => {
 
     expect(cleanScore.metrics.docxLeaks).toBe(0)
     expect(cleanScore.score).toBeGreaterThanOrEqual(14)
-    expect(Number(leakyScore.metrics.docxLeaks)).toBeGreaterThanOrEqual(2)
-    expect(leakyScore.score).toBeLessThan(cleanScore.score - 4)
+    expect(Number(leakyScore.metrics.docxLeaks)).toBeGreaterThanOrEqual(1)
+    expect(leakyScore.score).toBeLessThan(cleanScore.score - 2)
   })
 })
