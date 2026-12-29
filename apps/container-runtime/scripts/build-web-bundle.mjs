@@ -4,9 +4,12 @@
 //   npm run build:web --workspace apps/container-runtime
 //
 // Produces:
-//   - web/.dist/app.bundle.js            (all eager ES modules bundled 64-to-1; heavy viewers & 3D hero stay lazy)
-//   - web/.dist/hero-3d-studio.bundle.js (lazy 3D Storefront Hero + Three.js bundled 2-to-1)
-//   - web/.dist/manifest.json            (content hashes, byte sizes, and source input lists for server/http.ts)
+//   - web/.dist/app.bundle.js               (eager ES modules; heavy viewers, 3D hero, templates, meetings & doc-governance stay lazy)
+//   - web/.dist/hero-3d-studio.bundle.js    (lazy 3D Storefront Hero + Three.js)
+//   - web/.dist/starter-templates.bundle.js (lazy Starter Templates gallery)
+//   - web/.dist/v5-meetings.bundle.js       (lazy M3-B Meeting Capture studio deck + 60m PCM audio engine + IDB spool)
+//   - web/.dist/v5-doc-governance.bundle.js (lazy 3-Tab Document Governance & CI drawer)
+//   - web/.dist/manifest.json               (content hashes, byte sizes, and source input lists for server/http.ts)
 
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -19,6 +22,59 @@ import { build } from 'esbuild'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const defaultWebDir = path.resolve(__dirname, '..', 'web')
 
+const HOST_BRIDGE_NAMESPACE = 'xuzhang-bridge'
+
+// Host-owned singletons & shared utilities exposed on `globalThis.__xuzhangLazyHostBridge` by `app.bundle.js`.
+// Bridging these avoids duplicating mutable singletons (`state`, `voice-mic-devices`) across separate ESM bundles.
+const HOST_BRIDGE_MODULES = {
+  'modules/state.js': {
+    key: 'state',
+    exports: ['state', 'getPreviewProject', 'getPreviewProjectId', 'getPreviewFiles'],
+  },
+  'modules/api.js': {
+    key: 'api',
+    exports: ['apiFetch', 'generateIdempotencyKey'],
+  },
+  'features/v5-stream/voice-mic-devices.js': {
+    key: 'voiceMicDevices',
+    exports: [
+      'analyzeSpeechVsHumSignal',
+      'formatHumSuspectedToast',
+      'getMeetingMicState',
+      'getPreferredMicDeviceId',
+      'listAudioInputDevices',
+      'publishMeetingMicState',
+      'registerMeetingMicSwitcher',
+      'requestMeetingMicSwitch',
+      'resolveActiveTrackDeviceInfo',
+      'setPreferredMicDeviceId',
+      'subscribeMeetingMicState',
+    ],
+  },
+  'features/v5-stream/voice-pcm-capture.js': {
+    key: 'voicePcmCapture',
+    exports: [
+      'acquireVoiceMediaStream',
+      'closeAudioContextSafely',
+      'computeByteTimeDomainRms',
+      'computeRmsAndPeak',
+      'encodePcmWav16kMono',
+      'normalizeMeterLevel',
+      'PCM_TARGET_SAMPLE_RATE',
+      'prewarmAudioContext',
+      'SILENT_MIC_PEAK_RMS',
+      'stopMediaStreamTracks',
+    ],
+  },
+}
+
+const LAZY_BUNDLE_SPECS = [
+  { bundleName: 'hero-3d-studio.bundle.js', entryRel: 'modules/hero-3d-studio.js', useHostBridge: false },
+  { bundleName: 'starter-templates.bundle.js', entryRel: 'modules/templates.js', useHostBridge: false },
+  { bundleName: 'v5-meetings.bundle.js', entryRel: 'features/v5-meetings/index.js', useHostBridge: true },
+  { bundleName: 'v5-doc-governance.bundle.js', entryRel: 'features/v5-doc-governance/index.js', useHostBridge: true },
+]
+
 function sha256Hex24(buf) {
   return createHash('sha256').update(buf).digest('hex').slice(0, 24)
 }
@@ -27,6 +83,30 @@ function formatSize(bytes) {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function createLazyHostBridgePlugin(resolvedWebDir) {
+  return {
+    name: 'xuzhang-lazy-host-bridge',
+    setup(b) {
+      b.onResolve({ filter: /^\./ }, (args) => {
+        if (!args.resolveDir) return null
+        const candidate = path.resolve(args.resolveDir, args.path)
+        const rel = path.relative(resolvedWebDir, candidate).replace(/\\/g, '/')
+        if (!Object.prototype.hasOwnProperty.call(HOST_BRIDGE_MODULES, rel)) return null
+        return { path: rel, namespace: HOST_BRIDGE_NAMESPACE }
+      })
+      b.onLoad({ filter: /.*/, namespace: HOST_BRIDGE_NAMESPACE }, (args) => {
+        const spec = HOST_BRIDGE_MODULES[args.path]
+        if (!spec) return null
+        const contents =
+          `const _b = globalThis.__xuzhangLazyHostBridge && globalThis.__xuzhangLazyHostBridge.${spec.key};\n` +
+          `if (!_b) throw new Error('XuZhang lazy host bridge unavailable: ${spec.key}');\n` +
+          `export const { ${spec.exports.join(', ')} } = _b;\n`
+        return { contents, loader: 'js' }
+      })
+    },
+  }
 }
 
 async function hashVendorFiles(webDir) {
@@ -55,6 +135,7 @@ async function hashVendorFiles(webDir) {
 function normalizeMetaInputs(metafile, webDir) {
   if (!metafile?.inputs) return []
   return Object.keys(metafile.inputs)
+    .filter((p) => !p.startsWith(`${HOST_BRIDGE_NAMESPACE}:`))
     .map((p) => path.relative(webDir, path.resolve(p)).replace(/\\/g, '/'))
     .filter((rel) => rel && !rel.startsWith('..') && !path.isAbsolute(rel))
     .sort()
@@ -75,8 +156,8 @@ function rewriteBundledVendorWorkerUrls(rawBuffer, vendorDigests) {
 
 /**
  * Build production minified ESM bundles into `<webDir>/.dist/`.
- * Keeps heavy document viewers (Tiptap, docx-preview, PDF.js) and the 3D Storefront Hero
- * strictly lazy-loaded with content-hashed `?v=` URLs for immutable browser caching.
+ * Keeps heavy document viewers (Tiptap, docx-preview, PDF.js), 3D Hero, Starter Templates,
+ * Meeting Capture, and Document Governance strictly lazy-loaded with content-hashed `?v=` URLs.
  */
 export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
   const resolvedWebDir = path.resolve(webDir)
@@ -91,13 +172,15 @@ export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
 
   const vendorDigests = await hashVendorFiles(resolvedWebDir)
   const bundles = {}
+  const lazyExternalsByEntry = new Map()
+  const hostBridgePlugin = createLazyHostBridgePlugin(resolvedWebDir)
 
-  // 1. Optional lazy 3D Storefront Hero bundle (bundles hero-3d-studio.js + vendor/three.module.min.js into 1 request)
-  let heroBundleDigest = null
-  const heroEntry = path.join(resolvedWebDir, 'modules', 'hero-3d-studio.js')
-  if (existsSync(heroEntry)) {
-    const heroResult = await build({
-      entryPoints: [heroEntry],
+  // 1. Optional lazy feature & asset bundles
+  for (const spec of LAZY_BUNDLE_SPECS) {
+    const entryPath = path.join(resolvedWebDir, ...spec.entryRel.split('/'))
+    if (!existsSync(entryPath)) continue
+    const res = await build({
+      entryPoints: [entryPath],
       bundle: true,
       format: 'esm',
       platform: 'browser',
@@ -107,52 +190,24 @@ export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
       legalComments: 'none',
       write: false,
       metafile: true,
+      ...(spec.useHostBridge ? { plugins: [hostBridgePlugin] } : {}),
     })
-    const heroBuf = Buffer.from(heroResult.outputFiles[0].contents)
-    const heroGz = gzipSync(heroBuf, { level: 6 })
-    heroBundleDigest = sha256Hex24(heroBuf)
-    await writeFile(path.join(distDir, 'hero-3d-studio.bundle.js'), heroBuf)
-    bundles['hero-3d-studio.bundle.js'] = {
-      entry: 'modules/hero-3d-studio.js',
-      file: '.dist/hero-3d-studio.bundle.js',
-      digest: heroBundleDigest,
-      bytes: heroBuf.byteLength,
-      gzipBytes: heroGz.byteLength,
-      inputs: normalizeMetaInputs(heroResult.metafile, resolvedWebDir),
+    const buf = Buffer.from(res.outputFiles[0].contents)
+    const gz = gzipSync(buf, { level: 6 })
+    const digest = sha256Hex24(buf)
+    await writeFile(path.join(distDir, spec.bundleName), buf)
+    bundles[spec.bundleName] = {
+      entry: spec.entryRel,
+      file: `.dist/${spec.bundleName}`,
+      digest,
+      bytes: buf.byteLength,
+      gzipBytes: gz.byteLength,
+      inputs: normalizeMetaInputs(res.metafile, resolvedWebDir),
     }
+    lazyExternalsByEntry.set(spec.entryRel, `/${spec.bundleName}?v=${digest.slice(0, 16)}`)
   }
 
-  // 1b. Optional lazy Starter Templates bundle (bundles templates.js + templates/case-*.js into 1 request)
-  let templatesBundleDigest = null
-  const templatesEntry = path.join(resolvedWebDir, 'modules', 'templates.js')
-  if (existsSync(templatesEntry)) {
-    const templatesResult = await build({
-      entryPoints: [templatesEntry],
-      bundle: true,
-      format: 'esm',
-      platform: 'browser',
-      target: ['es2022'],
-      minify: true,
-      sourcemap: false,
-      legalComments: 'none',
-      write: false,
-      metafile: true,
-    })
-    const templatesBuf = Buffer.from(templatesResult.outputFiles[0].contents)
-    const templatesGz = gzipSync(templatesBuf, { level: 6 })
-    templatesBundleDigest = sha256Hex24(templatesBuf)
-    await writeFile(path.join(distDir, 'starter-templates.bundle.js'), templatesBuf)
-    bundles['starter-templates.bundle.js'] = {
-      entry: 'modules/templates.js',
-      file: '.dist/starter-templates.bundle.js',
-      digest: templatesBundleDigest,
-      bytes: templatesBuf.byteLength,
-      gzipBytes: templatesGz.byteLength,
-      inputs: normalizeMetaInputs(templatesResult.metafile, resolvedWebDir),
-    }
-  }
-
-  // 2. Primary application ESM bundle (bundles all eager local modules; externalizes lazy viewers & 3D Hero)
+  // 2. Primary application ESM bundle (bundles eager local modules; externalizes lazy bundles & heavy viewers)
   const appResult = await build({
     entryPoints: [appEntry],
     bundle: true,
@@ -174,25 +229,13 @@ export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
             const rel = path.relative(resolvedWebDir, candidate).replace(/\\/g, '/')
             if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
 
-            if (rel === 'modules/hero-3d-studio.js' && heroBundleDigest) {
-              return {
-                path: `/hero-3d-studio.bundle.js?v=${heroBundleDigest.slice(0, 16)}`,
-                external: true,
-              }
-            }
-            if (rel === 'modules/templates.js' && templatesBundleDigest) {
-              return {
-                path: `/starter-templates.bundle.js?v=${templatesBundleDigest.slice(0, 16)}`,
-                external: true,
-              }
-            }
+            const lazyUrl = lazyExternalsByEntry.get(rel)
+            if (lazyUrl) return { path: lazyUrl, external: true }
+
             if (rel.startsWith('vendor/')) {
               const vendorDigest = vendorDigests.get(rel)
               const suffix = vendorDigest ? `?v=${vendorDigest.slice(0, 16)}` : ''
-              return {
-                path: `/${rel}${suffix}`,
-                external: true,
-              }
+              return { path: `/${rel}${suffix}`, external: true }
             }
             return null
           })
