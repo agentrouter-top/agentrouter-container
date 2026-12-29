@@ -57,7 +57,7 @@ export function hasExpandedRepoSubfolders(buckets, repoId, isNodeExpandedForRepo
 export function createRepoTreeRenderer({
   getDoc, getWin, getRailMountEl, repoFolderToggleState, expandedOverflowFolders,
   isNodeExpandedForRepo, setFolderKeyExpanded, collapseAllSubfolders,
-  getLastRenderedBuckets, setLastRenderedBuckets, getDownloadingLatestBundle, setDownloadingLatestBundle,
+  getLastRenderedBuckets, setLastRenderedBuckets, getDownloadingLatestBundle, setDownloadingLatestBundle, getLatestBundleCollapsed = () => false, setLatestBundleCollapsed = null,
   bumpInteractRev, renderRail, renderZeroMatch, dndSelection, treeCrud = null,
   onSelectRepo = null, onSelectLeftTab = null, onSelectFile = null, onArchiveRepo = null,
   onStartZeroFile = null, onOpenConfirmPopover = null, onShowToast = null, fetchImpl = null,
@@ -345,7 +345,7 @@ export function createRepoTreeRenderer({
         for (const bucketNode of visibleBuckets) {
           if (!insertedBundleBar && !q && latestState.latestFiles.length > 0 && (bucketNode.bucket === 'output' || bucketNode.bucket === 'final')) {
             insertedBundleBar = true
-            treeChildren.push(createRailLatestBundleBar({ doc: d, h, repoId: repo.id, repoTitle: repoTitleText, latestCount: latestState.latestFiles.length, isBusy: getDownloadingLatestBundle(), fetchImpl, win: getWin(), onShowToast, onSetBusy: (busy) => { setDownloadingLatestBundle(busy); bumpInteractRev(); renderRail({ force: true }) } }))
+            treeChildren.push(createRailLatestBundleBar({ doc: d, h, repoId: repo.id, repoTitle: repoTitleText, latestCount: latestState.latestFiles.length, isBusy: getDownloadingLatestBundle(), collapsed: Boolean(getLatestBundleCollapsed?.()), fetchImpl, win: getWin(), onShowToast, onSetBusy: (busy) => { setDownloadingLatestBundle(busy); bumpInteractRev(); renderRail({ force: true }) }, onToggleCollapsed: (next) => { setLatestBundleCollapsed?.(next); bumpInteractRev(); renderRail({ force: true }) } }))
           }
           treeChildren.push(renderRepoFolderBranch(d, repo.id, bucketNode, 0, q, activeFileId, selectedSet, latestState, false))
         }

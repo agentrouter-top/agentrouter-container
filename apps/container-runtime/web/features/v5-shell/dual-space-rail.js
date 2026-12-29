@@ -14,6 +14,7 @@ import {
   createRepoTreeRenderer, formatTooltipPath, subtreeContainsFile, TREE_LEAF_PAGE_LIMIT,
 } from './dual-space-rail-tree.js'
 import { isArchivedHistoryFolderName } from './latest-bundle-helper.js'
+import { readRailLatestBundleCollapsed, writeRailLatestBundleCollapsed } from './latest-bundle-rail-bar.js'
 import { renderPersonalRailListBody } from './personal-space-view.js'
 import {
   buildPersonalFolderTreeNodes, computeFilesFastSignature, filterPersonalSpaceData,
@@ -54,6 +55,7 @@ export function createDualSpaceRailController({
 
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win) || getDoc()?.defaultView || null
+  let railLatestBundleCollapsed = readRailLatestBundleCollapsed(getWin())
 
   function isNodeExpandedForRepo(repoId, folderNode, q, activeFileId) {
     if (q) return true
@@ -128,6 +130,8 @@ export function createDualSpaceRailController({
     setLastRenderedBuckets: (next) => { lastRenderedBuckets = next },
     getDownloadingLatestBundle: () => downloadingLatestBundle,
     setDownloadingLatestBundle: (busy) => { downloadingLatestBundle = busy },
+    getLatestBundleCollapsed: () => railLatestBundleCollapsed,
+    setLatestBundleCollapsed: (next) => { railLatestBundleCollapsed = Boolean(next); writeRailLatestBundleCollapsed(railLatestBundleCollapsed, getWin()) },
     bumpInteractRev: () => { railInteractRev += 1 },
     renderRail, renderZeroMatch, dndSelection, treeCrud,
     onSelectRepo, onSelectLeftTab, onSelectFile, onArchiveRepo, onStartZeroFile,
@@ -194,7 +198,7 @@ export function createDualSpaceRailController({
         }).join(',')
       : ''
     const artSig = Array.isArray(state.previewArtifacts) ? `${state.previewArtifacts.length}:${state.previewArtifacts.map((a) => `${a?.id || ''}:${a?.status || ''}:${a?.includeInPack ? 1 : 0}`).join(',')}` : '0'
-    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${activePreviewId}|${reposSig}|${updatedSig}|${filesSig}|${artSig}|${downloadingLatestBundle ? 1 : 0}|${activePersonalFolder || ''}|${u1.valText}:${u1.fillPct}:${u1.tone}|${selSig}|${editingKey}|${extExpSig}|${railInteractRev}`
+    const nextRailSig = `${isPersonal ? 1 : 0}|${state.railCollapsed ? 1 : 0}|${rawQuery}|${activePreviewId}|${reposSig}|${updatedSig}|${filesSig}|${artSig}|${downloadingLatestBundle ? 1 : 0}:${railLatestBundleCollapsed ? 1 : 0}|${activePersonalFolder || ''}|${u1.valText}:${u1.fillPct}:${u1.tone}|${selSig}|${editingKey}|${extExpSig}|${railInteractRev}`
     if (!force && nextRailSig === lastRailSig && railMountEl.childNodes?.length > 0) return false
     lastRailSig = nextRailSig
     lastRenderedEditingKey = editingKey
