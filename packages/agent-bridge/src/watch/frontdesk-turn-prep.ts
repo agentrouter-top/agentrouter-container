@@ -370,36 +370,61 @@ export async function prepareFrontdeskPromptAndContext(
     onWarn: (event, fields) => ctx.log('WARN', event, { projectId: project.id, ...fields }),
   })
 
-  // 3. Build lane-specific prompt (inject Cloud Rolling Handoff Memory on multi-machine cold handoff!)
-  const customInstructions = await loadCustomInstructions(ctx)
-  let handoffContext: HandoffContextResponse | null = preloadedHandoffContext
+  // 3. Build lane-specific prompt (fetch custom instructions, cold handoff memory, and IM contact in parallel!)
   const isColdHandoff =
-    !handoffContext &&
+    !preloadedHandoffContext &&
     !currentConversationId &&
     slashBatch.controlCommand?.command !== 'clear' &&
     (state.lastHandledSeq > 0 || (claimedProject.handoffSummarySeq ?? 0) > 0)
-  if (isColdHandoff && typeof ctx.client.getHandoffContext === 'function') {
-    try {
-      handoffContext = await ctx.client.getHandoffContext(project.id)
-      if (handoffContext) {
-        ctx.log('INFO', 'cold_handoff_context_loaded', {
-          projectId: project.id,
-          lane,
-          sessionEpoch: handoffContext.sessionEpoch,
-          summarySeq: handoffContext.handoffSummarySeq,
-          recentTurns: handoffContext.recentTurns.length,
-          spaceFiles: handoffContext.spaceManifest.length,
-          unresolvedAnnotations: handoffContext.unresolvedAnnotations.length,
-        })
-      }
-    } catch (err) {
-      ctx.log('WARN', 'cold_handoff_context_failed', {
-        projectId: project.id,
-        lane,
-        error: err instanceof Error ? err.message : String(err),
+  const resolvedSender = !compactSeedPromptText
+    ? resolveTurnSenderFromInputs({
+        projectId: claimedProject.id,
+        ownerSubject: claimedProject.subject,
+        newCustomerEvents,
+        meshItems: injectedMeshItems,
       })
-    }
-  }
+    : null
+  const [customInstructions, fetchedHandoffContext, matchedContact] = await Promise.all([
+    loadCustomInstructions(ctx),
+    isColdHandoff && typeof ctx.client.getHandoffContext === 'function'
+      ? ctx.client
+          .getHandoffContext(project.id)
+          .then((res) => {
+            if (res) {
+              ctx.log('INFO', 'cold_handoff_context_loaded', {
+                projectId: project.id,
+                lane,
+                sessionEpoch: res.sessionEpoch,
+                summarySeq: res.handoffSummarySeq,
+                recentTurns: res.recentTurns.length,
+                spaceFiles: res.spaceManifest.length,
+                unresolvedAnnotations: res.unresolvedAnnotations.length,
+              })
+            }
+            return res
+          })
+          .catch((err) => {
+            ctx.log('WARN', 'cold_handoff_context_failed', {
+              projectId: project.id,
+              lane,
+              error: err instanceof Error ? err.message : String(err),
+            })
+            return null
+          })
+      : Promise.resolve(null),
+    resolvedSender && ctx.client.baseUrl
+      ? listBridgeImContacts(
+          ctx.client,
+          claimedProject.id,
+          { contactUri: resolvedSender.senderUri, includeBlocked: true, limit: 1 },
+          { fetchImpl: ctx.fetchImpl, requestTimeoutMs: 5_000 },
+        )
+          .then((res) => res.contacts[0] ?? null)
+          .catch(() => null)
+      : Promise.resolve(null),
+  ])
+  const handoffContext: HandoffContextResponse | null =
+    preloadedHandoffContext ?? fetchedHandoffContext
 
   let promptText: string
   let promptFile: string
@@ -463,36 +488,14 @@ export async function prepareFrontdeskPromptAndContext(
   }
 
   let imContextEval: ReturnType<ImSenderContextTracker['evaluate']> = null
-  if (!compactSeedPromptText) {
-    const resolvedSender = resolveTurnSenderFromInputs({
+  if (resolvedSender) {
+    const senderCtx = buildImSenderContextFromContact(resolvedSender, matchedContact)
+    imContextEval = ctx.imContextTracker.evaluate({
       projectId: claimedProject.id,
-      ownerSubject: claimedProject.subject,
-      newCustomerEvents,
-      meshItems: injectedMeshItems,
+      isResuming: Boolean(currentConversationId),
+      context: senderCtx,
+      extraSecrets: ctx.secretsToRedact,
     })
-    if (resolvedSender) {
-      let matchedContact = null
-      if (ctx.client.baseUrl) {
-        try {
-          const contactRes = await listBridgeImContacts(
-            ctx.client,
-            claimedProject.id,
-            { contactUri: resolvedSender.senderUri, includeBlocked: true, limit: 1 },
-            { fetchImpl: ctx.fetchImpl, requestTimeoutMs: 5_000 },
-          )
-          matchedContact = contactRes.contacts[0] ?? null
-        } catch {
-          // Best-effort contact lookup; never blocks turn execution
-        }
-      }
-      const senderCtx = buildImSenderContextFromContact(resolvedSender, matchedContact)
-      imContextEval = ctx.imContextTracker.evaluate({
-        projectId: claimedProject.id,
-        isResuming: Boolean(currentConversationId),
-        context: senderCtx,
-        extraSecrets: ctx.secretsToRedact,
-      })
-    }
   }
 
   if (compactSeedPromptText) {

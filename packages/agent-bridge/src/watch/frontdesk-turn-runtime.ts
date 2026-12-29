@@ -9,6 +9,7 @@ import {
 } from '../sidecar/coord-discipline.ts'
 import type { FrontdeskTurnParams, WatchDaemonContext } from './daemon-context.ts'
 import { evaluateWatchRuntimeEntitlement } from './entitlements-effort.ts'
+import { tryHandleInstantFirstTurnGreeting } from './instant-greeting-runtime.ts'
 import {
   handleFrontdeskSlashAndRatingControls,
   prepareFrontdeskPromptAndContext,
@@ -191,6 +192,23 @@ export async function executeFrontdeskOrSingleTurn(
       (reason === 'platform_reply' &&
         preTurnReplies.length > 0 &&
         preTurnReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only'))
+
+    // 1a. Zero-LLM instant greeting fastpath for brand-new pure greetings (saves ~30s cold boot + 0 tokens)
+    const handledInstantGreeting = await tryHandleInstantFirstTurnGreeting(ctx, {
+      params,
+      claimedProject: claimed.project,
+      lane,
+      currentConversationId,
+      compactSeedPromptText,
+      slashBatch,
+      effectiveSlashDirective,
+      preTurnReplies,
+      turnSandboxDir,
+      startedAt,
+    })
+    if (handledInstantGreeting) {
+      return
+    }
 
     // 1b. Instant <1s Coordinator Receipt strictly AFTER claim + quota pass
     if (!suppressInternalReplyStage) {
