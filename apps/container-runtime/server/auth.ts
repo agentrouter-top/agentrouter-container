@@ -4,6 +4,7 @@ import { promisify } from 'node:util'
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
 import type { WorkspaceAccess } from '@agentrouter-top/container-protocol'
 import type { AuthMode, OidcConfig } from './config.ts'
+import { sanitizeOidcReturnTo } from './domains/auth/oidc-helpers.ts'
 import { HttpError } from './errors.ts'
 
 const scryptAsync = promisify(scrypt)
@@ -73,6 +74,7 @@ interface OidcTransactionPayload {
   state: string
   verifier: string
   redirectUri: string
+  returnTo?: string
   exp: number
 }
 
@@ -577,13 +579,29 @@ export class AuthService {
     }
   }
 
-  async buildOidcLoginRedirect(req: IncomingMessage): Promise<{ redirectUrl: string; setCookie: string }> {
+  clearOidcTransactionCookieHeader(): string {
+    const parts = [
+      `${OIDC_TX_COOKIE_NAME}=`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=0',
+    ]
+    if (this.cookieSecure) parts.push('Secure')
+    return parts.join('; ')
+  }
+
+  async buildOidcLoginRedirect(
+    req: IncomingMessage,
+    returnTo?: string | null,
+  ): Promise<{ redirectUrl: string; setCookie: string; returnTo: string }> {
     if (this.authMode !== 'oidc' || !this.oidc?.clientId) {
       throw new HttpError(400, 'oidc_login_unavailable', 'OIDC interactive login is not configured')
     }
     const discovery = await this.getDiscovery()
     const baseUrl = this.resolvePublicBaseUrl(req)
     const redirectUri = `${baseUrl}/api/container/v1/auth/oidc/callback`
+    const safeReturnTo = sanitizeOidcReturnTo(returnTo)
     const state = randomBytes(16).toString('base64url')
     const verifier = randomBytes(32).toString('base64url')
     const challenge = createHash('sha256').update(verifier).digest('base64url')
@@ -602,6 +620,7 @@ export class AuthService {
         state,
         verifier,
         redirectUri,
+        returnTo: safeReturnTo,
         exp: Math.floor(Date.now() / 1000) + 600,
       } satisfies OidcTransactionPayload,
       this.sessionSecret,
@@ -615,14 +634,14 @@ export class AuthService {
     ]
     if (this.cookieSecure) parts.push('Secure')
 
-    return { redirectUrl: authUrl.toString(), setCookie: parts.join('; ') }
+    return { redirectUrl: authUrl.toString(), setCookie: parts.join('; '), returnTo: safeReturnTo }
   }
 
   async handleOidcCallback(
     req: IncomingMessage,
     code: string,
     state: string,
-  ): Promise<{ setCookies: string[] }> {
+  ): Promise<{ setCookies: string[]; returnTo: string }> {
     if (this.authMode !== 'oidc' || !this.oidc?.clientId) {
       throw new HttpError(400, 'oidc_login_unavailable', 'OIDC callback is not configured')
     }
@@ -658,9 +677,10 @@ export class AuthService {
       throw new HttpError(401, 'oidc_missing_token', 'OIDC token endpoint did not return a JWT')
     }
     const verified = await this.verifyOidcJwt(jwt)
-    const clearTx = `${OIDC_TX_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${this.cookieSecure ? '; Secure' : ''}`
+    const clearTx = this.clearOidcTransactionCookieHeader()
     return {
       setCookies: [this.createSessionCookieHeader(verified.subject, verified.name), clearTx],
+      returnTo: sanitizeOidcReturnTo(tx.returnTo),
     }
   }
 
