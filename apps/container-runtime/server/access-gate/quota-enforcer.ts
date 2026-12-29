@@ -14,6 +14,8 @@ import {
   utcDayKey,
   utcDayStartIso,
   type AiAccessEvaluation,
+  type ExternalFundingResolver,
+  type FundingStatusResult,
   type GateBlockedEventFields,
   type GateRuntimeMeta,
   type TurnGateCheckInput,
@@ -25,6 +27,30 @@ export interface QuotaEnforcerDeps {
   runtimeMeta: GateRuntimeMeta
   allowlistSet: ReadonlySet<string>
   logGateBlocked: (fields: GateBlockedEventFields) => Promise<void>
+  resolveExternalFunding?: ExternalFundingResolver | null
+}
+
+/**
+ * Resolve effective funding status combining local PG credit/subscription records with
+ * optional external billing authority (e.g. Store `platform_shared` active monthly pass / pool).
+ */
+export async function resolveEffectiveFundingStatus(
+  queryable: Pool | PoolClient,
+  subject: string,
+  projectId: string,
+  isGuest = false,
+  resolveExternalFunding?: ExternalFundingResolver | null,
+): Promise<FundingStatusResult> {
+  const local = await hasFundedBalanceOrActiveSubscription(queryable, subject, projectId)
+  if ((local.hasCreditBalance || local.hasActiveSubscription) || !resolveExternalFunding) {
+    return local
+  }
+  const external = await resolveExternalFunding({ subject, projectId, isGuest }).catch(() => null)
+  if (!external) return local
+  return {
+    hasCreditBalance: local.hasCreditBalance || Boolean(external.hasCreditBalance),
+    hasActiveSubscription: local.hasActiveSubscription || Boolean(external.hasActiveSubscription),
+  }
 }
 
 export async function enforceDailyQuotasAndSiteBudget(
@@ -33,28 +59,48 @@ export async function enforceDailyQuotasAndSiteBudget(
   access: AiAccessEvaluation,
   now: Date,
 ): Promise<void> {
-  const { pool, config, runtimeMeta, allowlistSet, logGateBlocked } = deps
+  const { pool, config, runtimeMeta, allowlistSet, logGateBlocked, resolveExternalFunding } = deps
   const dayStart = utcDayStartIso(now)
   const resetsAt = nextUtcDayStartIso(now)
 
-  // Tier 2a: Per-account daily billable token cap.
-  // Free-trial cap (`dailyAccountTokenCap`) applies ONLY to unfunded free-trial accounts.
-  // Operators and allowlisted accounts are exempt from per-account caps; accounts with positive
-  // credit balance (> 0) or an active paid/monthly subscription are exempt from the free-trial
-  // cap and only bounded if an explicit `paidDailyAccountTokenCap` (> 0) is configured.
-  const freeAccountCap = config.dailyAccountTokenCap
-  const paidAccountCap = config.paidDailyAccountTokenCap ?? 0
-  if (freeAccountCap > 0 || paidAccountCap > 0) {
-    const isPrivileged =
+  // Memoize privileged & funded checks once per turn so Tier 2a and Tier 2b share identical semantics
+  // without issuing duplicate DB or Store queries.
+  let cachedPrivileged: boolean | undefined
+  const resolveIsPrivileged = async (): Promise<boolean> => {
+    if (cachedPrivileged !== undefined) return cachedPrivileged
+    cachedPrivileged =
       input.isOperator ||
       access.reason === 'operator' ||
       access.allowlisted ||
       (await isAllowlistedSubject(allowlistSet, input.subject, input.isGuest, pool)) ||
       (await isDailyTokenCapExemptOverride(pool, input.subject))
+    return cachedPrivileged
+  }
 
-    if (!isPrivileged) {
-      const funding = await hasFundedBalanceOrActiveSubscription(pool, input.subject, input.projectId)
-      const isFunded = funding.hasCreditBalance || funding.hasActiveSubscription
+  let cachedFunded: boolean | undefined
+  const resolveIsFunded = async (): Promise<boolean> => {
+    if (cachedFunded !== undefined) return cachedFunded
+    const funding = await resolveEffectiveFundingStatus(
+      pool,
+      input.subject,
+      input.projectId,
+      input.isGuest,
+      resolveExternalFunding,
+    )
+    cachedFunded = funding.hasCreditBalance || funding.hasActiveSubscription
+    return cachedFunded
+  }
+
+  // Tier 2a: Per-account daily billable token cap.
+  // Free-trial cap (`dailyAccountTokenCap`) applies ONLY to unfunded free-trial accounts.
+  // Operators and allowlisted accounts are exempt from per-account caps; accounts with positive
+  // credit balance (> 0) or an active paid/monthly subscription/pool are exempt from the free-trial
+  // cap and only bounded if an explicit `paidDailyAccountTokenCap` (> 0) is configured.
+  const freeAccountCap = config.dailyAccountTokenCap
+  const paidAccountCap = config.paidDailyAccountTokenCap ?? 0
+  if (freeAccountCap > 0 || paidAccountCap > 0) {
+    if (!(await resolveIsPrivileged())) {
+      const isFunded = await resolveIsFunded()
       const effectiveAccountCap = isFunded ? paidAccountCap : freeAccountCap
       if (effectiveAccountCap > 0) {
         const accUsageRes = await pool.query(
@@ -92,39 +138,53 @@ export async function enforceDailyQuotasAndSiteBudget(
     }
   }
 
-  // Tier 2b: Per-project daily turn cap
-  if (config.dailyProjectTurnCap > 0) {
-    const projTurnsRes = await pool.query(
-      `SELECT COUNT(*)::int AS turns
-       FROM project_events
-       WHERE project_id = $1
-         AND actor_role = 'customer'
-         AND payload->>'kind' IN ('text', 'annotation_batch')
-         AND created_at >= $2::timestamptz`,
-      [input.projectId, dayStart],
-    )
-    const turns = Number(projTurnsRes.rows[0]?.turns ?? 0)
-    if (turns >= config.dailyProjectTurnCap) {
-      await logGateBlocked({
-        code: 'DAILY_QUOTA_EXCEEDED',
-        status: 429,
-        subjectId: input.subject,
-        projectId: input.projectId,
-        scope: 'project_turns',
-        current: turns,
-        limit: config.dailyProjectTurnCap,
-      })
-      throw new HttpError(
-        429,
-        'DAILY_QUOTA_EXCEEDED',
-        '当前项目今日对话轮次已达上限，将于明日 UTC 00:00 自动重置。',
-        {
-          scope: 'project_turns',
-          used: turns,
-          cap: config.dailyProjectTurnCap,
-          resetsAt,
-        },
-      )
+  // Tier 2b: Per-project daily turn cap.
+  // Mirrors Tier 2a: privileged accounts (operators/allowlist/override) are exempt; funded or
+  // subscribed accounts (including Store `platform_shared` monthly pass/active pool) use
+  // `paidDailyProjectTurnCap` (default 0 = unlimited), while unfunded free-trial accounts remain
+  // bounded by `dailyProjectTurnCap`.
+  const freeProjectTurnCap = config.dailyProjectTurnCap
+  const paidProjectTurnCap = config.paidDailyProjectTurnCap ?? 0
+  if (freeProjectTurnCap > 0 || paidProjectTurnCap > 0) {
+    if (!(await resolveIsPrivileged())) {
+      const isFunded = await resolveIsFunded()
+      const effectiveProjectTurnCap = isFunded ? paidProjectTurnCap : freeProjectTurnCap
+      if (effectiveProjectTurnCap > 0) {
+        const projTurnsRes = await pool.query(
+          `SELECT COUNT(*)::int AS turns
+           FROM project_events
+           WHERE project_id = $1
+             AND actor_role = 'customer'
+             AND payload->>'kind' IN ('text', 'annotation_batch')
+             AND created_at >= $2::timestamptz`,
+          [input.projectId, dayStart],
+        )
+        const turns = Number(projTurnsRes.rows[0]?.turns ?? 0)
+        if (turns >= effectiveProjectTurnCap) {
+          await logGateBlocked({
+            code: 'DAILY_QUOTA_EXCEEDED',
+            status: 429,
+            subjectId: input.subject,
+            projectId: input.projectId,
+            scope: 'project_turns',
+            current: turns,
+            limit: effectiveProjectTurnCap,
+            reason: isFunded ? 'paid_daily_project_turn_cap' : 'free_trial_daily_project_turn_cap',
+          })
+          throw new HttpError(
+            429,
+            'DAILY_QUOTA_EXCEEDED',
+            '当前项目今日对话轮次已达上限，将于明日 UTC 00:00 自动重置。',
+            {
+              scope: 'project_turns',
+              tier: isFunded ? 'paid' : 'free_trial',
+              used: turns,
+              cap: effectiveProjectTurnCap,
+              resetsAt,
+            },
+          )
+        }
+      }
     }
   }
 
@@ -189,6 +249,7 @@ export async function evaluateDailyCapForLane(
   isGuest: boolean,
   isOperator: boolean,
   queryable: Pool | PoolClient,
+  resolveExternalFunding?: ExternalFundingResolver | null,
 ): Promise<{
   effectiveCap: number
   used: number
@@ -207,7 +268,13 @@ export async function evaluateDailyCapForLane(
   if (isPrivileged) {
     return { effectiveCap: 0, used: 0, isFunded: true, isPrivileged: true }
   }
-  const funding = await hasFundedBalanceOrActiveSubscription(queryable, subject, projectId)
+  const funding = await resolveEffectiveFundingStatus(
+    queryable,
+    subject,
+    projectId,
+    isGuest,
+    resolveExternalFunding,
+  )
   const isFunded = funding.hasCreditBalance || funding.hasActiveSubscription
   const effectiveCap = isFunded ? paidAccountCap : freeAccountCap
   if (effectiveCap <= 0) {

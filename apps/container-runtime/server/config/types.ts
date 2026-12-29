@@ -72,6 +72,7 @@ export interface AiAccessGateConfig {
   dailyAccountTokenCap: number
   paidDailyAccountTokenCap?: number
   dailyProjectTurnCap: number
+  paidDailyProjectTurnCap?: number
   globalDailyTokenCap: number
 }
 

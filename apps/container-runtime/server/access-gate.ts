@@ -7,7 +7,6 @@ import type { AiAccessGateConfig } from './config.ts'
 import { HttpError } from './errors.ts'
 import {
   evaluateAiAccess,
-  hasFundedBalanceOrActiveSubscription,
   hasRealPaidCashBalance,
 } from './access-gate/entitlement-queries.ts'
 import { GateEventAuditTracker, HttpErrorRingBuffer } from './access-gate/event-audit.ts'
@@ -19,11 +18,14 @@ import {
 import {
   enforceDailyQuotasAndSiteBudget,
   evaluateDailyCapForLane,
+  resolveEffectiveFundingStatus,
 } from './access-gate/quota-enforcer.ts'
 import { TurnConcurrencyAndRateLimiter } from './access-gate/rate-limiter.ts'
 import {
   isSimulatedLedgerKey,
   type AiAccessEvaluation,
+  type ExternalFundingResolver,
+  type FundingStatusResult,
   type GateEventPersistenceOptions,
   type GateRuntimeMeta,
   type RecentGateMemoryStats,
@@ -35,6 +37,8 @@ export {
   HttpErrorRingBuffer,
   isSimulatedLedgerKey,
   type AiAccessEvaluation,
+  type ExternalFundingResolver,
+  type FundingStatusResult,
   type GateEventPersistenceOptions,
   type RecentGateMemoryStats,
   type RedeemInviteResult,
@@ -46,6 +50,7 @@ export class AiAccessGateService {
   private readonly config: AiAccessGateConfig
   private readonly runtimeMeta: GateRuntimeMeta
   private readonly allowlistSet: Set<string>
+  private externalFundingResolver: ExternalFundingResolver | null = null
   private readonly audit: GateEventAuditTracker
   private readonly limiter: TurnConcurrencyAndRateLimiter
 
@@ -122,12 +127,23 @@ export class AiAccessGateService {
     return hasRedeemedInvite(this.pool, subject)
   }
 
+  setExternalFundingResolver(resolver: ExternalFundingResolver | null): void {
+    this.externalFundingResolver = resolver
+  }
+
   hasFundedBalanceOrActiveSubscription(
     subject: string,
     projectId: string,
     queryable: Pool | PoolClient = this.pool,
-  ): Promise<{ hasCreditBalance: boolean; hasActiveSubscription: boolean }> {
-    return hasFundedBalanceOrActiveSubscription(queryable, subject, projectId)
+    isGuest = false,
+  ): Promise<FundingStatusResult> {
+    return resolveEffectiveFundingStatus(
+      queryable,
+      subject,
+      projectId,
+      isGuest,
+      this.externalFundingResolver,
+    )
   }
 
   evaluateAccess(params: {
@@ -264,6 +280,7 @@ export class AiAccessGateService {
         runtimeMeta: this.runtimeMeta,
         allowlistSet: this.allowlistSet,
         logGateBlocked: (fields) => this.audit.logGateBlocked(fields),
+        resolveExternalFunding: this.externalFundingResolver,
       },
       input,
       access,
@@ -293,6 +310,7 @@ export class AiAccessGateService {
       isGuest,
       isOperator,
       queryable,
+      this.externalFundingResolver,
     )
   }
 
@@ -308,6 +326,7 @@ export class AiAccessGateService {
       dailyAccountTokenCap: this.config.dailyAccountTokenCap,
       paidDailyAccountTokenCap: this.config.paidDailyAccountTokenCap ?? 0,
       dailyProjectTurnCap: this.config.dailyProjectTurnCap,
+      paidDailyProjectTurnCap: this.config.paidDailyProjectTurnCap ?? 0,
       globalDailyTokenCap: this.config.globalDailyTokenCap,
     }
   }

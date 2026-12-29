@@ -64,6 +64,17 @@ export interface RecentGateMemoryStats {
   skippedByCode: Record<string, number>
 }
 
+export interface FundingStatusResult {
+  hasCreditBalance: boolean
+  hasActiveSubscription: boolean
+}
+
+export type ExternalFundingResolver = (params: {
+  subject: string
+  projectId: string
+  isGuest?: boolean
+}) => Promise<FundingStatusResult | null>
+
 export interface GateBlockedEventFields {
   code: string
   status: number

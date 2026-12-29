@@ -160,6 +160,42 @@ export function createContainerRuntimeServer(options: {
         coalesceMs: config.accessGateEventCoalesceMs,
       },
     )
+  if (
+    typeof accessGate?.setExternalFundingResolver === 'function' &&
+    store?.billingAuthority &&
+    store.billingAuthority.mode !== 'standalone' &&
+    typeof store.billingAuthority.getBillingSnapshot === 'function'
+  ) {
+    accessGate.setExternalFundingResolver(async ({ subject, projectId, isGuest }) => {
+      if (!subject || isGuest) return null
+      let billingAccountId: string | null = null
+      if (projectId && typeof store.pool?.query === 'function') {
+        const pRes = await store.pool
+          .query(`SELECT billing_account_id FROM projects WHERE id = $1 LIMIT 1`, [projectId])
+          .catch(() => null)
+        billingAccountId = pRes?.rows?.[0]?.billing_account_id
+          ? String(pRes.rows[0].billing_account_id)
+          : null
+      }
+      const snap = await store.billingAuthority.getBillingSnapshot(subject, {
+        isGuest: Boolean(isGuest),
+        billingAccountId,
+      })
+      const nowMs = Date.now()
+      const hasActivePool = (snap.pools ?? []).some((p) => {
+        if (Number(p.remainingAmount ?? 0) <= 0) return false
+        if (p.expiresAt) {
+          const expMs = Date.parse(p.expiresAt)
+          if (Number.isFinite(expMs) && expMs <= nowMs) return false
+        }
+        return true
+      })
+      return {
+        hasCreditBalance: Number(snap.wallet?.effectiveTotalBalancePoints ?? 0) > 0,
+        hasActiveSubscription: Boolean(snap.activePlan) || hasActivePool,
+      }
+    })
+  }
   const businessSyncReporter =
     options.businessSyncReporter ?? new StoreBusinessSyncReporter(store.pool, config)
   const activeSseCleanups = new Set<SseCleanupFn>()
