@@ -244,6 +244,8 @@ export class AgentWatchDaemon {
       platformReplyCursor: 0,
       platformReplyCursorInitialized: false,
       platformReplySseSubscription: null,
+      platformReplyScopedMode: false,
+      projectSignalSseSubscriptions: new Map(),
       lastUsageCatchupSweepAt: 0,
       usageCatchupCursorIndex: 0,
       workerLaunchQueue: Promise.resolve(),
@@ -644,7 +646,10 @@ export class AgentWatchDaemon {
   }
 
   isPlatformReplySseActive(): boolean {
-    return this.rt.platformReplySseSubscription !== null
+    return (
+      this.rt.platformReplySseSubscription !== null ||
+      this.rt.projectSignalSseSubscriptions.size > 0
+    )
   }
 
   getPlatformReplyCursor(): number {

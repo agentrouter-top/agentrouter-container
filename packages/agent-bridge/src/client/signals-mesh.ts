@@ -59,10 +59,14 @@ export async function listSignals(
   if (query.projectId) params.set('projectId', query.projectId)
   if (query.limit !== undefined) params.set('limit', String(query.limit))
   const qs = params.toString()
+  const scopedProjectId = typeof query.projectId === 'string' ? query.projectId.trim() : ''
   return transport.requestJson(
     'GET',
     `/api/bridge/v1/signals${qs ? `?${qs}` : ''}`,
     ProtocolListPlatformSignalsResponseSchema,
+    undefined,
+    undefined,
+    scopedProjectId ? { 'X-Bridge-Project-Id': scopedProjectId } : undefined,
   )
 }
 
@@ -245,12 +249,14 @@ export async function streamSignals(
   }
   if (options.projectId) params.set('projectId', options.projectId)
 
+  const scopedProjectId = typeof options.projectId === 'string' ? options.projectId.trim() : ''
   const url = `${transport.baseUrl}/api/bridge/v1/signals/stream?${params.toString()}`
   const response = await transport.fetchImpl(url, {
     method: 'GET',
     headers: transport.headers({
       Accept: 'text/event-stream',
       'Last-Event-ID': String(afterSeq),
+      ...(scopedProjectId ? { 'X-Bridge-Project-Id': scopedProjectId } : {}),
     }),
     signal: options.signal,
   })
