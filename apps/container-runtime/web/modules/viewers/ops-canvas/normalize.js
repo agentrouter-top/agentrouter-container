@@ -5,7 +5,7 @@ import {
   DELEGATION_LEVEL_LABELS,
   resolveOpsApprovalSummary,
 } from '../../cards.js'
-import { isMiniprogramDevopsMode, normalizeMiniprogramOpsData } from './miniprogram-ops-panel.js'
+import { isMiniprogramDevopsMode, normalizeMiniprogramOpsData } from './miniprogram-ops-normalize.js'
 import {
   PROBE_TYPE_META,
   buildEvidenceEntries,
@@ -271,7 +271,7 @@ export function normalizeOpsCanvasData(ctx = {}, rawArtifact = null) {
     },
     vendors,
     routeDiff: {
-      summary: String(rawDiff.summary || (isMiniprogramDevops ? '待生成变更清单（涉及目标服务 / 小程序版本）' : '待运维团队生成拟变更路由 Diff')),
+      summary: String(rawDiff.summary || (isMiniprogramDevops ? '待生成变更清单（涉及网页 / 小程序 / 小游戏 / 目标服务版本）' : '待运维团队生成拟变更路由 Diff')),
       before: rawDiff.before || null,
       after: rawDiff.after || null,
       diffLines,
@@ -295,7 +295,7 @@ export function normalizeOpsCanvasData(ctx = {}, rawArtifact = null) {
     },
     approval: {
       cardId: gateCardId,
-      title: gateCard?.title || (isMiniprogramDevops ? '小程序发布与服务器变更审批门禁' : '供给路由变更审批门禁'),
+      title: gateCard?.title || (isMiniprogramDevops ? '小工坊发布与服务器变更审批门禁' : '供给路由变更审批门禁'),
       summary: resolveOpsApprovalSummary({
         approvalStatus,
         rawSummary: gateCard?.summary || '',

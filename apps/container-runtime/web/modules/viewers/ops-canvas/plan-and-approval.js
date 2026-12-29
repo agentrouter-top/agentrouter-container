@@ -130,7 +130,7 @@ export function renderApprovalGatePanel({ data, viewState, getCurrentCtx, isDest
         ? data.approval.isRecoveredUpstream
           ? '上游探针已恢复正常，原待审批处置方案已自动归档失效。'
           : isMp
-            ? '以下为本次小程序/服务器变更审批留痕摘要：'
+            ? '以下为本次小工坊发布/服务器变更审批留痕摘要：'
             : '以下为本次受审计执行与留痕摘要：'
         : isMp
           ? '请核对变更范围、目标版本与强制回滚命令，填写审批备注后决定是否放行。'
@@ -149,7 +149,7 @@ export function renderApprovalGatePanel({ data, viewState, getCurrentCtx, isDest
         'div',
         'ops-waiting-notice',
         isMp
-          ? '只读巡检与体验版二维码预览随时可用；当涉及正式上传或服务器变更时，专才将提交审批门禁卡。'
+          ? '只读巡检、Web/H5 预览与体验版二维码随时可用；当涉及正式上传或服务器变更时，专才将提交审批门禁卡。'
           : '等待协作专才完成取证并提交审批门禁卡后即可执行审批。',
       ),
     )
