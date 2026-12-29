@@ -8,6 +8,7 @@ import type { WatchDaemonContext } from './daemon-context.ts'
 import { listActiveDrainingProjects } from './drain.ts'
 import type { FrontdeskEvalOutcome } from './frontdesk-eval-runtime.ts'
 import { ensureAgentProfileSynced, ensureCatalogLoaded } from './profile-lease-runtime.ts'
+import { ensureRecipeSkillsSynced } from './recipe-skills-sync.ts'
 import {
   ensureSseSubscription,
   pollPlatformRepliesOnce,
@@ -55,6 +56,7 @@ export async function runWatchPollOnce(
 
   await ensureAgentProfileSynced(ctx)
   await ensureCatalogLoaded(ctx)
+  await ensureRecipeSkillsSynced(ctx)
   const preFlushDrainingProjects = await listActiveDrainingProjects(
     ctx.config.workDir,
     ctx.processPid,

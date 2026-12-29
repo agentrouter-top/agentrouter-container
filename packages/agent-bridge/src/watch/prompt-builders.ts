@@ -28,6 +28,7 @@ import {
   appendEntitlementNoticeSection,
   resolveFrontdeskUpgradeAdvisorNote,
 } from './entitlements-effort.ts'
+import { formatCustomerServiceGuideHintLine } from './workspace-pack.ts'
 import {
   appendFastGreetingDirectiveSection,
   isTrivialGreetingTurn,
@@ -477,6 +478,8 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
   appendDynamicChatFirstNudgeSection(lines, input.project, input.newCustomerEvents)
   const singleOfficeToolHint = buildBinaryOfficeToolHintLine(input.newCustomerEvents, input.syncResult)
   if (singleOfficeToolHint) lines.push('', singleOfficeToolHint)
+  const singleGuideHint = !isResuming ? formatCustomerServiceGuideHintLine(input.sandboxDir) : null
+  if (singleGuideHint) lines.push('', singleGuideHint)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
     lines.push('', '## Operator Instructions', input.customInstructions.trim())
@@ -618,6 +621,8 @@ export function buildFrontdeskPrompt(
   } else if (effectiveStudioRunning && !isChatFirst) {
     runtimeConstraints.push(`- **Mid-Flight Studio Relay**: Append urgent mid-flight tweaks to \`${notesPath}\`.`)
   }
+  const serviceGuideHint = !isResuming ? formatCustomerServiceGuideHintLine(input.sandboxDir) : null
+  if (serviceGuideHint) runtimeConstraints.push(serviceGuideHint)
   runtimeConstraints.push(
     ...buildFrontdeskAlignmentRhythmLines({ isResuming, isConsultPrePayment, isChatFirst }),
   )

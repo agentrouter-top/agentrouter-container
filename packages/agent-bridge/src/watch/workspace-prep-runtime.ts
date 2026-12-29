@@ -21,6 +21,7 @@ import { hasPendingDispatchFile, readStudioNotes } from './state.ts'
 import { STUDIO_NOTES_FILENAME, type PromptSyncResult } from './types.ts'
 import { isVoiceEventAttachment } from './voice.ts'
 import { ensureCloudWorkspaceAgentsMd } from './workspace-agents-md.ts'
+import { syncRecipeSkillsToWorkDir } from './recipe-skills-sync.ts'
 import { ensureCloudWorkspaceSkills } from './workspace-skills.ts'
 
 export function buildKnownFileNameMap(syncResult: PromptSyncResult): Map<string, string> {
@@ -54,6 +55,18 @@ export async function prepareTurnWorkspace(
   assetLockSha256: string | null
 }> {
   const sandboxOpts = ctx.getSandboxOptions()
+  const activeRecipeId =
+    ctx.rt.agentProfileCache?.recipe?.trim() || ctx.rt.containerCache?.id?.trim() || null
+  const syncSandboxRecipeSkills = async (targetDir: string) => {
+    if (!activeRecipeId) return
+    await syncRecipeSkillsToWorkDir({ workDir: targetDir, recipeId: activeRecipeId }).catch((err) => {
+      ctx.log('WARN', 'sandbox_recipe_skills_sync_failed', {
+        projectId,
+        recipeId: activeRecipeId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    })
+  }
   if (ctx.workspaceMode === 'legacy_sync') {
     const syncResult = await syncProjectSandbox(
       ctx.client,
@@ -61,6 +74,7 @@ export async function prepareTurnWorkspace(
       ctx.config.workDir,
       sandboxOpts,
     )
+    await syncSandboxRecipeSkills(syncResult.sandboxDir)
     return { syncResult, turnTempDir: null, assetLockSha256: null }
   }
 
@@ -94,6 +108,9 @@ export async function prepareTurnWorkspace(
       }),
     ])
   }
+  // Sync site-specific recipe mode & quality-floor skills directly into <sandboxDir>/.agents/skills/
+  // (unconditionally — including under cloud_lock — so relative .agents/skills/<skillName>/SKILL.md exists from cwd=sandboxDir).
+  await syncSandboxRecipeSkills(sandboxDir)
   const assetLockSha256 = lockSync.activeLock?.lockSha256 ?? null
   const turnTempDir = path.join(
     sandboxDir,
