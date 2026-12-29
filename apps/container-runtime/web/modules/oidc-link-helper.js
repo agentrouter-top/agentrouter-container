@@ -133,4 +133,11 @@ export function applyStorefrontBrandDom(doc, def) {
     const n = doc.querySelector?.(s); if (n) n.textContent = t
   }
   doc.querySelector?.('a.sf-brand')?.setAttribute?.('aria-label', `${b} · ${w} 首页`)
+  doc.querySelector?.('#hero-teamwork-stage')?.setAttribute?.('aria-label', `${b} · ${w}，四位专业 Agent 实时协同`)
+  const metaDesc = doc.querySelector?.('meta[name="description"]')
+  if (metaDesc) {
+    const cur = String(metaDesc.getAttribute?.('content') || '')
+    const next = cur ? cur.replace(/^[^·：:]+[·]s*[^：:]+/, `${b} · ${w}`) : `${b} · ${w}`
+    metaDesc.setAttribute?.('content', next)
+  }
 }
