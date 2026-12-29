@@ -288,103 +288,6 @@ export function isLatestDeliverableBundleEvent(events = [], cardId = '', eventSe
   return true
 }
 
-export function buildLatestBundleZipUrl(projectId) {
-  return `/api/container/v1/projects/${encodeURIComponent(String(projectId || ''))}/deliverables/latest-bundle.zip`
-}
-
-export function parseBundleZipFilename(headerValue, fallback = '最新正式送审包.zip') {
-  const raw = String(headerValue || '').trim()
-  if (!raw) return fallback
-  const starMatch = raw.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i)
-  if (starMatch?.[1]) {
-    try {
-      const decoded = decodeURIComponent(starMatch[1].trim().replace(/^["']|["']$/g, ''))
-      const clean = decoded.replace(/[/\\:*?"<>|\r\n]+/g, '_').trim()
-      if (clean) return clean
-    } catch {
-      // fall through
-    }
-  }
-  const plainMatch = raw.match(/filename\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^;\r\n]+))/i)
-  const candidate = (plainMatch?.[1] || plainMatch?.[2] || plainMatch?.[3] || '').trim()
-  if (candidate) {
-    const clean = candidate.replace(/[/\\:*?"<>|\r\n]+/g, '_').trim()
-    if (clean) return clean
-  }
-  return fallback
-}
-
-export async function downloadLatestDeliverablesBundle(
-  projectId,
-  {
-    fetchImpl = null,
-    doc = typeof document !== 'undefined' ? document : null,
-    win = typeof window !== 'undefined' ? window : null,
-    onShowToast = null,
-    fallbackFilename = '最新正式送审包.zip',
-  } = {},
-) {
-  const pid = String(projectId || '').trim()
-  if (!pid) {
-    const err = new Error('当前暂无可打包的工程项目')
-    onShowToast?.(err.message, 'warn')
-    throw err
-  }
-  const fn = fetchImpl || (typeof fetch === 'function' ? fetch : null)
-  if (!fn) {
-    const err = new Error('当前环境暂不支持下载')
-    onShowToast?.(err.message, 'warn')
-    throw err
-  }
-
-  const url = buildLatestBundleZipUrl(pid)
-  const res = await fn(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
-  const ct = res.headers?.get?.('content-type') || ''
-  if (!res.ok) {
-    let msg = `打包下载失败 (${res.status})`
-    if (ct.includes('application/json')) {
-      const data = await res.json().catch(() => null)
-      const m = data?.error?.message || data?.message
-      if (typeof m === 'string' && m.trim()) msg = m.trim()
-    }
-    const err = new Error(msg)
-    err.status = res.status
-    onShowToast?.(msg, 'warn', 3600)
-    throw err
-  }
-
-  const filename = parseBundleZipFilename(res.headers?.get?.('content-disposition'), fallbackFilename)
-  const fileCount = Number(res.headers?.get?.('x-pack-file-count') || 0) || 0
-  const blob =
-    typeof res.blob === 'function'
-      ? await res.blob()
-      : new Blob([await res.arrayBuffer()], { type: 'application/zip' })
-
-  const urlApi = win?.URL || (typeof URL !== 'undefined' ? URL : null)
-  if (doc && urlApi && typeof urlApi.createObjectURL === 'function') {
-    const objectUrl = urlApi.createObjectURL(blob)
-    const link = doc.createElement('a')
-    link.href = objectUrl
-    link.download = filename
-    link.rel = 'noopener noreferrer'
-    link.style.display = 'none'
-    doc.body?.appendChild?.(link)
-    link.click?.()
-    link.remove?.()
-    setTimeout(() => {
-      try {
-        urlApi.revokeObjectURL?.(objectUrl)
-      } catch {
-        // ignore
-      }
-    }, 1500)
-  }
-
-  const countText = fileCount > 0 ? `${fileCount} 份最新定稿` : '最新正式送审包'
-  onShowToast?.(`已打包下载 ${countText}（${filename}）`, 'ok', 3200)
-  return { blob, filename, fileCount, url }
-}
-
 /**
  * Resolves latest-official / superseded-history status for a repo file tree leaf.
  */
@@ -396,49 +299,12 @@ export function resolveRepoLeafLatestFlags(fileId, latestState, insideArchived =
   return { isLatestOfficial, isSupersededHistory }
 }
 
-/**
- * Builds the solid-porcelain latest-deliverables bundle bar above repo deliverables in the left rail.
- */
-export function createRailLatestBundleBar({
-  doc,
-  h,
-  repoId,
-  repoTitle,
-  latestCount,
-  isBusy = false,
-  onSetBusy = null,
-  fetchImpl = null,
-  win = null,
-  onShowToast = null,
-}) {
-  return h('div', { class: 'v5-rail-latest-bundle-bar', dataset: { testid: 'rail-latest-bundle-bar' } }, [
-    h('div', { class: 'v5-rail-latest-bundle-meta' }, [
-      h('span', { class: 'v5-tree-latest-pill', text: '最新定稿' }, [], doc),
-      h('span', { class: 'v5-rail-latest-bundle-cnt', text: `${latestCount} 份送审就绪` }, [], doc),
-    ], doc),
-    h('button', {
-      id: 'v5-rail-latest-bundle-btn',
-      type: 'button',
-      class: 'v5-rail-latest-bundle-btn',
-      disabled: isBusy,
-      dataset: { action: 'download-latest-bundle', projectId: repoId },
-      text: isBusy ? '正在打包…' : '一键打包下载最新送审包',
-      on: {
-        click: (e) => {
-          e.stopPropagation?.()
-          if (isBusy) return
-          onSetBusy?.(true)
-          void downloadLatestDeliverablesBundle(repoId, {
-            fetchImpl,
-            doc,
-            win,
-            onShowToast,
-            fallbackFilename: `${repoTitle || '项目'}-最新正式送审包.zip`,
-          })
-            .catch(() => {})
-            .finally(() => onSetBusy?.(false))
-        },
-      },
-    }, [], doc),
-  ], doc)
-}
+export {
+  RAIL_LATEST_BUNDLE_COLLAPSED_KEY,
+  buildLatestBundleZipUrl,
+  createRailLatestBundleBar,
+  downloadLatestDeliverablesBundle,
+  parseBundleZipFilename,
+  readRailLatestBundleCollapsed,
+  writeRailLatestBundleCollapsed,
+} from './latest-bundle-rail-bar.js'
