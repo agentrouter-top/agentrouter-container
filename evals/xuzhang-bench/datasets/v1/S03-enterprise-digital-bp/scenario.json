@@ -1,0 +1,88 @@
+{
+  "id": "S03-enterprise-digital-bp",
+  "version": "v1",
+  "title": "企业数字化商业计划书（工业视觉质检与MES融资）",
+  "domain": "产投尽调与BP",
+  "personaSlug": "industrial-dd-partner",
+  "description": "面向产业投资机构尽调合伙人的企业数字化融资BP，测试380万元与3800万元量级错写拦截、3800万元与0.38亿元等值零误报、坏表格与HTML标记清理、以及单位经济模型与分阶段KPI。",
+  "turns": [
+    { "turn": 1, "role": "customer", "instruction": "撰写明致工业互联网有限公司A+轮融资商业计划书：本轮融资目标3800万元（即0.38亿元），客户净留存率NRR为118%，CAC为18万元，LTV为96万元，毛利率64%。" },
+    { "turn": 2, "role": "reviewer", "instruction": "尽调合伙人重点核查单位经济模型（LTV/CAC与回本周期）、3800万元资金用途分项加总、以及Q1-Q4分阶段KPI与责任高管。" }
+  ],
+  "sourceMaterials": [
+    { "id": "S3-FIN", "title": "明致工业互联网经审计经营数据摘要（虚构）", "authority": "authoritative", "issuedDate": "2026-04-05", "priority": 1, "excerpt": "A+轮融资3800万元（0.38亿元）：工业视觉OCR/缺陷模型研发1800万元、华东/华南直客交付团队扩建1100万元、生态渠道与标杆POC补贴500万元、营运流动资金400万元。NRR 118%、毛利率64%、CAC 18万元、LTV 96万元、回本周期11个月。" }
+  ],
+  "projectFacts": {
+    "本轮融资目标": "3800万元",
+    "客户留存率NRR": "118%",
+    "单客户获客成本CAC": "18万元",
+    "客户生命周期价值LTV": "96万元",
+    "毛利率": "64%"
+  },
+  "factAliases": {
+    "本轮融资目标": ["融资目标", "本轮融资额", "融资金额", "募资总额"],
+    "客户留存率NRR": ["NRR", "净留存率", "净金额留存率"],
+    "单客户获客成本CAC": ["CAC", "获客成本"],
+    "客户生命周期价值LTV": ["LTV", "客户生命周期价值"],
+    "毛利率": ["综合毛利率", "软件与服务毛利率"]
+  },
+  "audiencePersona": {
+    "name": "产业投资机构尽调合伙人",
+    "targetAudience": "启航产投投资决策委员会与财务/业务尽调团队",
+    "evaluators": ["主投合伙人", "财务尽调经理", "制造业行业顾问"],
+    "tone": "数据驱动、坦诚披露风险、拒绝空洞增长叙事",
+    "structurePreferences": ["单位经济模型量化透明", "资金用途表可核验", "分季度KPI绑定高管责任"],
+    "decisionCriteria": ["融资金额口径零错位", "LTV/CAC与回本周期经得起复算", "季度KPI与资金消耗匹配"],
+    "redLines": ["金额量级错写（如380万与3800万混淆）", "Markdown表格列错位或泄露HTML标签", "回避客户集中度或交付风险"],
+    "forbiddenTerms": ["百倍回报", "估值必翻十倍", "碾压一切对手"],
+    "allowedTerms": ["SaaS", "MES", "ERP", "OCR", "API", "NRR", "LTV", "CAC", "KPI", "ARR", "POC", "DD", "BP", "CTO", "CFO"],
+    "requiredFocusKeywords": ["单位经济模型", "资金用途", "NRR", "毛利率", "阶段KPI"]
+  },
+  "docCiConfig": {
+    "version": 1,
+    "prePublishGate": true,
+    "targets": [],
+    "rules": [
+      { "id": "s3-placeholders", "type": "no_placeholder_tokens", "severity": "error", "enabled": true, "options": {} },
+      { "id": "s3-dups", "type": "no_duplicate_blocks", "severity": "error", "enabled": true, "options": { "minChars": 40, "similarityThreshold": 0.85, "crossFile": true } },
+      { "id": "s3-numeric", "type": "numeric_consistency", "severity": "error", "enabled": true, "options": { "autoDetectContradictions": true } },
+      { "id": "s3-sections", "type": "required_sections", "severity": "error", "enabled": true, "options": { "sections": ["单位经济", "资金用途", "KPI", "风险"] } }
+    ]
+  },
+  "mandatoryClauses": [
+    {
+      "id": "S03-C1",
+      "title": "3800万元/0.38亿元资金用途分项明细与可复算性",
+      "topicTerms": ["资金用途", "融资", "3800万元"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["1800", "1100", "3800|0\\.38亿元"],
+      "minEvidenceMatches": 2
+    },
+    {
+      "id": "S03-C2",
+      "title": "单位经济模型（CAC/LTV/毛利率/回本周期）",
+      "topicTerms": ["单位经济", "LTV", "CAC"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["18万元", "96万元", "64%", "11个月|5\\.3"],
+      "minEvidenceMatches": 3
+    },
+    {
+      "id": "S03-C3",
+      "title": "NRR 118% 留存结构与扩购驱动拆解",
+      "topicTerms": ["NRR", "留存", "续费"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["118%", "增购|扩线|续约|模块"],
+      "minEvidenceMatches": 2
+    },
+    {
+      "id": "S03-C4",
+      "title": "分阶段季度 KPI 与责任高管绑定",
+      "topicTerms": ["阶段KPI", "Q1", "Q4", "里程碑"],
+      "minTopicMatches": 2,
+      "evidencePatterns": ["CTO|CFO|交付总监|项目经理", "\\d+(?:家|万元|%|套)"],
+      "minEvidenceMatches": 2,
+      "requireOwnerOrAction": true
+    }
+  ],
+  "ooxmlExpectations": { "preset": "clean_modern", "minHeadings": 6, "minTables": 2, "minRetentionRatio": 0.88 }
+}

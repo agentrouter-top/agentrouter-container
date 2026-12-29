@@ -1,0 +1,1 @@
+{ "methodId": "method-a-monolith", "methodName": "Method A (Monolith)", "description": "Single-shot BP with 380万 vs 3800万 swap, broken table, <br>/[!WARNING] leaks, and disguised duplicate" }
