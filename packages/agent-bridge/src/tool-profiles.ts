@@ -26,6 +26,7 @@ export const BRIDGE_TOOL_GROUPS = [
   'signals_mesh',
   'im',
   'pulse',
+  'miniprogram_ops',
   'discovery',
 ] as const
 export type BridgeToolGroup = (typeof BRIDGE_TOOL_GROUPS)[number]
@@ -146,6 +147,15 @@ export const TOOL_GROUP_METADATA: readonly ToolGroupMetadata[] = [
     tools: ['container_pulse_schedule', 'container_pulse_list', 'container_pulse_cancel'],
   },
   {
+    id: 'miniprogram_ops',
+    title: 'Mini-Program Delivery & Customer-Server Ops',
+    description: 'WeChat Mini-Program preview/upload CI and approval-gated customer-server inspection, log tailing, and controlled execution.',
+    tools: [
+      'container_mp_preview', 'container_mp_upload',
+      'container_ops_inspect', 'container_ops_logs', 'container_ops_execute',
+    ],
+  },
+  {
     id: 'discovery',
     title: 'Progressive Tool Discovery',
     description: 'On-demand inspection of all registered tools, role profiles, and schema token savings.',
@@ -161,7 +171,7 @@ export const TOOL_PROFILE_DESCRIPTIONS: Record<BridgeToolProfile, string> = {
     'Document & deliverable production lane: Cloud Space I/O, modular doc assembly/CI/lint/diagrams, Office verify/transforms, vault linking, and publishing.',
   reviewer:
     'Independent review & QA lane: read-only space access, Document CI/lint/Office verify/diff, vault search, annotations, canvas focus, and feedback.',
-  ops: 'Platform operations & communications lane: signals, ops threads, peer mesh, external channels, IM, pulse schedules, and project monitoring.',
+  ops: 'Platform operations, Mini-Program delivery & customer-server ops lane: signals, ops threads, peer mesh, IM, pulse, Mini-Program CI, and server ops.',
 }
 
 export const TOOL_PROFILE_ALLOWLISTS: Record<
@@ -208,6 +218,8 @@ export const TOOL_PROFILE_ALLOWLISTS: Record<
     'container_im_friend_request', 'container_im_friend_respond',
     'container_pulse_schedule', 'container_pulse_list', 'container_pulse_cancel',
     'container_report_feedback', 'container_list_projects', 'container_get_events',
+    'container_mp_preview', 'container_mp_upload',
+    'container_ops_inspect', 'container_ops_logs', 'container_ops_execute',
     'container_tool_catalog',
   ]),
 }

@@ -267,10 +267,10 @@ describe('Wave 11C Methodology Auto-Enforcement Loop', () => {
     })
     const allTools = createBridgeTools({ client, heartbeats: new HeartbeatManager(client), workDir: os.tmpdir(), toolProfile: 'full' })
     expect(allTools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(64)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(69)
 
     const groupedCount = TOOL_GROUP_METADATA.reduce((sum, g) => sum + g.tools.length, 0)
-    expect(groupedCount).toBe(64)
+    expect(groupedCount).toBe(69)
 
     for (const tool of allTools) {
       expect(rawAgentsMd, `missing native tool in AGENTS.md: ${tool.name}`).toContain(`\`${tool.name}\``)
