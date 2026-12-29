@@ -1,9 +1,17 @@
 // Watch Daemon runtime orchestration for AgentEvents mesh & external-ingest signals.
-// Extracted from `watch.ts` (P1-6) so mesh ingestion, pending-turn wakeup checks,
-// authoritative post-claim `reserve_only` / `manual_release` deferral (P1-5), and
-// post-turn delivery settlement live in a cohesive, bounded module (`<= 800` lines).
+// Extracted from `watch.ts` (P1-6) so mesh ingestion, per-project burst coalescing,
+// pending-turn wakeup checks, authoritative post-claim `reserve_only` / `manual_release`
+// deferral (P1-5), and post-turn delivery settlement live in a cohesive, bounded module.
 import type { PlatformSignal, Project } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from '../client.ts'
+import {
+  MeshWakeupBurstCoalescer,
+  getWorkDirMeshBurstCoalescer,
+  isSandboxMeshBurstHolding,
+  pruneConsumedMeshBurstKeys,
+  resolveMeshWakeupTiming,
+  type MeshBurstFlushInfo,
+} from './mesh-burst-coalescer.ts'
 import {
   enqueueMeshItemAtomic,
   evaluateMeshItemWakeup,
@@ -15,6 +23,21 @@ import {
   writeWatchMeshCursorAtomic,
   type PendingMeshInboxItem,
 } from './mesh-inbox.ts'
+
+export {
+  DEFAULT_MESH_WAKEUP_DEBOUNCE_MS,
+  DEFAULT_MESH_WAKEUP_MAX_WAIT_MS,
+  MeshWakeupBurstCoalescer,
+  cancelAllMeshBurstWakeups,
+  getWorkDirMeshBurstCoalescer,
+  isSandboxMeshBurstHolding,
+  pruneConsumedMeshBurstKeys,
+  resolveMeshWakeupTiming,
+  type MeshBurstCoalescerOptions,
+  type MeshBurstFlushInfo,
+  type MeshBurstScheduleOptions,
+  type MeshBurstScheduleResult,
+} from './mesh-burst-coalescer.ts'
 
 export type WatchLogFn = (
   level: 'INFO' | 'WARN' | 'ERROR',
@@ -43,18 +66,22 @@ export interface WatchMeshRuntimeContext {
   readonly isTerminalProjectStatus: (status: Project['status']) => boolean
   readonly isLeaseExpired: (leaseExpiresAt: string | null, nowMs: number) => boolean
   readonly isContactMuted?: (projectId: string, senderUri: string) => Promise<boolean>
+  readonly burstCoalescer?: MeshWakeupBurstCoalescer
+  readonly meshWakeupDebounceMs?: number
+  readonly meshWakeupMaxWaitMs?: number
 }
 
 /**
  * Non-interrupting ingestion state machine for AgentEvents mesh & external-ingest signals.
- * Persists durably into `<sandboxDir>/.ar-mesh-inbox.json`, honors `passive_index` (0 tokens)
- * and PR #94 `reserve_only` quota deferral (`deferred_quota`), and NEVER aborts an active turn.
+ * Persists durably into `<sandboxDir>/.ar-mesh-inbox.json`, batches rapid bursts via a
+ * per-project trailing debounce + max-wait window, honors `passive_index` (0 tokens) and
+ * PR #94 `reserve_only` quota deferral (`deferred_quota`), and NEVER aborts an active turn.
  */
 export async function processIncomingMeshSignal(
   ctx: WatchMeshRuntimeContext,
   signal: PlatformSignal,
-  options: { deferSchedule?: boolean } = {},
-): Promise<{ status: string; dedupeKey?: string }> {
+  options: { deferSchedule?: boolean; debounceMs?: number; maxWaitMs?: number } = {},
+): Promise<{ status: string; dedupeKey?: string; coalescedCount?: number; delayMs?: number }> {
   if (ctx.stopping || ctx.draining) {
     return { status: 'stopping' }
   }
@@ -193,8 +220,37 @@ export async function processIncomingMeshSignal(
     return { status: 'deferred_draining_peer', dedupeKey: item.dedupeKey }
   }
 
+  const coalescer = ctx.burstCoalescer ?? getWorkDirMeshBurstCoalescer(ctx.workDir)
+  const timing = resolveMeshWakeupTiming({
+    debounceMs: options.debounceMs ?? ctx.meshWakeupDebounceMs,
+    maxWaitMs: options.maxWaitMs ?? ctx.meshWakeupMaxWaitMs,
+  })
+  const flushWakeup = (info: MeshBurstFlushInfo) => {
+    if (ctx.stopping || ctx.draining) return
+    ctx.log('INFO', 'mesh_wakeup_scheduled', {
+      projectId: info.projectId,
+      signalId: item.signalId,
+      kind: item.kind,
+      wakeupPolicy: item.wakeupPolicy,
+      decision: wakeupDecision,
+      coalescedCount: info.coalescedCount,
+      waitedMs: info.waitedMs,
+      flushReason: info.reason,
+    })
+    ctx.scheduleWakeup(info.projectId)
+  }
+
   if (ctx.frontdeskActiveRuns.has(item.projectId) || ctx.frontdeskEvaluating.has(item.projectId)) {
     ctx.frontdeskPendingRecheck.add(item.projectId)
+    if (timing.debounceMs > 0) {
+      coalescer.schedule(item.projectId, {
+        sandboxDir,
+        dedupeKey: item.dedupeKey,
+        debounceMs: timing.debounceMs,
+        maxWaitMs: timing.maxWaitMs,
+        onFlush: flushWakeup,
+      })
+    }
     ctx.log('INFO', 'mesh_item_queued_busy', {
       projectId: item.projectId,
       signalId: item.signalId,
@@ -203,20 +259,34 @@ export async function processIncomingMeshSignal(
     return { status: 'queued_busy', dedupeKey: item.dedupeKey }
   }
 
-  ctx.log('INFO', 'mesh_wakeup_scheduled', {
-    projectId: item.projectId,
-    signalId: item.signalId,
-    kind: item.kind,
-    wakeupPolicy: item.wakeupPolicy,
-    decision: wakeupDecision,
+  const sched = coalescer.schedule(item.projectId, {
+    sandboxDir,
+    dedupeKey: item.dedupeKey,
+    debounceMs: timing.debounceMs,
+    maxWaitMs: timing.maxWaitMs,
+    onFlush: flushWakeup,
   })
-  ctx.scheduleWakeup(item.projectId)
-  return { status: 'wakeup_scheduled', dedupeKey: item.dedupeKey }
+  if (sched.status === 'scheduled' || sched.status === 'coalesced') {
+    ctx.log('INFO', 'mesh_wakeup_coalescing', {
+      projectId: item.projectId,
+      signalId: item.signalId,
+      dedupeKey: item.dedupeKey,
+      coalescedCount: sched.coalescedCount,
+      delayMs: sched.delayMs,
+    })
+  }
+  return {
+    status: 'wakeup_scheduled',
+    dedupeKey: item.dedupeKey,
+    coalescedCount: sched.coalescedCount,
+    delayMs: sched.delayMs,
+  }
 }
 
 /**
  * Shared idle-path check: reads pending `.ar-mesh-inbox.json` items and triggers a `mesh_event`
- * turn only when wakeable items exist and the daemon has capacity.
+ * turn only when wakeable items exist, no burst-coalescing window is still open, and the daemon
+ * has capacity. Immediate customer text turns bypass this function completely.
  */
 export async function tryTriggerPendingMeshTurn<T>(params: {
   sandboxDir: string
@@ -226,7 +296,12 @@ export async function tryTriggerPendingMeshTurn<T>(params: {
   activeRuns: number
   maxConcurrentRuns: number
   launch: (pendingMesh: PendingMeshInboxItem[]) => T
+  ignoreCoalescing?: boolean
+  nowMs?: number
 }): Promise<T | null> {
+  if (!params.ignoreCoalescing && isSandboxMeshBurstHolding(params.sandboxDir, params.nowMs)) {
+    return null
+  }
   const pendingMesh = await readPendingMeshItems(params.sandboxDir)
   if (!hasWakeableMeshItems(pendingMesh, params.project)) {
     return null
@@ -290,6 +365,7 @@ export async function settleTurnMeshItemsSuccess(params: {
 }): Promise<void> {
   if (params.dedupeKeys.length === 0) return
   await markMeshItemsConsumedAtomic(params.sandboxDir, params.dedupeKeys)
+  pruneConsumedMeshBurstKeys(params.sandboxDir, params.dedupeKeys)
   if (typeof params.client.ackMeshDelivery === 'function') {
     for (const item of params.items) {
       if (item.deliveryId) {
