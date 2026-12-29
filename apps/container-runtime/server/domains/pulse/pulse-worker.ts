@@ -1,18 +1,12 @@
 // `AgentPulse` v1.0 Single-Active Worker + Event-Triggered `PulseCueRouter`:
-// - `FOR UPDATE SKIP LOCKED` due-pulse execution + stale-lock reclaim + clean `SIGTERM` drain
+// - Atomic `FOR UPDATE SKIP LOCKED` due-pulse execution + bounded stale-lock reclaim + clean `SIGTERM` drain
+// - Per-pulse error isolation (immediate unlock + reservation rollback) & secret-safe stderr logging
 // - Subscribes to `store.eventsBus` (`agent_pulse_cue` & `platform_signal`) with hard anti-recursion guard
-// - Emits strictly through existing `sendMeshMessage` (`system://agent_pulse`, `agent.pulse.fired`, `allowSilentNoOp: true`)
-// - Hosts Operator manual trigger & `dryRun` gate simulator with immutable `operator_audit_logs`
 import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
 import {
   AGENT_PULSE_SYSTEM_FROM_URI,
   AGENT_PULSE_TOPIC,
-  type AgentPulseDeferReason,
-  type AgentPulseFacts,
-  type AgentPulseRecord,
-  type AgentPulseStatus,
-  type AgentPulseWakeupPolicy,
   type OperatorAuditEntry,
   type OperatorPulseGateDecision,
   type PlatformSignal,
@@ -20,55 +14,33 @@ import {
 } from '@agentrouter-top/container-protocol'
 import type { OperatorPrincipal } from '../../auth.ts'
 import type { RuntimeConfig } from '../../config.ts'
-import { withTransaction } from '../../db.ts'
 import type { ContainerStore } from '../../store.ts'
 import { loadAgentPulseConfig, type AgentPulseConfig } from './pulse-config.ts'
-import { computeNextCronFire, formatLocalTimeIso } from './pulse-cron.ts'
 import {
   enqueueScheduledPackPulses,
-  filterFactsByAllowlist,
-  matchCueRules,
-  renderFactualTemplate,
   resolveActiveCalendarFeed,
   resolveActivePulsePacks,
 } from './pulse-packs.ts'
-import { evaluatePulsePolicy, executeOperatorTriggerPulse } from './pulse-policy.ts'
-import {
-  emitAgentPulseMeshSignal,
-  mapAgentPulseRow,
-  scrubPulseFacts,
-  scrubPulseNote,
-} from './pulse-repo.ts'
+import { executeOperatorTriggerPulse } from './pulse-policy.ts'
+import { emitAgentPulseMeshSignal } from './pulse-repo.ts'
 import { ensureAgentPulseSchema } from './pulse-schema.ts'
+import { handlePulseCueEvent, type AgentPulseCueEvent } from './worker/cue-handler.ts'
+import {
+  MAX_SKIP_DRAIN_ROUNDS,
+  SCHEDULED_EVAL_COOLDOWN_MS,
+  STALE_LOCK_RECLAIM_LIMIT,
+  claimDuePulses,
+  createSubjectLock,
+  reclaimStalePulseLocks,
+  resolveMostRecentActiveProjectId,
+  sanitizePulseWorkerError,
+  type AgentPulseWorkerStatus,
+  type AgentPulseWorkerTickResult,
+} from './worker/pulse-claim-and-reclaim.ts'
+import { drainDuePulseBatches, type PulseEmitSignalFn } from './worker/pulse-executor.ts'
 
-const STALE_LOCK_SECONDS = 120
-const SCHEDULED_EVAL_COOLDOWN_MS = 60_000
-const PAUSED_SKIP_BACKOFF_MS = 30 * 60_000
-const MAX_SKIP_DRAIN_ROUNDS = 5
-
-export interface AgentPulseCueEvent {
-  topic: string
-  ownerSubject: string
-  projectId?: string | null
-  facts?: Record<string, unknown>
-  idempotencyKey?: string
-}
-
-export interface AgentPulseWorkerTickResult {
-  reclaimedStale: number
-  claimedPulses: number
-  emittedPulses: number
-  deferredPulses: number
-  skippedPulses: number
-  scheduledEnqueued: number
-}
-
-export interface AgentPulseWorkerStatus {
-  enabled: boolean
-  pollIntervalMs: number
-  lastTickAt: string | null
-  activePackIds: string[]
-}
+export { STALE_LOCK_RECLAIM_LIMIT, reclaimStalePulseLocks, sanitizePulseWorkerError }
+export type { AgentPulseCueEvent, AgentPulseWorkerStatus, AgentPulseWorkerTickResult }
 
 export interface AgentPulseWorker {
   readonly pulseConfig: AgentPulseConfig
@@ -98,6 +70,7 @@ export function startAgentPulseWorker(options: {
   env?: Record<string, string | undefined>
   pulseConfig?: AgentPulseConfig
   now?: () => Date
+  emitSignalImpl?: PulseEmitSignalFn
 }): AgentPulseWorker {
   const { pool, store, config } = options
   const pulseConfig = options.pulseConfig ?? loadAgentPulseConfig(options.env ?? process.env)
@@ -106,486 +79,67 @@ export function startAgentPulseWorker(options: {
   const calendarFeed = resolveActiveCalendarFeed(pulseConfig)
   const workerId = `apw_${process.pid}_${randomUUID().slice(0, 8)}`
   const autoNudge = pulseConfig.pollIntervalMs > 0
+  const withSubjectLock = createSubjectLock()
 
-  let stopped = false
-  let tickRunning = false
-  let nudgePending = false
+  let stopped = false, tickRunning = false, nudgePending = false
   let lastTickAt: string | null = null
   let lastScheduledEvalMs = 0
   let inFlightTick: Promise<AgentPulseWorkerTickResult> | null = null
   const activeCuePromises = new Set<Promise<unknown>>()
   const pendingCueQueue: AgentPulseCueEvent[] = []
-  const subjectMutexes = new Map<string, Promise<void>>()
 
-  async function withSubjectLock<T>(subject: string, fn: () => Promise<T>): Promise<T> {
-    const prev = subjectMutexes.get(subject) ?? Promise.resolve()
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const chained = prev.then(() => gate)
-    subjectMutexes.set(subject, chained)
-    await prev
-    try {
-      return await fn()
-    } finally {
-      release()
-      if (subjectMutexes.get(subject) === chained) subjectMutexes.delete(subject)
-    }
-  }
-
-  async function loadProjectSnapshotSafe(projectId: string | null): Promise<Project | null> {
+  const loadProjectSnapshotSafe = async (projectId: string | null): Promise<Project | null> => {
     if (!projectId) return null
-    try {
-      return await store.getProjectOrThrow(projectId)
-    } catch {
-      return null
-    }
+    try { return await store.getProjectOrThrow(projectId) } catch { return null }
   }
 
-  async function resolveMostRecentActiveProjectId(ownerSubject: string): Promise<string | null> {
-    const res = await pool.query(
-      `SELECT id FROM projects
-       WHERE subject = $1 AND purged_at IS NULL AND archived_at IS NULL
-         AND status NOT IN ('archived', 'completed', 'cancelled', 'accepted')
-       ORDER BY updated_at DESC, created_at DESC
-       LIMIT 1`,
-      [ownerSubject],
-    )
-    return res.rows[0]?.id ? String(res.rows[0].id) : null
-  }
+  const emitPulseMeshSignal: PulseEmitSignalFn =
+    options.emitSignalImpl ??
+    ((params) =>
+      emitAgentPulseMeshSignal({
+        ...params, pool, eventsBus: store.eventsBus,
+        sameTenantPolicy: config.meshSameTenantPolicy, pairRateLimitPerMin: config.meshRateLimitPairPerMin,
+      }))
 
-  const emitPulseMeshSignal = (
-    params: Omit<
-      Parameters<typeof emitAgentPulseMeshSignal>[0],
-      'pool' | 'eventsBus' | 'sameTenantPolicy' | 'pairRateLimitPerMin'
-    >,
-  ) =>
-    emitAgentPulseMeshSignal({
-      ...params,
-      pool,
-      eventsBus: store.eventsBus,
-      sameTenantPolicy: config.meshSameTenantPolicy,
-      pairRateLimitPerMin: config.meshRateLimitPairPerMin,
-    })
-
-  async function processClaimedPulse(
-    pulse: AgentPulseRecord,
-    now: Date,
-  ): Promise<'emitted' | 'deferred' | 'skipped'> {
-    return withSubjectLock(pulse.ownerSubject, async () => {
-      const targetProjectId =
-        pulse.projectId ?? (await resolveMostRecentActiveProjectId(pulse.ownerSubject))
-      const project = await loadProjectSnapshotSafe(targetProjectId)
-
-      const decision = await withTransaction(pool, async (client) => {
-        const res = await evaluatePulsePolicy({
-          queryable: client,
-          acquireAdvisoryLock: true,
-          config: pulseConfig,
-          ownerSubject: pulse.ownerSubject,
-          projectId: targetProjectId,
-          project,
-          source: pulse.source,
-          cueKind: pulse.cueKind,
-          packId: pulse.packId,
-          timezone: pulse.timezone,
-          requestedWakeupPolicy: pulse.wakeupPolicy,
-          overrideQuietHours: pulse.overrideQuietHours,
-          originalFireAt: pulse.originalFireAt ? new Date(pulse.originalFireAt) : now,
-          excludePulseId: pulse.id,
-          now,
-        })
-        if (res.action === 'emit' && res.effectiveWakeupPolicy) {
-          await client.query(
-            `UPDATE agent_pulses
-             SET last_fired_at = $2::timestamptz, last_effective_wakeup = $3, last_signal_id = NULL
-             WHERE id = $1`,
-            [pulse.id, now.toISOString(), res.effectiveWakeupPolicy],
-          )
-        }
-        return res
-      })
-
-      if (decision.action === 'skip') {
-        if (decision.deferReason === 'project_terminal') {
-          await pool.query(
-            `UPDATE agent_pulses
-             SET status = 'cancelled', next_fire_at = NULL, last_defer_reason = 'project_terminal',
-                 locked_by = NULL, locked_at = NULL, cancelled_at = COALESCE(cancelled_at, NOW()), updated_at = NOW()
-             WHERE id = $1`,
-            [pulse.id],
-          )
-        } else {
-          const minBackoff = new Date(now.getTime() + PAUSED_SKIP_BACKOFF_MS)
-          const nextCron = pulse.cronExpr ? computeNextCronFire(pulse.cronExpr, now, pulse.timezone) : null
-          const deferredNext = nextCron && nextCron.getTime() > minBackoff.getTime() ? nextCron : minBackoff
-          await pool.query(
-            `UPDATE agent_pulses
-             SET next_fire_at = $3::timestamptz, last_defer_reason = $2,
-                 locked_by = NULL, locked_at = NULL, updated_at = NOW()
-             WHERE id = $1`,
-            [pulse.id, decision.deferReason ?? 'operator_paused', deferredNext.toISOString()],
-          )
-        }
-        return 'skipped'
-      }
-
-      if (decision.action === 'defer_quiet' || decision.action === 'defer_quota') {
-        const nextStatus = decision.action === 'defer_quiet' ? 'deferred_quiet' : 'deferred_quota'
-        await pool.query(
-          `UPDATE agent_pulses
-           SET status = $2, original_fire_at = COALESCE(original_fire_at, next_fire_at),
-               next_fire_at = $3::timestamptz, last_defer_reason = $4,
-               locked_by = NULL, locked_at = NULL, updated_at = NOW()
-           WHERE id = $1`,
-          [pulse.id, nextStatus, decision.deferUntil, decision.deferReason],
-        )
-        return 'deferred'
-      }
-
-      if (!targetProjectId || !decision.effectiveWakeupPolicy) {
-        await pool.query(
-          `UPDATE agent_pulses SET locked_by = NULL, locked_at = NULL, updated_at = NOW() WHERE id = $1`,
-          [pulse.id],
-        )
-        return 'skipped'
-      }
-
-      const nextFireCount = pulse.fireCount + 1
-      const sent = await emitPulseMeshSignal({
-        pulseId: pulse.id,
-        projectId: targetProjectId,
-        targetRole: pulse.targetRole,
-        source: pulse.source,
-        triggerKind: pulse.triggerKind,
-        cueKind: pulse.cueKind,
-        packId: pulse.packId,
-        ruleId: pulse.ruleId,
-        timezone: pulse.timezone,
-        effectiveWakeup: decision.effectiveWakeupPolicy,
-        note: pulse.note,
-        facts: pulse.facts,
-        deferredFromQuietHours: pulse.status === 'deferred_quiet',
-        scheduledFor: pulse.originalFireAt ? formatLocalTimeIso(new Date(pulse.originalFireAt), pulse.timezone) : null,
-        idempotencyKey: `pulse_fire:${pulse.id}:${nextFireCount}`,
-        now,
-      })
-
-      const hasMoreRecurring =
-        Boolean(pulse.cronExpr) && (pulse.maxFires === null || nextFireCount < pulse.maxFires)
-      const nextOccurrence = hasMoreRecurring
-        ? computeNextCronFire(pulse.cronExpr!, now, pulse.timezone)
-        : null
-
-      await pool.query(
-        `UPDATE agent_pulses
-         SET status = $2, fire_count = $3, next_fire_at = $4::timestamptz, original_fire_at = NULL,
-             last_fired_at = $5::timestamptz, last_signal_id = $6, last_effective_wakeup = $7,
-             last_defer_reason = $8, locked_by = NULL, locked_at = NULL, updated_at = NOW()
-         WHERE id = $1`,
-        [
-          pulse.id,
-          nextOccurrence ? 'active' : 'fired',
-          nextFireCount,
-          nextOccurrence ? nextOccurrence.toISOString() : null,
-          now.toISOString(),
-          sent.signalId,
-          decision.effectiveWakeupPolicy,
-          decision.deferReason,
-        ],
-      )
-      return 'emitted'
-    })
-  }
-
-  async function evaluateScheduledPacksOnce(now: Date): Promise<number> {
-    if (now.getTime() - lastScheduledEvalMs < SCHEDULED_EVAL_COOLDOWN_MS) return 0
-    lastScheduledEvalMs = now.getTime()
-    return enqueueScheduledPackPulses({
-      pool,
-      activePacks,
-      calendarFeed,
-      pulseConfig,
-      resolveMostRecentActiveProjectId,
-      now,
-    })
-  }
-
-  async function insertEventCuePulseRow(p: {
-    ownerSubject: string
-    projectId: string
-    source: 'platform' | 'preset_pack'
-    cueKind: string
-    packId: string
-    ruleId: string
-    nextFireAt: string | null
-    originalFireAt: string | null
-    wakeupPolicy: AgentPulseWakeupPolicy
-    overrideQuietHours: boolean
-    note: string
-    facts: AgentPulseFacts
-    status: AgentPulseStatus
-    idempotencyKey: string
-    deferReason: AgentPulseDeferReason | null
-  }): Promise<void> {
-    await pool.query(
-      `INSERT INTO agent_pulses (
-         id, owner_subject, project_id, target_role, source, trigger_kind, cue_kind,
-         pack_id, rule_id, schedule_kind, timezone, next_fire_at, original_fire_at,
-         wakeup_policy, override_quiet_hours, note, facts_json, status, idempotency_key,
-         max_fires, last_defer_reason, created_by
-       ) VALUES (
-         $1, $2, $3, 'frontdesk', $4, 'event_cue', $5,
-         $6, $7, 'event_driven', $8, $9::timestamptz, $10::timestamptz,
-         $11, $12, $13, $14::jsonb, $15, $16, 1, $17, 'preset_pack'
-       ) ON CONFLICT DO NOTHING`,
-      [
-        `pls_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-        p.ownerSubject, p.projectId, p.source, p.cueKind, p.packId, p.ruleId,
-        pulseConfig.defaultTimezone, p.nextFireAt, p.originalFireAt, p.wakeupPolicy,
-        p.overrideQuietHours, p.note, JSON.stringify(p.facts), p.status,
-        p.idempotencyKey.slice(0, 128), p.deferReason,
-      ],
-    )
-  }
-
-  async function handleCueEvent(
-    event: AgentPulseCueEvent,
-    nowOverride?: Date,
-  ): Promise<{ matchedRules: number }> {
-    if (stopped || !event || typeof event !== 'object') return { matchedRules: 0 }
-    if (event.topic === AGENT_PULSE_TOPIC) return { matchedRules: 0 }
-
-    const now = nowOverride ?? nowFn()
-    const rawFacts = event.facts ?? {}
-    const matched = matchCueRules(activePacks, event.topic, rawFacts)
-    if (matched.length === 0) return { matchedRules: 0 }
-
-    await ensureAgentPulseSchema(pool)
-
-    for (const { packId, source, rule } of matched) {
-      const explicitProjectId =
-        typeof event.projectId === 'string' && event.projectId.trim() ? event.projectId.trim() : null
-      const targetProjectId =
-        explicitProjectId ?? (await resolveMostRecentActiveProjectId(event.ownerSubject))
-      if (!targetProjectId) continue
-
-      const filteredFacts = scrubPulseFacts(filterFactsByAllowlist(rawFacts, rule.factAllowlist))
-      const renderedNote = scrubPulseNote(renderFactualTemplate(rule.note, filteredFacts))
-      const eventKey =
-        event.idempotencyKey?.trim() || `${event.topic}:${targetProjectId}:${Math.floor(now.getTime() / 1000)}`
-
-      if (rule.delayMinutes > 0) {
-        await insertEventCuePulseRow({
-          ownerSubject: event.ownerSubject,
-          projectId: targetProjectId,
-          source,
-          cueKind: rule.cueKind,
-          packId,
-          ruleId: rule.ruleId,
-          nextFireAt: new Date(now.getTime() + rule.delayMinutes * 60_000).toISOString(),
-          originalFireAt: null,
-          wakeupPolicy: rule.wakeupPolicy,
-          overrideQuietHours: !rule.respectQuietHours,
-          note: renderedNote,
-          facts: filteredFacts,
-          status: 'active',
-          idempotencyKey: `cue:${packId}:${rule.ruleId}:${targetProjectId}:${eventKey}`,
-          deferReason: null,
-        })
-        continue
-      }
-
-      await withSubjectLock(event.ownerSubject, async () => {
-        const project = await loadProjectSnapshotSafe(targetProjectId)
-        const emitIdemKey = `cue_emit:${packId}:${rule.ruleId}:${targetProjectId}:${eventKey}`.slice(0, 128)
-        const txOutcome = await withTransaction(pool, async (client) => {
-          const decision = await evaluatePulsePolicy({
-            queryable: client,
-            acquireAdvisoryLock: true,
-            config: pulseConfig,
-            ownerSubject: event.ownerSubject,
-            projectId: targetProjectId,
-            project,
-            source,
-            cueKind: rule.cueKind,
-            packId,
-            timezone: pulseConfig.defaultTimezone,
-            requestedWakeupPolicy: rule.wakeupPolicy,
-            overrideQuietHours: !rule.respectQuietHours,
-            onQuotaGate: rule.onQuotaGate,
-            originalFireAt: now,
-            now,
-          })
-          let reservationId: string | null = null
-          let duplicateReserved = false
-          if (decision.action === 'emit' && decision.effectiveWakeupPolicy === 'when_idle') {
-            const res = await client.query(
-              `INSERT INTO agent_pulses (
-                 id, owner_subject, project_id, target_role, source, trigger_kind, cue_kind,
-                 pack_id, rule_id, schedule_kind, timezone, next_fire_at, wakeup_policy,
-                 override_quiet_hours, note, facts_json, status, idempotency_key, fire_count,
-                 max_fires, last_fired_at, last_effective_wakeup, last_signal_id, created_by
-               ) VALUES (
-                 $1, $2, $3, 'frontdesk', $4, 'event_cue', $5,
-                 $6, $7, 'event_driven', $8, NULL, $9,
-                 $10, $11, $12::jsonb, 'fired', $13, 1,
-                 1, $14::timestamptz, 'when_idle', NULL, 'preset_pack'
-               ) ON CONFLICT DO NOTHING RETURNING id`,
-              [
-                `pls_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-                event.ownerSubject, targetProjectId, source, rule.cueKind, packId, rule.ruleId,
-                pulseConfig.defaultTimezone, rule.wakeupPolicy, !rule.respectQuietHours,
-                renderedNote, JSON.stringify(filteredFacts), emitIdemKey, now.toISOString(),
-              ],
-            )
-            if (res.rows[0]?.id) reservationId = String(res.rows[0].id)
-            else duplicateReserved = true
-          }
-          return { decision, reservationId, duplicateReserved }
-        })
-
-        const { decision, reservationId, duplicateReserved } = txOutcome
-        if (decision.action === 'skip' || duplicateReserved) return
-        if (decision.action === 'defer_quiet' || decision.action === 'defer_quota') {
-          await insertEventCuePulseRow({
-            ownerSubject: event.ownerSubject,
-            projectId: targetProjectId,
-            source,
-            cueKind: rule.cueKind,
-            packId,
-            ruleId: rule.ruleId,
-            nextFireAt: decision.deferUntil,
-            originalFireAt: now.toISOString(),
-            wakeupPolicy: rule.wakeupPolicy,
-            overrideQuietHours: !rule.respectQuietHours,
-            note: renderedNote,
-            facts: filteredFacts,
-            status: decision.action === 'defer_quiet' ? 'deferred_quiet' : 'deferred_quota',
-            idempotencyKey: `cue_def:${packId}:${rule.ruleId}:${targetProjectId}:${eventKey}`,
-            deferReason: decision.deferReason,
-          })
-          return
-        }
-
-        if (decision.effectiveWakeupPolicy) {
-          const sent = await emitPulseMeshSignal({
-            pulseId: reservationId,
-            projectId: targetProjectId,
-            targetRole: 'frontdesk',
-            source,
-            triggerKind: 'event_cue',
-            cueKind: rule.cueKind,
-            packId,
-            ruleId: rule.ruleId,
-            timezone: pulseConfig.defaultTimezone,
-            effectiveWakeup: decision.effectiveWakeupPolicy,
-            note: renderedNote,
-            facts: filteredFacts,
-            idempotencyKey: emitIdemKey,
-            now,
-          })
-          if (reservationId) {
-            await pool.query(
-              `UPDATE agent_pulses SET last_signal_id = $2, updated_at = NOW() WHERE id = $1`,
-              [reservationId, sent.signalId],
-            )
-          }
-        }
-      })
-    }
-    return { matchedRules: matched.length }
-  }
+  const executorDeps = { pool, pulseConfig, withSubjectLock, loadProjectSnapshotSafe, emitPulseMeshSignal }
+  const cueDeps = { ...executorDeps, activePacks, nowFn, isStopped: () => stopped }
+  const handleCueEvent = (event: AgentPulseCueEvent, nowOverride?: Date) =>
+    handlePulseCueEvent(cueDeps, event, nowOverride)
 
   async function runOnce(nowOverride?: Date): Promise<AgentPulseWorkerTickResult> {
     if (stopped) {
       return { reclaimedStale: 0, claimedPulses: 0, emittedPulses: 0, deferredPulses: 0, skippedPulses: 0, scheduledEnqueued: 0 }
     }
-    if (tickRunning && inFlightTick) {
-      nudgePending = true
-      return inFlightTick
-    }
+    if (tickRunning && inFlightTick) { nudgePending = true; return inFlightTick }
     tickRunning = true
     const promise = (async (): Promise<AgentPulseWorkerTickResult> => {
       try {
         const now = nowOverride ?? nowFn()
         lastTickAt = now.toISOString()
         await ensureAgentPulseSchema(pool)
-
         while (pendingCueQueue.length > 0 && !stopped) {
-          const queued = pendingCueQueue.shift()!
-          await handleCueEvent(queued, now).catch(() => {})
+          await handleCueEvent(pendingCueQueue.shift()!, now).catch(() => {})
         }
-
-        const cutoffIso = new Date(now.getTime() - STALE_LOCK_SECONDS * 1000).toISOString()
-        const staleRes = await pool.query(
-          `UPDATE agent_pulses
-           SET locked_by = NULL, locked_at = NULL, updated_at = NOW()
-           WHERE locked_at IS NOT NULL AND locked_at < $1::timestamptz
-           RETURNING id`,
-          [cutoffIso],
-        )
-
+        const reclaimedStale = await reclaimStalePulseLocks(pool, now)
         if (!pulseConfig.enabled) {
-          return {
-            reclaimedStale: staleRes.rows.length,
-            claimedPulses: 0,
-            emittedPulses: 0,
-            deferredPulses: 0,
-            skippedPulses: 0,
-            scheduledEnqueued: 0,
-          }
+          return { reclaimedStale, claimedPulses: 0, emittedPulses: 0, deferredPulses: 0, skippedPulses: 0, scheduledEnqueued: 0 }
         }
-
-        const scheduledEnqueued = await evaluateScheduledPacksOnce(now)
-        let claimedPulses = 0
-        let emittedPulses = 0
-        let deferredPulses = 0
-        let skippedPulses = 0
-
-        for (let round = 0; round < MAX_SKIP_DRAIN_ROUNDS && !stopped; round += 1) {
-          const claimedRows = await withTransaction(pool, async (client) => {
-            const due = await client.query(
-              `SELECT id FROM agent_pulses
-               WHERE status IN ('active', 'deferred_quiet', 'deferred_quota')
-                 AND next_fire_at IS NOT NULL AND next_fire_at <= $1::timestamptz
-                 AND locked_at IS NULL
-               ORDER BY next_fire_at ASC, id ASC
-               LIMIT $2
-               FOR UPDATE SKIP LOCKED`,
-              [now.toISOString(), pulseConfig.batchLimit],
-            )
-            if (due.rows.length === 0) return []
-            const ids = due.rows.map((r) => String(r.id))
-            const upd = await client.query(
-              `UPDATE agent_pulses
-               SET locked_by = $2, locked_at = $3::timestamptz, updated_at = NOW()
-               WHERE id = ANY($1::text[])
-               RETURNING *`,
-              [ids, workerId, now.toISOString()],
-            )
-            return upd.rows.map(mapAgentPulseRow)
+        let scheduledEnqueued = 0
+        if (now.getTime() - lastScheduledEvalMs >= SCHEDULED_EVAL_COOLDOWN_MS) {
+          lastScheduledEvalMs = now.getTime()
+          scheduledEnqueued = await enqueueScheduledPackPulses({
+            pool, activePacks, calendarFeed, pulseConfig,
+            resolveMostRecentActiveProjectId: (s) => resolveMostRecentActiveProjectId(pool, s),
+            now,
           })
-          if (claimedRows.length === 0) break
-          claimedPulses += claimedRows.length
-          let roundSkipped = 0
-          for (const pulse of claimedRows) {
-            const outcome = await processClaimedPulse(pulse, now)
-            if (outcome === 'emitted') emittedPulses += 1
-            else if (outcome === 'deferred') deferredPulses += 1
-            else { skippedPulses += 1; roundSkipped += 1 }
-          }
-          if (claimedRows.length < pulseConfig.batchLimit || roundSkipped === 0) break
         }
-        return {
-          reclaimedStale: staleRes.rows.length,
-          claimedPulses,
-          emittedPulses,
-          deferredPulses,
-          skippedPulses,
-          scheduledEnqueued,
-        }
+        const batch = await drainDuePulseBatches(executorDeps, {
+          workerId, now, batchLimit: pulseConfig.batchLimit, maxRounds: MAX_SKIP_DRAIN_ROUNDS,
+          isStopped: () => stopped,
+          claimDue: (wid, ts, lim) => claimDuePulses(pool, wid, ts, lim),
+          sanitizeError: sanitizePulseWorkerError,
+        })
+        return { reclaimedStale, ...batch, scheduledEnqueued }
       } finally {
         tickRunning = false
         inFlightTick = null
@@ -599,37 +153,23 @@ export function startAgentPulseWorker(options: {
     return promise
   }
 
-  const trackCuePromise = (p: Promise<unknown>) => {
+  const dispatchIncomingCue = (evt: AgentPulseCueEvent) => {
+    if (stopped) return
+    if (!autoNudge) { if (pendingCueQueue.length < 500) pendingCueQueue.push(evt); return }
+    const p = handleCueEvent(evt).catch(() => {})
     activeCuePromises.add(p)
     void p.finally(() => activeCuePromises.delete(p))
   }
 
-  const dispatchIncomingCue = (evt: AgentPulseCueEvent) => {
-    if (stopped) return
-    if (!autoNudge) {
-      if (pendingCueQueue.length < 500) pendingCueQueue.push(evt)
-      return
-    }
-    trackCuePromise(handleCueEvent(evt).catch(() => {}))
-  }
-
-  const onAgentPulseCue = (rawEvent: AgentPulseCueEvent) => {
-    dispatchIncomingCue(rawEvent)
-  }
-
+  const onAgentPulseCue = (rawEvent: AgentPulseCueEvent) => dispatchIncomingCue(rawEvent)
   const onPlatformSignal = (signal: PlatformSignal) => {
-    if (stopped || !signal || signal.topic === AGENT_PULSE_TOPIC || signal.fromUri === AGENT_PULSE_SYSTEM_FROM_URI) {
-      return
-    }
+    if (stopped || !signal || signal.topic === AGENT_PULSE_TOPIC || signal.fromUri === AGENT_PULSE_SYSTEM_FROM_URI) return
     const trustedSource = signal.source === 'system' || signal.source === 'webhook_intake'
     const trustedActor = signal.actorRole === 'system' || signal.actorRole === 'operator'
     if (!trustedSource || !trustedActor || !signal.subject) return
     dispatchIncomingCue({
-      topic: signal.topic,
-      ownerSubject: signal.subject,
-      projectId: signal.projectId,
-      facts: signal.payload,
-      idempotencyKey: `sig:${signal.id}`,
+      topic: signal.topic, ownerSubject: signal.subject, projectId: signal.projectId,
+      facts: signal.payload, idempotencyKey: `sig:${signal.id}`,
     })
   }
 
@@ -641,9 +181,7 @@ export function startAgentPulseWorker(options: {
     pollTimer = setInterval(() => {
       if (!stopped) {
         void runOnce().catch((err) => {
-          process.stderr.write(
-            `[container-runtime] agent-pulse worker tick error: ${err instanceof Error ? err.message : String(err)}\n`,
-          )
+          process.stderr.write(`[container-runtime] agent-pulse worker tick error: ${sanitizePulseWorkerError(err)}\n`)
         })
       }
     }, pulseConfig.pollIntervalMs)
@@ -652,12 +190,7 @@ export function startAgentPulseWorker(options: {
 
   return {
     pulseConfig,
-    getStatus: () => ({
-      enabled: pulseConfig.enabled,
-      pollIntervalMs: pulseConfig.pollIntervalMs,
-      lastTickAt,
-      activePackIds: activePacks.map((p) => p.packId),
-    }),
+    getStatus: () => ({ enabled: pulseConfig.enabled, pollIntervalMs: pulseConfig.pollIntervalMs, lastTickAt, activePackIds: activePacks.map((p) => p.packId) }),
     nudge: () => {
       if (stopped || !autoNudge) return
       if (tickRunning) { nudgePending = true; return }
@@ -667,16 +200,9 @@ export function startAgentPulseWorker(options: {
     handleCueEvent,
     triggerOperatorPulse: ({ principal, rawBody, containerId, now: nowArg }) =>
       executeOperatorTriggerPulse({
-        pool,
-        eventsBus: store.eventsBus,
-        pulseConfig,
-        sameTenantPolicy: config.meshSameTenantPolicy,
-        pairRateLimitPerMin: config.meshRateLimitPairPerMin,
-        loadProject: loadProjectSnapshotSafe,
-        principal,
-        rawBody,
-        containerId,
-        now: nowArg ?? nowFn(),
+        pool, eventsBus: store.eventsBus, pulseConfig,
+        sameTenantPolicy: config.meshSameTenantPolicy, pairRateLimitPerMin: config.meshRateLimitPairPerMin,
+        loadProject: loadProjectSnapshotSafe, principal, rawBody, containerId, now: nowArg ?? nowFn(),
       }),
     stop: async () => {
       stopped = true
