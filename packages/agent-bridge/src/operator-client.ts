@@ -2,6 +2,7 @@
 // SECURITY INVARIANT: Strictly uses AR_OPERATOR_TOKEN (or AR_ADMIN_TOKEN / --operator-token).
 // NEVER reads or accepts AR_BRIDGE_TOKEN!
 import os from 'node:os'
+import { z } from 'zod'
 import {
   OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
   OPERATOR_PROTOCOL_VERSION_HEADER,
@@ -59,6 +60,115 @@ export interface OperatorFleetLiveQuery {
   activeWindowMinutes?: number
   windowMinutes?: number
 }
+
+export interface OperatorActivityDigestQuery {
+  hours?: number
+  projectId?: string
+  subject?: string
+  limit?: number
+  maxMessagesPerProject?: number
+}
+
+export const OperatorActivityDigestFrictionHintSchema = z.enum([
+  'low_rating_in_window',
+  'high_revision_churn',
+  'empty_asr_or_voice_issue',
+  'pending_high_severity_feedback',
+])
+export type OperatorActivityDigestFrictionHint = z.infer<
+  typeof OperatorActivityDigestFrictionHintSchema
+>
+
+export const OperatorActivityDigestProjectSchema = z.object({
+  projectId: z.string().min(1),
+  title: z.string(),
+  subject: z.string(),
+  status: z.string(),
+  collaborationMode: z.enum(['chat_first', 'autonomous']),
+  updatedAt: z.string(),
+  lastActivityAt: z.string(),
+  customerTurns: z.array(
+    z.object({
+      seq: z.number().int(),
+      createdAt: z.string(),
+      preview: z.string(),
+      hasAttachment: z.boolean(),
+    }),
+  ),
+  deliverables: z.object({
+    countInWindow: z.number().int().nonnegative(),
+    latestVersionLabel: z.string().optional(),
+    latestFiles: z.array(
+      z.object({
+        path: z.string(),
+        updatedAt: z.string(),
+        versionNum: z.number().int().positive(),
+      }),
+    ),
+  }),
+  feedbackAndFriction: z.object({
+    ratings: z.array(
+      z.object({
+        id: z.string(),
+        rating: z.number(),
+        createdAt: z.string(),
+        category: z.string(),
+        severity: z.string(),
+        isLowRating: z.boolean(),
+        comment: z.string().optional(),
+      }),
+    ),
+    openSignals: z.array(
+      z.object({
+        seq: z.number().int(),
+        id: z.string(),
+        topic: z.string(),
+        severity: z.string(),
+        status: z.string(),
+        title: z.string(),
+        createdAt: z.string(),
+      }),
+    ),
+    frictionHints: z.array(OperatorActivityDigestFrictionHintSchema),
+  }),
+  methodologyAdoption: z.object({
+    collaborationMode: z.enum(['chat_first', 'autonomous']),
+    hasDocCiConfig: z.boolean(),
+    hasDocProjectManifest: z.boolean(),
+    hasVaultLinks: z.boolean(),
+    hasFactsLedger: z.boolean(),
+    boundPersonaCount: z.number().int().nonnegative(),
+    officeVerifyCountInWindow: z.number().int().nonnegative(),
+  }),
+})
+export type OperatorActivityDigestProject = z.infer<typeof OperatorActivityDigestProjectSchema>
+
+export const OperatorActivityDigestResponseSchema = z.object({
+  schemaVersion: z.literal(OPERATOR_CONTROL_PLANE_SCHEMA_VERSION),
+  generatedAt: z.string(),
+  containerId: z.string(),
+  appId: z.string(),
+  windowHours: z.number().int().positive(),
+  since: z.string(),
+  filters: z.object({
+    projectId: z.string().nullable(),
+    subject: z.string().nullable(),
+    limit: z.number().int().positive(),
+    maxMessagesPerProject: z.number().int().positive(),
+  }),
+  summary: z.object({
+    windowHours: z.number().int().positive(),
+    activeProjectCount: z.number().int().nonnegative(),
+    totalCustomerTurns: z.number().int().nonnegative(),
+    totalDeliverablesPublished: z.number().int().nonnegative(),
+    lowRatingCount: z.number().int().nonnegative(),
+    pendingFeedbackCount: z.number().int().nonnegative(),
+    projectsWithDocCi: z.number().int().nonnegative(),
+    projectsInChatFirst: z.number().int().nonnegative(),
+  }),
+  projects: z.array(OperatorActivityDigestProjectSchema),
+})
+export type OperatorActivityDigestResponse = z.infer<typeof OperatorActivityDigestResponseSchema>
 
 export interface OperatorAuditQuery {
   limit?: number
@@ -243,6 +353,25 @@ export class OperatorControlPlaneClient {
       'GET',
       `/api/operator/v1/users/${encodeURIComponent(subject)}/pulse${qs ? `?${qs}` : ''}`,
       OperatorUserPulseResponseSchema,
+    )
+  }
+
+  async getActivityDigest(
+    query: OperatorActivityDigestQuery = {},
+  ): Promise<OperatorActivityDigestResponse> {
+    const params = new URLSearchParams()
+    if (query.hours !== undefined) params.set('hours', String(query.hours))
+    if (query.projectId) params.set('projectId', query.projectId)
+    if (query.subject) params.set('subject', query.subject)
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.maxMessagesPerProject !== undefined) {
+      params.set('maxMessagesPerProject', String(query.maxMessagesPerProject))
+    }
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/operator/v1/activity/digest${qs ? `?${qs}` : ''}`,
+      OperatorActivityDigestResponseSchema,
     )
   }
 

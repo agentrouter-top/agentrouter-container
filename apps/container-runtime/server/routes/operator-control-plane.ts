@@ -17,6 +17,7 @@ import {
   type OperatorAuditTargetType,
 } from '@agentrouter-top/container-protocol'
 import type { OperatorPrincipal } from '../auth.ts'
+import { buildOperatorActivityDigest } from '../domains/operator/activity-digest.ts'
 import { HttpError } from '../errors.ts'
 import {
   computeIsGuest,
@@ -161,6 +162,27 @@ export async function tryRouteOperatorControlPlane(
         activeSseConnections: ctx.activeSseCleanups.size,
         checkHealth: () => ctx.store.checkHealth(),
         query: { activeWindowMinutes, windowMinutes },
+      })
+      sendJson(res, 200, body, { ...OPERATOR_BASE_HEADERS })
+      return true
+    }
+
+    // 1b. GET /api/operator/v1/activity/digest
+    if (pathname === '/api/operator/v1/activity/digest') {
+      if (method !== 'GET') {
+        throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+      }
+      const hours = parseOptionalIntQuery(url, 'hours', 1, 168)
+      const projectId = url.searchParams.get('projectId')?.trim() || undefined
+      const subject = url.searchParams.get('subject')?.trim() || undefined
+      const limit = parseOptionalIntQuery(url, 'limit', 1, 100)
+      const maxMessagesPerProject = parseOptionalIntQuery(url, 'maxMessagesPerProject', 1, 50)
+      const body = await buildOperatorActivityDigest(ctx.store.pool, envCtx, {
+        hours,
+        projectId,
+        subject,
+        limit,
+        maxMessagesPerProject,
       })
       sendJson(res, 200, body, { ...OPERATOR_BASE_HEADERS })
       return true
