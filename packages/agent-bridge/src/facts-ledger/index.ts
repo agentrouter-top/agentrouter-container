@@ -1,7 +1,26 @@
 // Provenance-Backed Project Facts Ledger Entry Point (`facts-ledger/index.ts`).
 // Unified action dispatcher for `container_facts_ledger`:
 //   - `upsert` | `get` | `list` | `delete` | `detect_conflicts` | `export_flat_facts`
+import { resolveSafeSandboxFile, writeAtomicUtf8 } from '../doc-assembler-helpers.ts'
 import { scanFactsConflicts, type FactConflict } from './conflict-scanner.ts'
+import {
+  DEFAULT_REQUIREMENTS_LEDGER_PATH,
+  deleteRequirementFromLedger,
+  loadRequirementsLedger,
+  queryRequirementsInLedger,
+  renderComplianceMatrixMarkdown,
+  saveRequirementsLedger,
+  summarizeRequirements,
+  upsertRequirementsInLedger,
+  type RequirementInput,
+  type RequirementRecord,
+  type RequirementStatus,
+} from './requirements.ts'
+import {
+  evaluateRequirementCoverage,
+  type RequirementCoverageCheckResult,
+  type RequirementCoverageGap,
+} from './requirements-gate.ts'
 import {
   DEFAULT_FACTS_LEDGER_PATH,
   DEFAULT_FLAT_FACTS_PATH,
@@ -39,6 +58,24 @@ export {
   type FactsLedgerFile,
 } from './store.ts'
 export type { FactConflict } from './conflict-scanner.ts'
+export {
+  DEFAULT_REQUIREMENTS_LEDGER_PATH,
+  RequirementInputSchema,
+  RequirementRecordSchema,
+  RequirementsLedgerFileSchema,
+  RequirementStatusSchema,
+  loadRequirementsLedger,
+  renderComplianceMatrixMarkdown,
+  summarizeRequirements,
+  type RequirementInput,
+  type RequirementRecord,
+  type RequirementStatus,
+} from './requirements.ts'
+export {
+  evaluateRequirementCoverage,
+  type RequirementCoverageCheckResult,
+  type RequirementCoverageGap,
+} from './requirements-gate.ts'
 
 export type FactsLedgerAction =
   | 'upsert'
@@ -47,6 +84,11 @@ export type FactsLedgerAction =
   | 'delete'
   | 'detect_conflicts'
   | 'export_flat_facts'
+  | 'upsert_requirements'
+  | 'list_requirements'
+  | 'delete_requirement'
+  | 'check_requirement_coverage'
+  | 'render_compliance_matrix'
 
 export interface FactsLedgerOptions {
   sandboxDir: string
@@ -63,6 +105,17 @@ export interface FactsLedgerOptions {
   syncFlatFactsPath?: string
   projectConfigPath?: string
   ensureDocProjectLinked?: boolean
+  requirementsPath?: string
+  requirements?: readonly RequirementInput[]
+  reqId?: string
+  reqIds?: readonly string[]
+  mandatory?: boolean
+  reqStatus?: RequirementStatus
+  ownerModule?: string
+  failOnNonMandatoryGaps?: boolean
+  mandatoryOnly?: boolean
+  matrixTitle?: string
+  complianceMatrixOutputPath?: string
 }
 
 export async function runSandboxFactsLedger(options: FactsLedgerOptions): Promise<Record<string, unknown>> {
@@ -201,6 +254,107 @@ export async function runSandboxFactsLedger(options: FactsLedgerOptions): Promis
           total: scanned.conflicts.length,
         },
         conflicts: scanned.conflicts,
+      }
+    }
+
+    case 'upsert_requirements': {
+      const inputs = options.requirements ?? []
+      if (inputs.length === 0) {
+        throw new Error("requirements[] must contain at least one entry when action is \"upsert_requirements\"")
+      }
+      const reqRel = options.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH
+      return withFactsLedgerLock(options.sandboxDir, reqRel, async () => {
+        const loaded = await loadRequirementsLedger(options.sandboxDir, reqRel)
+        const res = upsertRequirementsInLedger(loaded.ledger, inputs)
+        const savedPath = await saveRequirementsLedger(options.sandboxDir, reqRel, res.ledger)
+        return {
+          ok: true,
+          action: 'upsert_requirements',
+          requirementsPath: savedPath,
+          summary: summarizeRequirements(res.ledger.requirements),
+          added: res.added,
+          updated: res.updated,
+          unchanged: res.unchanged,
+          records: res.records,
+        }
+      })
+    }
+
+    case 'list_requirements': {
+      const reqRel = options.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH
+      const loaded = await loadRequirementsLedger(options.sandboxDir, reqRel)
+      const matched = queryRequirementsInLedger(loaded.ledger, {
+        reqId: options.reqId,
+        reqIds: options.reqIds,
+        mandatory: options.mandatory,
+        status: options.reqStatus,
+        ownerModule: options.ownerModule,
+        category: options.category,
+        query: options.query,
+      })
+      return {
+        ok: true,
+        action: 'list_requirements',
+        requirementsPath: loaded.requirementsPath,
+        exists: loaded.exists,
+        summary: summarizeRequirements(matched),
+        requirements: matched,
+      }
+    }
+
+    case 'delete_requirement': {
+      if (!options.reqId) throw new Error("reqId is required when action is \"delete_requirement\"")
+      const reqRel = options.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH
+      return withFactsLedgerLock(options.sandboxDir, reqRel, async () => {
+        const loaded = await loadRequirementsLedger(options.sandboxDir, reqRel)
+        const res = deleteRequirementFromLedger(loaded.ledger, options.reqId!)
+        if (res.deleted) await saveRequirementsLedger(options.sandboxDir, reqRel, res.ledger)
+        return {
+          ok: true,
+          action: 'delete_requirement',
+          requirementsPath: loaded.requirementsPath,
+          reqId: options.reqId,
+          deleted: res.deleted,
+          summary: summarizeRequirements(res.ledger.requirements),
+        }
+      })
+    }
+
+    case 'check_requirement_coverage': {
+      const cov = await evaluateRequirementCoverage({
+        sandboxDir: options.sandboxDir,
+        requirementsPath: options.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH,
+        targetPaths: options.paths,
+        failOnNonMandatoryGaps: options.failOnNonMandatoryGaps,
+        emitComplianceMatrix: true,
+        complianceMatrixOutputPath: options.complianceMatrixOutputPath,
+      })
+      return { action: 'check_requirement_coverage', ...cov }
+    }
+
+    case 'render_compliance_matrix': {
+      const reqRel = options.requirementsPath ?? DEFAULT_REQUIREMENTS_LEDGER_PATH
+      const loaded = await loadRequirementsLedger(options.sandboxDir, reqRel)
+      const markdown = renderComplianceMatrixMarkdown(loaded.ledger.requirements, {
+        title: options.matrixTitle,
+        mandatoryOnly: options.mandatoryOnly,
+        category: options.category,
+      })
+      let writtenPath: string | null = null
+      const outTarget = options.complianceMatrixOutputPath ?? (options.outputPath && options.outputPath !== DEFAULT_FLAT_FACTS_PATH ? options.outputPath : undefined)
+      if (outTarget) {
+        const { cleanRel, absPath } = await resolveSafeSandboxFile(options.sandboxDir, outTarget)
+        await writeAtomicUtf8(absPath, markdown)
+        writtenPath = cleanRel
+      }
+      return {
+        ok: true,
+        action: 'render_compliance_matrix',
+        requirementsPath: loaded.requirementsPath,
+        exists: loaded.exists,
+        summary: summarizeRequirements(loaded.ledger.requirements),
+        ...(writtenPath ? { outputPath: writtenPath } : {}),
+        markdown,
       }
     }
 

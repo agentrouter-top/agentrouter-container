@@ -1,6 +1,7 @@
 // Safe sandbox file loaders, BOM/frontmatter/nested-fence helpers, diagram embed resolution,
 // and formatting utilities shared by `doc-assembler.ts`.
 import { createHash, randomUUID } from 'node:crypto'
+import { interpolateJsonDataTokens } from './doc-data-sources.ts'
 import { lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -23,6 +24,17 @@ import {
   parseSvgHeaderMeta,
   runSandboxDocDiagram,
 } from './doc-diagram.ts'
+import {
+  COMPLIANCE_MATRIX_TOKEN_RE,
+  DATA_TABLE_TOKEN_RE,
+  DATA_TOKEN_RE,
+  renderMarkdownDataTable,
+  type loadSandboxDataBindings,
+} from './doc-data-sources.ts'
+import {
+  renderComplianceMatrixMarkdown,
+  type loadRequirementsLedger,
+} from './facts-ledger/requirements.ts'
 import { assertPathSafelyInsideRoot, isPathSafelyInsideRoot } from './path-safety.ts'
 
 export function assertCleanRelativePath(raw: string): string {
@@ -238,6 +250,8 @@ export async function resolveOrRenderDiagramEmbed(opts: {
   citedInFile: string
   resolvedOutputRel: string
   diagramCache: Map<string, DocAssembleDiagramRecord>
+  facts?: ReadonlyMap<string, string>
+  dataScalars?: ReadonlyMap<string, string>
 }): Promise<{ markdown: string; record: DocAssembleDiagramRecord }> {
   const { cleanRel: specRel, absPath: specAbs } = await resolveSafeSandboxFile(opts.sandboxRoot, opts.specRelPath)
   const existing = opts.diagramCache.get(specRel)
@@ -258,8 +272,15 @@ export async function resolveOrRenderDiagramEmbed(opts: {
   }
 
   const rawBuf = await readFile(specAbs)
-  const specSha256 = sha256Hex(rawBuf)
-  const parsedSpec = DiagramSpecSchema.parse(JSON.parse(rawBuf.toString('utf8').replace(/^\uFEFF/, '')) as unknown)
+  const rawJson = JSON.parse(rawBuf.toString('utf8').replace(/^\uFEFF/, '')) as unknown
+  const interpolated =
+    opts.facts || opts.dataScalars
+      ? interpolateJsonDataTokens(rawJson, opts.facts ?? new Map(), opts.dataScalars ?? new Map())
+      : { value: rawJson, changed: false }
+  const specSha256 = interpolated.changed
+    ? sha256Hex(JSON.stringify(interpolated.value))
+    : sha256Hex(rawBuf)
+  const parsedSpec = DiagramSpecSchema.parse(interpolated.value)
   const derived = deriveDiagramOutputPaths({ specPath: specRel, title: parsedSpec.title, writeMermaid: true })
   const { cleanRel: svgRel, absPath: svgAbs } = await resolveSafeSandboxFile(opts.sandboxRoot, derived.svgPath)
   const mermaidResolved = derived.mermaidPath
@@ -276,7 +297,8 @@ export async function resolveOrRenderDiagramEmbed(opts: {
             .then((ms) => !ms.isSymbolicLink())
             .catch(() => false)
         : true
-      if (mermaidExists && isRenderedSvgFresh(existingSvg, specSha256)) {
+      const expectedSha = interpolated.changed ? sha256Hex(JSON.stringify(parsedSpec)) : specSha256
+      if (mermaidExists && (isRenderedSvgFresh(existingSvg, specSha256) || isRenderedSvgFresh(existingSvg, expectedSha))) {
         const meta = parseSvgHeaderMeta(existingSvg)
         if (meta) {
           record = {
@@ -303,7 +325,7 @@ export async function resolveOrRenderDiagramEmbed(opts: {
   if (!record) {
     const rendered = await runSandboxDocDiagram({
       sandboxDir: opts.sandboxRoot,
-      specPath: specRel,
+      ...(interpolated.changed ? { spec: interpolated.value } : { specPath: specRel }),
       outputSvgPath: svgRel,
       outputMermaidPath: mermaidResolved?.cleanRel,
       writeMermaid: true,
@@ -338,4 +360,49 @@ export function summarizePersona(
     evaluators: p.evaluators,
     redLinesCount: p.redLines.length,
   }
+}
+
+export function expandAssemblerDataLine(opts: {
+  line: string
+  file: string
+  lineNo: number
+  facts: ReadonlyMap<string, string>
+  dataBindings: Awaited<ReturnType<typeof loadSandboxDataBindings>>
+  loadedReqs: Awaited<ReturnType<typeof loadRequirementsLedger>> | null
+  unresolvedDataRefs: Array<{ token: string; file: string; line: number }>
+  onComplianceMatrixEmbedded: () => void
+}): string {
+  let out = opts.line.replace(new RegExp(DATA_TOKEN_RE.source, DATA_TOKEN_RE.flags), (full, key: string) => {
+    if (opts.dataBindings.scalars.has(key)) return opts.dataBindings.scalars.get(key)!
+    if (opts.facts.has(key)) return opts.facts.get(key)!
+    opts.unresolvedDataRefs.push({ token: full, file: opts.file, line: opts.lineNo })
+    return full
+  })
+  out = out.replace(
+    new RegExp(DATA_TABLE_TOKEN_RE.source, DATA_TABLE_TOKEN_RE.flags),
+    (full, name: string, colsRaw?: string) => {
+      const tbl = opts.dataBindings.tables.get(name)
+      if (!tbl) {
+        opts.unresolvedDataRefs.push({ token: full, file: opts.file, line: opts.lineNo })
+        return full
+      }
+      const cols = colsRaw ? colsRaw.split(',').map((c) => c.trim()).filter(Boolean) : undefined
+      return renderMarkdownDataTable(tbl, cols)
+    },
+  )
+  return out.replace(
+    new RegExp(COMPLIANCE_MATRIX_TOKEN_RE.source, COMPLIANCE_MATRIX_TOKEN_RE.flags),
+    (full, argRaw?: string) => {
+      if (!opts.loadedReqs?.exists) {
+        opts.unresolvedDataRefs.push({ token: full, file: opts.file, line: opts.lineNo })
+        return full
+      }
+      const arg = (argRaw ?? '').trim()
+      opts.onComplianceMatrixEmbedded()
+      return renderComplianceMatrixMarkdown(opts.loadedReqs.ledger.requirements, {
+        mandatoryOnly: arg === 'mandatory',
+        category: arg.startsWith('category=') ? arg.slice('category='.length).trim() : undefined,
+      }).trimEnd()
+    },
+  )
 }

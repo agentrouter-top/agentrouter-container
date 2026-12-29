@@ -28,7 +28,13 @@ import {
   extractOfficeBuffer,
   type OfficeFormat,
 } from '../office-extract/index.ts'
+import { loadSandboxDataBindings } from '../doc-data-sources.ts'
+import { DEFAULT_FACTS_LEDGER_PATH, loadFactsLedger } from '../facts-ledger/store.ts'
 import { isPathSafelyInsideRoot } from '../path-safety.ts'
+import {
+  augmentDocCiWithRequirementsAndData,
+  type AugmentedDocCiResult,
+} from './requirement-and-data-gate.ts'
 import {
   collectFilesInDir,
   initBaselineDocCiConfig,
@@ -49,9 +55,14 @@ export interface DocCiRunOptions {
   rulesOverride?: readonly DocCiRuleConfig[]
   failOnWarn?: boolean
   initBaseline?: boolean
+  requirementsPath?: string
+  ledgerPath?: string
+  failOnNonMandatoryGaps?: boolean
+  emitComplianceMatrix?: boolean
+  complianceMatrixOutputPath?: string
 }
 
-export interface SandboxDocCiResult extends DocCiResult {
+export interface SandboxDocCiResult extends AugmentedDocCiResult {
   baselineInitialized?: boolean
 }
 
@@ -349,6 +360,16 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<Sandbox
   const mergedProjectFacts: Record<string, string | number | boolean> = {
     ...(loadedProject?.config.facts ?? {}),
   }
+  const ledgerFacts = await loadFactsLedger(sandboxRoot, options.ledgerPath ?? DEFAULT_FACTS_LEDGER_PATH).catch(() => null)
+  if (ledgerFacts?.exists) {
+    for (const f of ledgerFacts.ledger.facts) mergedProjectFacts[f.key] = f.value
+  }
+  const dataBindingsForCi = await loadSandboxDataBindings({ sandboxRoot }).catch(() => null)
+  if (dataBindingsForCi) {
+    for (const [k, v] of dataBindingsForCi.scalars) {
+      if (!(k in mergedProjectFacts)) mergedProjectFacts[k] = v
+    }
+  }
   if (loadedProject?.config.factsFiles?.length) {
     const fileFacts = new Map<string, string>()
     for (const fPath of loadedProject.config.factsFiles) {
@@ -379,5 +400,19 @@ export async function runSandboxDocCi(options: DocCiRunOptions): Promise<Sandbox
     skippedTargets,
     startedAtMs: startedAt,
   })
-  return baselineInitialized !== undefined ? { ...result, baselineInitialized } : result
+  const augmented = await augmentDocCiWithRequirementsAndData({
+    sandboxRoot,
+    result,
+    activeRules,
+    documents,
+    targetRelPaths: collectedAbs.map((a) => path.relative(sandboxRoot, a).replace(/\\/g, '/')),
+    requirementsPath: options.requirementsPath ?? loadedProject?.config.requirementsPath,
+    ledgerPath: options.ledgerPath,
+    failOnNonMandatoryGaps: options.failOnNonMandatoryGaps,
+    emitComplianceMatrix: options.emitComplianceMatrix,
+    complianceMatrixOutputPath: options.complianceMatrixOutputPath,
+    failOnWarn: options.failOnWarn,
+    prePublishGate: loadedCfg?.config.prePublishGate ?? true,
+  })
+  return baselineInitialized !== undefined ? { ...augmented, baselineInitialized } : augmented
 }

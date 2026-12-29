@@ -13,7 +13,10 @@ import { runSandboxDocDiff } from './doc-diff/index.ts'
 import {
   DEFAULT_FACTS_LEDGER_PATH,
   DEFAULT_FLAT_FACTS_PATH,
+  DEFAULT_REQUIREMENTS_LEDGER_PATH,
   FactAuthoritySchema,
+  RequirementInputSchema,
+  RequirementStatusSchema,
   FactInputSchema,
   runSandboxFactsLedger,
 } from './facts-ledger/index.ts'
@@ -43,6 +46,11 @@ export const ContainerFactsLedgerInputSchema = z
       'delete',
       'detect_conflicts',
       'export_flat_facts',
+      'upsert_requirements',
+      'list_requirements',
+      'delete_requirement',
+      'check_requirement_coverage',
+      'render_compliance_matrix',
     ]),
     ledgerPath: z.string().trim().min(1).max(512).default(DEFAULT_FACTS_LEDGER_PATH),
     facts: z.array(FactInputSchema).min(1).max(200).optional(),
@@ -56,6 +64,17 @@ export const ContainerFactsLedgerInputSchema = z
     syncFlatFactsPath: z.string().trim().min(1).max(512).optional(),
     projectConfigPath: z.string().trim().min(1).max(512).optional(),
     ensureDocProjectLinked: z.boolean().default(false),
+    requirementsPath: z.string().trim().min(1).max(512).default(DEFAULT_REQUIREMENTS_LEDGER_PATH),
+    requirements: z.array(RequirementInputSchema).min(1).max(300).optional(),
+    reqId: z.string().trim().min(1).max(128).optional(),
+    reqIds: z.array(z.string().trim().min(1).max(128)).min(1).max(300).optional(),
+    mandatory: z.boolean().optional(),
+    reqStatus: RequirementStatusSchema.optional(),
+    ownerModule: z.string().trim().min(1).max(240).optional(),
+    failOnNonMandatoryGaps: z.boolean().default(false),
+    mandatoryOnly: z.boolean().default(false),
+    matrixTitle: z.string().trim().min(1).max(160).optional(),
+    complianceMatrixOutputPath: z.string().trim().min(1).max(512).optional(),
   })
   .refine((v) => v.action !== 'upsert' || Boolean(v.facts && v.facts.length > 0), {
     message: 'facts[] is required when action is "upsert"',
@@ -65,6 +84,12 @@ export const ContainerFactsLedgerInputSchema = z
   })
   .refine((v) => v.action !== 'detect_conflicts' || Boolean(v.paths && v.paths.length > 0), {
     message: 'paths[] is required when action is "detect_conflicts"',
+  })
+  .refine((v) => v.action !== 'upsert_requirements' || Boolean(v.requirements && v.requirements.length > 0), {
+    message: 'requirements[] is required when action is "upsert_requirements"',
+  })
+  .refine((v) => v.action !== 'delete_requirement' || Boolean(v.reqId), {
+    message: 'reqId is required when action is "delete_requirement"',
   })
 export type ContainerFactsLedgerInput = z.input<typeof ContainerFactsLedgerInputSchema>
 
@@ -153,6 +178,17 @@ export function createDocDiffAndFactsTools(
           syncFlatFactsPath: args.syncFlatFactsPath,
           projectConfigPath: args.projectConfigPath,
           ensureDocProjectLinked: args.ensureDocProjectLinked,
+          requirementsPath: args.requirementsPath,
+          requirements: args.requirements,
+          reqId: args.reqId,
+          reqIds: args.reqIds,
+          mandatory: args.mandatory,
+          reqStatus: args.reqStatus,
+          ownerModule: args.ownerModule,
+          failOnNonMandatoryGaps: args.failOnNonMandatoryGaps,
+          mandatoryOnly: args.mandatoryOnly,
+          matrixTitle: args.matrixTitle,
+          complianceMatrixOutputPath: args.complianceMatrixOutputPath,
         })
       },
     ),

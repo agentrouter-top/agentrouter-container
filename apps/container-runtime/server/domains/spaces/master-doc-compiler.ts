@@ -22,6 +22,7 @@ import {
   parseManifestObject,
   stripUtf8Bom,
 } from './master-doc/manifest-facts.ts'
+import { loadCloudMasterDocDataBindings } from './master-doc/data-binding.ts'
 import { findManifestRecord, lookupFilesForRef } from './master-doc/path-resolver.ts'
 import { resolveMasterDocRefFiles } from './master-doc/vault-ref-resolver.ts'
 import {
@@ -116,7 +117,8 @@ export class MasterDocCompilerDomain {
     }
     flattenFactsValue(manifest.inlineFacts, '', facts)
 
-    const { rendered: docTitle } = interpolateFacts(manifest.title ?? project.title, facts, unresolvedRefs)
+    const cloudData = await loadCloudMasterDocDataBindings(allowedFiles, (f) => this.readTextFile(f))
+    const { rendered: docTitle } = interpolateFacts(manifest.title ?? project.title, facts, unresolvedRefs, { dataScalars: cloudData.dataScalars })
     const docId = manifest.docId ?? deriveSlugFromPath(manifestFile.path)
     const version = manifest.version ?? 'v1.0'
     const rawSections: RawSectionInput[] = []
@@ -131,6 +133,9 @@ export class MasterDocCompilerDomain {
 
     const { markdown, sourceMap } = stitchMasterDocSections({
       docTitle, sections: rawSections, facts, unresolvedRefs,
+      dataScalars: cloudData.dataScalars,
+      dataTables: cloudData.dataTables,
+      requirements: cloudData.requirements,
     })
     const plainFacts: Record<string, string> = {}
     for (const [k, v] of Object.entries(facts)) plainFacts[k] = v

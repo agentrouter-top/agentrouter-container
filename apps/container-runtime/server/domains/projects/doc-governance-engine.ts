@@ -11,6 +11,7 @@ import {
   type DocCiResolvedPersona,
   type DocCiRuleConfig,
   type DocCiVaultSnapshotInfo,
+  type RequirementRecord,
   type VaultLinkEntry,
 } from '@agentrouter-top/container-protocol'
 import type {
@@ -45,6 +46,12 @@ export interface RunInMemoryDocCiInput {
   documents: readonly InMemoryCiDocument[]
   missingTargets?: readonly string[]
   skippedTargets?: ReadonlyArray<{ label: string; bytes: number; maxBytes: number }>
+  requirements?: readonly RequirementRecord[]
+  requirementsPath?: string
+  requirementsParseError?: string
+  fileExistsMap?: ReadonlyMap<string, boolean>
+  fileContentMap?: ReadonlyMap<string, string>
+  failOnNonMandatoryGaps?: boolean
 }
 
 export function runInMemoryDocCi(input: RunInMemoryDocCiInput): GovernanceDocCiRunResult {
@@ -66,6 +73,12 @@ export function runInMemoryDocCi(input: RunInMemoryDocCiInput): GovernanceDocCiR
     documents: input.documents,
     missingTargets: input.missingTargets,
     skippedTargets: input.skippedTargets,
+    requirements: input.requirements,
+    requirementsPath: input.requirementsPath,
+    requirementsParseError: input.requirementsParseError,
+    fileExistsMap: input.fileExistsMap,
+    fileContentMap: input.fileContentMap,
+    failOnNonMandatoryGaps: input.failOnNonMandatoryGaps,
   })
 
   const findings: GovernanceDocCiFinding[] = res.findings.map((f) => ({

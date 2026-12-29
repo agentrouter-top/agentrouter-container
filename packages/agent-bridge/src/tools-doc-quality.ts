@@ -25,6 +25,7 @@ import {
 import {
   DocCitationStyleSchema,
   DocCiRuleConfigSchema,
+  DocDataSourceSchema,
   DocSourceEntrySchema,
 } from './doc-engineering-types.ts'
 import { runSandboxDocLint } from './doc-linter.ts'
@@ -54,6 +55,13 @@ export const ContainerDocLintInputSchema = z.object({
   entityOverlapMin: z.number().int().min(2).max(20).optional(),
   checkPlaceholders: z.boolean().default(true),
   strict: z.boolean().default(false),
+  checkRequirements: z.boolean().optional(),
+  requirementsPath: z.string().trim().min(1).max(512).optional(),
+  failOnNonMandatoryGaps: z.boolean().default(false),
+  checkFactsConflicts: z.boolean().optional(),
+  ledgerPath: z.string().trim().min(1).max(512).optional(),
+  emitComplianceMatrix: z.boolean().default(false),
+  complianceMatrixOutputPath: z.string().trim().min(1).max(512).optional(),
 })
 export type ContainerDocLintInput = z.input<typeof ContainerDocLintInputSchema>
 
@@ -92,6 +100,11 @@ export const ContainerDocAssembleInputSchema = z.object({
   failOnDraftVaultRef: z.boolean().default(false),
   failOnUnresolvedFact: z.boolean().default(false),
   failOnMissingDiagram: z.boolean().default(true),
+  failOnUnresolvedData: z.boolean().default(false),
+  dataFiles: z.array(z.string().trim().min(1).max(512)).max(50).optional(),
+  dataSources: z.array(DocDataSourceSchema).max(30).optional(),
+  requirementsPath: z.string().trim().min(1).max(512).optional(),
+  complianceMatrixOutputPath: z.string().trim().min(1).max(512).optional(),
 })
 export type ContainerDocAssembleInput = z.input<typeof ContainerDocAssembleInputSchema>
 
@@ -118,6 +131,11 @@ export const ContainerDocCiRunInputSchema = z.object({
   rules: z.array(DocCiRuleConfigSchema).max(100).optional(),
   failOnWarn: z.boolean().default(false),
   initBaseline: z.boolean().default(false),
+  requirementsPath: z.string().trim().min(1).max(512).optional(),
+  ledgerPath: z.string().trim().min(1).max(512).optional(),
+  failOnNonMandatoryGaps: z.boolean().default(false),
+  emitComplianceMatrix: z.boolean().default(true),
+  complianceMatrixOutputPath: z.string().trim().min(1).max(512).optional(),
 })
 export type ContainerDocCiRunInput = z.input<typeof ContainerDocCiRunInputSchema>
 
@@ -183,6 +201,13 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
           entityOverlapMin: args.entityOverlapMin,
           checkPlaceholders: args.checkPlaceholders,
           strict: args.strict,
+          checkRequirements: args.checkRequirements,
+          requirementsPath: args.requirementsPath,
+          failOnNonMandatoryGaps: args.failOnNonMandatoryGaps,
+          checkFactsConflicts: args.checkFactsConflicts,
+          ledgerPath: args.ledgerPath,
+          emitComplianceMatrix: args.emitComplianceMatrix,
+          complianceMatrixOutputPath: args.complianceMatrixOutputPath,
         })
       },
     ),
@@ -228,6 +253,11 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
           failOnDraftVaultRef: args.failOnDraftVaultRef,
           failOnUnresolvedFact: args.failOnUnresolvedFact,
           failOnMissingDiagram: args.failOnMissingDiagram,
+          failOnUnresolvedData: args.failOnUnresolvedData,
+          dataFiles: args.dataFiles,
+          dataSources: args.dataSources,
+          requirementsPath: args.requirementsPath,
+          complianceMatrixOutputPath: args.complianceMatrixOutputPath,
         })
       },
     ),
@@ -245,6 +275,11 @@ export function createDocQualityTools(ctx: DocQualityToolContext): DocQualityToo
           rulesOverride: args.rules,
           failOnWarn: args.failOnWarn,
           initBaseline: args.initBaseline,
+          requirementsPath: args.requirementsPath,
+          ledgerPath: args.ledgerPath,
+          failOnNonMandatoryGaps: args.failOnNonMandatoryGaps,
+          emitComplianceMatrix: args.emitComplianceMatrix,
+          complianceMatrixOutputPath: args.complianceMatrixOutputPath,
         })
       },
     ),

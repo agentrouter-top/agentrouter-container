@@ -3,8 +3,15 @@
 
 import path from 'node:path'
 import {
+  COMPLIANCE_MATRIX_TOKEN_RE,
+  DATA_TABLE_TOKEN_RE,
+  DATA_TOKEN_RE,
   DEFAULT_PLACEHOLDER_RE,
+  renderComplianceMatrixMarkdown,
+  renderMarkdownDataTable,
   type MasterDocSourceMapEntry,
+  type RequirementRecord,
+  type StructuredDataTable,
 } from '@agentrouter-top/container-protocol'
 import { stripMarkdownFrontmatter } from '../simple-yaml.ts'
 import { asString, stripUtf8Bom } from './manifest-facts.ts'
@@ -13,15 +20,20 @@ import {
   type RawSectionInput,
 } from './types.ts'
 
-const FACT_REF_TOKEN_RE = /^\{\{\s*fact\.[A-Za-z0-9_.-]+\s*\}\}$/
+const FACT_REF_TOKEN_RE = /^\{\{\s*(?:fact|data)\.[\u4e00-\u9fffA-Za-z0-9_.-]+\s*\}\}$/
 
 export function interpolateFacts(
   text: string,
   facts: Record<string, string>,
   unresolvedRefs: Set<string>,
+  opts?: {
+    dataScalars?: Record<string, string>
+    dataTables?: ReadonlyMap<string, StructuredDataTable>
+    requirements?: readonly RequirementRecord[]
+  },
 ): { rendered: string; factsUsed: string[] } {
   const used = new Set<string>()
-  const rendered = text.replace(/\{\{\s*fact\.([A-Za-z0-9_.-]+)\s*\}\}/g, (full, key: string) => {
+  let rendered = text.replace(/\{\{\s*fact\.([\u4e00-\u9fffA-Za-z0-9_.-]+)\s*\}\}/g, (full, key: string) => {
     if (Object.prototype.hasOwnProperty.call(facts, key)) {
       used.add(key)
       return facts[key]!
@@ -29,6 +41,47 @@ export function interpolateFacts(
     unresolvedRefs.add(`fact.${key}`)
     return full
   })
+  const dataScalars = opts?.dataScalars
+  rendered = rendered.replace(new RegExp(DATA_TOKEN_RE.source, DATA_TOKEN_RE.flags), (full, key: string) => {
+    if (dataScalars && Object.prototype.hasOwnProperty.call(dataScalars, key)) {
+      used.add(`data.${key}`)
+      return dataScalars[key]!
+    }
+    if (Object.prototype.hasOwnProperty.call(facts, key)) {
+      used.add(`data.${key}`)
+      return facts[key]!
+    }
+    unresolvedRefs.add(`data.${key}`)
+    return full
+  })
+  const dataTables = opts?.dataTables
+  rendered = rendered.replace(
+    new RegExp(DATA_TABLE_TOKEN_RE.source, DATA_TABLE_TOKEN_RE.flags),
+    (full, name: string, colsRaw?: string) => {
+      const tbl = dataTables?.get(name)
+      if (!tbl) {
+        unresolvedRefs.add(`data_table:${name}`)
+        return full
+      }
+      const cols = colsRaw ? colsRaw.split(",").map((c) => c.trim()).filter(Boolean) : undefined
+      used.add(`data_table:${name}`)
+      return renderMarkdownDataTable(tbl, cols)
+    },
+  )
+  rendered = rendered.replace(
+    new RegExp(COMPLIANCE_MATRIX_TOKEN_RE.source, COMPLIANCE_MATRIX_TOKEN_RE.flags),
+    (full, argRaw?: string) => {
+      if (!opts?.requirements || opts.requirements.length === 0) {
+        unresolvedRefs.add("compliance_matrix")
+        return full
+      }
+      const arg = (argRaw ?? "").trim()
+      const mandatoryOnly = arg === "mandatory"
+      const category = arg.startsWith("category=") ? arg.slice("category=".length).trim() : undefined
+      used.add("compliance_matrix")
+      return renderComplianceMatrixMarkdown(opts.requirements, { mandatoryOnly, category }).trimEnd()
+    },
+  )
   return { rendered, factsUsed: [...used] }
 }
 
@@ -114,11 +167,14 @@ export function stitchMasterDocSections(input: {
   sections: RawSectionInput[]
   facts: Record<string, string>
   unresolvedRefs: Set<string>
+  dataScalars?: Record<string, string>
+  dataTables?: ReadonlyMap<string, StructuredDataTable>
+  requirements?: readonly RequirementRecord[]
 }): {
   markdown: string
   sourceMap: MasterDocSourceMapEntry[]
 } {
-  const { docTitle, sections, facts, unresolvedRefs } = input
+  const { docTitle, sections, facts, unresolvedRefs, dataScalars, dataTables, requirements } = input
   const parsedSections = sections.map((sec) => {
     const cleanedRaw = stripUtf8Bom(sec.rawText)
     const { frontmatter, body } = stripMarkdownFrontmatter(cleanedRaw)
@@ -145,6 +201,7 @@ export function stitchMasterDocSections(input: {
       entry.body,
       facts,
       unresolvedRefs,
+      { dataScalars, dataTables, requirements },
     )
     const moduleId =
       entry.decl.moduleId ??
