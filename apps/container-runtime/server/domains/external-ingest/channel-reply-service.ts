@@ -46,13 +46,21 @@ import {
   type WechatIlinkProtocolClient,
 } from './wechat-ilink-protocol.ts'
 import type { WechatCdnUploadSecurityOptions } from './wechat-ilink-upload.ts'
+import {
+  resolveWechatChunkDelayMs,
+  splitWechatOutboundText,
+  type WechatTextChunkOptions,
+} from './wechat-text-chunker.ts'
 
 export {
   ChannelReplyRateLimiter,
   isWechatContextTokenFresh,
   normalizePublicBaseUrl,
+  resolveWechatChunkDelayMs,
   scrubOutboundWechatText,
+  splitWechatOutboundText,
   stripMarkdownForWechat,
+  type WechatTextChunkOptions,
 }
 
 const MAX_CACHE_ENTRIES = 5_000
@@ -98,6 +106,12 @@ export interface ChannelReplyServiceOptions {
   cdnBaseUrl?: string
   cdnUploadOptions?: WechatCdnUploadSecurityOptions
   extraSecrets?: readonly string[]
+  chunking?: boolean
+  chunkOptions?: WechatTextChunkOptions
+  chunkDelayMs?: number | null
+  sleepFn?: (ms: number) => Promise<void>
+  randomFn?: () => number
+  env?: Record<string, string | undefined>
   now?: () => Date
 }
 
@@ -106,6 +120,7 @@ export interface DispatchExternalChannelReplyInput {
   rawBody: unknown
   scopedProjectId?: string | null
   publicBaseUrl?: string | null
+  chunking?: boolean
 }
 
 export class ChannelReplyService {
@@ -127,6 +142,12 @@ export class ChannelReplyService {
   private readonly defaultCdnBaseUrl: string
   private readonly cdnUploadOptions?: WechatCdnUploadSecurityOptions
   private readonly extraSecrets: readonly string[]
+  private readonly chunkingEnabled: boolean
+  private readonly chunkOptions?: WechatTextChunkOptions
+  private readonly chunkDelayMs?: number | null
+  private readonly sleepFn: (ms: number) => Promise<void>
+  private readonly randomFn?: () => number
+  private readonly env?: Record<string, string | undefined>
   private readonly nowFn: () => Date
   private readonly idempotencyCache = new Map<string, CachedIdempotentReply>()
   private readonly inFlightIdempotency = new Map<string, InFlightIdempotentReply>()
@@ -190,6 +211,12 @@ export class ChannelReplyService {
       options.cdnBaseUrl?.trim().replace(/\/+$/, '') || DEFAULT_ILINK_CDN_BASE_URL
     this.cdnUploadOptions = options.cdnUploadOptions
     this.extraSecrets = options.extraSecrets ?? []
+    this.chunkingEnabled = options.chunking !== false
+    this.chunkOptions = options.chunkOptions
+    this.chunkDelayMs = options.chunkDelayMs
+    this.sleepFn = options.sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+    this.randomFn = options.randomFn
+    this.env = options.env
     this.nowFn = options.now ?? (() => new Date())
   }
 
@@ -707,18 +734,35 @@ export class ChannelReplyService {
       })
       const finalMessageText = composed.finalMessageText
 
-      // 10. Dispatch TEXT bubble first (when text or any share/fallback links exist)
+      // 10. Dispatch TEXT bubbles sequentially with natural human pacing (1 logical rate-limit slot)
       const idemHash = idemKey ? createHash('sha256').update(idemKey).digest('hex').slice(0, 16) : null
-      if (finalMessageText.length > 0) {
+      const chunkingOn = input.chunking ?? this.chunkingEnabled
+      const textChunks =
+        finalMessageText.length > 0
+          ? splitWechatOutboundText(finalMessageText, { ...this.chunkOptions, enabled: chunkingOn })
+          : []
+      for (let idx = 0; idx < textChunks.length; idx += 1) {
+        if (idx > 0) {
+          const delayMs = resolveWechatChunkDelayMs({
+            fixedDelayMs: this.chunkDelayMs,
+            env: this.env,
+            randomFn: this.randomFn,
+          })
+          if (delayMs > 0) await this.sleepFn(delayMs)
+        }
+        const chunkClientId = idemHash
+          ? textChunks.length === 1
+            ? `xz_rpl_${idemHash}`
+            : `xz_rpl_${idemHash}_${idx + 1}`
+          : undefined
         const sendRes = await this.wechatProtocol.sendMessage({
           botToken: creds.bot_token,
           toUserId: creds.ilink_user_id,
-          text: finalMessageText,
+          text: textChunks[idx]!,
           contextToken: creds.context_token!,
-          clientId: idemHash ? `xz_rpl_${idemHash}` : undefined,
+          clientId: chunkClientId,
           baseUrlOverride: creds.baseurl,
         })
-
         if (sendRes.staleToken) {
           await this.onStaleToken?.(endpoint, 'ilink_stale_token_-14').catch(() => {})
           throw new HttpError(
@@ -732,7 +776,11 @@ export class ChannelReplyService {
             502,
             'wechat_ilink_send_failed',
             'Failed to deliver reply to WeChat upstream',
-            { upstreamRet: sendRes.errcode ?? sendRes.ret },
+            {
+              upstreamRet: sendRes.errcode ?? sendRes.ret,
+              deliveredBubbles: idx,
+              totalBubbles: textChunks.length,
+            },
           )
         }
       }
