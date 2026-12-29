@@ -105,6 +105,17 @@ export async function listFileVersions(projectId, fileId) {
   return apiFetch(`/api/container/v1/projects/${enc(projectId)}/files/${enc(fileId)}/versions`)
 }
 
+export async function getFileVersionDiff(projectId, fileId, { from = null, to = null } = {}, opts = {}) {
+  const qs = new URLSearchParams()
+  if (from) qs.set('from', String(from))
+  if (to) qs.set('to', String(to))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return apiFetch(
+    `/api/container/v1/projects/${enc(projectId)}/files/${enc(fileId)}/versions/diff${suffix}`,
+    opts?.signal ? { signal: opts.signal } : {},
+  )
+}
+
 export async function rollbackFileVersion(projectId, fileId, versionId) {
   return apiFetch(
     `/api/container/v1/projects/${enc(projectId)}/files/${enc(fileId)}/versions/${enc(versionId)}/rollback`,

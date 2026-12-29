@@ -266,7 +266,22 @@ export function createTreeContextModalsController({ doc = null, win = null } = {
           ], d),
           isCur
             ? h('span', { class: 'v5-tree-ver-badge', text: '当前' }, [], d)
-            : h('button', { type: 'button', class: 'v5-trash-restore-btn', dataset: { testid: `rollback-version-${v.id}` }, text: '恢复此版', on: { click: async () => { await onRollback?.(file, v); closeModal() } } }, [], d),
+            : h('div', { class: 'v5-ver-row-actions' }, [
+                h('button', {
+                  type: 'button', class: 'v5-trash-restore-btn', dataset: { testid: `diff-version-${v.id}` }, text: '对比改动',
+                  on: {
+                    click: () => {
+                      closeModal()
+                      const w = getWin()
+                      if (w && typeof w.dispatchEvent === 'function') {
+                        const detail = { projectId, file, fromVersionId: v.id, toVersionId: 'current' }
+                        w.dispatchEvent(typeof CustomEvent === 'function' ? new CustomEvent('xuzhang:open-file-diff', { detail }) : { type: 'xuzhang:open-file-diff', detail })
+                      }
+                    },
+                  },
+                }, [], d),
+                h('button', { type: 'button', class: 'v5-trash-restore-btn', dataset: { testid: `rollback-version-${v.id}` }, text: '恢复此版', on: { click: async () => { await onRollback?.(file, v); closeModal() } } }, [], d),
+              ], d),
         ], d))
       }
     }).catch((err) => {

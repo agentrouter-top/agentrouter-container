@@ -20,6 +20,7 @@ import { createCanvasHeaderManager } from './canvas-header-shell.js'
 import { createCanvasFileSession } from './canvas-file-session.js'
 import { createCanvasProjectContextSync } from './canvas-project-context.js'
 import { createCanvasProjectViews } from './canvas-project-views.js'
+import { createDeliverableDiffController } from './deliverable-diff-controller.js'
 
 function createInitialCanvasState() {
   return {
@@ -111,6 +112,11 @@ export function createWorkspaceCanvasController({
       ? initV5CanvasRuntime({ onShowToast })
       : null
 
+  const deliverableDiffCtrl =
+    typeof document !== 'undefined'
+      ? createDeliverableDiffController({ onShowToast }).mount()
+      : null
+
   const splitResizer = createSplitResizer({ appEl, splitEl, resizerEl })
 
   function resolveStageEl() {
@@ -184,6 +190,8 @@ export function createWorkspaceCanvasController({
     resolveStageEl,
     onOpenSpaceDrawer,
     onOpenFile: (file, opts) => fileSession.openFile(file, opts),
+    onOpenDeliverableDiff: (file) =>
+      void deliverableDiffCtrl?.openForFile(file, { projectId: state.project?.id || null }),
     onClose: () => close(),
   })
 
@@ -314,6 +322,7 @@ export function createWorkspaceCanvasController({
     openV5Brief: (projectId, opts) => v5CanvasRuntime?.openBrief?.(projectId, opts) ?? null,
     openV5Doc: (fileOrId, opts) => v5CanvasRuntime?.openRigidA4Doc?.(fileOrId, opts) ?? null,
     openV5Versions: (projectId, opts) => v5CanvasRuntime?.openVersions?.(projectId, opts) ?? null,
+    openDeliverableDiff: (fileOrRef, opts) => deliverableDiffCtrl?.openForFile(fileOrRef, opts) ?? Promise.resolve(false),
     handleCanvasFocus: (focusPayload) => v5CanvasRuntime?.handleCanvasFocus?.(focusPayload) ?? false,
     openFile: fileSession.openFile,
     openSpaceExplorer: projectViews.openSpaceExplorer,

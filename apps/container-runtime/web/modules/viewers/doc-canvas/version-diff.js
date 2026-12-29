@@ -1,5 +1,11 @@
 // Version Diff Surface renderer for Document Canvas Viewer.
+// Pure DOM composition ONLY: ZERO `.innerHTML`, with inline numeric/amount highlight accents.
 
+import {
+  extractClientNumericChanges,
+  formatNumericDelta,
+  tokenizeNumericHighlights,
+} from '../../workspace-canvas/deliverable-diff-engine.js'
 import { normalizeMarkdownForDiff } from './markdown-helpers.js'
 
 function defaultStripDiffBoilerplateComments(text) {
@@ -18,6 +24,24 @@ function defaultCleanDiffRaw(str) {
     .replace(/`([^`\n]+)`/g, '$1')
 }
 
+function appendNumericAccentedText(targetEl, text, tone) {
+  const tokens = tokenizeNumericHighlights(text)
+  if (tokens.length === 0) {
+    targetEl.appendChild(document.createTextNode(String(text || '')))
+    return
+  }
+  for (const tok of tokens) {
+    if (tok.type === 'num') {
+      const span = document.createElement('span')
+      span.className = `diff-num-accent is-${tone}`
+      span.textContent = tok.value
+      targetEl.appendChild(span)
+    } else {
+      targetEl.appendChild(document.createTextNode(tok.value))
+    }
+  }
+}
+
 function buildInlineWordDiffFragment(oldStr, newStr, diffWordsFn) {
   const parts = diffWordsFn(oldStr, newStr)
   const delFrag = document.createDocumentFragment()
@@ -27,12 +51,12 @@ function buildInlineWordDiffFragment(oldStr, newStr, diffWordsFn) {
     if (part.removed) {
       const mark = document.createElement('del')
       mark.className = 'diff-inline-del'
-      mark.textContent = part.value
+      appendNumericAccentedText(mark, part.value, 'del')
       delFrag.appendChild(mark)
     } else if (part.added) {
       const mark = document.createElement('ins')
       mark.className = 'diff-inline-add'
-      mark.textContent = part.value
+      appendNumericAccentedText(mark, part.value, 'add')
       addFrag.appendChild(mark)
     } else {
       delFrag.appendChild(document.createTextNode(part.value))
@@ -42,35 +66,39 @@ function buildInlineWordDiffFragment(oldStr, newStr, diffWordsFn) {
   return { delFrag, addFrag }
 }
 
-function appendFormattedDiffTokens(targetEl, text) {
+function appendFormattedDiffTokens(targetEl, text, numericTone = null) {
   const tokenRe = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g
   let lastIndex = 0
   let match
   tokenRe.lastIndex = 0
+  const writePlain = (parent, chunk) => {
+    if (numericTone) appendNumericAccentedText(parent, chunk, numericTone)
+    else parent.appendChild(document.createTextNode(chunk))
+  }
   while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      targetEl.appendChild(document.createTextNode(text.slice(lastIndex, match.index)))
+      writePlain(targetEl, text.slice(lastIndex, match.index))
     }
     const tok = match[0]
     if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
       const strong = document.createElement('strong')
-      strong.textContent = tok.slice(2, -2)
+      writePlain(strong, tok.slice(2, -2))
       targetEl.appendChild(strong)
     } else if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
       const code = document.createElement('code')
       code.textContent = tok.slice(1, -1)
       targetEl.appendChild(code)
     } else {
-      targetEl.appendChild(document.createTextNode(tok))
+      writePlain(targetEl, tok)
     }
     lastIndex = match.index + tok.length
   }
   if (lastIndex < text.length) {
-    targetEl.appendChild(document.createTextNode(text.slice(lastIndex)))
+    writePlain(targetEl, text.slice(lastIndex))
   }
 }
 
-function renderFormattedDiffLineContent(container, rawLine, isRemoved) {
+function renderFormattedDiffLineContent(container, rawLine, isRemoved, isAdded) {
   const headingMatch = rawLine.match(/^(#{1,6})\s+(.*)$/)
   const bulletMatch = !headingMatch ? rawLine.match(/^\s*[-*]\s+(.*)$/) : null
   const cleanText = headingMatch
@@ -81,13 +109,54 @@ function renderFormattedDiffLineContent(container, rawLine, isRemoved) {
 
   if (isRemoved) {
     const del = document.createElement('del')
-    appendFormattedDiffTokens(del, cleanText)
+    appendFormattedDiffTokens(del, cleanText, 'del')
     container.appendChild(del)
     return { isHeading: Boolean(headingMatch), headingLevel: headingMatch ? headingMatch[1].length : 0 }
   }
 
-  appendFormattedDiffTokens(container, cleanText)
+  appendFormattedDiffTokens(container, cleanText, isAdded ? 'add' : null)
   return { isHeading: Boolean(headingMatch), headingLevel: headingMatch ? headingMatch[1].length : 0 }
+}
+
+function buildNumericSummaryStrip(numericChanges) {
+  if (!Array.isArray(numericChanges) || numericChanges.length === 0) return null
+  const strip = document.createElement('div')
+  strip.className = 'doc-diff-num-strip'
+  strip.dataset.testid = 'doc-diff-numeric-strip'
+
+  const label = document.createElement('div')
+  label.className = 'doc-diff-num-strip-title'
+  label.textContent = `关键数值与金额变动（${numericChanges.length} 处）`
+  strip.appendChild(label)
+
+  const list = document.createElement('div')
+  list.className = 'doc-diff-num-strip-list'
+  for (const item of numericChanges.slice(0, 12)) {
+    const chip = document.createElement('span')
+    chip.className = `doc-diff-num-chip is-${item.direction || 'changed'}`
+    const nameEl = document.createElement('span')
+    nameEl.className = 'doc-diff-num-chip-lbl'
+    nameEl.textContent = item.contextLabel || '数值'
+    const delEl = document.createElement('del')
+    delEl.className = 'doc-diff-num-chip-del'
+    delEl.textContent = item.beforeRaw
+    const arrowEl = document.createElement('span')
+    arrowEl.textContent = '→'
+    const addEl = document.createElement('ins')
+    addEl.className = 'doc-diff-num-chip-add'
+    addEl.textContent = item.afterRaw
+    chip.append(nameEl, delEl, arrowEl, addEl)
+    const deltaStr = formatNumericDelta(item)
+    if (deltaStr) {
+      const dEl = document.createElement('span')
+      dEl.className = 'doc-diff-num-chip-delta'
+      dEl.textContent = deltaStr
+      chip.appendChild(dEl)
+    }
+    list.appendChild(chip)
+  }
+  strip.appendChild(list)
+  return strip
 }
 
 export function renderVersionDiffSurface({
@@ -105,7 +174,6 @@ export function renderVersionDiffSurface({
   const normNewerText = stripDiffBoilerplateComments(newerText)
   const rawChanges = diffLines(normOlderText, normNewerText)
 
-  // Suppress blank-only leading/trailing diff noise
   const changes = rawChanges.filter((part, idx) => {
     if ((part.added || part.removed) && !part.value.trim()) {
       if (idx === 0 || idx === rawChanges.length - 1) return false
@@ -115,12 +183,13 @@ export function renderVersionDiffSurface({
 
   let addedLines = 0
   let removedLines = 0
-
   for (const part of changes) {
     const lineCount = part.value.replace(/\n$/, '').split('\n').filter((l) => l.trim().length > 0).length
     if (part.added) addedLines += lineCount
     else if (part.removed) removedLines += lineCount
   }
+
+  const numericChanges = extractClientNumericChanges(changes)
 
   const wrap = document.createElement('div')
   wrap.className = 'doc-diff-sheet'
@@ -142,6 +211,12 @@ export function renderVersionDiffSurface({
   delBadge.className = 'diff-stat-pill is-del'
   delBadge.textContent = `-${removedLines} 处删改`
   stats.append(addBadge, delBadge)
+  if (numericChanges.length > 0) {
+    const numBadge = document.createElement('span')
+    numBadge.className = 'diff-stat-pill is-num'
+    numBadge.textContent = `${numericChanges.length} 处数值变动`
+    stats.appendChild(numBadge)
+  }
   headLeft.append(title, stats)
 
   const exitBtn = document.createElement('button')
@@ -153,6 +228,9 @@ export function renderVersionDiffSurface({
   header.append(headLeft, exitBtn)
   wrap.appendChild(header)
 
+  const numStrip = buildNumericSummaryStrip(numericChanges)
+  if (numStrip) wrap.appendChild(numStrip)
+
   const body = document.createElement('div')
   body.className = 'doc-diff-body'
 
@@ -163,9 +241,7 @@ export function renderVersionDiffSurface({
     if (part.removed && next && next.added) {
       const oldLines = part.value.replace(/\n$/, '').split('\n').filter((l) => l.trim().length > 0)
       const newLines = next.value.replace(/\n$/, '').split('\n').filter((l) => l.trim().length > 0)
-      const paired = oldLines.length === 1 && newLines.length === 1
-
-      if (paired) {
+      if (oldLines.length === 1 && newLines.length === 1) {
         const isBullet = /^\s*[-*]\s+/.test(oldLines[0]) || /^\s*[-*]\s+/.test(newLines[0])
         const cleanOld = (isBullet ? '• ' : '') + cleanDiffRaw(oldLines[0])
         const cleanNew = (isBullet ? '• ' : '') + cleanDiffRaw(newLines[0])
@@ -216,7 +292,7 @@ export function renderVersionDiffSurface({
 
       const content = document.createElement('span')
       content.className = 'diff-text'
-      const fmt = renderFormattedDiffLineContent(content, line, Boolean(part.removed))
+      const fmt = renderFormattedDiffLineContent(content, line, Boolean(part.removed), Boolean(part.added))
       if (fmt.isHeading) {
         row.classList.add('is-heading', `heading-lv-${fmt.headingLevel}`)
       }

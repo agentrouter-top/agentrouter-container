@@ -2,6 +2,7 @@
 // & Software-Engineering Folder Reuse (CONTRACT.md §1.5 C–J).
 // Delegated from `routes/projects.ts` via `tryRouteProjectTreeCrud` (works on both `/api/container/v1/...` and `/api/...`).
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { diffProjectFileVersions } from '../domains/spaces/file-version-diff.ts'
 import { extractFolderToProject, promoteFolderToPersonal } from '../domains/spaces/folder-reuse-repo.ts'
 import { resolveTrashRetentionDays } from '../domains/spaces/trash-reaper.ts'
 import { HttpError } from '../errors.ts'
@@ -193,6 +194,16 @@ export async function tryRouteProjectTreeCrud(
       }
       throw err
     }
+    return true
+  }
+
+  const fileVersionDiffMatch = rest.match(/^\/files\/([^/]+)\/versions\/diff$/)
+  if (method === 'GET' && fileVersionDiffMatch) {
+    const fileId = decodePathParam(fileVersionDiffMatch[1]!)
+    const from = url.searchParams.get('from') || undefined
+    const to = url.searchParams.get('to') || undefined
+    const result = await diffProjectFileVersions(store, projectId, fileId, access, { from, to })
+    sendJson(res, 200, result)
     return true
   }
 
