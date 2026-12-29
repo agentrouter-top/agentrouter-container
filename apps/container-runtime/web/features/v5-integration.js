@@ -17,6 +17,7 @@ import {
 } from '../modules/state.js'
 import { bootstrapV5Artifacts } from './v5-artifacts/index.js'
 import { bootstrapV5DocGovernance } from './v5-doc-governance/index.js'
+import { bootstrapV5EvidenceLedger } from './v5-evidence-ledger/index.js'
 import { bootstrapV5Meetings } from './v5-meetings/index.js'
 
 const PORTAL_MOUNT_IDS = [
@@ -114,6 +115,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
   function getDocGovernance() {
     return ctx.v5DocGovernance || win?.__v5DocGovernance || null
   }
+  const getEvidenceLedger = () => ctx.v5EvidenceLedger || win?.__v5EvidenceLedger || null
 
   function isV5ShellActive() {
     const appEl = getEl('app')
@@ -283,6 +285,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
         getArtifacts()?.sync?.()
         getMeetings()?.sync?.()
         getDocGovernance()?.sync?.()
+        getEvidenceLedger()?.sync?.()
       }
 
       const activeExtrasOverlay = extras?.getActiveOverlay?.() || null
@@ -619,6 +622,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
           getExtras()?.sync?.()
           getArtifacts()?.sync?.()
           getMeetings()?.sync?.()
+          getEvidenceLedger()?.sync?.()
         } finally {
           shellAnchorsObserver?.takeRecords?.()
           accountPopoverObserver?.takeRecords?.()
@@ -669,6 +673,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
     if (!ctx.v5DocGovernance && !win?.__v5DocGovernance) {
       ctx.v5DocGovernance = bootstrapV5DocGovernance(ctx, { doc, win })
     }
+    if (!ctx.v5EvidenceLedger && !win?.__v5EvidenceLedger) ctx.v5EvidenceLedger = bootstrapV5EvidenceLedger(ctx, { doc, win })
     wrapExtrasOverlayMethods()
     bindObservers()
 
@@ -733,6 +738,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
     getArtifacts()?.destroy?.()
     getMeetings()?.destroy?.()
     getDocGovernance()?.destroy?.()
+    getEvidenceLedger()?.destroy?.()
     shellAnchorsObserver?.disconnect?.()
     shellAnchorsObserver = null
     extrasOverlayObserver?.disconnect?.()
@@ -783,6 +789,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       artifacts: getArtifacts(),
       meetings: getMeetings(),
       docGovernance: getDocGovernance(),
+      evidenceLedger: getEvidenceLedger(),
     }),
   }
 

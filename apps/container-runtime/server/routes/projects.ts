@@ -29,6 +29,7 @@ import { isActiveOrScriptableDownload } from '../domains/artifacts/html-sandbox.
 import { streamZipPackToHttpResponse } from '../domains/artifacts/zip-pack.ts'
 import { resolveLatestDeliverablesBundleForCustomer } from '../domains/projects/latest-deliverables-bundle.ts'
 import { tryRouteDocGovernance } from '../domains/projects/doc-governance-routes.ts'
+import { getProjectEvidenceLedger } from '../domains/projects/evidence-ledger-service.ts'
 import { tryRouteProjectArtifacts } from './artifacts.ts'
 import { tryRouteProjectMeetings } from './meetings.ts'
 import { tryRouteProjectShares } from './shares.ts'
@@ -450,6 +451,12 @@ export async function tryRouteCustomerProjects(
     if (method === 'GET' && rest === '/versions') {
       const result = await listProjectRepoVersions(store, projectId, access)
       sendJson(res, 200, result)
+      return true
+    }
+
+    if (method === 'GET' && rest === '/evidence-ledger') {
+      const snapshot = await getProjectEvidenceLedger(store, projectId, access)
+      sendJson(res, 200, snapshot)
       return true
     }
 
