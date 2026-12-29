@@ -8,19 +8,133 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  check:
+  plan:
+    name: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      run_bridge: ${{ steps.select.outputs.run_bridge }}
+      run_runtime: ${{ steps.select.outputs.run_runtime }}
+      reason: ${{ steps.select.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        if: github.event_name != 'pull_request'
+        with:
+          fetch-depth: 1
+      - id: select
+        name: Select affected CI workspaces
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: node scripts/ci-select-workspaces.mjs --github-output "$GITHUB_OUTPUT"
+
+  static-and-small:
+    name: typecheck + protocol + sandbox
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
           cache: npm
-      - run: npm ci
+      - run: npm ci --prefer-offline --no-audit --no-fund
       - run: node scripts/sync-changelog-manifest.mjs --check
-      - run: npm run check --workspace apps/container-runtime
-      - run: npm run check --workspace apps/sandbox-runner
+      - name: Parallel typecheck (all 4 workspaces)
+        run: |
+          set -euo pipefail
+          pids=()
+          for ws in packages/container-protocol packages/agent-bridge apps/container-runtime apps/sandbox-runner; do
+            npm run typecheck --workspace "$ws" &
+            pids+=($!)
+          done
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          exit "$rc"
+      - run: npm test --workspace packages/container-protocol
+      - run: npm test --workspace apps/sandbox-runner
+
+  agent-bridge:
+    name: agent-bridge tests
+    needs: [plan]
+    if: needs.plan.outputs.run_bridge == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      - run: npm test --workspace packages/agent-bridge
+
+  runtime-tests:
+    name: runtime tests (${{ matrix.shard }}/4)
+    needs: [plan]
+    if: needs.plan.outputs.run_runtime == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Run container-runtime Vitest shard ${{ matrix.shard }}/4
+        run: node scripts/ci-run-sharded-tests.mjs --workspace apps/container-runtime --shard ${{ matrix.shard }}/4
+
+  check:
+    name: check
+    needs: [plan, static-and-small, agent-bridge, runtime-tests]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          STATIC_RESULT: ${{ needs.static-and-small.result }}
+          BRIDGE_RESULT: ${{ needs.agent-bridge.result }}
+          RUNTIME_RESULT: ${{ needs.runtime-tests.result }}
+          RUN_BRIDGE: ${{ needs.plan.outputs.run_bridge }}
+          RUN_RUNTIME: ${{ needs.plan.outputs.run_runtime }}
+          PLAN_REASON: ${{ needs.plan.outputs.reason }}
+        run: |
+          set -euo pipefail
+          echo "CI plan: reason=$PLAN_REASON run_bridge=$RUN_BRIDGE run_runtime=$RUN_RUNTIME"
+          echo "Results: plan=$PLAN_RESULT static=$STATIC_RESULT bridge=$BRIDGE_RESULT runtime=$RUNTIME_RESULT"
+          fail=0
+          [ "$PLAN_RESULT" = "success" ] || fail=1
+          [ "$STATIC_RESULT" = "success" ] || fail=1
+          if [ "$RUN_BRIDGE" = "true" ]; then
+            [ "$BRIDGE_RESULT" = "success" ] || fail=1
+          else
+            [ "$BRIDGE_RESULT" = "skipped" ] || [ "$BRIDGE_RESULT" = "success" ] || fail=1
+          fi
+          if [ "$RUN_RUNTIME" = "true" ]; then
+            [ "$RUNTIME_RESULT" = "success" ] || fail=1
+          else
+            [ "$RUNTIME_RESULT" = "skipped" ] || [ "$RUNTIME_RESULT" = "success" ] || fail=1
+          fi
+          {
+            echo "### CI Gate Summary"
+            echo "- Plan: \`$PLAN_REASON\` (bridge=\`$RUN_BRIDGE\`, runtime=\`$RUN_RUNTIME\`)"
+            echo "- \`plan\`: **$PLAN_RESULT** · \`static-and-small\`: **$STATIC_RESULT** · \`agent-bridge\`: **$BRIDGE_RESULT** · \`runtime-tests\`: **$RUNTIME_RESULT**"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$fail"
