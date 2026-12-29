@@ -1,3 +1,4 @@
+import { signOutUnifiedSession } from '../../modules/signin-interface.js'
 // XuZhang V5 FE-1 Shell Orchestrator (`v5-shell`).
 // Composes:
 //   1. AgentRouter IdentityDialog (420px porcelain, real auth APIs)
@@ -369,6 +370,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
 
   async function handleSignOut() {
     try {
+      await signOutUnifiedSession({ me: state.me, win: getWin() })
       await shellApi.logout()
     } catch {
       // proceed with client cleanup even if cookie already expired

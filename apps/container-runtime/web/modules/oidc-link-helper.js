@@ -127,3 +127,28 @@ export function consumeOidcAuthError(win = null) {
   }
   return info
 }
+
+const LEGACY_GENERIC_BRAND_TITLES = new Set(['标书智能交付空间', '智能协作交付空间'])
+
+export function resolveRecipeBranding(def) {
+  const storefrontEnabled = def?.canvasPolicy?.storefrontEnabled !== false
+  const defName = String(def?.name || '').trim()
+  const rawFromDef = String(def?.branding?.title || defName || '智能协作交付空间').trim()
+  const rawTitle = rawFromDef.replace(/标书智能交付空间/g, '智能协作交付空间')
+  const isGenericTitle = !rawTitle || LEGACY_GENERIC_BRAND_TITLES.has(rawTitle)
+  const hasCustomName = Boolean(defName && !LEGACY_GENERIC_BRAND_TITLES.has(defName))
+  let fullTitle
+  if (isGenericTitle) {
+    const base = rawTitle || '智能协作交付空间'
+    if (hasCustomName) fullTitle = base.startsWith(defName) ? base : `${defName} · ${base}`
+    else fullTitle = storefrontEnabled ? `序章 · ${base}` : base
+  } else {
+    fullTitle = rawTitle
+  }
+  const wordmark = fullTitle.replace(/^序章\s*[·|]\s*/, '') || '智能协作交付空间'
+  const leftSeg = fullTitle.split(/\s*[·|]\s*/)[0]?.trim() || ''
+  const shortBrand = hasCustomName && defName.length <= 10
+    ? defName
+    : (leftSeg && leftSeg.length <= 10 && !LEGACY_GENERIC_BRAND_TITLES.has(leftSeg) ? leftSeg : '序章')
+  return { storefrontEnabled, rawTitle, fullTitle, wordmark, shortBrand }
+}

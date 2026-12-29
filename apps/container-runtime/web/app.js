@@ -1,3 +1,4 @@
+import { attemptSilentSessionJoin, resolveSigninConfig } from './modules/signin-interface.js'
 // Product 2 V1 Storefront & Private Atelier Workroom — Thin Shell & Wiring Entrypoint.
 // Composes Layer 1 Storefront (Hero TeamWork Motion + Cosmos Gallery) with Layer 2 Container Workroom
 // over /api/container/v1/* HTTP & SSE via focused view modules under ./views/*.
@@ -705,7 +706,13 @@ async function init() {
   // Default BOTH mobile and desktop composer to text mode (`setComposerMode('text')`)
   ctx.setComposerMode('text')
 
-  const [defRes, meRes, prefetchedProject, prefetchedPersonal] = await bootPrefetchPromise
+  const [defRes, initialMeRes, prefetchedProject, prefetchedPersonal] = await bootPrefetchPromise
+  let meRes = initialMeRes
+  if (!meRes?.authenticated && resolveSigninConfig(meRes).enabled) {
+    const joined = await attemptSilentSessionJoin({ me: meRes, win: window, refreshMe: () => api.getMe() })
+    if (joined.navigated) return
+    if (joined.joined && joined.me?.authenticated) meRes = joined.me
+  }
   state.definition = defRes.limits ? { ...defRes.container, limits: defRes.limits } : defRes.container
   ctx.commerceKit.setState({ definition: state.definition })
   ctx.applyBranding(state.definition)
@@ -743,7 +750,13 @@ async function init() {
     }
   })
 
-  const urlInvite = params.get('invite')?.trim() || ''
+  if (!state.me?.authenticated && resolveSigninConfig(state.me).enabled) {
+    const emailCode = params.get('email_code')?.trim() || ''
+    const emailUser = params.get('email_user')?.trim() || ''
+    if (emailCode) ctx.openIdentityDialog?.('verify_email', { code: emailCode, userId: emailUser })
+  }
+
+    const urlInvite = params.get('invite')?.trim() || ''
   if (urlInvite) {
     ctx.pendingInviteCode = urlInvite
     if (state.me?.authenticated && state.me?.aiAccess?.allowed === false) {

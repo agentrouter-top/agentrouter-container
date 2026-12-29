@@ -4,6 +4,7 @@
 import { formatYuan, state } from '../state.js'
 import { resolveCommerceCapabilities, selectAccountSummary } from '../../kit/commerce-kit.js'
 import { buildOidcLoginHref, consumeOidcAuthError, DEFAULT_OIDC_LOGIN_HREF } from '../oidc-link-helper.js'
+import { resolveSigninConfig } from '../signin-interface.js'
 
 function createLabeledInputField({
   label,
@@ -342,11 +343,20 @@ export function renderAccountSection(containerEl, {
       errP.textContent = authErr.message
       oidcBox.appendChild(errP)
     }
-    const a = document.createElement('a')
-    a.className = 'btn btn-primary btn-touch full-width'
-    a.href = buildOidcLoginHref(me?.oidcLoginUrl || DEFAULT_OIDC_LOGIN_HREF, win)
-    a.textContent = '前往统一身份认证登录'
-    oidcBox.appendChild(a)
+    if (resolveSigninConfig(me).enabled && typeof onOpenIdentityDialog === 'function') {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'btn btn-primary btn-touch full-width'
+      btn.textContent = '登录 / 注册统一账号'
+      btn.addEventListener('click', () => onOpenIdentityDialog('login'))
+      oidcBox.appendChild(btn)
+    } else {
+      const a = document.createElement('a')
+      a.className = 'btn btn-primary btn-touch full-width'
+      a.href = buildOidcLoginHref(me?.oidcLoginUrl || DEFAULT_OIDC_LOGIN_HREF, win)
+      a.textContent = '前往统一身份认证登录'
+      oidcBox.appendChild(a)
+    }
     containerEl.appendChild(oidcBox)
   }
 }
