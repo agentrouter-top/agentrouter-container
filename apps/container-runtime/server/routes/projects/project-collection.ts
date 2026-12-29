@@ -8,6 +8,7 @@ import {
   hasOwnerPreferences,
   writeProjectReadme,
 } from '../../domains/personal-space/index.ts'
+import { getExecutorLivenessSnapshot } from '../../domains/signals/turn-sla-watchdog.ts'
 import { HttpError } from '../../errors.ts'
 import {
   readJsonBody,
@@ -33,7 +34,17 @@ export async function tryRouteProjectCollection(
     const rawProjects = await store.listProjectsForAccess(access)
     const projectQuota = await store.getProjectQuotaForAccess(access)
     const projects = await enrichProjectsForList(store, rawProjects, access)
-    sendJson(res, 200, { projects, projectQuota })
+    const executorLiveness = await getExecutorLivenessSnapshot(
+      store.pool,
+      ctx.config.executorOnlineTtlMs,
+    )
+    sendJson(res, 200, {
+      projects,
+      projectQuota,
+      executorOnlineCount: executorLiveness.executorOnlineCount,
+      executorOnline: executorLiveness.executorOnline,
+      lastExecutorHeartbeatAt: executorLiveness.lastExecutorHeartbeatAt,
+    })
     return true
   }
 

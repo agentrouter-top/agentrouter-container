@@ -14,7 +14,7 @@ import {
 import { getProjectEvidenceLedger } from '../../domains/projects/evidence-ledger-service.ts'
 import { resolveLatestDeliverablesBundleForCustomer } from '../../domains/projects/latest-deliverables-bundle.ts'
 import { shouldHideWorkingArea } from '../../domains/shared/types.ts'
-import { countOnlineExecutors } from '../../domains/signals/turn-sla-watchdog.ts'
+import { getProjectFreshnessSnapshot } from '../../domains/signals/turn-sla-watchdog.ts'
 import { resolveTrashRetentionDays } from '../../domains/spaces/trash-reaper.ts'
 import { HttpError } from '../../errors.ts'
 import {
@@ -53,10 +53,17 @@ export async function tryRouteProjectEarlyEndpoints(
     const hydration = await store.getHydrationEvents(projectId, { limit: 250, expectedSubject: access })
     const { annotations } = await store.listAnnotations(projectId, {}, access)
     const artifactListing = await store.artifacts.listArtifacts(projectId, {}, access)
-    const executorOnlineCount = await countOnlineExecutors(store.pool, config.executorOnlineTtlMs)
+    const freshness = await getProjectFreshnessSnapshot(store.pool, project, {
+      onlineTtlMs: config.executorOnlineTtlMs,
+      hideWorking,
+      visibleEvents: hydration.events,
+    })
     sendJson(res, 200, {
       project,
-      executorOnlineCount,
+      executorOnlineCount: freshness.executorOnlineCount,
+      executorOnline: freshness.executorOnline,
+      lastExecutorHeartbeatAt: freshness.lastExecutorHeartbeatAt,
+      lastTurnProgressAt: freshness.lastTurnProgressAt,
       collaborationMode: project.collaborationMode ?? 'autonomous',
       files, folders, externalRefs, trashCount,
       artifacts: artifactListing.artifacts,

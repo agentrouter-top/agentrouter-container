@@ -127,14 +127,21 @@ export function initWatchFlagState(env: Record<string, string | undefined>): Wat
     isolationProfileId: env.AR_WATCH_ISOLATION_PROFILE || undefined,
     strictIsolation: parseBoolEnv(env.AR_WATCH_STRICT_ISOLATION, false),
     explicitRunner: Boolean(env.AR_WATCH_RUNNER),
-    explicitFrontdeskModel: Boolean(env.AR_WATCH_FRONTDESK_MODEL || env.AR_WATCH_MODEL),
+    explicitFrontdeskModel: Boolean(
+      env.AR_WATCH_FRONTDESK_MODEL ||
+        ((env.AR_WATCH_RUNNER ?? 'agy') !== 'agy' && env.AR_WATCH_MODEL),
+    ),
     explicitWorkerModel: Boolean(env.AR_WATCH_WORKER_MODEL || env.AR_WATCH_MODEL),
     explicitInstructionsFile: Boolean(env.AR_WATCH_INSTRUCTIONS_FILE),
     explicitIsolationProfile: Boolean(env.AR_WATCH_ISOLATION_PROFILE),
     explicitMaxSpecialists: Boolean(env.AR_WATCH_MAX_SPECIALISTS_PER_PROJECT),
     runTimeoutMs: parseIntArg(env.AR_WATCH_RUN_TIMEOUT_MS, 1_800_000, 'AR_WATCH_RUN_TIMEOUT_MS'),
     frontdeskTimeoutMs: parseIntArg(env.AR_WATCH_FRONTDESK_TIMEOUT_MS, DEFAULT_FRONTDESK_TIMEOUT_MS, 'AR_WATCH_FRONTDESK_TIMEOUT_MS'),
-    frontdeskIdleStallMs: parseIntArg(env.AR_FRONTDESK_IDLE_STALL_MS, DEFAULT_FRONTDESK_IDLE_STALL_MS, 'AR_FRONTDESK_IDLE_STALL_MS'),
+    frontdeskIdleStallMs: parseIntArg(
+      env.AR_FRONTDESK_IDLE_STALL_MS ?? env.AR_WATCH_FRONTDESK_IDLE_STALL_MS,
+      DEFAULT_FRONTDESK_IDLE_STALL_MS,
+      'AR_FRONTDESK_IDLE_STALL_MS',
+    ),
     frontdeskWarmTtlMs: parseIntArg(env.AR_WATCH_FRONTDESK_WARM_TTL_MS, 900_000, 'AR_WATCH_FRONTDESK_WARM_TTL_MS'),
     agyBin: env.AR_WATCH_AGY_BIN || undefined,
     claudeBin: env.AR_WATCH_CLAUDE_BIN || undefined,

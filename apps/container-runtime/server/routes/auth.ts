@@ -12,7 +12,7 @@ import {
   loadSubjectAutoReleaseOverride,
   resolveSubjectEffectiveReleaseModeWithOverride,
 } from '../domains/operator/operator-overrides-query.ts'
-import { countOnlineExecutors } from '../domains/signals/turn-sla-watchdog.ts'
+import { getExecutorLivenessSnapshot } from '../domains/signals/turn-sla-watchdog.ts'
 import { HttpError } from '../errors.ts'
 import {
   DevSessionBodySchema,
@@ -141,7 +141,10 @@ export async function tryRoutePublicAuth(
         : resolveEffectiveReleaseMode(config, identity?.subject)
       const wechatBindEligible = await isSubjectWechatBindEligible(ctx, identity, isGuest)
       const wechatVaultConfigured = resolveWechatVaultConfigured(ctx)
-      const executorOnlineCount = await countOnlineExecutors(store.pool, config.executorOnlineTtlMs)
+      const executorLiveness = await getExecutorLivenessSnapshot(
+        store.pool,
+        config.executorOnlineTtlMs,
+      )
       sendJson(res, 200, {
         authenticated: Boolean(identity),
         subject: identity?.subject ?? null,
@@ -151,7 +154,9 @@ export async function tryRoutePublicAuth(
         isExplicitOperator,
         wechatBindEligible,
         wechatVaultConfigured,
-        executorOnlineCount,
+        executorOnlineCount: executorLiveness.executorOnlineCount,
+        executorOnline: executorLiveness.executorOnline,
+        lastExecutorHeartbeatAt: executorLiveness.lastExecutorHeartbeatAt,
         deliveryReleaseMode: effectiveDeliveryReleaseMode,
         maxUploadBytes: config.maxUploadBytes,
         maxProjectStorageBytes: config.maxProjectStorageBytes,

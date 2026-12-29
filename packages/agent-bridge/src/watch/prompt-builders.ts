@@ -617,10 +617,24 @@ export function buildFrontdeskPrompt(
   if (isMeteredBilling) {
     runtimeConstraints.push('- **Billing Guard**: Metered compute billing is active — never claim "内测期免费" or "免费 ¥0".')
   }
-  if (!isResuming && !isConsultPrePayment && !isChatFirst) {
-    runtimeConstraints.push(
-      `- **Studio Handoff**: Dispatch heavy background tasks via \`container_dispatch_specialist\` (fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running).`,
-    )
+  const queuedCustomerTextSeqs = input.newCustomerEvents
+    .filter((e) => e.actor.role === 'customer' && e.payload.kind === 'text')
+    .map((e) => `#${e.seq}`)
+  if (!isConsultPrePayment && !isChatFirst) {
+    if (!isResuming) {
+      runtimeConstraints.push(
+        `- **Studio Handoff**: Reply fast in chat and dispatch heavy work via \`container_dispatch_specialist\` (fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running); quote \`replyToSeq\` for >=2 queued or delayed replies and pass \`fileReceipts\` for files read/written.`,
+      )
+    } else {
+      const relayPart = effectiveStudioRunning ? `; relay tweaks to \`${notesPath}\`` : ''
+      const quotePart =
+        queuedCustomerTextSeqs.length >= 2
+          ? `; quote \`replyToSeq\` (${queuedCustomerTextSeqs.join(', ')})`
+          : '; quote `replyToSeq` if delayed'
+      runtimeConstraints.push(
+        `- **Studio Handoff**: Reply fast; dispatch heavy work via \`container_dispatch_specialist\`${relayPart}${quotePart}.`,
+      )
+    }
   } else if (effectiveStudioRunning && !isChatFirst) {
     runtimeConstraints.push(`- **Mid-Flight Studio Relay**: Append urgent mid-flight tweaks to \`${notesPath}\`.`)
   }

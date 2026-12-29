@@ -2,6 +2,8 @@
 // SSE event stream, and interactive card response routes.
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { shouldHideWorkingArea } from '../../domains/shared/types.ts'
+import { getProjectFreshnessSnapshot } from '../../domains/signals/turn-sla-watchdog.ts'
 import {
   PostCustomerMessageBodySchema,
   decodePathParam,
@@ -186,6 +188,8 @@ export async function tryRouteProjectMessagesAndEvents(
 
     const result = await store.postCustomerMessage(projectId, access, identity.name, {
       body: finalBody, format: finalFormat, lane: parsed.lane,
+      replyToSeq: parsed.replyToSeq,
+      replyToExcerpt: parsed.replyToExcerpt,
       attachments: parsed.attachments,
       stagedAnnotationIds: parsed.stagedAnnotationIds,
       stagedFileIds: parsed.stagedFileIds,
@@ -242,9 +246,15 @@ export async function tryRouteProjectMessagesAndEvents(
     const afterSeq = parseCursor(url, req)
     const liveTeamBoardEntitled =
       isExplicitOperator || existingProj.runtimeEntitlements?.liveTeamBoard === true
+    const hideWorking = shouldHideWorkingArea(existingProj, access)
+    const initialFreshness = await getProjectFreshnessSnapshot(store.pool, existingProj, {
+      onlineTtlMs: ctx.config.executorOnlineTtlMs,
+      hideWorking,
+    })
     openSseStream(
       ctx, projectId, afterSeq, req, res, access,
       existingProj.deliveryReleaseMode ?? 'auto', existingProj.subject, liveTeamBoardEntitled,
+      initialFreshness,
     )
     return true
   }

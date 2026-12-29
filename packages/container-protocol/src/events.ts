@@ -44,12 +44,27 @@ export const EventAttachmentSchema = z.object({
 })
 export type EventAttachment = z.infer<typeof EventAttachmentSchema>
 
+export const FILE_RECEIPT_ACTIONS = ['read', 'write', 'archive'] as const
+export const FileReceiptActionSchema = z.enum(FILE_RECEIPT_ACTIONS)
+export type FileReceiptAction = z.infer<typeof FileReceiptActionSchema>
+
+export const FileReceiptSchema = z.object({
+  action: FileReceiptActionSchema,
+  filename: z.string().trim().min(1).max(260),
+  section: z.string().trim().min(1).max(200).optional(),
+  fileId: z.string().trim().min(1).max(128).optional(),
+})
+export type FileReceipt = z.infer<typeof FileReceiptSchema>
+
 export const TextEventBodySchema = z.object({
   kind: z.literal('text'),
   body: z.string().min(1),
   format: z.enum(['plain', 'markdown']).default('markdown'),
   attachments: z.array(EventAttachmentSchema).default([]),
   lane: EventLaneSchema.optional(),
+  replyToSeq: z.number().int().positive().optional(),
+  replyToExcerpt: z.string().max(240).optional(),
+  fileReceipts: z.array(FileReceiptSchema).max(12).optional(),
   meta: z.record(z.string(), z.unknown()).optional(),
 })
 export type TextEventBody = z.infer<typeof TextEventBodySchema>

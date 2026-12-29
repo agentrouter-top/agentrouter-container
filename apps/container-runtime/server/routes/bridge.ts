@@ -294,6 +294,7 @@ export async function routeBridge(
       await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       if (
         result.studioStatus.state === 'idle' ||
+        result.studioStatus.coordinatorStage === null ||
         result.studioStatus.coordinatorStage === 'replying' ||
         result.studioStatus.coordinatorStage === 'dispatching'
       ) {

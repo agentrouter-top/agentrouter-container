@@ -457,7 +457,7 @@ export interface ParsedRunnerJsonOutput {
   usage?: RunnerTurnUsage
 }
 
-export const DEFAULT_FRONTDESK_AGY_MODEL = 'Gemini Helium (Low)'
+export const DEFAULT_FRONTDESK_AGY_MODEL = 'Gemini Helium (High)'
 export const DEFAULT_WORKER_AGY_MODEL = 'Gemini Neon (High)'
 
 export const STUDIO_DISPATCH_FILENAME = '.ar-studio-dispatch.json'
@@ -626,7 +626,7 @@ export const MAX_EVENT_PAGES = 50
 export const MAX_RETRY_BACKOFF_MS = 300_000
 export const MAX_SSE_RECONNECT_MS = 30_000
 export const DEFAULT_FRONTDESK_TIMEOUT_MS = 0
-export const DEFAULT_FRONTDESK_IDLE_STALL_MS = 300_000
+export const DEFAULT_FRONTDESK_IDLE_STALL_MS = 90_000
 export const DEFAULT_FRONTDESK_WARM_TTL_MS = 900_000
 export const CONSULT_INITIAL_MESSAGE_GRACE_MS = 15_000
 export const FFMPEG_PROBE_TIMEOUT_MS = 3_000

@@ -288,12 +288,44 @@ export function filterOutboundTurnEvent(
   // while still stripped of forbidden jargon, OS/internal paths, <think> blocks, and secrets.
   if (p.kind === 'text') {
     const sanitizedBody = sanitizeEdgeText(p.body, { secrets }) || '已脱敏'
+    const sanitizedExcerpt = p.replyToExcerpt
+      ? sanitizeEdgeText(p.replyToExcerpt, { secrets, maxChars: 240 }) || undefined
+      : undefined
+    const sanitizedReceipts = p.fileReceipts
+      ? p.fileReceipts
+          .slice(0, 12)
+          .map((r) => {
+            const filename = sanitizeEdgeText(r.filename, { secrets, maxChars: 260 })
+            if (!filename) return null
+            const section = r.section
+              ? sanitizeEdgeText(r.section, { secrets, maxChars: 200 }) || undefined
+              : undefined
+            return {
+              action: r.action,
+              filename,
+              ...(section ? { section } : {}),
+              ...(r.fileId ? { fileId: r.fileId } : {}),
+            }
+          })
+          .filter((r): r is NonNullable<typeof r> => r !== null)
+      : undefined
+    const nextPayload: Extract<PostAgentEventInput['payload'], { kind: 'text' }> = {
+      ...p,
+      body: sanitizedBody,
+    }
+    if (sanitizedExcerpt !== undefined) {
+      nextPayload.replyToExcerpt = sanitizedExcerpt
+    } else {
+      delete nextPayload.replyToExcerpt
+    }
+    if (sanitizedReceipts && sanitizedReceipts.length > 0) {
+      nextPayload.fileReceipts = sanitizedReceipts
+    } else {
+      delete nextPayload.fileReceipts
+    }
     const filtered: PostAgentEventInput = {
       ...input,
-      payload: {
-        ...p,
-        body: sanitizedBody,
-      },
+      payload: nextPayload,
     }
     budget.recordAlwaysAllowed(filtered, originalBytes)
     return filtered

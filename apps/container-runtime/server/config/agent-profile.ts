@@ -66,6 +66,7 @@ export function loadAgentProfile(
   const bundleVersion = pickOptionalStr('AGENT_BUNDLE_VERSION', 'bundleVersion')
   const checksum = pickOptionalStr('AGENT_BUNDLE_CHECKSUM', 'checksum')
   const defaultRunner = pickOptionalStr('AGENT_DEFAULT_RUNNER', 'defaultRunner')
+  // Keep frontdeskModel null unless explicitly configured so Watch defaults cleanly to fast Gemini Helium (High).
   const frontdeskModel = pickOptionalStr('AGENT_FRONTDESK_MODEL', 'frontdeskModel')
   const workerModel = pickOptionalStr('AGENT_WORKER_MODEL', 'workerModel')
 

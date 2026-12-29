@@ -20,9 +20,23 @@ import {
 export const DEFAULT_FAST_WORKER_AGY_MODEL = 'Gemini Helium (High)'
 export const DEFAULT_FAST_WORKER_AGY_EFFORT: AgyEffortLevel = 'medium'
 
+const LEGACY_FRONTDESK_AGY_MODELS = new Set([
+  'gemini helium (low)',
+  'gemini-helium-low',
+])
+
 const FAST_TIER_DISABLED_VALUES = new Set(['off', 'disabled', 'none', 'inherit'])
 const FORBIDDEN_CLAUDE_MODEL_RE =
   /(?:^|[^a-z])(claude|anthropic|sonnet|haiku|opus)(?:$|[^a-z])/i
+
+export function isLegacyFrontdeskProfileModel(
+  model: string | undefined | null,
+  runner: WatchConfig['runner'] = 'agy',
+): boolean {
+  if (runner !== 'agy') return false
+  const normalized = typeof model === 'string' ? model.trim().toLowerCase() : ''
+  return normalized.length > 0 && LEGACY_FRONTDESK_AGY_MODELS.has(normalized)
+}
 
 export function normalizeDispatchModelTier(raw: unknown): StudioDispatchModelTier | undefined {
   if (typeof raw !== 'string') return undefined
