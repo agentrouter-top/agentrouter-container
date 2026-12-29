@@ -9,6 +9,8 @@ import { AgentBridgeClient } from '@agentrouter-top/agent-bridge'
 import { startContainerRuntime } from '../server/index.ts'
 // @ts-expect-error Untyped browser ESM module
 import { createSpaceHygieneController } from '../web/features/v5-shell/space-hygiene-controller.js'
+// @ts-expect-error Untyped browser ESM module
+import { createRailHoverTooltipController } from '../web/features/v5-shell/rail-tooltip.js'
 
 const RUNTIME_DIR = path.resolve(import.meta.dirname, '..')
 
@@ -291,6 +293,99 @@ describe('Calm 1-Click Space Hygiene Drawer (Duplicates & Superseded Versions)',
     env.win.dispatchEvent({ type: 'keydown', key: 'Escape' })
     expect(ctrl.isOpen()).toBe(false)
     ctrl.destroy()
+  })
+
+  it('2b. Cross-tab canonical conflict safety: identical-SHA copies across buckets + older version never expose both copies of latest version (server + modal)', { timeout: 30_000 }, async () => {
+    const { base, bridgeToken, store } = await bootRuntime()
+    const custHdr = { 'X-Subject': 'cust_hygiene_conflict' }
+    const bridge = new AgentBridgeClient({ baseUrl: base, token: bridgeToken, agentId: 'test-hygiene-agent' })
+
+    const { project } = (await (await fetch(`${base}/api/container/v1/projects`, {
+      method: 'POST', headers: { ...custHdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '跨标签正本保护回归', workflowMode: 'direct' }),
+    })).json()) as { project: { id: string } }
+
+    const latestBody = Buffer.from('# 报价方案 v2 最终版\n总价 128 万元\n'.repeat(10), 'utf8')
+    const olderBody = Buffer.from('# 报价方案 v1 初稿\n总价 110 万元\n'.repeat(10), 'utf8')
+    const delivV2 = await bridge.uploadFile(project.id, { area: 'deliverables', path: '报价_v2.md', filename: '报价_v2.md', mimeType: 'text/markdown', data: latestBody })
+    const inputV2 = await bridge.uploadFile(project.id, { area: 'inputs', path: '报价_v2.md', filename: '报价_v2.md', mimeType: 'text/markdown', data: latestBody })
+    const inputV1 = await bridge.uploadFile(project.id, { area: 'inputs', path: '报价_v1.md', filename: '报价_v1.md', mimeType: 'text/markdown', data: olderBody })
+
+    // Make inputs/报价_v2.md NEWER than deliverables/报价_v2.md to reproduce cross-bucket rank inversion
+    await store.pool.query(`UPDATE sandbox_files SET updated_at = '2026-12-28T08:00:00Z' WHERE id = $1`, [inputV1.file.id])
+    await store.pool.query(`UPDATE sandbox_files SET updated_at = '2026-12-28T09:00:00Z' WHERE id = $1`, [delivV2.file.id])
+    await store.pool.query(`UPDATE sandbox_files SET updated_at = '2026-12-28T10:00:00Z' WHERE id = $1`, [inputV2.file.id])
+
+    const res = (await (await fetch(`${base}/api/container/v1/projects/${project.id}/space/hygiene`, { headers: custHdr })).json()) as {
+      duplicateGroups: Array<{ canonicalFileId: string; members: Array<{ fileId: string; isCanonical: boolean }> }>
+      versionClusters: Array<{ canonicalFileId: string; members: Array<{ fileId: string; isCanonical: boolean }> }>
+    }
+
+    expect(res.duplicateGroups).toHaveLength(1)
+    expect(res.duplicateGroups[0]!.canonicalFileId).toBe(delivV2.file.id)
+    expect(res.versionClusters).toHaveLength(1)
+    expect(res.versionClusters[0]!.canonicalFileId).toBe(delivV2.file.id)
+    expect(res.versionClusters[0]!.members.map((m) => m.fileId)).not.toContain(inputV2.file.id)
+
+    const canonicalIds = new Set<string>()
+    const selectableIds = new Set<string>()
+    for (const grp of [...res.duplicateGroups, ...res.versionClusters]) {
+      for (const m of grp.members) (m.isCanonical ? canonicalIds : selectableIds).add(m.fileId)
+    }
+    expect([...canonicalIds].filter((id) => selectableIds.has(id))).toEqual([])
+    expect(canonicalIds.has(delivV2.file.id)).toBe(true)
+    expect(selectableIds.has(inputV2.file.id)).toBe(true)
+    expect(selectableIds.has(inputV1.file.id)).toBe(true)
+
+    // Defense-in-depth: modal locks any file marked canonical in EITHER tab even on synthetic conflicting payload
+    const env = createRailMiniDom()
+    const mockState = { activeSpace: 'repo', previewProject: { id: 'prj_conf' }, previewFiles: [{ id: 'f_deliv_v2', updatedAt: '2026-12-28T09:00:00Z' }] }
+    const conflictingFetch = vi.fn(async () => ({
+      projectId: 'prj_conf', filesSignature: 'c1',
+      summary: { totalFiles: 3, totalBytes: 300, duplicateGroupCount: 1, duplicateRedundantCount: 1, duplicateReclaimableBytes: 100, versionClusterCount: 1, supersededFileCount: 1, supersededReclaimableBytes: 100, actionableCount: 2, reclaimableBytes: 200, flaggedCount: 0, flaggedBytes: 0 },
+      duplicateGroups: [{ id: 'dup_1', sha256Prefix: 'aa', bytes: 100, count: 2, redundantCount: 1, reclaimableBytes: 100, truncatedFilesCount: 0, canonicalFileId: 'f_deliv_v2', members: [
+        { fileId: 'f_deliv_v2', filename: '报价_v2.md', path: '报价_v2.md', bucket: 'output', bytes: 100, createdAt: '', updatedAt: '', inArchived: false, isCanonical: true, protectReason: '保留正本', suggestedAction: 'keep' },
+        { fileId: 'f_in_v2', filename: '报价_v2.md', path: '报价_v2.md', bucket: 'input', bytes: 100, createdAt: '', updatedAt: '', inArchived: false, isCanonical: false, protectReason: null, suggestedAction: 'trash' },
+      ] }],
+      versionClusters: [{ id: 'ver_1', stem: '报价', extension: '.md', fileCount: 2, supersededCount: 1, reclaimableBytes: 100, truncatedFilesCount: 0, canonicalFileId: 'f_in_v2', members: [
+        { fileId: 'f_in_v2', filename: '报价_v2.md', path: '报价_v2.md', bucket: 'input', bytes: 100, createdAt: '', updatedAt: '', inArchived: false, isCanonical: true, protectReason: '最新版本', suggestedAction: 'keep' },
+        { fileId: 'f_deliv_v2', filename: '报价_v2.md', path: '报价_v2.md', bucket: 'output', bytes: 100, createdAt: '', updatedAt: '', inArchived: false, isCanonical: false, protectReason: null, suggestedAction: 'archive' },
+      ] }],
+      flaggedItems: [],
+    }))
+    const ctrl = createSpaceHygieneController({ railHostEl: env.railHost, doc: env.doc, win: env.win, stateRef: mockState, fetchHygiene: conflictingFetch, exposeGlobal: false }).mount()
+    await ctrl.openModal('prj_conf')
+    env.body.querySelector('[data-testid="hygiene-tab-versions"]')!.click()
+    expect(env.body.querySelector('[data-testid="hygiene-check-f_deliv_v2"]')).toBeNull()
+    expect(env.body.querySelector('[data-testid="hygiene-canonical-f_deliv_v2"]')).toBeTruthy()
+    ctrl.destroy()
+  })
+
+  it('2c. Production rail-tooltip wiring: createRailHoverTooltipController.bind() mounts spaceHygiene so pill and open-space-hygiene event work', async () => {
+    const env = createRailMiniDom()
+    const mockState = { activeSpace: 'repo', previewProject: { id: 'prj_bind_1' }, previewFiles: [{ id: 'f1', updatedAt: '2026-12-29T00:00:00Z' }] }
+    const fetchHygiene = vi.fn(async () => ({
+      projectId: 'prj_bind_1', filesSignature: 's_bind',
+      summary: { totalFiles: 2, totalBytes: 2048, duplicateGroupCount: 1, duplicateRedundantCount: 1, duplicateReclaimableBytes: 1024, versionClusterCount: 0, supersededFileCount: 0, supersededReclaimableBytes: 0, actionableCount: 1, reclaimableBytes: 1024, flaggedCount: 0, flaggedBytes: 0 },
+      duplicateGroups: [{ id: 'dup_b', sha256Prefix: 'bb', bytes: 1024, count: 2, redundantCount: 1, reclaimableBytes: 1024, truncatedFilesCount: 0, canonicalFileId: 'f_keep', members: [
+        { fileId: 'f_keep', filename: '正文.md', path: '正文.md', bucket: 'output', bytes: 1024, createdAt: '', updatedAt: '', inArchived: false, isCanonical: true, protectReason: '保留正本', suggestedAction: 'keep' },
+        { fileId: 'f_dup', filename: '正文副本.md', path: '正文副本.md', bucket: 'input', bytes: 1024, createdAt: '', updatedAt: '', inArchived: false, isCanonical: false, protectReason: null, suggestedAction: 'trash' },
+      ] }],
+      versionClusters: [],
+      flaggedItems: [],
+    }))
+
+    const tooltip = createRailHoverTooltipController({
+      railHostEl: env.railHost, doc: env.doc, win: env.win,
+      spaceHygieneOpts: { stateRef: mockState, fetchHygiene, exposeGlobal: false },
+    }).bind()
+
+    await vi.waitFor(() => expect(env.footer.querySelector('#v5-rail-hygiene-trigger')).toBeTruthy())
+    env.win.dispatchEvent({ type: 'xuzhang:open-space-hygiene', detail: { projectId: 'prj_bind_1' } })
+    await vi.waitFor(() => expect(env.body.querySelector('[data-testid="space-hygiene-modal"]')).toBeTruthy())
+    tooltip.destroy()
+    expect(env.footer.querySelector('#v5-rail-hygiene-trigger')).toBeNull()
+    expect(env.body.querySelector('[data-testid="space-hygiene-modal"]')).toBeNull()
   })
 
   it('3. Craft invariants: all new/modified files < 450L, 0 .innerHTML, 0 backdrop-filter, 0 custom scrollbars', async () => {

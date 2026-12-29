@@ -13,6 +13,8 @@ export function createRailHoverTooltipController({
   railHostEl = null,
   doc = null,
   win = null,
+  onShowToast = null,
+  spaceHygieneOpts = null,
 } = {}) {
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -21,7 +23,13 @@ export function createRailHoverTooltipController({
   let bound = false
   let tipEl = null
   let activeBtn = null
-  const spaceHygiene = createSpaceHygieneController({ railHostEl, doc, win })
+  const spaceHygiene = createSpaceHygieneController({
+    railHostEl,
+    doc,
+    win,
+    onShowToast,
+    ...(spaceHygieneOpts || {}),
+  })
 
   function ensureTipEl() {
     const d = getDoc()
@@ -174,6 +182,7 @@ export function createRailHoverTooltipController({
     host.addEventListener('focusout', hide)
     host.addEventListener('pointerdown', handleScrollOrDown)
     host.addEventListener('scroll', handleScrollOrDown, true)
+    spaceHygiene.mount()
     return controller
   }
 
@@ -201,6 +210,7 @@ export function createRailHoverTooltipController({
     hide,
     showForButton,
     getTipEl: () => tipEl,
+    spaceHygiene,
   }
 
   return controller

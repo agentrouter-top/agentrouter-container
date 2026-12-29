@@ -76,31 +76,39 @@ export function createSpaceHygieneModalController({
     selectedIds.clear()
   }
 
+  function collectProtectedCanonicalIds() {
+    const ids = new Set()
+    for (const grp of data?.duplicateGroups || []) {
+      for (const m of grp.members || []) if (m.isCanonical) ids.add(m.fileId)
+    }
+    for (const cl of data?.versionClusters || []) {
+      for (const m of cl.members || []) if (m.isCanonical) ids.add(m.fileId)
+    }
+    return ids
+  }
+
   function collectSelectableMembersMap() {
+    const protectedIds = collectProtectedCanonicalIds()
     const map = new Map()
     for (const grp of data?.duplicateGroups || []) {
       for (const m of grp.members || []) {
-        if (!m.isCanonical) map.set(m.fileId, m)
+        if (!m.isCanonical && !protectedIds.has(m.fileId)) map.set(m.fileId, m)
       }
     }
     for (const cl of data?.versionClusters || []) {
       for (const m of cl.members || []) {
-        if (!m.isCanonical && !map.has(m.fileId)) map.set(m.fileId, m)
+        if (!m.isCanonical && !protectedIds.has(m.fileId) && !map.has(m.fileId)) map.set(m.fileId, m)
       }
     }
     return map
   }
 
   function collectCurrentTabSelectableIds() {
+    const protectedIds = collectProtectedCanonicalIds()
+    const list = activeTab === 'duplicates' ? (data?.duplicateGroups || []) : activeTab === 'versions' ? (data?.versionClusters || []) : []
     const ids = []
-    if (activeTab === 'duplicates') {
-      for (const grp of data?.duplicateGroups || []) {
-        for (const m of grp.members || []) if (!m.isCanonical) ids.push(m.fileId)
-      }
-    } else if (activeTab === 'versions') {
-      for (const cl of data?.versionClusters || []) {
-        for (const m of cl.members || []) if (!m.isCanonical) ids.push(m.fileId)
-      }
+    for (const grp of list) {
+      for (const m of grp.members || []) if (!m.isCanonical && !protectedIds.has(m.fileId)) ids.push(m.fileId)
     }
     return ids
   }
@@ -237,15 +245,12 @@ export function createSpaceHygieneModalController({
     headEl.replaceChildren(titleRow, subRow, quickBar)
   }
 
-  function renderMemberRow(d, m) {
-    const checked = selectedIds.has(m.fileId)
-    const metaText = [
-      BUCKET_LABELS[m.bucket] || '项目资料',
-      formatBytes(m.bytes),
-      m.updatedAt ? formatRelativeTimeZh(m.updatedAt) : '',
-    ].filter(Boolean).join(' · ')
+  function renderMemberRow(d, m, protectedIds) {
+    const locked = Boolean(m.isCanonical || protectedIds?.has(m.fileId))
+    const checked = !locked && selectedIds.has(m.fileId)
+    const metaText = [BUCKET_LABELS[m.bucket] || '项目资料', formatBytes(m.bytes), m.updatedAt ? formatRelativeTimeZh(m.updatedAt) : ''].filter(Boolean).join(' · ')
 
-    if (m.isCanonical) {
+    if (locked) {
       return h('div', {
         class: 'v5-sh-member is-canonical',
         dataset: { testid: `hygiene-canonical-${m.fileId}` },
@@ -303,6 +308,7 @@ export function createSpaceHygieneModalController({
       return
     }
 
+    const protectedIds = collectProtectedCanonicalIds()
     if (activeTab === 'duplicates') {
       const groups = data?.duplicateGroups || []
       if (groups.length === 0) {
@@ -314,7 +320,7 @@ export function createSpaceHygieneModalController({
           h('span', { class: 'v5-sh-group-title', text: `${grp.count} 份完全相同文件` }, [], d),
           h('span', { class: 'v5-sh-group-meta', text: `单份 ${formatBytes(grp.bytes)} · 可释放 ${formatBytes(grp.reclaimableBytes)}` }, [], d),
         ], d),
-        ...grp.members.map((m) => renderMemberRow(d, m)),
+        ...grp.members.map((m) => renderMemberRow(d, m, protectedIds)),
       ], d)))
       return
     }
@@ -330,7 +336,7 @@ export function createSpaceHygieneModalController({
           h('span', { class: 'v5-sh-group-title', text: `${cl.stem}${cl.extension}（${cl.fileCount} 个历史版本并存）` }, [], d),
           h('span', { class: 'v5-sh-group-meta', text: `可归档/清理 ${cl.supersededCount} 份旧版` }, [], d),
         ], d),
-        ...cl.members.map((m) => renderMemberRow(d, m)),
+        ...cl.members.map((m) => renderMemberRow(d, m, protectedIds)),
       ], d)))
       return
     }

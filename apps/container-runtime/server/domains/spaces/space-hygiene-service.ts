@@ -175,6 +175,8 @@ export async function getProjectSpaceHygiene(
   })
 
   const actionableIds = new Set<string>()
+  const duplicateRedundantIds = new Set<string>()
+  const protectedCanonicalIds = new Set<string>()
   let actionableReclaimableBytes = 0
 
   const duplicateGroups: SpaceHygieneDuplicateGroup[] = []
@@ -198,12 +200,14 @@ export async function getProjectSpaceHygiene(
     canonical.isCanonical = true
     canonical.protectReason = '保留正本（已自动保护）'
     canonical.suggestedAction = 'keep'
+    protectedCanonicalIds.add(canonical.fileId)
 
     let grpReclaim = 0
     for (let i = 1; i < members.length; i += 1) {
       const m = members[i]!
       m.isCanonical = false
       m.suggestedAction = 'trash'
+      duplicateRedundantIds.add(m.fileId)
       grpReclaim += m.bytes
       if (!actionableIds.has(m.fileId)) {
         actionableIds.add(m.fileId)
@@ -234,6 +238,8 @@ export async function getProjectSpaceHygiene(
 
   for (let idx = 0; idx < index.versionClusters.clusters.length; idx += 1) {
     const cl = index.versionClusters.clusters[idx]!
+    // Exclude exact-duplicate redundant copies so they are cleaned once in duplicateGroups
+    // and can never outrank the canonical copy across buckets in versionClusters.
     const members = cl.files
       .map((f) => toBaseMember(fileById.get(f.fileId), {
         fileId: f.fileId,
@@ -244,7 +250,7 @@ export async function getProjectSpaceHygiene(
         updatedAt: f.updatedAt,
         strippedTags: f.strippedTags,
       }))
-      .filter((m) => !isPinnedReadmeFile({ filename: m.filename, path: m.path }))
+      .filter((m) => !isPinnedReadmeFile({ filename: m.filename, path: m.path }) && !duplicateRedundantIds.has(m.fileId))
     if (members.length < 2) continue
 
     members.sort(compareVersionCanonical)
@@ -252,20 +258,29 @@ export async function getProjectSpaceHygiene(
     canonical.isCanonical = true
     canonical.protectReason = '最新版本（已自动保护）'
     canonical.suggestedAction = 'keep'
+    protectedCanonicalIds.add(canonical.fileId)
 
     let clReclaim = 0
+    let supersededCount = 0
     for (let i = 1; i < members.length; i += 1) {
       const m = members[i]!
+      if (protectedCanonicalIds.has(m.fileId)) {
+        m.isCanonical = true
+        m.protectReason = '保留正本（已自动保护）'
+        m.suggestedAction = 'keep'
+        continue
+      }
       m.isCanonical = false
       m.suggestedAction = m.inArchived ? 'trash' : 'archive'
+      supersededCount += 1
       clReclaim += m.bytes
       if (!actionableIds.has(m.fileId)) {
         actionableIds.add(m.fileId)
         actionableReclaimableBytes += m.bytes
       }
     }
+    if (supersededCount === 0) continue
 
-    const supersededCount = members.length - 1
     supersededFileCount += supersededCount
     supersededReclaimableBytes += clReclaim
 
@@ -273,7 +288,7 @@ export async function getProjectSpaceHygiene(
       id: `ver_${idx + 1}_${cl.stem.slice(0, 16)}`,
       stem: cl.stem,
       extension: cl.extension,
-      fileCount: cl.fileCount,
+      fileCount: members.length,
       supersededCount,
       reclaimableBytes: clReclaim,
       truncatedFilesCount: cl.truncatedFilesCount,
