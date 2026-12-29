@@ -98,6 +98,7 @@ export interface RunChunkAsrInput {
   speakerMap: MeetingSpeakerMap
   chunkTimeoutMs: number
   longTimeoutMs: number
+  signal?: AbortSignal
   fetchImpl?: typeof fetch
 }
 
@@ -117,6 +118,11 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
   const isWav = mimeType === 'audio/wav'
   const isLongImport = input.sourceKind !== 'live_recording'
   const timeoutMs = isLongImport ? input.longTimeoutMs : input.chunkTimeoutMs
+  if (input.signal?.aborted) {
+    const abortErr = input.signal.reason instanceof Error ? input.signal.reason : new Error('meeting_asr_aborted')
+    abortErr.name = 'AbortError'
+    throw abortErr
+  }
 
   const prevChunksRes = await pool.query(
     `SELECT seq, storage_rel_path, mime_type, is_silent, offset_ms, duration_ms, segments_json
@@ -155,6 +161,11 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
     const rawTexts: string[] = []
 
     for (let wi = 0; wi < windows.length; wi += 1) {
+      if (input.signal?.aborted) {
+        const abortErr = input.signal.reason instanceof Error ? input.signal.reason : new Error('meeting_asr_aborted')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
       const win = windows[wi]!
       const res = await transcribeAudioWithProvider({
         baseUrl: config.asrBaseUrl,
@@ -167,6 +178,7 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
         timeoutMs: input.longTimeoutMs,
         maxDurationSec: 3600,
         hintDurationSeconds: Math.max(1, win.durationMs / 1000),
+        signal: input.signal,
         fetchImpl: input.fetchImpl,
       })
       const rawSegs: AsrDiarizedSegment[] =
@@ -238,6 +250,7 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
     timeoutMs,
     maxDurationSec: 3600,
     hintDurationSeconds: Math.max(1, (input.durationMs + overlapMs) / 1000),
+    signal: input.signal,
     fetchImpl: input.fetchImpl,
   })
 
