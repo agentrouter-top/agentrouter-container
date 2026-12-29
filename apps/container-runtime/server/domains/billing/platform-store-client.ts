@@ -359,7 +359,8 @@ export class PlatformStoreClient {
     if (input.offerId?.trim()) checkout.searchParams.set('offerId', input.offerId.trim())
     if (input.revision?.trim()) checkout.searchParams.set('revision', input.revision.trim())
     if (input.returnUrl?.trim()) checkout.searchParams.set('return_url', input.returnUrl.trim())
-    const topUp = new URL('/top-ups', this.checkoutOrigin)
+    const topUp = new URL('/plans', this.checkoutOrigin)
+    topUp.searchParams.set('term', 'usage')
     topUp.searchParams.set('appId', this.appId)
     if (typeof input.topUpAmountYuan === 'number' && Number.isFinite(input.topUpAmountYuan) && input.topUpAmountYuan > 0) {
       topUp.searchParams.set('amount', String(Math.floor(input.topUpAmountYuan)))
