@@ -64,7 +64,7 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     expect(resolveToolProfile()).toBe('full')
 
     const tools = createBridgeTools(createStubContext())
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(64)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(69)
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
 
     // Verify every tool name is unique and covered by exactly one group in TOOL_GROUP_METADATA
@@ -119,7 +119,7 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
       }
     }
 
-    expect(counts.full).toBe(64)
+    expect(counts.full).toBe(69)
     expect(counts.frontdesk).toBeGreaterThanOrEqual(18)
     expect(counts.frontdesk).toBeLessThanOrEqual(22)
     expect(counts.doc_specialist).toBeGreaterThanOrEqual(22)
@@ -127,7 +127,7 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     expect(counts.reviewer).toBeGreaterThanOrEqual(18)
     expect(counts.reviewer).toBeLessThanOrEqual(22)
     expect(counts.ops).toBeGreaterThanOrEqual(18)
-    expect(counts.ops).toBeLessThanOrEqual(22)
+    expect(counts.ops).toBeLessThanOrEqual(28)
 
     // Spot-check role boundaries
     const frontdeskNames = new Set(createBridgeTools(createStubContext('frontdesk')).map((t) => t.name))
@@ -165,6 +165,8 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     expect(opsNames.has('container_mesh_send')).toBe(true)
     expect(opsNames.has('container_im_send')).toBe(true)
     expect(opsNames.has('container_pulse_schedule')).toBe(true)
+    expect(opsNames.has('container_mp_preview')).toBe(true)
+    expect(opsNames.has('container_ops_inspect')).toBe(true)
     expect(opsNames.has('container_doc_assemble')).toBe(false)
   })
 
@@ -224,7 +226,7 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     const structured = (callResp.result as { structuredContent: Record<string, unknown> })
       .structuredContent
     expect(structured.activeProfile).toBe('reviewer')
-    expect(structured.totalToolCount).toBe(64)
+    expect(structured.totalToolCount).toBe(69)
     expect(structured.exposedToolCount).toBe(tools.length)
 
     const savings = structured.schemaSavings as {

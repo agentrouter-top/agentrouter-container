@@ -35,9 +35,9 @@ Apply proportionally (**never over-split small 1–3 page short docs** — one c
 2. **Single Source of Truth + Exclusive Ownership (Anti-Repetition)**: For medium/large (**≥5 pages**) or multi-deliverable (**Word/PPT/Excel**) tasks, choose the natural modular decomposition for that project (optional `doc-project.json` for source paths, shared facts, and Audience & Evaluator Persona — never a mandatory folder schema). Define shared facts/glossary once (`container_facts_ledger`) and give each unit exclusive ownership of its topic.
 3. **Minimal-Blast-Radius Edits + Platform Hard-Check Tools**: Edit only the target unit/sheet in place, preferring native tools over throwaway Python scripts: `container_office_extract` (binary DOCX/XLSX/PPTX/PDF reading), `container_docx_patch` (OOXML-preserving `.docx` edits), `container_xlsx_preserve_sheets` (lossless untouched `.xlsx` sheets preserving `<dataValidations>`, `<sheetProtection>`, styles, and Excel's 409pt row-height limit), `container_doc_assemble` (deterministic stitching, `ref://vault/<id>` & `{{fact.*}}`, SHA-256 lineage), `container_doc_build`, `container_doc_diff`, `container_doc_diagram`, `container_doc_ci_run` + `container_doc_lint` (placeholders, duplication, `.docci.json`/`.doc-ci.json` gates enforced by `container_publish_deliverables` unless `bypassCiReason` is audited), and `container_office_render_verify`/`container_office_verify_status` for visual QA.
 
-## 5. Native Platform Toolkit (64 MCP Tools — Prefer Over Ad-Hoc Scripts)
+## 5. Native Platform Toolkit (69 MCP Tools — Prefer Over Ad-Hoc Scripts)
 
-Call `container_tool_catalog` for on-demand group/profile/schema discovery across all 64 native tools:
+Call `container_tool_catalog` for on-demand group/profile/schema discovery across all 69 native tools:
 - **Lifecycle (5)**: `container_catalog`, `container_list_projects`, `container_claim_project`, `container_release_project`, `container_get_events`
 - **Spaces (8)**: `container_sync_sandbox`, `container_get_spaces`, `container_space_list`, `container_space_read`, `container_space_write`, `container_space_patch`, `container_space_organize`, `container_space_fetch_local`
 - **Messaging (3)**: `container_wait_reply`, `container_post_message`, `container_post_card`
@@ -51,3 +51,4 @@ Call `container_tool_catalog` for on-demand group/profile/schema discovery acros
 - **Agent IM (7)**: `container_im_contact_upsert`, `container_im_contact_list`, `container_im_send`, `container_im_list_conversations`, `container_im_read_messages`, `container_im_friend_request`, `container_im_friend_respond`
 - **Pulse (3)**: `container_pulse_schedule`, `container_pulse_list`, `container_pulse_cancel`
 - **Discovery (1)**: `container_tool_catalog`
+- **Mini-Program & Ops (5)**: `container_mp_preview`, `container_mp_upload`, `container_ops_inspect`, `container_ops_logs`, `container_ops_execute`

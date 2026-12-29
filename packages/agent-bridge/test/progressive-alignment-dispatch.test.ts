@@ -173,7 +173,7 @@ describe('Progressive Modular Alignment & Selective Dispatch', () => {
     expect(chatFirstPrompt).not.toContain('**Alignment Rhythm**')
   })
 
-  it('keeps AGENTS.md under 11,500 bytes with progressive alignment rules, all 64 tools, and existing assertions intact', async () => {
+  it('keeps AGENTS.md under 11,500 bytes with progressive alignment rules, all 69 tools, and existing assertions intact', async () => {
     const rawAgentsMd = await readFile(
       path.join(DEFAULT_WORKSPACE_PACK_DIR, CLOUD_WORKSPACE_AGENTS_MD_FILENAME),
       'utf8',
@@ -203,9 +203,9 @@ describe('Progressive Modular Alignment & Selective Dispatch', () => {
       workDir: os.tmpdir(),
       toolProfile: 'full',
     })
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(64)
-    expect(tools).toHaveLength(64)
-    expect(TOOL_GROUP_METADATA.reduce((sum, g) => sum + g.tools.length, 0)).toBe(64)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(69)
+    expect(tools).toHaveLength(69)
+    expect(TOOL_GROUP_METADATA.reduce((sum, g) => sum + g.tools.length, 0)).toBe(69)
     for (const tool of tools) {
       expect(rawAgentsMd, `missing tool ${tool.name}`).toContain(`\`${tool.name}\``)
     }
