@@ -193,3 +193,45 @@
     padding: 0 12px;
   }
 }
+
+/* DevOps Target Bindings Panel & Porcelain Modal (Phase 2 Track 3) */
+.mp-devops-head-left { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mp-devops-chip-row, .mp-devops-quick-row, .mp-devops-target-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mp-devops-chip-row.is-compact { margin-top: 2px; }
+.mp-devops-status-chip { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid rgba(15, 23, 42, 0.1); }
+.mp-devops-status-chip.is-bound { background: #ECFDF5; color: #047857; border-color: rgba(4, 120, 87, 0.22); }
+.mp-devops-status-chip.is-idle { background: #F8FAFC; color: #64748B; }
+.mp-devops-empty-box { margin-top: 8px; display: flex; flex-direction: column; gap: 10px; }
+.mp-devops-target-list { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.mp-devops-target-item { padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(17, 24, 39, 0.08); background: #FAFBFC; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.mp-devops-target-info { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.mp-devops-target-label { font-size: 13px; color: #111827; }
+.mp-devops-target-detail { font-size: 12px; color: #6B7280; word-break: break-all; }
+.mp-devops-kind-badge.is-git_repo { background: #EEF2FF; color: #3730A3; border: 1px solid rgba(55, 48, 163, 0.18); }
+.mp-devops-kind-badge.is-agentdeploy_app { background: #ECFDF5; color: #065F46; border: 1px solid rgba(6, 95, 70, 0.18); }
+.mp-devops-kind-badge.is-ssh_host { background: #F1F5F9; color: #334155; border: 1px solid rgba(51, 65, 85, 0.18); }
+.mp-badge-protect { background: #FFFBEB; color: #92400E; border: 1px solid rgba(180, 83, 9, 0.2); }
+.mp-devops-secret-pill.is-set { background: #F0FDF4; color: #166534; }
+.mp-devops-danger-btn { color: #B91C1C; border-color: rgba(185, 28, 28, 0.35); background: #FEF2F2; }
+.mp-devops-error-banner { margin-top: 8px; padding: 8px 12px; border-radius: 8px; background: #FEF2F2; border: 1px solid rgba(185, 28, 28, 0.22); color: #991B1B; font-size: 12.5px; }
+.mp-devops-modal-scrim { position: fixed; inset: 0; z-index: 1220; background: rgba(24, 23, 37, 0.36); display: flex; align-items: center; justify-content: center; padding: 16px; }
+.mp-devops-modal { width: min(560px, 100%); max-height: 90vh; overflow-y: auto; background: #FFFFFF; border: 1px solid rgba(24, 23, 37, 0.12); border-radius: 14px; box-shadow: 0 20px 48px rgba(15, 23, 42, 0.16); padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }
+.mp-devops-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.mp-devops-modal-title { margin: 0; font-size: 15.5px; font-weight: 600; color: #111827; }
+.mp-devops-modal-close { appearance: none; width: 32px; height: 32px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: #6B7280; font-size: 20px; line-height: 1; cursor: pointer; }
+.mp-devops-modal-close:hover { background: #F3F4F6; color: #111827; }
+.mp-devops-kind-tabs { display: flex; gap: 6px; padding: 3px; border-radius: 10px; background: #F3F4F6; }
+.mp-devops-kind-tab { flex: 1; appearance: none; border: 0; border-radius: 8px; padding: 7px 10px; background: transparent; color: #4B5563; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.mp-devops-kind-tab.is-active { background: #FFFFFF; color: #0F766E; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
+.mp-devops-form { display: flex; flex-direction: column; gap: 10px; }
+.mp-devops-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.mp-devops-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mp-devops-field-label { font-size: 12px; font-weight: 600; color: #374151; }
+.mp-devops-field-hint { font-size: 11px; color: #6B7280; }
+.mp-devops-input, .mp-devops-select, .mp-devops-textarea { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(17, 24, 39, 0.16); background: #FFFFFF; color: #111827; font-size: 13px; font-family: inherit; }
+.mp-devops-textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.mp-devops-input:focus, .mp-devops-select:focus, .mp-devops-textarea:focus { outline: none; border-color: #0F766E; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12); }
+.mp-devops-safety-note { padding: 8px 11px; border-radius: 8px; background: #F0FDFA; border: 1px solid rgba(15, 118, 110, 0.18); color: #115E59; font-size: 12px; line-height: 1.5; }
+.mp-devops-checkbox-row { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: #374151; cursor: pointer; }
+.mp-devops-modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; border-top: 1px solid rgba(17, 24, 39, 0.08); }
+@media (max-width: 640px) { .mp-devops-form-row { grid-template-columns: 1fr; } .mp-devops-modal { padding: 14px; } .mp-devops-kind-tabs { flex-wrap: wrap; } }

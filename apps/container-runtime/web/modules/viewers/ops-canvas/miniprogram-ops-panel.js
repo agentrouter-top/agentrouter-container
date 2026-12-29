@@ -1,6 +1,8 @@
 // 「小工坊」 Multi-Target DevOps Canvas Panels (Web/H5 + Mini-Program + Mini-Game + Server Ops; pure DOM via makeEl).
 
 import { formatFullTime, formatTime } from '../../state.js'
+import { buildWebPreviewsFromTargets } from './devops-targets-api.js'
+import { renderDevopsStatusChips } from './devops-targets-panel.js'
 import { isMiniprogramDevopsMode, normalizeMiniprogramOpsData, sanitizeSafePreviewUrl } from './miniprogram-ops-normalize.js'
 import { makeEl } from './probes-and-vendors.js'
 import { buildStateFlowEl } from './signal-panel.js'
@@ -19,7 +21,7 @@ export function openPlatformFeedbackModal(source = 'miniprogram_ops') {
 
 const STUDIO_TARGETS = ['网页 / H5', '微信小程序', '微信小游戏', '服务器运维']
 
-export function renderMiniprogramHeaderBar(data) {
+export function renderMiniprogramHeaderBar(data, devopsTargets = []) {
   const bar = makeEl('section', 'ops-security-bar mp-ops-header-bar')
   bar.id = 'mp-ops-header'
   bar.setAttribute('aria-label', '小工坊多端研发与服务器运维安全边界')
@@ -37,6 +39,8 @@ export function renderMiniprogramHeaderBar(data) {
   )
   if (data.security.zeroSecretIsolated) badges.appendChild(makeEl('span', 'ops-badge ops-badge-secret', '零密钥隔离'))
   left.appendChild(badges)
+  const statusChips = renderDevopsStatusChips(devopsTargets, { compact: true })
+  if (statusChips.childNodes.length > 0) left.appendChild(statusChips)
 
   const right = makeEl('div', 'mp-ops-header-right')
   const fbBtn = makeEl('button', 'ops-btn-subtle mp-feedback-btn', '平台联络与反馈')
@@ -49,8 +53,8 @@ export function renderMiniprogramHeaderBar(data) {
   return bar
 }
 
-export function renderWebPreviewsCard(data) {
-  const previews = data.miniprogramOps.webPreviews || []
+export function renderWebPreviewsCard(data, devopsTargets = []) {
+  const previews = buildWebPreviewsFromTargets(devopsTargets, data.miniprogramOps.webPreviews || [])
   const card = makeEl('section', 'ops-panel mp-web-preview-card')
   card.id = 'mp-web-preview-card'
   const head = makeEl('div', 'ops-panel-head is-wrap')
@@ -230,8 +234,19 @@ export function renderDeployReceiptsPanel(data) {
   return panel
 }
 
-export function renderMiniprogramCanvasContent(data, { getCurrentCtx, planGrid, approvalPanel }) {
+export function renderMiniprogramCanvasContent(
+  data,
+  { getCurrentCtx, planGrid, approvalPanel, devopsTargetsPanel = null, devopsTargets = [] },
+) {
   const topGrid = makeEl('div', 'mp-ops-top-grid')
-  topGrid.append(renderWebPreviewsCard(data), renderPreviewQrCard(data, getCurrentCtx))
-  return [renderMiniprogramHeaderBar(data), topGrid, renderServerHealthGrid(data), planGrid, approvalPanel, renderDeployReceiptsPanel(data)]
+  topGrid.append(renderWebPreviewsCard(data, devopsTargets), renderPreviewQrCard(data, getCurrentCtx))
+  return [
+    renderMiniprogramHeaderBar(data, devopsTargets),
+    ...(devopsTargetsPanel ? [devopsTargetsPanel] : []),
+    topGrid,
+    renderServerHealthGrid(data),
+    planGrid,
+    approvalPanel,
+    renderDeployReceiptsPanel(data),
+  ]
 }
