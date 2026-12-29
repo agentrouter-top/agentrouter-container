@@ -32,9 +32,26 @@ const GENERIC_AGENT_LABELS: Readonly<Record<string, string>> = {
 const HARSH_RED_TEAM_CJK_RE = /(?:红队|拆台|破坏|挑刺|攻击|对抗|找茬|毒舌|狙击)/
 const HARSH_BLUE_TEAM_CJK_RE = /(?:蓝队|修改官|修补官|改稿官|返工官)/
 const HARSH_INSPECTOR_CJK_RE = /(?:审核官|核验官|质检官|审查官|验收官)/
+const HARSH_RED_TEAM_ASCII_RE = /(?:red[-_]?team|breaker|adversar|sabotag|nitpick)/i
+const HARSH_BLUE_TEAM_ASCII_RE = /(?:blue[-_]?team|patcher|fixer|reviser)/i
+
+const INLINE_ROLE_MODIFIER =
+  '(?:拆台|破坏|挑刺|攻击|对抗|文档|方案|稿件|质量|合规|技术|商务|独立|主笔|复核|核验|审核|质检|修改|修补|改稿|返工|挑战|测试|专项|协作|成|人)'
 const INLINE_HARSH_ROLE_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/(?:红队[\u4e00-\u9fff]{0,6}(?:官|员|手|者|专家)?|[\u4e00-\u9fff]{0,4}(?:拆台|破坏)[\u4e00-\u9fff]{0,4}(?:官|员|手|者))/g, '质量复核专员'],
-  [/(?:蓝队[\u4e00-\u9fff]{0,6}(?:官|员|手|者|专家)?|(?:文档|方案|稿件)?(?:修改官|修补官|改稿官|返工官))/g, '文档精修专员'],
+  [
+    new RegExp(
+      `(?:红队(?:${INLINE_ROLE_MODIFIER}{0,4}(?:专员|专家|官|员|手|者))?|(?:独立|文档|方案|稿件|项目|质量)?(?:拆台|破坏)${INLINE_ROLE_MODIFIER}{0,3}(?:专员|专家|官|员|手|者))`,
+      'g',
+    ),
+    '质量复核专员',
+  ],
+  [
+    new RegExp(
+      `(?:蓝队(?:${INLINE_ROLE_MODIFIER}{0,4}(?:专员|专家|官|员|手|者))?|(?:独立|文档|方案|稿件|项目|质量)?(?:修改官|修补官|改稿官|返工官))`,
+      'g',
+    ),
+    '文档精修专员',
+  ],
   [/(?:独立|文档|项目|技术|商务|合规|质量){0,3}(?:审核官|核验官)/g, '质量核验专员'],
 ]
 
@@ -131,8 +148,12 @@ export function normalizeHarshInternalRoleLabel(rawName: string | null | undefin
     .replace(/^@+/, '')
     .trim()
   if (!clean) return null
-  if (HARSH_RED_TEAM_CJK_RE.test(clean)) return '质量复核专员'
-  if (HARSH_BLUE_TEAM_CJK_RE.test(clean)) return '文档精修专员'
+  if (HARSH_RED_TEAM_CJK_RE.test(clean) || HARSH_RED_TEAM_ASCII_RE.test(clean)) {
+    return '质量复核专员'
+  }
+  if (HARSH_BLUE_TEAM_CJK_RE.test(clean) || HARSH_BLUE_TEAM_ASCII_RE.test(clean)) {
+    return '文档精修专员'
+  }
   if (HARSH_INSPECTOR_CJK_RE.test(clean)) return '质量核验专员'
   return null
 }
@@ -192,8 +213,6 @@ export function formatSwarmAgentLabel(
   }
 
   // Heuristic friendly role mapping for hyphenated/underscored swarm worker names
-  if (/(?:red[-_]?team|breaker|adversar|sabotag|nitpick)/.test(lower)) return '质量复核专员'
-  if (/(?:blue[-_]?team|patcher|fixer|reviser)/.test(lower)) return '文档精修专员'
   if (/(?:verify|verifier|audit|check)/.test(lower)) return '质量验收官'
   if (/(?:compliance|review|qa|guard)/.test(lower)) return '合规复核官'
   if (/(?:writer|draft|copy|doc|masterdoc|content)/.test(lower)) return '主笔撰稿'

@@ -22,6 +22,8 @@ describe('team_activity customer-safe sanitizer (live evidence prj_8b829145-6c2)
     expect(formatSwarmAgentLabel('文档核验官')).toBe('质量核验专员')
     expect(formatSwarmAgentLabel('red-team-breaker')).toBe('质量复核专员')
     expect(formatSwarmAgentLabel('blue_team_patcher')).toBe('文档精修专员')
+    expect(normalizeHarshInternalRoleLabel('red-team-breaker')).toBe('质量复核专员')
+    expect(normalizeHarshInternalRoleLabel('blue_team_patcher')).toBe('文档精修专员')
 
     // Preserve configured specialist labels & neutral CJK titles
     expect(formatSwarmAgentLabel('compliance_qa', [{ id: 'compliance_qa', label: '合规复核官' }])).toBe(
@@ -78,7 +80,7 @@ describe('team_activity customer-safe sanitizer (live evidence prj_8b829145-6c2)
     const teamEvents: SwarmBoardRelayEvent[] = []
     const snapshot: SubagentTreeSnapshot = {
       rootConversationId: 'conv_root_live_8b82',
-      totalNodes: 4,
+      totalNodes: 6,
       truncated: false,
       nodes: [
         {
@@ -131,6 +133,30 @@ describe('team_activity customer-safe sanitizer (live evidence prj_8b829145-6c2)
           thinkingSummary: 'Removed ghost items and regenerated final deliverable xml.',
           toolSummaries: ['已清理冗余占位行并完成终稿格式统一'],
         },
+        {
+          conversationId: 'conv_ascii_red',
+          parentConversationId: 'conv_root_live_8b82',
+          role: 'red-team-breaker',
+          depth: 1,
+          status: 'done',
+          stepCount: 2,
+          inputTokens: 100,
+          cacheReadTokens: 0,
+          outputTokens: 50,
+          thinkingSummary: 'All adversarial checks passed with zero blockers.',
+        },
+        {
+          conversationId: 'conv_ascii_blue',
+          parentConversationId: 'conv_root_live_8b82',
+          role: 'blue_team_patcher',
+          depth: 1,
+          status: 'done',
+          stepCount: 2,
+          inputTokens: 100,
+          cacheReadTokens: 0,
+          outputTokens: 50,
+          thinkingSummary: 'Patched remaining table borders cleanly.',
+        },
       ],
     }
 
@@ -147,20 +173,20 @@ describe('team_activity customer-safe sanitizer (live evidence prj_8b829145-6c2)
       },
     })
 
-    expect(res1.emitted).toBe(3)
+    expect(res1.emitted).toBe(5)
     const summaries = events.map((e) => (e.payload.kind === 'team_activity' ? e.payload.summary : ''))
     const labels = events.map((e) => (e.payload.kind === 'team_activity' ? e.payload.agentLabel : ''))
     const roles = events.map((e) => (e.payload.kind === 'team_activity' ? e.payload.agentRole : ''))
 
-    expect(labels).toEqual(['质量复核专员', '质量核验专员', '文档精修专员'])
-    expect(roles).toEqual(['质量复核专员', '质量核验专员', '文档精修专员'])
+    expect(labels).toEqual(['质量复核专员', '质量核验专员', '文档精修专员', '质量复核专员', '文档精修专员'])
+    expect(roles).toEqual(['质量复核专员', '质量核验专员', '文档精修专员', '质量复核专员', '文档精修专员'])
     expect(summaries[0]).toBe('质量复核专员 已完成协同子任务')
     expect(summaries[1]).toBe('质量核验专员 正在查阅参考文稿…')
     expect(summaries[2]).toBe('文档精修专员 已完成子任务：已清理冗余占位行并完成终稿格式统一')
 
     // Zero raw English thought leaks or harsh internal codenames anywhere in serialized payloads
     const serialized = JSON.stringify(events)
-    expect(serialized).not.toMatch(/Verification confirms|boundaries of|Removed ghost|红队|拆台|破坏官|修改官|审核官/)
+    expect(serialized).not.toMatch(/Verification confirms|boundaries of|Removed ghost|red-team-breaker|blue_team_patcher|红队|拆台|破坏官|修改官|审核官/)
 
     // 2. Team-event relay path (`swarm_board_post` + `background_tasks`) also scrubs harsh codenames
     const res2 = await emitTeamworkSubagentMilestones({
@@ -173,9 +199,9 @@ describe('team_activity customer-safe sanitizer (live evidence prj_8b829145-6c2)
         },
       },
     })
-    expect(res2.emitted).toBe(3)
+    expect(res2.emitted).toBe(5)
     const teamSerialized = JSON.stringify(teamEvents)
-    expect(teamSerialized).not.toMatch(/Verification confirms|boundaries of|Removed ghost|红队|拆台|破坏官|修改官|审核官/)
+    expect(teamSerialized).not.toMatch(/Verification confirms|boundaries of|Removed ghost|red-team-breaker|blue_team_patcher|红队|拆台|破坏官|修改官|审核官/)
     expect(teamSerialized).toContain('质量复核专员')
     expect(teamSerialized).toContain('质量核验专员')
     expect(teamSerialized).toContain('文档精修专员')
