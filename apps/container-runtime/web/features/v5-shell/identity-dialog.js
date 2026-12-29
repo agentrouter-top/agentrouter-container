@@ -3,12 +3,15 @@
 // Wired directly to real container auth APIs: loginLocalAccount / registerLocalAccount / createDevSession / OIDC.
 
 import * as api from '../../modules/api.js'
+import { buildOidcLoginHref, consumeOidcAuthError, DEFAULT_OIDC_LOGIN_HREF } from '../../modules/oidc-link-helper.js'
 import { state } from '../../modules/state.js'
-import { clearEl, createCloseSvg, createEyeSvg, h, resolveDoc } from './dom-utils.js'
+import { clearEl, createCloseSvg, h, resolveDoc, resolveWin } from './dom-utils.js'
+import { buildIdentityLocalFormSection, buildIdentityOidcSection } from './identity-dialog-form.js'
 
 export function createIdentityDialogController({
   mountEl = null,
   doc = null,
+  win = null,
   onAuthSuccess = null,
   onClose = null,
   authApi = api,
@@ -20,15 +23,16 @@ export function createIdentityDialogController({
   let forgotNoticeVisible = false
   let reasonText = ''
   let errorText = ''
+  let pendingOidcError = null
   let usernameValue = ''
   let displayNameValue = ''
   let passwordValue = ''
   let confirmPasswordValue = ''
   let scrimEl = null
+  let renderedAuthKey = ''
 
-  function getDoc() {
-    return resolveDoc(doc)
-  }
+  const getDoc = () => resolveDoc(doc)
+  const getWin = () => resolveWin(win)
 
   function resolveMountHost() {
     if (mountEl) return mountEl
@@ -48,6 +52,28 @@ export function createIdentityDialogController({
     }
   }
 
+  function computeAuthRenderKey() {
+    const authMode = state.me?.authMode || 'local_account'
+    const oidcUrl = typeof state.me?.oidcLoginUrl === 'string' ? state.me.oidcLoginUrl : ''
+    return `${authMode}|${oidcUrl}|${allowSelfSignup() ? '1' : '0'}`
+  }
+
+  function handleStateSync() {
+    if (!openState || submitting) return
+    if (state.me?.authenticated && !state.me?.isGuest) {
+      close({ silent: true })
+      return
+    }
+    if (computeAuthRenderKey() !== renderedAuthKey) render()
+  }
+
+  function updateErrorNode() {
+    const errEl = getDoc()?.getElementById?.('v5-ar-error')
+    if (!errEl) return
+    errEl.textContent = errorText
+    errEl.classList?.toggle?.('is-hidden', !errorText)
+  }
+
   function render() {
     const d = getDoc()
     const host = resolveMountHost()
@@ -56,8 +82,10 @@ export function createIdentityDialogController({
     clearEl(host)
     if (!openState) {
       scrimEl = null
+      renderedAuthKey = ''
       return
     }
+    renderedAuthKey = computeAuthRenderKey()
 
     const authMode = state.me?.authMode || 'local_account'
     const isOidc = authMode === 'oidc'
@@ -76,23 +104,9 @@ export function createIdentityDialogController({
         type: 'button',
         class: 'v5-ar-close',
         'aria-label': '关闭登录弹窗',
-        on: {
-          click: () => {
-            if (!submitting) close()
-          },
-        },
+        on: { click: () => { if (!submitting) close() } },
       },
       [createCloseSvg('v5-ar-close-ico', d)],
-      d,
-    )
-
-    const brandBadge = h(
-      'div',
-      { class: 'v5-ar-brand-badge' },
-      [
-        h('span', { class: 'v5-ar-brand-dot', 'aria-hidden': 'true' }, [], d),
-        h('span', { text: 'AgentRouter 统一账号' }, [], d),
-      ],
       d,
     )
 
@@ -100,7 +114,10 @@ export function createIdentityDialogController({
       'div',
       { class: 'v5-ar-header' },
       [
-        brandBadge,
+        h('div', { class: 'v5-ar-brand-badge' }, [
+          h('span', { class: 'v5-ar-brand-dot', 'aria-hidden': 'true' }, [], d),
+          h('span', { text: 'AgentRouter 统一账号' }, [], d),
+        ], d),
         h('h2', { id: 'v5-ar-dialog-title', class: 'v5-ar-title', text: titleStr }, [], d),
         h('p', { id: 'v5-ar-dialog-desc', class: 'v5-ar-desc', text: descStr }, [], d),
       ],
@@ -112,340 +129,55 @@ export function createIdentityDialogController({
       { id: 'v5-ar-reason', class: 'v5-ar-reason' },
       reasonText
         ? [reasonText]
-        : [
-            '登录后进入',
-            h('strong', { text: '「序章」个人工作台' }, [], d),
-            '，同步个人资料与工程仓库。',
-          ],
+        : ['登录后进入', h('strong', { text: '「序章」个人工作台' }, [], d), '，同步个人资料与工程仓库。'],
       d,
     )
 
     const bodyChildren = [reasonBanner]
-
     if (isOidc) {
-      const loginHref = authApi.isSafeRedirectUrl?.(state.me?.oidcLoginUrl)
+      const baseHref = authApi.isSafeRedirectUrl?.(state.me?.oidcLoginUrl)
         ? state.me.oidcLoginUrl
-        : '/api/container/v1/auth/oidc/login'
-      bodyChildren.push(
-        h(
-          'a',
-          {
-            id: 'v5-ar-oidc-submit',
-            class: 'v5-ar-submit v5-ar-submit-link',
-            href: loginHref,
-            text: '前往 AgentRouter 统一认证登录',
-          },
-          [],
-          d,
-        ),
-      )
+        : DEFAULT_OIDC_LOGIN_HREF
+      const loginHref = buildOidcLoginHref(baseHref, getWin())
+      bodyChildren.push(...buildIdentityOidcSection(d, { loginHref, errorText }))
     } else {
-      const userInput = h(
-        'input',
-        {
-          id: 'v5-ar-in-user',
-          class: 'v5-ar-input',
-          type: 'text',
-          name: 'username',
-          value: usernameValue,
-          placeholder: 'name@company.com',
-          autocomplete: 'username',
-          disabled: submitting,
-          on: {
-            input: (e) => {
-              usernameValue = e.target.value
-              if (errorText) {
-                errorText = ''
-                updateErrorNode()
-              }
-            },
+      bodyChildren.push(
+        ...buildIdentityLocalFormSection(d, {
+          isRegister,
+          allowSignup: allowSelfSignup(),
+          submitting,
+          showPassword,
+          forgotNoticeVisible,
+          usernameValue,
+          displayNameValue,
+          passwordValue,
+          confirmPasswordValue,
+          errorText,
+          onUsernameInput: (val) => {
+            usernameValue = val
+            if (errorText) { errorText = ''; updateErrorNode() }
           },
-        },
-        [],
-        d,
-      )
-
-      const formChildren = [
-        h(
-          'div',
-          { class: 'v5-ar-field' },
-          [
-            h(
-              'div',
-              { class: 'v5-ar-field-head' },
-              [h('label', { class: 'v5-ar-label', for: 'v5-ar-in-user', text: '邮箱或账号' }, [], d)],
-              d,
-            ),
-            h('div', { class: 'v5-ar-input-wrap' }, [userInput], d),
-          ],
-          d,
-        ),
-      ]
-
-      if (isRegister) {
-        const nameInput = h(
-          'input',
-          {
-            id: 'v5-ar-in-name',
-            class: 'v5-ar-input',
-            type: 'text',
-            name: 'displayName',
-            value: displayNameValue,
-            placeholder: '用于工作台展示（可选）',
-            autocomplete: 'nickname',
-            disabled: submitting,
-            on: {
-              input: (e) => {
-                displayNameValue = e.target.value
-              },
-            },
+          onDisplayNameInput: (val) => { displayNameValue = val },
+          onPasswordInput: (val) => {
+            passwordValue = val
+            if (errorText) { errorText = ''; updateErrorNode() }
           },
-          [],
-          d,
-        )
-        formChildren.push(
-          h(
-            'div',
-            { class: 'v5-ar-field', id: 'v5-ar-f-displayname' },
-            [
-              h(
-                'div',
-                { class: 'v5-ar-field-head' },
-                [h('label', { class: 'v5-ar-label', for: 'v5-ar-in-name', text: '显示名称' }, [], d)],
-                d,
-              ),
-              h('div', { class: 'v5-ar-input-wrap' }, [nameInput], d),
-            ],
-            d,
-          ),
-        )
-      }
-
-      const passInput = h(
-        'input',
-        {
-          id: 'v5-ar-in-pass',
-          class: 'v5-ar-input has-eye',
-          type: showPassword ? 'text' : 'password',
-          name: 'password',
-          value: passwordValue,
-          placeholder: isRegister ? '设置密码（不少于 6 位）' : '输入密码',
-          autocomplete: isRegister ? 'new-password' : 'current-password',
-          disabled: submitting,
-          on: {
-            input: (e) => {
-              passwordValue = e.target.value
-              if (errorText) {
-                errorText = ''
-                updateErrorNode()
-              }
-            },
+          onConfirmPasswordInput: (val) => {
+            confirmPasswordValue = val
+            if (errorText) { errorText = ''; updateErrorNode() }
           },
-        },
-        [],
-        d,
-      )
-
-      const eyeBtn = h(
-        'button',
-        {
-          id: 'v5-ar-toggle-pass',
-          type: 'button',
-          class: 'v5-ar-eye-btn',
-          'aria-label': showPassword ? '隐藏密码' : '显示密码',
-          'aria-pressed': String(showPassword),
-          on: {
-            click: () => {
-              showPassword = !showPassword
-              passInput.type = showPassword ? 'text' : 'password'
-              passInput.setAttribute?.('type', passInput.type)
-              eyeBtn.setAttribute?.('aria-label', showPassword ? '隐藏密码' : '显示密码')
-              eyeBtn.setAttribute?.('aria-pressed', String(showPassword))
-              clearEl(eyeBtn)
-              eyeBtn.appendChild(createEyeSvg(showPassword, d))
-            },
+          onTogglePassword: () => { showPassword = !showPassword; return showPassword },
+          onToggleForgotNotice: () => { forgotNoticeVisible = !forgotNoticeVisible; render() },
+          onSubmit: () => { void handleSubmit() },
+          onSwitchMode: () => {
+            mode = isRegister ? 'login' : 'register'
+            errorText = ''
+            forgotNoticeVisible = false
+            confirmPasswordValue = ''
+            render()
           },
-        },
-        [createEyeSvg(showPassword, d)],
-        d,
+        }),
       )
-
-      const passHeadChildren = [
-        h('label', { class: 'v5-ar-label', for: 'v5-ar-in-pass', text: '密码' }, [], d),
-      ]
-      if (!isRegister) {
-        passHeadChildren.push(
-          h(
-            'button',
-            {
-              id: 'v5-ar-btn-forgot',
-              type: 'button',
-              class: 'v5-ar-forgot',
-              text: '忘记密码',
-              on: {
-                click: () => {
-                  forgotNoticeVisible = !forgotNoticeVisible
-                  render()
-                },
-              },
-            },
-            [],
-            d,
-          ),
-        )
-      }
-
-      const passFieldChildren = [
-        h('div', { class: 'v5-ar-field-head' }, passHeadChildren, d),
-        h('div', { class: 'v5-ar-input-wrap' }, [passInput, eyeBtn], d),
-      ]
-      if (isRegister) {
-        passFieldChildren.push(
-          h('p', { class: 'v5-ar-hint', text: '密码须不少于 6 位，提交时将进行安全校验。' }, [], d),
-        )
-      } else if (forgotNoticeVisible) {
-        passFieldChildren.push(
-          h(
-            'p',
-            {
-              id: 'v5-ar-forgot-note',
-              class: 'v5-ar-hint is-info',
-              text: '请联系您的空间管理员重置密码，或通过 AgentRouter 账号中心找回凭证。',
-            },
-            [],
-            d,
-          ),
-        )
-      }
-
-      formChildren.push(h('div', { class: 'v5-ar-field' }, passFieldChildren, d))
-
-      if (isRegister) {
-        const confirmInput = h(
-          'input',
-          {
-            id: 'v5-ar-in-confirm',
-            class: 'v5-ar-input',
-            type: showPassword ? 'text' : 'password',
-            name: 'confirmPassword',
-            value: confirmPasswordValue,
-            placeholder: '再次输入密码',
-            autocomplete: 'new-password',
-            disabled: submitting,
-            on: {
-              input: (e) => {
-                confirmPasswordValue = e.target.value
-                if (errorText) {
-                  errorText = ''
-                  updateErrorNode()
-                }
-              },
-            },
-          },
-          [],
-          d,
-        )
-        formChildren.push(
-          h(
-            'div',
-            { class: 'v5-ar-field', id: 'v5-ar-f-confirm' },
-            [
-              h(
-                'div',
-                { class: 'v5-ar-field-head' },
-                [h('label', { class: 'v5-ar-label', for: 'v5-ar-in-confirm', text: '确认密码' }, [], d)],
-                d,
-              ),
-              h('div', { class: 'v5-ar-input-wrap' }, [confirmInput], d),
-            ],
-            d,
-          ),
-        )
-      }
-
-      const errEl = h(
-        'p',
-        {
-          id: 'v5-ar-error',
-          class: `v5-ar-error${errorText ? '' : ' is-hidden'}`,
-          role: 'alert',
-          text: errorText,
-        },
-        [],
-        d,
-      )
-      formChildren.push(errEl)
-
-      const submitBtn = h(
-        'button',
-        {
-          id: 'v5-ar-btn-submit',
-          type: 'submit',
-          class: 'v5-ar-submit',
-          disabled: submitting,
-          text: submitting
-            ? isRegister
-              ? '正在创建账号…'
-              : '正在登录…'
-            : isRegister
-              ? '创建账号并进入'
-              : '登录并继续',
-        },
-        [],
-        d,
-      )
-      formChildren.push(submitBtn)
-
-      const form = h(
-        'form',
-        {
-          id: 'v5-ar-auth-form',
-          class: 'v5-ar-form',
-          on: {
-            submit: (e) => {
-              e.preventDefault?.()
-              void handleSubmit()
-            },
-          },
-        },
-        formChildren,
-        d,
-      )
-
-      bodyChildren.push(form)
-
-      if (allowSelfSignup()) {
-        bodyChildren.push(
-          h(
-            'div',
-            { class: 'v5-ar-mode-foot' },
-            [
-              h(
-                'button',
-                {
-                  id: 'v5-ar-mode-switch',
-                  type: 'button',
-                  class: 'v5-ar-mode-switch',
-                  disabled: submitting,
-                  text: isRegister ? '已有账号？直接登录' : '首次使用？创建账号',
-                  on: {
-                    click: () => {
-                      mode = isRegister ? 'login' : 'register'
-                      errorText = ''
-                      forgotNoticeVisible = false
-                      confirmPasswordValue = ''
-                      render()
-                    },
-                  },
-                },
-                [],
-                d,
-              ),
-            ],
-            d,
-          ),
-        )
-      }
     }
 
     const dialog = h(
@@ -457,9 +189,7 @@ export function createIdentityDialogController({
         'aria-modal': 'true',
         'aria-labelledby': 'v5-ar-dialog-title',
         dataset: { dialog: isRegister ? 'register' : 'login' },
-        on: {
-          click: (e) => e.stopPropagation?.(),
-        },
+        on: { click: (e) => e.stopPropagation?.() },
       },
       [closeBtn, header, h('div', { class: 'v5-ar-body' }, bodyChildren, d)],
       d,
@@ -471,27 +201,13 @@ export function createIdentityDialogController({
         id: 'v5-ar-scrim',
         class: 'v5-ar-scrim',
         role: 'presentation',
-        on: {
-          click: (e) => {
-            if (e.target === scrimEl && !submitting) {
-              close()
-            }
-          },
-        },
+        on: { click: (e) => { if (e.target === scrimEl && !submitting) close() } },
       },
       [dialog],
       d,
     )
 
     host.appendChild(scrimEl)
-  }
-
-  function updateErrorNode() {
-    const d = getDoc()
-    const errEl = d?.getElementById?.('v5-ar-error')
-    if (!errEl) return
-    errEl.textContent = errorText
-    errEl.classList?.toggle?.('is-hidden', !errorText)
   }
 
   async function handleSubmit() {
@@ -503,27 +219,11 @@ export function createIdentityDialogController({
     const confirmPass = String(confirmPasswordValue || '')
     const name = String(displayNameValue || '').trim()
 
-    if (!user) {
-      errorText = '请输入邮箱或账号'
-      updateErrorNode()
-      return
-    }
-    if (authMode !== 'dev_header' && !pass) {
-      errorText = '请输入密码'
-      updateErrorNode()
-      return
-    }
+    if (!user) { errorText = '请输入邮箱或账号'; updateErrorNode(); return }
+    if (authMode !== 'dev_header' && !pass) { errorText = '请输入密码'; updateErrorNode(); return }
     if (isRegister && authMode !== 'dev_header') {
-      if (pass.length < 6) {
-        errorText = '密码长度至少 6 位'
-        updateErrorNode()
-        return
-      }
-      if (pass !== confirmPass) {
-        errorText = '两次输入的密码不一致'
-        updateErrorNode()
-        return
-      }
+      if (pass.length < 6) { errorText = '密码长度至少 6 位'; updateErrorNode(); return }
+      if (pass !== confirmPass) { errorText = '两次输入的密码不一致'; updateErrorNode(); return }
     }
 
     submitting = true
@@ -559,20 +259,29 @@ export function createIdentityDialogController({
     }
   }
 
+  function consumeUrlAuthError() {
+    const fresh = consumeOidcAuthError(getWin())
+    if (fresh) pendingOidcError = fresh
+    return pendingOidcError
+  }
+
   function open(nextMode = 'login', opts = {}) {
     mode = nextMode === 'register' && allowSelfSignup() ? 'register' : 'login'
     reasonText = typeof opts?.reason === 'string' ? opts.reason : ''
-    errorText = ''
+    const recovered = consumeUrlAuthError()
+    errorText = typeof opts?.error === 'string' && opts.error
+      ? opts.error
+      : recovered?.message || ''
+    pendingOidcError = null
     forgotNoticeVisible = false
     showPassword = false
     openState = true
     const d = getDoc()
     d?.addEventListener?.('keydown', handleKeydown, true)
+    getWin()?.addEventListener?.('xuzhang:v5-state-sync', handleStateSync)
     render()
     const input = d?.getElementById?.('v5-ar-in-user')
-    if (input && typeof input.focus === 'function') {
-      input.focus()
-    }
+    if (input && typeof input.focus === 'function') input.focus()
   }
 
   function close({ silent = false } = {}) {
@@ -580,12 +289,17 @@ export function createIdentityDialogController({
     openState = false
     submitting = false
     errorText = ''
-    const d = getDoc()
-    d?.removeEventListener?.('keydown', handleKeydown, true)
+    getDoc()?.removeEventListener?.('keydown', handleKeydown, true)
+    getWin()?.removeEventListener?.('xuzhang:v5-state-sync', handleStateSync)
     render()
-    if (!silent && typeof onClose === 'function') {
-      onClose()
-    }
+    if (!silent && typeof onClose === 'function') onClose()
+  }
+
+  // On boot, consume any `/?auth_error=...` callback redirect cleanly (stripping only `auth_error`)
+  // and calmly surface recovery guidance when the user is not authenticated.
+  const bootAuthError = consumeUrlAuthError()
+  if (bootAuthError && !state.me?.authenticated && resolveMountHost()) {
+    open('login', { error: bootAuthError.message })
   }
 
   return {
