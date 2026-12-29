@@ -7,8 +7,8 @@ import {
   getElementText,
   parseXmlDocument,
   readZipEntries,
-  walkElements,
   xmlLocalName,
+  type XmlElement,
 } from '../ooxml-zip-xml.ts'
 import { extractNumericDeltasFromPair, type NumericDelta } from './numeric-deltas.ts'
 
@@ -47,6 +47,22 @@ function parseCellRef(ref: string): { col: string; row: number } {
   return m ? { col: m[1]!.toUpperCase(), row: Number(m[2]) } : { col: '', row: 0 }
 }
 
+function extractSpreadsheetStringItem(container: XmlElement): string {
+  const parts: string[] = []
+  for (const child of childElements(container)) {
+    const local = xmlLocalName(child.name)
+    if (local === 't') {
+      parts.push(getElementText(child))
+    } else if (local === 'r') {
+      for (const tEl of childElements(child, 't')) {
+        parts.push(getElementText(tEl))
+      }
+    }
+    // Intentionally ignore <rPh> (CJK IME phonetic ruby) and <phoneticPr>
+  }
+  return parts.join('')
+}
+
 function resolveSheetZipPath(target: string): string {
   const clean = target.replace(/^\/+/, '').replace(/\\/g, '/')
   return clean.startsWith('xl/') ? clean : `xl/${clean}`
@@ -62,11 +78,7 @@ export function extractXlsxSheets(buf: Buffer): ExtractedXlsxSheet[] {
   if (sstBuf) {
     const sstRoot = parseXmlDocument(sstBuf.toString('utf8'))
     for (const si of childElements(sstRoot, 'si')) {
-      const parts: string[] = []
-      walkElements(si, (n) => {
-        if (xmlLocalName(n.name) === 't') parts.push(getElementText(n))
-      })
-      sharedStrings.push(parts.join(''))
+      sharedStrings.push(extractSpreadsheetStringItem(si))
     }
   }
 
@@ -120,11 +132,7 @@ export function extractXlsxSheets(buf: Buffer): ExtractedXlsxSheet[] {
                   ? sharedStrings[sIdx]!
                   : ''
             } else if (cellType === 'inlineStr' && isEl) {
-              const parts: string[] = []
-              walkElements(isEl, (n) => {
-                if (xmlLocalName(n.name) === 't') parts.push(getElementText(n))
-              })
-              value = parts.join('')
+              value = extractSpreadsheetStringItem(isEl)
             } else if (cellType === 'b' && vEl) {
               value = getElementText(vEl).trim() === '1' ? 'TRUE' : 'FALSE'
             } else if (vEl) {

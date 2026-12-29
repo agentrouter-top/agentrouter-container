@@ -1,12 +1,10 @@
 // Deterministic SVG + Mermaid Renderer for `gantt` (project schedule, phase colors, duration bars & milestones).
 import {
   measureTextPx,
-  sanitizeMermaidId,
   wrapText,
   type DiagramPalette,
   type DiagramTone,
   type GanttDiagramSpec,
-  type GanttTask,
 } from './doc-diagram-types.ts'
 import {
   CANVAS_PAD_X,
@@ -20,42 +18,13 @@ import {
   wrapSvgDocument,
   type InternalRenderResult,
 } from './doc-diagram-svg-primitives.ts'
-
-// =========================================================================================================
-// 3. GANTT RENDERER
-// =========================================================================================================
-
-const MS_PER_DAY = 86_400_000
-
-function parseIsoDateDays(raw: string): number {
-  const [y, m, d] = raw.split('-').map(Number)
-  return Math.floor(Date.UTC(y!, m! - 1, d!) / MS_PER_DAY)
-}
-
-function formatIsoDaysShort(days: number): string {
-  const dt = new Date(days * MS_PER_DAY)
-  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0')
-  const dd = String(dt.getUTCDate()).padStart(2, '0')
-  return `${mm}-${dd}`
-}
-
-function formatIsoDaysFull(days: number): string {
-  const dt = new Date(days * MS_PER_DAY)
-  const yyyy = dt.getUTCFullYear()
-  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0')
-  const dd = String(dt.getUTCDate()).padStart(2, '0')
-  return `${yyyy}-${mm}-${dd}`
-}
-
-interface NormalizedGanttTask {
-  task: GanttTask
-  phase: string
-  tone: DiagramTone
-  startVal: number
-  endVal: number
-  labelLines: string[]
-  rowHeight: number
-}
+import {
+  buildGanttLegendLayout,
+  buildGanttMermaid,
+  formatIsoDaysShort,
+  parseIsoDateDays,
+  type NormalizedGanttTask,
+} from './doc-diagram-gantt-helpers.ts'
 
 function unitTickLabel(unit: GanttDiagramSpec['unit'], idx: number): string {
   if (unit === 'day') return `D${idx}`
@@ -72,7 +41,6 @@ export function renderGanttDiagram(
   const warnings: string[] = []
   const isDateMode = typeof spec.tasks[0]!.start === 'string'
 
-  // Assign consistent tones per phase
   const phaseToneMap = new Map<string, DiagramTone>()
   for (const t of spec.tasks) {
     const pName = t.phase ?? '主线计划'
@@ -82,7 +50,6 @@ export function renderGanttDiagram(
     }
   }
 
-  // Determine optimal left label column width from longest Chinese/ASCII task label (clamped to 220..320)
   const maxRawLabelW = Math.max(
     ...spec.tasks.map((t) => measureTextPx(t.label, 12.5, true)),
     120,
@@ -113,15 +80,7 @@ export function renderGanttDiagram(
     }
     const ownerH = task.owner ? 15 : 0
     const rowHeight = Math.max(44, 18 + labelWrap.lines.length * 17 + ownerH)
-    return {
-      task,
-      phase,
-      tone,
-      startVal,
-      endVal,
-      labelLines: labelWrap.lines,
-      rowHeight,
-    }
+    return { task, phase, tone, startVal, endVal, labelLines: labelWrap.lines, rowHeight }
   })
 
   const minVal = Math.min(...normalized.map((n) => n.startVal))
@@ -129,7 +88,6 @@ export function renderGanttDiagram(
   const span = Math.max(1, rawMaxVal - minVal)
   const maxVal = rawMaxVal === minVal ? minVal + 1 : rawMaxVal
 
-  // Build clean axis ticks
   let tickCount: number
   let tickLabels: string[]
   if (spec.axisLabels && spec.axisLabels.length > 0) {
@@ -160,12 +118,12 @@ export function renderGanttDiagram(
   const header = measureHeaderLayout(spec.title, spec.subtitle, canvasWidth)
   const footer = measureFooterLayout(spec.footer, canvasWidth)
 
-  // Phase legend height
   const phaseEntries = [...phaseToneMap.entries()]
-  const legendH = phaseEntries.length > 1 ? 34 : 0
+  const contentTopY = CANVAS_PAD_Y + header.height + 10
+  const legendLayout = buildGanttLegendLayout(phaseEntries, canvasWidth, contentTopY, palette)
+  const legendH = legendLayout.height
   const axisHeaderH = 34
   const rowsTotalH = normalized.reduce((acc, r) => acc + r.rowHeight, 0)
-  const contentTopY = CANVAS_PAD_Y + header.height + 10
   const gridTopY = contentTopY + legendH + axisHeaderH
   const totalHeight = gridTopY + rowsTotalH + 22 + footer.height + CANVAS_PAD_Y
 
@@ -174,31 +132,7 @@ export function renderGanttDiagram(
     return CANVAS_PAD_X + labelColW + ratio * chartW
   }
 
-  const svgParts: string[] = []
-
-  // Phase legend pills
-  if (phaseEntries.length > 1) {
-    let lx = CANVAS_PAD_X
-    const ly = contentTopY + 4
-    for (const [phaseName, tone] of phaseEntries) {
-      const st = palette.tones[tone]
-      const textW = measureTextPx(phaseName, 11.5, true)
-      svgParts.push(
-        `<rect x="${roundCoord(lx)}" y="${roundCoord(ly + 3)}" width="12" height="12" rx="3" fill="${st.bar}"/>`,
-        renderTextBlock({
-          lines: [phaseName],
-          x: lx + 17,
-          y: ly + 1,
-          fontSize: 11.5,
-          lineHeight: 16,
-          fill: palette.bodyText,
-          fontWeight: 600,
-          anchor: 'start',
-        }),
-      )
-      lx += 17 + textW + 18
-    }
-  }
+  const svgParts: string[] = [...legendLayout.svgParts]
 
   // Table outer container + header bar
   const tableX = CANVAS_PAD_X
@@ -222,7 +156,6 @@ export function renderGanttDiagram(
     }),
   )
 
-  // Vertical gridlines & axis tick labels
   const useIntervalCells = tickLabels.length === tickCount
   for (let i = 0; i < tickLabels.length; i += 1) {
     const frac = useIntervalCells ? i / tickCount : i / Math.max(1, tickLabels.length - 1)
@@ -247,7 +180,6 @@ export function renderGanttDiagram(
     )
   }
 
-  // Render rows
   let curY = gridTopY
   normalized.forEach((row, idx) => {
     const st = palette.tones[row.tone]
@@ -261,12 +193,10 @@ export function renderGanttDiagram(
         `<line x1="${tableX}" y1="${roundCoord(curY)}" x2="${tableX + tableW}" y2="${roundCoord(curY)}" stroke="${palette.gridLine}" stroke-width="1"/>`,
       )
     }
-    // Left color indicator strip
     svgParts.push(
       `<rect x="${tableX + 4}" y="${roundCoord(curY + 6)}" width="3.5" height="${row.rowHeight - 12}" rx="1.75" fill="${st.bar}"/>`,
     )
 
-    // Task label + optional owner subtitle
     const lblH = row.labelLines.length * 17 + (row.task.owner ? 15 : 0)
     const lblY = curY + (row.rowHeight - lblH) / 2
     svgParts.push(
@@ -296,7 +226,6 @@ export function renderGanttDiagram(
       )
     }
 
-    // Bar or Milestone diamond
     const cy = curY + row.rowHeight / 2
     if (row.task.milestone) {
       const mx = mapX(row.startVal)
@@ -373,7 +302,6 @@ export function renderGanttDiagram(
     curY += row.rowHeight
   })
 
-  // Optional vertical today marker
   if (spec.showTodayMarker !== undefined) {
     const markerVal =
       typeof spec.showTodayMarker === 'string'
@@ -384,42 +312,6 @@ export function renderGanttDiagram(
       svgParts.push(
         `<line x1="${roundCoord(tx)}" y1="${headerBarY}" x2="${roundCoord(tx)}" y2="${gridTopY + rowsTotalH}" stroke="${palette.tones.warning.bar}" stroke-width="2" stroke-dasharray="5,3"/>`,
       )
-    }
-  }
-
-  // Mermaid gantt companion
-  const mermaidLines: string[] = [
-    'gantt',
-    `  title ${spec.title.replace(/\r?\n/g, ' ')}`,
-    '  dateFormat YYYY-MM-DD',
-    '  axisFormat %m-%d',
-  ]
-  const baseEpochDays = parseIsoDateDays('2026-01-01')
-  const unitDays = spec.unit === 'month' ? 30 : spec.unit === 'week' ? 7 : 1
-  const grouped = new Map<string, NormalizedGanttTask[]>()
-  for (const r of normalized) {
-    const arr = grouped.get(r.phase) ?? []
-    arr.push(r)
-    grouped.set(r.phase, arr)
-  }
-  let taskSeq = 0
-  for (const [phase, tasks] of grouped.entries()) {
-    mermaidLines.push(`  section ${phase.replace(/[:\r\n]/g, ' ')}`)
-    for (const r of tasks) {
-      taskSeq += 1
-      const tid = sanitizeMermaidId(r.task.id ?? `t${taskSeq}`, `t${taskSeq}`)
-      const safeLbl = r.task.label.replace(/[:\r\n]/g, ' ')
-      const startDate = isDateMode
-        ? formatIsoDaysFull(r.startVal)
-        : formatIsoDaysFull(baseEpochDays + Math.round((r.startVal - minVal) * unitDays))
-      if (r.task.milestone) {
-        mermaidLines.push(`    ${safeLbl} :milestone, ${tid}, ${startDate}, 0d`)
-      } else {
-        const durDays = isDateMode
-          ? Math.max(1, Math.round(r.endVal - r.startVal))
-          : Math.max(1, Math.round((r.endVal - r.startVal) * unitDays))
-        mermaidLines.push(`    ${safeLbl} :${tid}, ${startDate}, ${durDays}d`)
-      }
     }
   }
 
@@ -440,7 +332,7 @@ export function renderGanttDiagram(
       palette,
       body,
     }),
-    mermaid: `${mermaidLines.join('\n')}\n`,
+    mermaid: buildGanttMermaid(spec, normalized, isDateMode, minVal),
     width: Math.ceil(canvasWidth),
     height: Math.ceil(totalHeight),
     nodeCount: spec.tasks.length,
@@ -448,4 +340,3 @@ export function renderGanttDiagram(
     warnings,
   }
 }
-
