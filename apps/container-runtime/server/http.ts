@@ -187,6 +187,7 @@ export function createContainerRuntimeServer(options: {
       const isProd = extCfg?.isProduction ?? process.env.NODE_ENV === 'production'
       return !isProd && config.authMode !== 'oidc'
     },
+    getCredentialVault: () => getOrCreateExternalIngest()?.vault,
     onOfficeVerifyQueued: options.onOfficeVerifyQueued,
     agentPulseWorker: options.agentPulseWorker,
   }

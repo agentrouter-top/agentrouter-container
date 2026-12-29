@@ -6,6 +6,7 @@ import type { AuthService, CustomerIdentity } from '../auth.ts'
 import type { StoreBusinessSyncReporter } from '../business-sync.ts'
 import type { RuntimeConfig } from '../config.ts'
 import { convertOfficeFileToPdf } from '../domains/preview/office-preview-service.ts'
+import type { ExternalCredentialVault } from '../domains/external-ingest/credential-vault.ts'
 import type { AgentPulseWorker } from '../domains/pulse/pulse-worker.ts'
 import { HttpError } from '../errors.ts'
 import type { ContainerStore, ProjectAccessContext } from '../store.ts'
@@ -40,6 +41,7 @@ export interface RouteContext {
   isDraining?: () => boolean
   getUptimeSeconds?: () => number
   isWechatVaultConfigured?: () => boolean
+  getCredentialVault?: () => ExternalCredentialVault | undefined
   onOfficeVerifyQueued?: () => void
   agentPulseWorker?: AgentPulseWorker
 }

@@ -27,6 +27,7 @@ import {
   sendJsonAndMeter,
   type RouteContext,
 } from './helpers.ts'
+import { tryRouteBridgeDevopsTargets } from './projects/devops-targets.ts'
 
 export async function routeBridge(
   ctx: RouteContext,
@@ -120,6 +121,10 @@ export async function routeBridge(
     }
     const projectId = decodePathParam(match[1]!)
     const rest = match[2] ?? ''
+
+    if (await tryRouteBridgeDevopsTargets(ctx, projectId, rest, method, url, req, res)) {
+      return
+    }
     const headerLeaseEpoch = extractLeaseEpochHeader(req)
 
     if (method === 'POST' && rest === '/claim') {

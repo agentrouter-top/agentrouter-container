@@ -10,6 +10,7 @@ import {
   type RouteContext,
 } from './helpers.ts'
 import { tryRouteProjectMeetings } from './meetings.ts'
+import { tryRouteProjectDevopsTargets } from './projects/devops-targets.ts'
 import { tryRouteProjectFilesAndVoice } from './projects/project-files-and-voice.ts'
 import {
   tryRouteProjectCollection,
@@ -64,6 +65,10 @@ export async function tryRouteCustomerProjects(
   const rest = projectMatch[2] ?? ''
 
   if (await tryRouteProjectEarlyEndpoints(ctx, customer, projectId, rest, method, req, res)) {
+    return true
+  }
+
+  if (await tryRouteProjectDevopsTargets(ctx, customer, projectId, rest, method, url, req, res)) {
     return true
   }
 
