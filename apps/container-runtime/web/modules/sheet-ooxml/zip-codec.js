@@ -66,10 +66,19 @@ function findEocdOffset(bytes, view) {
  * Unpack a PKZIP archive asynchronously into a Map<entryPath, Uint8Array>.
  * Enforces entry-count, per-entry, and cumulative declared + actual inflated byte budgets.
  */
+const ZIP_DEFAULT_MAX_COMPRESSION_RATIO = 100
+const ZIP_DEFAULT_RATIO_THRESHOLD_BYTES = 1 * 1024 * 1024
+
 export async function unzipEntries(input, limits = {}) {
   const maxEntryBytes = Number.isFinite(limits?.maxEntryBytes) ? limits.maxEntryBytes : ZIP_MAX_ENTRY_BYTES
   const maxTotalBytes = Number.isFinite(limits?.maxTotalBytes) ? limits.maxTotalBytes : ZIP_MAX_TOTAL_BYTES
   const maxEntries = Number.isFinite(limits?.maxEntries) ? limits.maxEntries : ZIP_MAX_ENTRIES
+  const maxCompressionRatio = Number.isFinite(limits?.maxCompressionRatio)
+    ? limits.maxCompressionRatio
+    : ZIP_DEFAULT_MAX_COMPRESSION_RATIO
+  const ratioThresholdBytes = Number.isFinite(limits?.ratioThresholdBytes)
+    ? limits.ratioThresholdBytes
+    : ZIP_DEFAULT_RATIO_THRESHOLD_BYTES
   const bytes = toUint8Array(input)
   if (isLegacyXlsBuffer(bytes)) throw new LegacyXlsFormatError()
   if (bytes.length < 22) throw new Error('Invalid ZIP buffer: too short')
@@ -88,16 +97,15 @@ export async function unzipEntries(input, limits = {}) {
     throw new ZipLimitError(`ZIP contains too many entries (${totalEntries}, limit ${maxEntries})`)
   }
 
-  const entries = new Map()
+  const records = []
   let cursor = cdOffset
   const cdEnd = cdOffset + cdSize
-  let declaredTotal = 0
-  let actualTotal = 0
 
   for (let idx = 0; idx < totalEntries; idx++) {
     if (cursor + 46 > cdEnd || readUint32LE(view, cursor) !== 0x02014b50) {
       throw new Error(`Invalid ZIP Central Directory header at offset ${cursor}`)
     }
+    const flags = readUint16LE(view, cursor + 8)
     const method = readUint16LE(view, cursor + 10)
     const expectedCrc = readUint32LE(view, cursor + 16)
     const compressedSize = readUint32LE(view, cursor + 20)
@@ -111,10 +119,8 @@ export async function unzipEntries(input, limits = {}) {
     const fileName = UTF8_DECODER.decode(bytes.subarray(nameStart, nameStart + fileNameLen))
     cursor = nameStart + fileNameLen + extraLen + commentLen
 
-    if (fileName.endsWith('/')) continue
-
     if (
-      localHeaderOffset + 30 > bytes.length ||
+      localHeaderOffset + 30 > cdOffset ||
       readUint32LE(view, localHeaderOffset) !== 0x04034b50
     ) {
       throw new Error(`Invalid ZIP Local File Header for "${fileName}"`)
@@ -123,52 +129,109 @@ export async function unzipEntries(input, limits = {}) {
     const lhExtraLen = readUint16LE(view, localHeaderOffset + 28)
     const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen
     const dataEnd = dataStart + compressedSize
-    if (dataStart < 0 || dataEnd > bytes.length || dataEnd > cdOffset) {
+    if (dataStart < localHeaderOffset + 30 || dataEnd > bytes.length || dataEnd > cdOffset) {
       throw new Error(`Invalid ZIP entry data bounds for "${fileName}"`)
     }
+    records.push({
+      fileName,
+      flags,
+      method,
+      expectedCrc,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+      dataStart,
+      dataEnd,
+    })
+  }
 
-    if (uncompressedSize > maxEntryBytes) {
-      throw new ZipLimitError(`ZIP entry "${fileName}" declares ${uncompressedSize} bytes (limit ${maxEntryBytes})`)
+  // Reject overlapping or duplicate localHeaderOffset spans (ZIP-bomb alias attack)
+  const byOffset = [...records].sort((a, b) =>
+    a.localHeaderOffset !== b.localHeaderOffset
+      ? a.localHeaderOffset - b.localHeaderOffset
+      : a.dataEnd - b.dataEnd,
+  )
+  for (let i = 1; i < byOffset.length; i++) {
+    const prev = byOffset[i - 1]
+    const curr = byOffset[i]
+    if (curr.localHeaderOffset < prev.dataEnd) {
+      throw new ZipLimitError(
+        `Overlapping or duplicate ZIP local header range: "${prev.fileName}" [${prev.localHeaderOffset}..${prev.dataEnd}) overlaps "${curr.fileName}" [${curr.localHeaderOffset}..${curr.dataEnd})`,
+      )
     }
-    declaredTotal += uncompressedSize
+  }
+
+  const entries = new Map()
+  let declaredTotal = 0
+  let actualTotal = 0
+
+  for (const rec of records) {
+    if (rec.fileName.endsWith('/')) continue
+
+    if (rec.uncompressedSize > maxEntryBytes) {
+      throw new ZipLimitError(
+        `ZIP entry "${rec.fileName}" declares ${rec.uncompressedSize} bytes (limit ${maxEntryBytes})`,
+      )
+    }
+    declaredTotal += rec.uncompressedSize
     if (declaredTotal > maxTotalBytes) {
       throw new ZipLimitError(`ZIP declares more than ${maxTotalBytes} uncompressed bytes in total`)
     }
+    if (
+      rec.method === 8 &&
+      rec.uncompressedSize > ratioThresholdBytes &&
+      rec.uncompressedSize / Math.max(1, rec.compressedSize) > maxCompressionRatio
+    ) {
+      throw new ZipLimitError(
+        `ZIP entry "${rec.fileName}" exceeds compression ratio guard (${(rec.uncompressedSize / Math.max(1, rec.compressedSize)).toFixed(1)}x > ${maxCompressionRatio}x)`,
+      )
+    }
 
     const remainingBudget = Math.max(0, maxTotalBytes - actualTotal)
-    const compressedSlice = bytes.subarray(dataStart, dataEnd)
+    const compressedSlice = bytes.subarray(rec.dataStart, rec.dataEnd)
     let uncompressed
-    if (method === 0) {
+    if (rec.method === 0) {
       uncompressed = compressedSlice.slice()
       if (uncompressed.length > maxEntryBytes || uncompressed.length > remainingBudget) {
-        throw new ZipLimitError(`ZIP entry "${fileName}" exceeds uncompressed size limit`)
+        throw new ZipLimitError(`ZIP entry "${rec.fileName}" exceeds uncompressed size limit`)
       }
-    } else if (method === 8) {
-      const entryInflateCap = Math.min(uncompressedSize, maxEntryBytes, remainingBudget)
+    } else if (rec.method === 8) {
+      const entryInflateCap = Math.min(rec.uncompressedSize, maxEntryBytes, remainingBudget)
       uncompressed = await inflateRaw(compressedSlice, entryInflateCap + 1)
     } else {
-      throw new Error(`Unsupported ZIP compression method ${method} for "${fileName}"`)
+      throw new Error(`Unsupported ZIP compression method ${rec.method} for "${rec.fileName}"`)
     }
 
     actualTotal += uncompressed.length
     if (actualTotal > maxTotalBytes) {
       throw new ZipLimitError(`ZIP inflates beyond ${maxTotalBytes} uncompressed bytes in total`)
     }
-    if (uncompressed.length !== uncompressedSize) {
-      throw new Error(
-        `ZIP size mismatch for "${fileName}": expected ${uncompressedSize}, got ${uncompressed.length}`,
+    if (
+      rec.method === 8 &&
+      uncompressed.length > ratioThresholdBytes &&
+      uncompressed.length / Math.max(1, rec.compressedSize) > maxCompressionRatio
+    ) {
+      throw new ZipLimitError(
+        `ZIP entry "${rec.fileName}" exceeds compression ratio guard (${(uncompressed.length / Math.max(1, rec.compressedSize)).toFixed(1)}x > ${maxCompressionRatio}x)`,
       )
     }
-    if (expectedCrc !== 0) {
+    if (uncompressed.length !== rec.uncompressedSize) {
+      throw new Error(
+        `ZIP size mismatch for "${rec.fileName}": expected ${rec.uncompressedSize}, got ${uncompressed.length}`,
+      )
+    }
+    const shouldCheckCrc =
+      rec.expectedCrc !== 0 || (uncompressed.length > 0 && (rec.flags & 0x08) === 0)
+    if (shouldCheckCrc) {
       const actualCrc = crc32(uncompressed)
-      if (actualCrc !== expectedCrc) {
+      if (actualCrc !== rec.expectedCrc) {
         throw new Error(
-          `ZIP CRC-32 mismatch for "${fileName}": expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)}`,
+          `ZIP CRC-32 mismatch for "${rec.fileName}": expected 0x${rec.expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)}`,
         )
       }
     }
 
-    entries.set(fileName, uncompressed)
+    entries.set(rec.fileName, uncompressed)
   }
 
   return entries

@@ -19,6 +19,13 @@ export const SERVICE_6PCT_KEYWORDS = [
 
 // ---- Integer Fen Arithmetic -----------------------------------------------------------------------------
 
+function normalizeFullwidthAsciiNumeric(str) {
+  return String(str)
+    .replace(/[\uFF10-\uFF19]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\uFF25/g, 'E')
+    .replace(/\uFF45/g, 'e')
+}
+
 function expandScientificDecimal(str) {
   const sciMatch = str.match(/^(\d+(?:\.\d+)?)[eE]([+-]?\d+)$/)
   if (!sciMatch) return str
@@ -62,29 +69,41 @@ export function parseYuanToFen(raw) {
   if (!str) return null
 
   let negative = false
-  // Normalize fullwidth/Unicode minus, plus, decimal & currency tokens (Chinese bank CSV exports)
-  str = str
+  // Normalize fullwidth digits, E/e, minus, plus, decimal & currency tokens (Chinese bank CSV exports)
+  str = normalizeFullwidthAsciiNumeric(str)
     .replace(/[\uFF0D\u2212\u2013\u2014]/g, '-')
     .replace(/\uFF0B/g, '+')
     .replace(/\uFF0E/g, '.')
     .replace(/RMB|CNY|元|[¥￥,，\s\u00A0\u3000]/gi, '')
     .trim()
 
-  // Support ASCII & fullwidth parenthesized accounting negatives e.g. "(1,280.00)", "（¥1,280.00）"
+  if (!str) return null
+  if (str.startsWith('-')) {
+    negative = true
+    str = str.slice(1).trim()
+  } else if (str.startsWith('+') ) {
+    str = str.slice(1).trim()
+  }
+
+  // Support ASCII & fullwidth parenthesized accounting negatives e.g. "(1,280.00)", "（１,２３４.５６）", "-(1,234.56)"
+  let hadParens = false
   if (
     (str.startsWith('(') || str.startsWith('（')) &&
     (str.endsWith(')') || str.endsWith('）'))
   ) {
+    hadParens = true
     negative = true
     str = str.slice(1, -1).trim()
   }
 
   if (!str) return null
-  if (str.startsWith('-')) {
-    negative = !negative
-    str = str.slice(1).trim()
-  } else if (str.startsWith('+')) {
-    str = str.slice(1).trim()
+  if (hadParens) {
+    if (str.startsWith('-')) {
+      negative = !negative
+      str = str.slice(1).trim()
+    } else if (str.startsWith('+') ) {
+      str = str.slice(1).trim()
+    }
   }
 
   str = expandScientificDecimal(str)
@@ -157,7 +176,11 @@ export function normalizeDateString(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 20_000 && raw < 100_000) {
     return excelSerialToIsoDate(raw)
   }
-  const str = String(raw).trim()
+  const str = normalizeFullwidthAsciiNumeric(String(raw))
+    .replace(/[\uFF0D\u2212]/g, '-')
+    .replace(/\uFF0F/g, '/')
+    .replace(/\uFF0E/g, '.')
+    .trim()
   if (!str) return ''
 
   if (/^\d{5}(?:\.\d+)?$/.test(str)) {
