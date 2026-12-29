@@ -81,6 +81,7 @@ export interface WatchDaemonMutableState {
   catalogAttempted: boolean
   agentProfileCache: BridgeAgentProfileResponse | null
   agentProfileAttempted: boolean
+  syncedRecipeSkillsId?: string | null
   effectiveIsolationProfileId: string | undefined
   effectiveFrontdeskModel: string | undefined
   effectiveWorkerModel: string | undefined

@@ -18,6 +18,7 @@ import path from 'node:path'
 import {
   DEFAULT_WORKSPACE_PACK_DIR,
   resolveRecipePackSubdir,
+  resolveRecipeSkillsSourceDir,
   resolveWorkspacePackDir,
   withPathLock,
   writeTextFileAtomicIfChanged,
@@ -179,6 +180,13 @@ export function loadWorkspacePackSkills(options?: {
       byName.set(skill.name, skill)
     }
     break
+  }
+
+  const recipeSkillsDir = resolveRecipeSkillsSourceDir(options?.recipeId)
+  if (recipeSkillsDir) {
+    for (const skill of readSkillsFromDirectory(recipeSkillsDir)) {
+      byName.set(skill.name, skill)
+    }
   }
 
   return Object.freeze(sortSkillsDeterministically([...byName.values()]))

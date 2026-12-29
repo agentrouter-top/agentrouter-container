@@ -15,6 +15,7 @@ import {
 import { BRIDGE_MCP_TOOL_COUNT } from '../tools.ts'
 import { fetchVerifiedBundleInstructions } from './bundle-ssrf.ts'
 import type { WatchDaemonContext } from './daemon-context.ts'
+import { ensureRecipeSkillsSynced } from './recipe-skills-sync.ts'
 import {
   hasLegacyPendingDispatchFile,
   hasPendingDispatchFile,
@@ -340,6 +341,7 @@ export async function ensureCatalogLoaded(
     const msg = err instanceof Error ? err.message : String(err)
     ctx.log('WARN', 'catalog_fetch_failed', { error: msg })
   }
+  await ensureRecipeSkillsSynced(ctx)
   return ctx.rt.containerCache
 }
 
