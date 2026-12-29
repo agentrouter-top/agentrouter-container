@@ -190,9 +190,9 @@ describe('Cognitive Asset Packs & Cross-Asset Discrimination Integrity', () => {
     expect(totalPairs).toBe(15)
     expect(totalDiagnostics).toBeGreaterThanOrEqual(45)
 
-    // Verify all 7 benchmark scenarios reference valid canonical persona slugs
+    // Verify all 8 benchmark scenarios reference valid canonical persona slugs
     const benchScenarios = loadScenarios()
-    expect(benchScenarios.length).toBe(7)
+    expect(benchScenarios.length).toBe(8)
     for (const sc of benchScenarios) {
       expect(personaSlugs.has(sc.personaSlug)).toBe(true)
     }

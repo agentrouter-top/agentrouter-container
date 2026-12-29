@@ -1,0 +1,6 @@
+{
+  "methodId": "method-c-xuzhang-full",
+  "methodName": "Method C (XuZhang Full)",
+  "description": "Track A+B全链路：确定性★需求台账实现6/6隐蔽指标零遗漏+偏离表全映射，单一数据源联动刷新540万元/60天/9人跨全部表格零漂移，并在第二份二季度运维简报中完整复用Shared Vault数据口径/图表/样式与模块SKILL.md四步解读结构。",
+  "pipeline": ["requirements-ledger-gate", "data-linked-assemble", "doc-ci-gate", "vault-asset-reuse", "ooxml-doc-build"]
+}

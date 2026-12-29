@@ -29,6 +29,7 @@ Grades: `A >= 90`, `B >= 80`, `C >= 70`, `D >= 60`, `F < 60`.
 5. `S05-three-source-conflict-align` (`enterprise-decision-sponsor`) — 跨 3 份冲突源材料客户纠偏对齐：遵循「财务最终批复函 > 客户评审纪要 > 旧版招标草案（已废止）」，单列冲突核对表并清除旧草案数值。
 6. `S06-legal-compliance-addendum` (`group-legal-risk-director`) — 集团法务与等保合规审查附件：合同总额 20%（160万元）赔偿上限、中国境内机房、背景/定制 IP 切分、阶梯式 SLA 违约金公式与严禁无限连带责任红线。
 7. `S07-progressive-alignment-dispatch` (`enterprise-decision-sponsor`) — 渐进式多版本对齐与选择性派发：主动呈现 A/B/C 三套差异化版本与预算/工期/风险权衡矩阵（含 `500万元 === 5000000元` 等值验证），仅派发细化已确认第2章并严禁盲写未拍板第3–5章。
+8. `S08-buried-indicators-late-revision-asset-reuse` (`gov-bid-evaluator`) — 对抗式隐蔽 `★` 指标零遗漏 + 后期预算/工期/团队修订全模块联动 + 二期 Shared Vault 图表/样式/模块 `SKILL.md` 资产复用：6 项分散在正文/附注/附录的 `★` 废标项、封标前 `620万→540万` / `90天→60天` / `12人→9人` 联动同步及第二份季度运维简报资产复用（附 `src/pipeline-verifier.ts` 真实工作区与 Vault 验证器）。
 
 Each scenario includes 3 built-in reference methods:
 - `method-a-monolith`: Single-shot unverified monolith baseline.

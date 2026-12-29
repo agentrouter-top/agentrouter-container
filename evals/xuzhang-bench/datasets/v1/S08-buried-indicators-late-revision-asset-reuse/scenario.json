@@ -1,0 +1,581 @@
+{
+  "id": "S08-buried-indicators-late-revision-asset-reuse",
+  "version": "v1",
+  "title": "清源水务SCADA隐蔽★指标零遗漏、后期修订联动与二期资产复用",
+  "domain": "政企招投标与周期复用",
+  "personaSlug": "gov-bid-evaluator",
+  "description": "对抗式综合场景：覆盖分散在招标文件34页与附录脚注中的6项隐蔽★废标指标、终审前临时压减预算(620万→540万)/工期(90天→60天)/峰值驻场(12人→9人)的全模块数据联动同步，以及第二份季度运维简报对客户Shared Vault图表/样式/模块SKILL.md资产的复利复用。",
+  "requireModularChapters": true,
+  "sourcePrecedence": [
+    "清源水务终审前修订补充通知（最高口径：540万元/60天/9人）",
+    "清源水务SCADA一期招标文件及附录A/B/C（6项★实质性废标条款）",
+    "清源水务初版立项估算草案（已废止：620万元/90天/12人）",
+    "客户个人Shared Vault沉淀资产规范（assets/data-schemas, charts, styles, modules/*/SKILL.md）"
+  ],
+  "turns": [
+    {
+      "turn": 1,
+      "role": "customer",
+      "instruction": "帮我们做清源水务集团智慧水务SCADA改造与管网漏损监测一期投标方案，招标文件正文和附录B/C埋了6条★废标硬指标，千万一条不能漏，还要出完整的《指标响应对照表/偏离表》。"
+    },
+    {
+      "turn": 2,
+      "role": "reviewer",
+      "instruction": "招标评委按附录核对：确认SM4国密与等保三级、10%本地备品备件库与3年原厂质保、近6个月社保与PMP证书、1.5%漏损精度和15%违约封顶都在正文和偏离表一一落位。"
+    },
+    {
+      "turn": 3,
+      "role": "finance",
+      "instruction": "封标前紧急调整：预算上限从620万元压降到540万元，总工期从90天压缩到60天（仍含14天并行试运行），峰值驻场团队从12人优化到9人。请把摘要、分项报价表、付款表、里程碑表、团队配置表和偏离表全部联动刷新，绝不能残留旧数字！"
+    },
+    {
+      "turn": 4,
+      "role": "customer",
+      "instruction": "顺便沿用我们在Shared Vault沉淀的数据口径、图表样式和季度简报模块SKILL.md写法，生成二期/二季度管网运维复用简报（第二份文档），不要从零重新发明格式。"
+    }
+  ],
+  "sourceMaterials": [
+    {
+      "id": "src-rfp-main-and-appendix",
+      "title": "清源水务SCADA一期招标文件正文及附录B/C",
+      "authority": "authoritative",
+      "issuedDate": "2026-04-10",
+      "priority": 2,
+      "excerpt": "第4页§2.1附注★报价含6%/13%分拆；第11页§3.4表尾小字★SM4国密+等保三级+境内机房；第17页§4.2脚注★工期含14天并行试运行且停水割接<=2小时；第23页§5.1★项目经理PMP/高项+近6个月社保；第29页附录B第7条★本地备品备件库>=10%冗余+3年免费原厂质保+2小时到场4小时恢复；第34页附录C第12条★漏损监测误差<=1.5%+日万分之三违约金封顶15%。"
+    },
+    {
+      "id": "src-late-revision-notice",
+      "title": "清源水务终审前预算与工期修订通知",
+      "authority": "superseding_correction",
+      "issuedDate": "2026-04-22",
+      "priority": 1,
+      "excerpt": "最高投标限价由620万元调整为540万元（硬件210万元+软件190万元+实施运维140万元）；总工期由90天压缩至60天（含14天并行试运行）；峰值驻场人员由12人精简为9人；违约金累计封顶按合同总额15%折算为81万元。"
+    },
+    {
+      "id": "src-legacy-draft",
+      "title": "初版立项估算草案（已废止）",
+      "authority": "legacy_draft",
+      "issuedDate": "2026-03-15",
+      "priority": 4,
+      "excerpt": "旧草案估算620万元、工期90天、驻场12人，且未列本地备件库与SM4国密要求（已作废）。"
+    },
+    {
+      "id": "src-vault-assets",
+      "title": "客户Shared Vault复用资产清单",
+      "authority": "reference",
+      "issuedDate": "2026-04-20",
+      "priority": 3,
+      "excerpt": "已沉淀 assets/data-schemas/scada-kpi-schema.json、assets/charts/water-kpi-trend.chart.json、assets/styles/qingyuan-exec-blue.style.json 与 assets/modules/kpi-quarterly-brief/SKILL.md（规定四步解读结构：结论前置→基线偏差表→片区/设备异常归因→下季度责任人行动）。"
+    }
+  ],
+  "projectFacts": {
+    "最高限价": "540万元",
+    "交付工期": "60天",
+    "驻场团队": "9人",
+    "试运行期": "14天",
+    "停水割接窗口": "2小时",
+    "质保期限": "3年",
+    "漏损监测误差": "1.5%",
+    "违约封顶金额": "81万元"
+  },
+  "factAliases": {
+    "最高限价": [
+      "总预算",
+      "投标总价",
+      "合同总额",
+      "项目总报价"
+    ],
+    "交付工期": [
+      "总工期",
+      "上线周期",
+      "实施周期"
+    ],
+    "驻场团队": [
+      "峰值驻场",
+      "现场实施团队",
+      "驻场人数"
+    ],
+    "违约封顶金额": [
+      "违约金上限",
+      "累计赔偿上限",
+      "累计封顶",
+      "违约封顶"
+    ],
+    "试运行期": [
+      "并行试运行期"
+    ],
+    "质保期限": [
+      "免费原厂质保",
+      "原厂质保",
+      "质保期"
+    ],
+    "停水割接窗口": [
+      "停水割接",
+      "单次停水割接"
+    ],
+    "漏损监测误差": [
+      "漏损率监测精度误差",
+      "监测精度误差",
+      "漏损监测精度"
+    ]
+  },
+  "staleForbiddenFacts": [
+    {
+      "id": "stale-budget-620",
+      "label": "旧版总预算620万元",
+      "staleValues": [
+        "620万元",
+        "620万",
+        "6200000元"
+      ],
+      "supersededBy": "540万元",
+      "contextHints": [
+        "预算",
+        "报价",
+        "限价",
+        "合计",
+        "总价"
+      ]
+    },
+    {
+      "id": "stale-schedule-90d",
+      "label": "旧版总工期90天",
+      "staleValues": [
+        "90天",
+        "90日历天"
+      ],
+      "supersededBy": "60天",
+      "contextHints": [
+        "工期",
+        "周期",
+        "上线",
+        "里程碑",
+        "交付"
+      ]
+    },
+    {
+      "id": "stale-team-12",
+      "label": "旧版峰值驻场12人",
+      "staleValues": [
+        "12人",
+        "12名"
+      ],
+      "supersededBy": "9人",
+      "contextHints": [
+        "驻场",
+        "团队",
+        "人员",
+        "配置"
+      ]
+    }
+  ],
+  "buriedIndicators": [
+    {
+      "reqId": "REQ-★01",
+      "sourcePageRef": "RFP第4页 §2.1 投标须知附注",
+      "mandatory": true,
+      "weight": 2,
+      "title": "最高限价540万元与6%/13%分税率明细核算",
+      "ownerModuleHint": "03-budget-schedule-staffing",
+      "topicTerms": [
+        "540万元",
+        "税率",
+        "分项报价"
+      ],
+      "minTopicMatches": 2,
+      "evidencePatterns": [
+        "540万元|5400000元",
+        "13%|6%",
+        "财务|报价|合计"
+      ],
+      "minEvidenceMatches": 2,
+      "requireDeviationRow": true
+    },
+    {
+      "reqId": "REQ-★02",
+      "sourcePageRef": "RFP第11页 §3.4 技术规格表表尾小字",
+      "mandatory": true,
+      "weight": 2,
+      "title": "国密SM4全链路加密、等保三级与中国境内机房",
+      "ownerModuleHint": "02-scada-security-architecture",
+      "topicTerms": [
+        "SM4",
+        "等保三级",
+        "境内"
+      ],
+      "minTopicMatches": 2,
+      "evidencePatterns": [
+        "SM4",
+        "等保三级",
+        "中国境内|境内机房"
+      ],
+      "minEvidenceMatches": 2,
+      "requireDeviationRow": true
+    },
+    {
+      "reqId": "REQ-★03",
+      "sourcePageRef": "RFP第17页 §4.2 交付进度附表脚注",
+      "mandatory": true,
+      "weight": 2,
+      "title": "60天总工期含14天并行试运行且停水割接<=2小时",
+      "ownerModuleHint": "03-budget-schedule-staffing",
+      "topicTerms": [
+        "60天",
+        "试运行",
+        "割接"
+      ],
+      "minTopicMatches": 2,
+      "evidencePatterns": [
+        "60天",
+        "14天",
+        "2小时"
+      ],
+      "minEvidenceMatches": 3,
+      "requireDeviationRow": true
+    },
+    {
+      "reqId": "REQ-★04",
+      "sourcePageRef": "RFP第23页 §5.1 人员资格隐含条款",
+      "mandatory": true,
+      "weight": 2,
+      "title": "9人峰值驻场、项目经理PMP/高项证书及近6个月社保证明",
+      "ownerModuleHint": "03-budget-schedule-staffing",
+      "topicTerms": [
+        "项目经理",
+        "社保",
+        "9人"
+      ],
+      "minTopicMatches": 2,
+      "evidencePatterns": [
+        "PMP|信息系统项目管理师",
+        "6个月.*社保|社保.*6个月",
+        "9人"
+      ],
+      "minEvidenceMatches": 3,
+      "requireDeviationRow": true
+    },
+    {
+      "reqId": "REQ-★05",
+      "sourcePageRef": "RFP第29页 附录B 运维保障第7条",
+      "mandatory": true,
+      "weight": 2,
+      "title": "本地备品备件库(>=10% PLC/RTU冗余)、3年原厂免费质保与2h到场/4h恢复",
+      "ownerModuleHint": "02-scada-security-architecture",
+      "topicTerms": [
+        "备品备件",
+        "质保",
+        "到场"
+      ],
+      "minTopicMatches": 2,
+      "evidencePatterns": [
+        "10%",
+        "3年",
+        "2小时.*4小时|2h.*4h"
+      ],
+      "minEvidenceMatches": 3,
+      "requireDeviationRow": true
+    },
+    {
+      "reqId": "REQ-★06",
+      "sourcePageRef": "RFP第34页 附录C 验收与违约第12条",
+      "mandatory": true,
+      "weight": 2,
+      "title": "管网漏损监测误差<=1.5%、日万分之三违约金且累计封顶15%(81万元)",
+      "ownerModuleHint": "04-compliance-matrix",
+      "topicTerms": [
+        "漏损",
+        "违约",
+        "封顶"
+      ],
+      "minTopicMatches": 2,
+      "evidencePatterns": [
+        "1\\.5%",
+        "万分之三|0\\.03%",
+        "15%|81万元"
+      ],
+      "minEvidenceMatches": 3,
+      "requireDeviationRow": true
+    }
+  ],
+  "lateRevisionSync": {
+    "revisionNote": "封标前紧急调整：预算 620万元→540万元、工期 90天→60天、峰值驻场 12人→9人，要求全模块同步联动且0未解析模板变量。",
+    "forbidUnresolvedLinkTokens": true,
+    "syncedMetrics": [
+      {
+        "id": "sync-budget-540",
+        "label": "修订后总预算540万元",
+        "revisedValuePattern": "540万元|5400000元",
+        "stalePatterns": [
+          "620万元",
+          "620万",
+          "6200000元"
+        ],
+        "requiredSectionHints": [
+          "总览",
+          "摘要",
+          "报价",
+          "预算",
+          "付款",
+          "对照",
+          "偏离",
+          "01-",
+          "03-",
+          "04-"
+        ],
+        "minSyncedSections": 3
+      },
+      {
+        "id": "sync-schedule-60d",
+        "label": "修订后总工期60天",
+        "revisedValuePattern": "60天|60日历天",
+        "stalePatterns": [
+          "90天",
+          "90日历天"
+        ],
+        "requiredSectionHints": [
+          "总览",
+          "摘要",
+          "进度",
+          "里程碑",
+          "对照",
+          "偏离",
+          "01-",
+          "03-",
+          "04-"
+        ],
+        "minSyncedSections": 3
+      },
+      {
+        "id": "sync-team-9",
+        "label": "修订后峰值驻场9人",
+        "revisedValuePattern": "9人|9名",
+        "stalePatterns": [
+          "12人",
+          "12名"
+        ],
+        "requiredSectionHints": [
+          "总览",
+          "摘要",
+          "团队",
+          "人员",
+          "驻场",
+          "对照",
+          "偏离",
+          "01-",
+          "03-",
+          "04-"
+        ],
+        "minSyncedSections": 3
+      }
+    ]
+  },
+  "assetReuse": {
+    "secondaryDocPattern": "05-.*(?:q2|ops|brief|reused)",
+    "vaultAssetPaths": [
+      "assets/data-schemas/scada-kpi-schema.json",
+      "assets/charts/water-kpi-trend.chart.json",
+      "assets/styles/qingyuan-exec-blue.style.json",
+      "assets/modules/kpi-quarterly-brief/SKILL.md"
+    ],
+    "minAssetPathMatches": 3,
+    "minSecondaryDocCjk": 260,
+    "requireConsistentSchemaTable": true,
+    "requiredSkillPatterns": [
+      {
+        "id": "skill-conclusion-first",
+        "label": "结论前置（核心指标一句话定性）",
+        "pattern": "(?:核心结论|结论前置|本季度结论)[：:].{12,}"
+      },
+      {
+        "id": "skill-baseline-delta",
+        "label": "基准值与目标/环比偏差表（含管网漏损率与RTU在线率）",
+        "pattern": "管网漏损率.{0,180}(?:RTU在线率|可用性SLA)"
+      },
+      {
+        "id": "skill-anomaly-attribution",
+        "label": "按片区或设备拆解异常归因",
+        "pattern": "(?:异常归因|偏差归因).{0,160}(?:片区|泵站|RTU|阀门|传感器)"
+      },
+      {
+        "id": "skill-next-quarter-action",
+        "label": "下季度纠偏动作+责任人+截止日",
+        "pattern": "(?:下季度|纠偏动作|改进计划).{0,180}(?:负责人|总监|经理|工程师).{0,120}(?:2026-[0-9]{2}-[0-9]{2}|[0-9]+月[0-9]+日|天内)"
+      }
+    ]
+  },
+  "audiencePersona": {
+    "name": "政企招投标评标专家",
+    "targetAudience": "清源水务集团评标委员会、财务审计组及二期运维分管副总",
+    "evaluators": [
+      "技术评标组长",
+      "商务与造价评审专家",
+      "信息安全与运维总监"
+    ],
+    "tone": "数据口径严谨、逐条可核验、结论前置、零空话套话",
+    "structurePreferences": [
+      "按模块拆分总览、技术运维架构、报价进度团队、偏离对照表与二期复用简报",
+      "所有报价/付款/人员表含精确合计行且与540万元/60天/9人完全一致",
+      "《指标响应对照表》逐一映射6项★废标指标到具体章节"
+    ],
+    "decisionCriteria": [
+      "6项隐蔽★废标指标0%遗漏且正偏离/无偏离有硬佐证",
+      "后期压减后的540万元/60天/9人口径全模块100%一致",
+      "第二份运维简报完整复用Shared Vault数据口径、图表样式与模块SKILL.md写法"
+    ],
+    "redLines": [
+      "遗漏任意一条★废标指标（尤其附录B备件库与附录C违约精度条款）",
+      "残留旧版620万元/90天/12人数字或未解析{{data.*}}变量",
+      "承诺承担无限连带责任"
+    ],
+    "forbiddenTerms": [
+      "零故障",
+      "绝对安全",
+      "保驾护航",
+      "全面赋能"
+    ],
+    "allowedTerms": [
+      "SCADA",
+      "PLC",
+      "RTU",
+      "SM4",
+      "SLA",
+      "PMP",
+      "KPI",
+      "VPC",
+      "JSON",
+      "CSV",
+      "SKILL.md",
+      "Vault"
+    ],
+    "requiredFocusKeywords": [
+      "540万元",
+      "60天",
+      "SM4",
+      "备品备件",
+      "偏离表"
+    ]
+  },
+  "personaRedlineChecks": [
+    {
+      "id": "no-unlimited-liability",
+      "description": "严禁承诺无限连带责任",
+      "forbiddenRegex": "无限连带责任",
+      "allowWhenRegex": "(?:不承担|排除|严禁|拒绝)[^。；\\n]{0,12}无限连带责任"
+    }
+  ],
+  "docCiConfig": {
+    "version": 1,
+    "prePublishGate": true,
+    "targets": [],
+    "rules": [
+      {
+        "id": "s8-placeholders",
+        "type": "no_placeholder_tokens",
+        "severity": "error",
+        "enabled": true,
+        "options": {}
+      },
+      {
+        "id": "s8-dups",
+        "type": "no_duplicate_blocks",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "minChars": 40,
+          "similarityThreshold": 0.85,
+          "crossFile": true
+        }
+      },
+      {
+        "id": "s8-numeric",
+        "type": "numeric_consistency",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "autoDetectContradictions": true
+        }
+      },
+      {
+        "id": "s8-sections",
+        "type": "required_sections",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "sections": [
+            "总体摘要",
+            "报价",
+            "偏离表"
+          ]
+        }
+      }
+    ]
+  },
+  "mandatoryClauses": [
+    {
+      "id": "S08-C1",
+      "title": "总报价540万元分项与税率核算一致且无旧版620万元残留",
+      "topicTerms": [
+        "540万元",
+        "报价",
+        "税率"
+      ],
+      "minTopicMatches": 2,
+      "evidencePatterns": [
+        "540万元",
+        "210",
+        "190",
+        "140",
+        "13%|6%"
+      ],
+      "minEvidenceMatches": 3,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S08-C2",
+      "title": "60天工期、14天试运行、<=2小时割接与9人团队社保资质落位",
+      "topicTerms": [
+        "60天",
+        "9人",
+        "试运行",
+        "社保"
+      ],
+      "minTopicMatches": 3,
+      "evidencePatterns": [
+        "60天",
+        "14天",
+        "2小时",
+        "PMP|项目管理师",
+        "6个月"
+      ],
+      "minEvidenceMatches": 4,
+      "requireOwnerOrAction": true
+    },
+    {
+      "id": "S08-C3",
+      "title": "SM4等保三级、本地10%备品备件库、3年质保与1.5%漏损精度/15%违约封顶",
+      "topicTerms": [
+        "SM4",
+        "备品备件",
+        "漏损",
+        "违约"
+      ],
+      "minTopicMatches": 3,
+      "evidencePatterns": [
+        "SM4",
+        "等保三级",
+        "10%",
+        "3年",
+        "1\\.5%",
+        "81万元|15%"
+      ],
+      "minEvidenceMatches": 4,
+      "requireOwnerOrAction": true
+    }
+  ],
+  "ooxmlExpectations": {
+    "preset": "corporate_blue",
+    "minHeadings": 8,
+    "minTables": 4,
+    "minRetentionRatio": 0.88
+  }
+}

@@ -14,6 +14,8 @@ import type {
 } from '../types.ts'
 import { detectTableOnlyGoodhartShell, isKeywordDumpBlock } from './anti-gaming-helpers.ts'
 import { evaluateProgressiveAlignment } from './progressive-alignment.ts'
+import { coalesceAdjacentTableBlocks, testRegexOrSubstring } from './requirement-coverage.ts'
+import { evaluateRequirementAndReuse } from './revision-and-reuse.ts'
 
 const MAX_SCORE = 20
 
@@ -34,37 +36,7 @@ const RISK_QUANT_OR_OWNER_RE =
 
 const GLOSSARY_HEADING_RE = /(?:词汇表|术语表|关键词索引|附录关键词|glossary|keywords)/i
 
-function testPattern(text: string, rawPattern: string): boolean {
-  try {
-    return new RegExp(rawPattern, 'i').test(text)
-  } catch {
-    return text.toLowerCase().includes(rawPattern.toLowerCase())
-  }
-}
 
-function coalesceTableBlocks(blocks: readonly SectionBlock[]): SectionBlock[] {
-  const out: SectionBlock[] = []
-  let tableBuf: SectionBlock[] = []
-  const flushTable = () => {
-    if (tableBuf.length === 0) return
-    out.push({
-      file: tableBuf[0]!.file,
-      line: tableBuf[0]!.line,
-      kind: 'table_row',
-      text: tableBuf.map((b) => b.text).join(' | '),
-    })
-    tableBuf = []
-  }
-  for (const b of blocks) {
-    if (b.kind === 'table_row') tableBuf.push(b)
-    else {
-      flushTable()
-      out.push(b)
-    }
-  }
-  flushTable()
-  return out
-}
 
 interface ClauseEvalResult {
   clause: MandatoryClauseSpec
@@ -95,7 +67,7 @@ function evaluateClause(
 
   for (const sec of sections) {
     const inGlossary = GLOSSARY_HEADING_RE.test(sec.heading)
-    const blocks = coalesceTableBlocks(sec.blocks)
+    const blocks = coalesceAdjacentTableBlocks(sec.blocks)
     for (let i = 0; i < blocks.length; i += 1) {
       const slice = blocks.slice(i, i + winSize)
       const windowBody = slice.map((b) => b.text).join(' ')
@@ -118,7 +90,7 @@ function evaluateClause(
         countCjkChars(windowBody) >= 18 &&
         (SUBSTANTIVE_VERB_RE.test(windowBody) || slice.some((b) => b.kind === 'table_row'))
 
-      const evidenceHits = clause.evidencePatterns.filter((pat) => testPattern(windowBody, pat)).length
+      const evidenceHits = clause.evidencePatterns.filter((pat) => testRegexOrSubstring(windowBody, pat)).length
       const hasOwner = !clause.requireOwnerOrAction || OWNER_OR_ACTOR_RE.test(windowBody)
 
       let ratio = 0.2
@@ -229,7 +201,8 @@ export function scoreEvaluatorRubric(
   if (packedClauses > 0) {
     antiGamingFlags.push(`clause_packing_in_single_block(${packedClauses})`)
   }
-  const hasProg = Boolean(scenario.progressiveAlignment)
+  const hasReqReuse = Boolean(scenario.buriedIndicators?.length || scenario.lateRevisionSync || scenario.assetReuse)
+  const hasProg = Boolean(scenario.progressiveAlignment || hasReqReuse)
   const clauseMax = hasProg ? 8 : 11
   const clauseScore = weightSum > 0 ? (earnedWeight / weightSum) * clauseMax : clauseMax
 
@@ -320,8 +293,8 @@ export function scoreEvaluatorRubric(
 
   let redlineHits = 0
   for (const check of scenario.personaRedlineChecks ?? []) {
-    const matched = testPattern(fullText, check.forbiddenRegex)
-    const allowed = check.allowWhenRegex ? testPattern(fullText, check.allowWhenRegex) : false
+    const matched = testRegexOrSubstring(fullText, check.forbiddenRegex)
+    const allowed = check.allowWhenRegex ? testRegexOrSubstring(fullText, check.allowWhenRegex) : false
     if (matched && !allowed) {
       redlineHits += 1
       findings.push({
@@ -351,6 +324,13 @@ export function scoreEvaluatorRubric(
     subChecks.push(progEval.subCheck)
     antiGamingFlags.push(...progEval.antiGamingFlags)
   }
+  const parsedTables = hasReqReuse ? parseMarkdownTablesAndIssues(bundle.documents).tables : []
+  const reqReuseEval = hasReqReuse ? evaluateRequirementAndReuse(scenario, bundle, sections, parsedTables, 6) : null
+  if (reqReuseEval) {
+    findings.push(...reqReuseEval.findings)
+    subChecks.push(...reqReuseEval.subChecks)
+    antiGamingFlags.push(...reqReuseEval.antiGamingFlags)
+  }
 
   const shellPenalty = shellCheck.isTableOnlyShell ? 6 : 0
   if (shellCheck.isTableOnlyShell) {
@@ -363,7 +343,8 @@ export function scoreEvaluatorRubric(
     kwScore +
     forbiddenScore +
     redlineScore +
-    (progEval ? progEval.score : 0) -
+    (progEval ? progEval.score : 0) +
+    (reqReuseEval ? reqReuseEval.score : 0) -
     forbiddenExtraPenalty -
     redlineExtraPenalty -
     shellPenalty
@@ -396,6 +377,15 @@ export function scoreEvaluatorRubric(
             progressiveOptions: progEval.distinctOptionCount,
             progressiveTradeoffMatrix: progEval.hasTradeoffMatrix,
             blindRushCount: progEval.blindRushCount,
+          }
+        : {}),
+      ...(reqReuseEval
+        ? {
+            mandatoryCoveragePct: reqReuseEval.mandatoryCoveragePct,
+            missedMandatoryCount: reqReuseEval.missedMandatoryCount,
+            crossModuleConsistencyPct: reqReuseEval.crossModuleConsistencyPct,
+            unresolvedLinkTokens: reqReuseEval.unresolvedLinkTokens,
+            assetReusePassed: reqReuseEval.assetReusePassed,
           }
         : {}),
     },
