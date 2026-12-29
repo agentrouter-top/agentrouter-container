@@ -196,10 +196,14 @@ export async function listProjectPlatformThreads(
   if (query.limit !== undefined) params.set('limit', String(query.limit))
   if (query.offset !== undefined) params.set('offset', String(query.offset))
   const qs = params.toString()
+  const scopedProjectId = projectId.trim()
   return transport.requestJson(
     'GET',
     `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/threads${qs ? `?${qs}` : ''}`,
     ProjectPlatformThreadsListResponseSchema,
+    undefined,
+    undefined,
+    scopedProjectId ? { 'X-Bridge-Project-Id': scopedProjectId } : undefined,
   )
 }
 
@@ -213,10 +217,14 @@ export async function readProjectPlatformThread(
   if (query.afterSeq !== undefined) params.set('afterSeq', String(query.afterSeq))
   if (query.limit !== undefined) params.set('limit', String(query.limit))
   const qs = params.toString()
+  const scopedProjectId = projectId.trim()
   return transport.requestJson(
     'GET',
     `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}${qs ? `?${qs}` : ''}`,
     ProjectPlatformThreadDetailResponseSchema,
+    undefined,
+    undefined,
+    scopedProjectId ? { 'X-Bridge-Project-Id': scopedProjectId } : undefined,
   )
 }
 
@@ -226,11 +234,14 @@ export async function replyProjectPlatformThread(
   threadId: string,
   input: ReplyProjectPlatformThreadRequest,
 ): Promise<ReplyProjectPlatformThreadResponse> {
+  const scopedProjectId = projectId.trim()
   return transport.requestJson(
     'POST',
     `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/reply`,
     ReplyProjectPlatformThreadResponseSchema,
     input,
+    undefined,
+    scopedProjectId ? { 'X-Bridge-Project-Id': scopedProjectId } : undefined,
   )
 }
 

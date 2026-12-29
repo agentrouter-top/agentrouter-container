@@ -117,6 +117,7 @@ export interface WatchDaemonMutableState {
     string,
     { controller: AbortController; promise: Promise<void> }
   >
+  projectSignalCursors: Map<string, number>
   lastUsageCatchupSweepAt: number
   usageCatchupCursorIndex: number
   workerLaunchQueue: Promise<void>

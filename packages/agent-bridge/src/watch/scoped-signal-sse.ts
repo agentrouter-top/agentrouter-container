@@ -1,10 +1,13 @@
 // Per-project scoped reverse Signal Bus (`platform.agent_reply` + mesh) SSE & poll fallback
 // for least-privilege `BRIDGE_TOKEN` Watch daemons (preserves #184 container-wide 403 isolation).
+// Tracks independent per-project cursors hydrated from durable inbox state and advances strictly
+// AFTER durable persistence resolves so sibling projects or transient faults never drop signals.
 import type { PlatformSignal, Project } from '@agentrouter-top/container-protocol'
 import { BridgeHttpError } from '../client.ts'
 import { redactSecrets } from '../edge-filter.ts'
 import type { WatchDaemonContext } from './daemon-context.ts'
-import { PLATFORM_REPLY_TOPIC } from './platform-reply-inbox.ts'
+import { readMeshInbox } from './mesh-inbox.ts'
+import { PLATFORM_REPLY_TOPIC, readPlatformReplyInbox } from './platform-reply-inbox.ts'
 import { isLeaseExpired, sleep } from './state.ts'
 import { MAX_SSE_RECONNECT_MS, TERMINAL_PROJECT_STATUSES } from './types.ts'
 
@@ -22,6 +25,28 @@ export interface ScopedSignalDispatchHooks {
   ) => Promise<unknown>
 }
 
+function getScopedSseMap(ctx: WatchDaemonContext) {
+  if (!ctx.rt.projectSignalSseSubscriptions) {
+    ctx.rt.projectSignalSseSubscriptions = new Map()
+  }
+  return ctx.rt.projectSignalSseSubscriptions
+}
+
+function getProjectCursorMap(ctx: WatchDaemonContext): Map<string, number> {
+  if (!ctx.rt.projectSignalCursors) {
+    ctx.rt.projectSignalCursors = new Map()
+  }
+  return ctx.rt.projectSignalCursors
+}
+
+function advanceProjectSignalCursor(ctx: WatchDaemonContext, projectId: string, seq: number): number {
+  const map = getProjectCursorMap(ctx)
+  const prev = map.get(projectId) ?? 0
+  const next = seq > prev ? seq : prev
+  map.set(projectId, next)
+  return next
+}
+
 export function isProjectEligibleForScopedSignals(
   ctx: WatchDaemonContext,
   project: Project,
@@ -34,6 +59,79 @@ export function isProjectEligibleForScopedSignals(
       (Boolean(project.preferredExecutorId) && project.preferredExecutorId !== ctx.executorId)) &&
     !isLeaseExpired(project.leaseExpiresAt, nowMs)
   return !ownedByOther
+}
+
+export async function resolveProjectSignalCursor(
+  ctx: WatchDaemonContext,
+  projectId: string,
+  topics: string[],
+): Promise<number> {
+  const cursorMap = getProjectCursorMap(ctx)
+  const existing = cursorMap.get(projectId)
+  if (existing !== undefined) return existing
+
+  let hydratedSeq = 0
+  let hasPriorInbox = false
+  try {
+    const sandboxDir = ctx.resolveProjectSandboxDir(projectId)
+    const [replyInbox, meshInbox] = await Promise.all([
+      readPlatformReplyInbox(sandboxDir, projectId),
+      readMeshInbox(sandboxDir, projectId),
+    ])
+    hydratedSeq = Math.max(replyInbox.lastSignalSeq, meshInbox.lastSignalSeq)
+    hasPriorInbox =
+      hydratedSeq > 0 ||
+      replyInbox.pending.length > 0 ||
+      replyInbox.processedKeys.length > 0 ||
+      meshInbox.pending.length > 0 ||
+      meshInbox.processedKeys.length > 0
+  } catch {
+    // Non-fatal: fall through to fresh cursor 0
+  }
+
+  if (hasPriorInbox) {
+    cursorMap.set(projectId, hydratedSeq)
+    return hydratedSeq
+  }
+
+  // Only smart-seed historical signals on initial boot for projects created BEFORE daemon boot,
+  // never skipping early signals for brand-new post-boot projects!
+  const project = ctx.knownProjects.get(projectId)
+  const createdAtMs = project?.createdAt ? Date.parse(project.createdAt) : Number.NaN
+  const existedBeforeBoot = !Number.isFinite(createdAtMs) || createdAtMs < ctx.rt.startedAtMs
+  if (
+    ctx.config.smartStartupSeed &&
+    !ctx.config.once &&
+    existedBeforeBoot &&
+    typeof ctx.client.listSignals === 'function'
+  ) {
+    let seededSeq = 0
+    try {
+      let pageCursor = 0
+      for (let page = 0; page < 5; page += 1) {
+        const res = await ctx.client.listSignals({
+          projectId,
+          afterSeq: pageCursor,
+          topics,
+          limit: 100,
+        })
+        if (res.lastSeq > seededSeq) seededSeq = res.lastSeq
+        for (const sig of res.signals) {
+          if (sig.seq > seededSeq) seededSeq = sig.seq
+        }
+        if (!res.hasMore || res.signals.length === 0) break
+        pageCursor = seededSeq
+      }
+      cursorMap.set(projectId, seededSeq)
+      return seededSeq
+    } catch {
+      // Transient seed failure: do NOT poison cursorMap so next reconnect retries cleanly
+      return 0
+    }
+  }
+
+  cursorMap.set(projectId, 0)
+  return 0
 }
 
 export function ensureProjectScopedSignalSse(
@@ -50,29 +148,33 @@ export function ensureProjectScopedSignalSse(
   ) {
     return
   }
-  if (ctx.rt.projectSignalSseSubscriptions.has(projectId)) return
+  const map = getScopedSseMap(ctx)
+  if (map.has(projectId)) return
   if (typeof ctx.client.streamSignals !== 'function') return
 
   const controller = new AbortController()
   const promise = runProjectScopedSignalSseLoop(ctx, projectId, controller, hooks).finally(() => {
-    const entry = ctx.rt.projectSignalSseSubscriptions.get(projectId)
+    const entry = ctx.rt.projectSignalSseSubscriptions?.get(projectId)
     if (entry?.controller === controller) {
       ctx.rt.projectSignalSseSubscriptions.delete(projectId)
     }
   })
-  ctx.rt.projectSignalSseSubscriptions.set(projectId, { controller, promise })
+  map.set(projectId, { controller, promise })
 }
 
 export function stopProjectScopedSignalSse(ctx: WatchDaemonContext, projectId: string): void {
-  const entry = ctx.rt.projectSignalSseSubscriptions.get(projectId)
+  const map = ctx.rt?.projectSignalSseSubscriptions
+  const entry = map?.get(projectId)
   if (!entry) return
-  ctx.rt.projectSignalSseSubscriptions.delete(projectId)
+  map!.delete(projectId)
   entry.controller.abort()
 }
 
 export function stopAllProjectScopedSignalSse(ctx: WatchDaemonContext): void {
-  for (const [projectId, entry] of [...ctx.rt.projectSignalSseSubscriptions.entries()]) {
-    ctx.rt.projectSignalSseSubscriptions.delete(projectId)
+  const map = ctx.rt?.projectSignalSseSubscriptions
+  if (!map) return
+  for (const [projectId, entry] of [...map.entries()]) {
+    map.delete(projectId)
     entry.controller.abort()
   }
 }
@@ -90,47 +192,14 @@ export function syncProjectScopedSignalSubscriptions(
   for (const projectId of activeIds) {
     ensureProjectScopedSignalSse(ctx, projectId, hooks)
   }
-  for (const subscribedId of [...ctx.rt.projectSignalSseSubscriptions.keys()]) {
-    if (!activeIds.has(subscribedId)) {
-      stopProjectScopedSignalSse(ctx, subscribedId)
-    }
-  }
-}
-
-async function seedScopedProjectCursor(
-  ctx: WatchDaemonContext,
-  projectId: string,
-  topics: string[],
-): Promise<number> {
-  let cursor = ctx.rt.platformReplyCursor
-  if (
-    cursor > 0 ||
-    !ctx.config.smartStartupSeed ||
-    ctx.config.once ||
-    typeof ctx.client.listSignals !== 'function'
-  ) {
-    return cursor
-  }
-  try {
-    let pageCursor = 0
-    for (let page = 0; page < 5; page += 1) {
-      const res = await ctx.client.listSignals({
-        projectId,
-        afterSeq: pageCursor,
-        topics,
-        limit: 100,
-      })
-      if (res.lastSeq > cursor) cursor = res.lastSeq
-      for (const sig of res.signals) {
-        if (sig.seq > cursor) cursor = sig.seq
+  const map = ctx.rt.projectSignalSseSubscriptions
+  if (map) {
+    for (const subscribedId of [...map.keys()]) {
+      if (!activeIds.has(subscribedId)) {
+        stopProjectScopedSignalSse(ctx, subscribedId)
       }
-      if (!res.hasMore || res.signals.length === 0) break
-      pageCursor = cursor
     }
-  } catch {
-    // Non-fatal: fall back to current daemon cursor
   }
-  return cursor
 }
 
 async function runProjectScopedSignalSseLoop(
@@ -139,7 +208,7 @@ async function runProjectScopedSignalSseLoop(
   controller: AbortController,
   hooks: ScopedSignalDispatchHooks,
 ): Promise<void> {
-  let cursor = await seedScopedProjectCursor(ctx, projectId, hooks.topics)
+  let cursor = await resolveProjectSignalCursor(ctx, projectId, hooks.topics)
   let backoffMs = ctx.sseBaseReconnectMs
   const signal = ctx.rt.stopController
     ? AbortSignal.any([ctx.rt.stopController.signal, controller.signal])
@@ -157,13 +226,14 @@ async function runProjectScopedSignalSseLoop(
         topics: hooks.topics,
         signal,
         onSignal: async (sig) => {
-          if (sig.seq > cursor) cursor = sig.seq
-          backoffMs = ctx.sseBaseReconnectMs
           if (sig.topic === PLATFORM_REPLY_TOPIC) {
             await hooks.onPlatformReply(ctx, sig)
           } else {
             await hooks.onMeshSignal(ctx, sig)
           }
+          // Advance per-project cursor STRICTLY AFTER durable persistence resolves
+          cursor = advanceProjectSignalCursor(ctx, projectId, sig.seq)
+          backoffMs = ctx.sseBaseReconnectMs
         },
         onServerRestarting: (info) => {
           serverRestartRetryMs =
@@ -218,13 +288,12 @@ export async function pollScopedPlatformRepliesOnce(
   if (ctx.rt.stopping || ctx.rt.draining) return
   if (typeof ctx.client.listSignals !== 'function') return
 
-  const sweepStartCursor = ctx.rt.platformReplyCursor
   const nowMs = Date.now()
   for (const project of ctx.knownProjects.values()) {
     if (ctx.rt.stopping || ctx.rt.draining) return
     if (!isProjectEligibleForScopedSignals(ctx, project, nowMs)) continue
 
-    let pageCursor = sweepStartCursor
+    let pageCursor = await resolveProjectSignalCursor(ctx, project.id, hooks.topics)
     for (let page = 0; page < 5; page += 1) {
       let res
       try {
@@ -249,12 +318,13 @@ export async function pollScopedPlatformRepliesOnce(
       }
 
       for (const sig of res.signals) {
-        if (sig.seq > pageCursor) pageCursor = sig.seq
         if (sig.topic === PLATFORM_REPLY_TOPIC) {
           await hooks.onPlatformReply(ctx, sig, { deferSchedule: true })
         } else {
           await hooks.onMeshSignal(ctx, sig, { deferSchedule: true })
         }
+        // Advance per-project cursor STRICTLY AFTER durable persistence resolves
+        pageCursor = advanceProjectSignalCursor(ctx, project.id, sig.seq)
       }
       if (!res.hasMore || res.signals.length === 0) break
     }

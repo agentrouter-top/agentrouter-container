@@ -194,5 +194,17 @@ describe('Live Server E2E: Watch BRIDGE_TOKEN Scoped Reverse-SSE (#1586 + #184)'
     )
     expect(turns.some((t) => t.promptText.includes('TOP_SECRET_BETA_REPLY'))).toBe(false)
     expect(logs.some((l) => l.includes('platform_reply_sse_stop_fatal'))).toBe(false)
+
+    // 6. Complete bidirectional A2A thread round-trip under least-privilege BRIDGE_TOKEN (#1599 #4)
+    const threadsRes = await bridgeAlpha.listProjectPlatformThreads(projA)
+    expect(threadsRes.threads.length).toBeGreaterThanOrEqual(1)
+    const threadId = threadsRes.threads[0]!.id
+    const detailRes = await bridgeAlpha.readProjectPlatformThread(projA, threadId)
+    expect(detailRes.messages.some((m) => m.body.includes('APPROVED_ALPHA_GUIDANCE_1586'))).toBe(true)
+    const agentReply = await bridgeAlpha.replyProjectPlatformThread(projA, threadId, {
+      message: 'Acknowledged under least-privilege BRIDGE_TOKEN',
+    })
+    expect(agentReply.ok).toBe(true)
+    expect(agentReply.message.body).toContain('BRIDGE_TOKEN')
   })
 })

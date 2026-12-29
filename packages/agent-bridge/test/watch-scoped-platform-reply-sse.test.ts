@@ -7,6 +7,8 @@ import type { PlatformSignal, Project } from '@agentrouter-top/container-protoco
 import { AgentBridgeClient } from '../src/client.ts'
 import { AgentWatchDaemon, type RunnerTurnRequest, type WatchConfig } from '../src/watch.ts'
 import { writeWatchStateAtomic } from '../src/watch/state.ts'
+import { pollScopedPlatformRepliesOnce, stopProjectScopedSignalSse } from '../src/watch/scoped-signal-sse.ts'
+import type { WatchDaemonContext } from '../src/watch/daemon-context.ts'
 
 const tempDirs: string[] = []
 const openServers: http.Server[] = []
@@ -311,5 +313,85 @@ describe('Watch least-privilege BRIDGE_TOKEN scoped reverse-signal SSE & poll fa
     expect(pollTurns.some((t) => t.projectId === projA.id && t.promptText.includes('Poll Alpha seq20'))).toBe(true)
     expect(pollTurns.some((t) => t.projectId === projB.id && t.promptText.includes('Poll Beta seq18'))).toBe(true)
     expect(pollDaemon.getPlatformReplyCursor()).toBe(20)
+  })
+
+  it('guards undefined projectSignalSseSubscriptions on partial stubs, isolates per-project cursors across 500s, and never advances cursor before durable write resolves (#1599)', async () => {
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-scoped-cursor-'))
+    tempDirs.push(workDir)
+    const agentId = 'watch-cursor-guard'
+    const projA = makeProject('prj_cur_a', agentId)
+    const projB = makeProject('prj_cur_b', agentId)
+
+    // 1. Partial ctx.rt stub with missing projectSignalSseSubscriptions must NOT throw
+    const partialCtx = { rt: {} } as unknown as WatchDaemonContext
+    expect(() => stopProjectScopedSignalSse(partialCtx, projA.id)).not.toThrow()
+
+    // 2. Per-project cursor isolation across transient 500 + strict post-write cursor advance
+    let failProjB = true
+    let failWriteOnce = true
+    const observedAfterSeqs: Array<{ projectId: string; afterSeq: number }> = []
+    const delivered: Array<{ projectId: string; seq: number }> = []
+
+    const stubCtx = {
+      config: { workDir, smartStartupSeed: false, once: false },
+      executorId: 'exec-1',
+      secretsToRedact: [],
+      client: {
+        agentId,
+        listSignals: async (q: { projectId?: string; afterSeq?: number }) => {
+          const pid = q.projectId ?? ''
+          const afterSeq = q.afterSeq ?? 0
+          observedAfterSeqs.push({ projectId: pid, afterSeq })
+          if (pid === projB.id && failProjB) throw new Error('transient 500 on projB')
+          const sigs = pid === projA.id
+            ? [makeReplySignal(50, projA.id, 'tmg_a_50', 'Alpha 50')].filter((s) => s.seq > afterSeq)
+            : [makeReplySignal(45, projB.id, 'tmg_b_45', 'Beta 45')].filter((s) => s.seq > afterSeq)
+          return { signals: sigs, lastSeq: sigs.at(-1)?.seq ?? afterSeq, hasMore: false }
+        },
+      },
+      knownProjects: new Map([[projA.id, projA], [projB.id, projB]]),
+      rt: {
+        stopping: false,
+        draining: false,
+        startedAtMs: Date.now(),
+        platformReplyCursor: 0,
+        projectSignalSseSubscriptions: new Map(),
+        projectSignalCursors: new Map(),
+      },
+      resolveProjectSandboxDir: (pid: string) => path.join(workDir, pid),
+      log: () => {},
+    } as unknown as WatchDaemonContext
+
+    const hooks = {
+      topics: ['platform.agent_reply'],
+      onPlatformReply: async (_ctx: WatchDaemonContext, sig: PlatformSignal) => {
+        if (sig.projectId === projA.id && failWriteOnce) {
+          failWriteOnce = false
+          throw new Error('simulated transient inbox write failure')
+        }
+        delivered.push({ projectId: sig.projectId ?? '', seq: sig.seq })
+      },
+      onMeshSignal: async () => {},
+    }
+
+    // Sweep 1: projA throws during durable write -> cursor MUST stay 0 (NOT 50)!
+    await expect(pollScopedPlatformRepliesOnce(stubCtx, hooks)).rejects.toThrow(/simulated transient inbox write failure/)
+    expect(stubCtx.rt.projectSignalCursors.get(projA.id)).toBe(0)
+
+    // Sweep 2: projA succeeds (seq=50) while projB hits transient 500 -> projB cursor stays 0!
+    await pollScopedPlatformRepliesOnce(stubCtx, hooks)
+    expect(stubCtx.rt.projectSignalCursors.get(projA.id)).toBe(50)
+    expect(stubCtx.rt.projectSignalCursors.get(projB.id)).toBe(0)
+    expect(delivered).toEqual([{ projectId: projA.id, seq: 50 }])
+
+    // Sweep 3: projB recovers -> queries afterSeq=0 (NOT projA's 50!) and delivers seq=45!
+    failProjB = false
+    await pollScopedPlatformRepliesOnce(stubCtx, hooks)
+    expect(observedAfterSeqs.filter((x) => x.projectId === projB.id).every((x) => x.afterSeq === 0)).toBe(true)
+    expect(stubCtx.rt.projectSignalCursors.get(projB.id)).toBe(45)
+    expect(delivered).toEqual([
+      { projectId: projA.id, seq: 50 },
+      { projectId: projB.id, seq: 45 },
+    ])
   })
 })

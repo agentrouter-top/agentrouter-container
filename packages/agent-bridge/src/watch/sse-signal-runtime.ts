@@ -116,7 +116,14 @@ export async function ensurePlatformReplyCursorLoaded(ctx: WatchDaemonContext): 
       await writeWatchPlatformReplyCursorAtomic(ctx.config.workDir, seedSeq)
     } catch (err) {
       if (err instanceof BridgeHttpError && err.status === 403) {
-        ctx.rt.platformReplyScopedMode = true
+        if (!ctx.rt.platformReplyScopedMode) {
+          ctx.rt.platformReplyScopedMode = true
+          ctx.log('INFO', 'platform_reply_sse_scoped_fallback', {
+            reason: 'bridge_token_least_privilege',
+            source: 'cursor_seed',
+            activeProjects: ctx.sseSubscriptions.size,
+          })
+        }
       } else if (!(err instanceof BridgeHttpError && err.status === 404)) {
         const msg = err instanceof Error ? err.message : String(err)
         ctx.log('WARN', 'platform_reply_seed_failed', { error: msg.slice(0, 200) })
