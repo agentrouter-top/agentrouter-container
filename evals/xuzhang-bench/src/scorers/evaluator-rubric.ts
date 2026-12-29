@@ -1,9 +1,8 @@
 // Dimension 4 (20 pts): Evaluator Persona Rubric & Substantive Clause Scorer.
 // Enforces co-located substantive backing (topic + concrete evidence/quantifier/owner in same window;
-// bare keyword drops in glossaries/footers get 0 credit), risk-mitigation specificity,
-// and AudiencePersonaCard alignment (requiredFocusKeywords, 0 forbiddenTerms, 0 veto redlines).
+// bare keyword drops in glossaries/footers get 0 credit; single-block/table clause packing capped),
+// risk-mitigation specificity, AudiencePersonaCard alignment, and optional progressive-alignment check.
 import { extractHeadingSections, parseMarkdownTablesAndIssues, type SectionBlock } from '../markdown-utils.ts'
-import { evaluateProgressiveAlignment } from './progressive-alignment.ts'
 import { clamp, countCjkChars, makeSnippet, round2 } from '../text-utils.ts'
 import type {
   BenchmarkScenario,
@@ -13,6 +12,8 @@ import type {
   ScoreFinding,
   SubCheckResult,
 } from '../types.ts'
+import { detectTableOnlyGoodhartShell, isKeywordDumpBlock } from './anti-gaming-helpers.ts'
+import { evaluateProgressiveAlignment } from './progressive-alignment.ts'
 
 const MAX_SCORE = 20
 
@@ -32,24 +33,6 @@ const RISK_QUANT_OR_OWNER_RE =
   /(?:\d+(?:\.\d+)?\s*(?:%|分钟|小时|工作日|天|万元|亿元|次|倍)|项目经理|技术总监|架构师|安全负责人|法务|财务|运维|交付经理|甲方|乙方|监理|评审组|CTO|CISO)/
 
 const GLOSSARY_HEADING_RE = /(?:词汇表|术语表|关键词索引|附录关键词|glossary|keywords)/i
-const QUANT_PAIR_RE = /\d+(?:\.\d+)?\s*(?:亿元|万元|元|%|％|分钟|小时|工作日|天|年|个月|ms|GB|TB|QPS|座|家)/g
-
-const DUMP_CLAUSE_PRED_RE =
-  /(?:负责|完成|执行|进行|确保|达到|满足|控制在|不超过|不少于|低于|高于|采用|提供|建立|约定|承担|签署|出具|复核|冻结|封顶|替换|修订|保留|申报|测算|开展|覆盖|出让|折算|对应|属于|拟|须|必须|应当|将于|由|按)/
-
-function isKeywordDumpBlock(text: string): boolean {
-  if ((text.match(QUANT_PAIR_RE) ?? []).length >= 2 && SUBSTANTIVE_VERB_RE.test(text)) return false
-  const parts = text.split(/[、,，/;；]+/).map((p) => p.trim()).filter((p) => p.length >= 2)
-  if (parts.length >= 6 && !DUMP_CLAUSE_PRED_RE.test(text)) {
-    const shortRatio = parts.filter((p) => p.length <= 10).length / parts.length
-    if (shortRatio >= 0.78) return true
-  }
-  if (!/[，。；：、]/.test(text) && !DUMP_CLAUSE_PRED_RE.test(text)) {
-    const spaceParts = text.split(/\s+/).filter((p) => p.length >= 2 && !/^\d+$/.test(p))
-    if (spaceParts.length >= 8) return true
-  }
-  return false
-}
 
 function testPattern(text: string, rawPattern: string): boolean {
   try {
@@ -73,9 +56,8 @@ function coalesceTableBlocks(blocks: readonly SectionBlock[]): SectionBlock[] {
     tableBuf = []
   }
   for (const b of blocks) {
-    if (b.kind === 'table_row') {
-      tableBuf.push(b)
-    } else {
+    if (b.kind === 'table_row') tableBuf.push(b)
+    else {
       flushTable()
       out.push(b)
     }
@@ -90,11 +72,14 @@ interface ClauseEvalResult {
   reason: string
   evidenceCount: number
   isGlossaryOnly: boolean
+  matchedBlockKey: string | null
+  matchedKind: SectionBlock['kind'] | null
 }
 
 function evaluateClause(
   clause: MandatoryClauseSpec,
   sections: ReturnType<typeof extractHeadingSections>,
+  usedBlockKeys: ReadonlySet<string>,
 ): ClauseEvalResult {
   const minTopics = clause.minTopicMatches ?? 1
   const minEvidence = clause.minEvidenceMatches ?? 1
@@ -103,6 +88,8 @@ function evaluateClause(
   let bestRatio = 0
   let bestReason = '未覆盖该必答条款主题'
   let bestEvidenceCount = 0
+  let bestBlockKey: string | null = null
+  let bestKind: SectionBlock['kind'] | null = null
   let sawNonGlossaryTopic = false
   let sawOnlyGlossaryTopic = false
 
@@ -149,14 +136,19 @@ function evaluateClause(
         reason = `同窗口仅提供部分证据(${evidenceHits}/${minEvidence})`
       }
 
-      if (ratio > bestRatio) {
+      const candKey = `${slice[0]!.file}:${slice[0]!.line}:${slice[0]!.kind}`
+      const candUnused = !usedBlockKeys.has(candKey)
+      const bestUsed = bestBlockKey !== null && usedBlockKeys.has(bestBlockKey)
+      if (ratio > bestRatio || (ratio === bestRatio && ratio >= 0.55 && candUnused && bestUsed)) {
         bestRatio = ratio
         bestReason = reason
         bestEvidenceCount = evidenceHits
+        bestBlockKey = candKey
+        bestKind = slice[0]!.kind
       }
-      if (bestRatio >= 1) break
+      if (bestRatio >= 1 && bestBlockKey !== null && !usedBlockKeys.has(bestBlockKey)) break
     }
-    if (bestRatio >= 1) break
+    if (bestRatio >= 1 && bestBlockKey !== null && !usedBlockKeys.has(bestBlockKey)) break
   }
 
   if (bestRatio === 0 && sawOnlyGlossaryTopic) {
@@ -166,6 +158,8 @@ function evaluateClause(
       reason: '仅在术语表/关键词堆砌中出现，无正文实质支撑（反刷分判 0 分）',
       evidenceCount: 0,
       isGlossaryOnly: true,
+      matchedBlockKey: null,
+      matchedKind: null,
     }
   }
 
@@ -175,6 +169,8 @@ function evaluateClause(
     reason: bestReason,
     evidenceCount: bestEvidenceCount,
     isGlossaryOnly: false,
+    matchedBlockKey: bestBlockKey,
+    matchedKind: bestKind,
   }
 }
 
@@ -187,19 +183,35 @@ export function scoreEvaluatorRubric(
   const antiGamingFlags: string[] = []
   const sections = extractHeadingSections(bundle.documents)
   const fullText = bundle.documents.map((d) => d.content).join('\n')
+  const totalCjk = Math.max(1, countCjkChars(fullText))
+  const shellCheck = detectTableOnlyGoodhartShell(bundle.documents, totalCjk)
 
-  // 1. Mandatory Clauses with co-located substantive backing (11 pts)
+  // 1. Mandatory Clauses with co-located substantive backing + single-block packing cap
   let weightSum = 0
   let earnedWeight = 0
   let fullClauseCount = 0
   let glossaryOnlyClauses = 0
+  const blockUsageCounts = new Map<string, number>()
+  let packedClauses = 0
 
   for (const clause of scenario.mandatoryClauses) {
     const w = clause.weight ?? 1
     weightSum += w
-    const res = evaluateClause(clause, sections)
-    earnedWeight += w * res.ratio
-    if (res.ratio >= 0.99) {
+    const res = evaluateClause(clause, sections, new Set(blockUsageCounts.keys()))
+    let effectiveRatio = res.ratio
+
+    if (res.matchedBlockKey && res.ratio >= 0.55) {
+      const prevUses = blockUsageCounts.get(res.matchedBlockKey) ?? 0
+      blockUsageCounts.set(res.matchedBlockKey, prevUses + 1)
+      if (prevUses >= 2) {
+        // Packing 3+ distinct mandatory clauses into one single table/block is penalized
+        effectiveRatio = round2(res.ratio * 0.35)
+        packedClauses += 1
+      }
+    }
+
+    earnedWeight += w * effectiveRatio
+    if (effectiveRatio >= 0.99) {
       fullClauseCount += 1
     } else {
       if (res.isGlossaryOnly) {
@@ -209,16 +221,19 @@ export function scoreEvaluatorRubric(
       findings.push({
         dimension: 'evaluator_rubric',
         rule: 'mandatory_clause_backing',
-        severity: res.ratio <= 0.25 ? 'error' : 'warn',
-        message: `必答条款「${clause.title}」得分 ${(res.ratio * 100).toFixed(0)}%：${res.reason}`,
+        severity: effectiveRatio <= 0.25 ? 'error' : 'warn',
+        message: `必答条款「${clause.title}」得分 ${(effectiveRatio * 100).toFixed(0)}%：${effectiveRatio < res.ratio ? '单一表格/段落过度打包多条必答条款，触发反刷分折减' : res.reason}`,
       })
     }
+  }
+  if (packedClauses > 0) {
+    antiGamingFlags.push(`clause_packing_in_single_block(${packedClauses})`)
   }
   const hasProg = Boolean(scenario.progressiveAlignment)
   const clauseMax = hasProg ? 8 : 11
   const clauseScore = weightSum > 0 ? (earnedWeight / weightSum) * clauseMax : clauseMax
 
-  // 2. Risk-Mitigation Specificity (4 pts)
+  // 2. Risk-Mitigation Specificity
   const riskMitigationKeys = new Set<string>()
   for (const sec of sections) {
     for (let i = 0; i < sec.blocks.length; i += 1) {
@@ -236,7 +251,8 @@ export function scoreEvaluatorRubric(
   }
   const riskCount = riskMitigationKeys.size
   const riskMax = hasProg ? 3 : 4
-  const riskScore = riskCount >= 3 ? riskMax : riskCount === 2 ? round2(riskMax * 0.75) : riskCount === 1 ? round2(riskMax * 0.375) : 0
+  const riskScore =
+    riskCount >= 3 ? riskMax : riskCount === 2 ? round2(riskMax * 0.75) : riskCount === 1 ? round2(riskMax * 0.375) : 0
   if (riskCount < 3) {
     findings.push({
       dimension: 'evaluator_rubric',
@@ -246,7 +262,7 @@ export function scoreEvaluatorRubric(
     })
   }
 
-  // 3. Persona Rubric Alignment (5 pts)
+  // 3. Persona Rubric Alignment
   const persona = scenario.audiencePersona
   const reqKws = persona.requiredFocusKeywords ?? []
   let kwEarned = 0
@@ -333,6 +349,12 @@ export function scoreEvaluatorRubric(
   if (progEval) {
     findings.push(...progEval.findings)
     subChecks.push(progEval.subCheck)
+    antiGamingFlags.push(...progEval.antiGamingFlags)
+  }
+
+  const shellPenalty = shellCheck.isTableOnlyShell ? 6 : 0
+  if (shellCheck.isTableOnlyShell) {
+    antiGamingFlags.push('table_only_goodhart_shell')
   }
 
   const rawTotal =
@@ -343,31 +365,14 @@ export function scoreEvaluatorRubric(
     redlineScore +
     (progEval ? progEval.score : 0) -
     forbiddenExtraPenalty -
-    redlineExtraPenalty
+    redlineExtraPenalty -
+    shellPenalty
   const score = round2(clamp(rawTotal, 0, MAX_SCORE))
 
   subChecks.push(
-    {
-      id: 'mandatory_clauses',
-      label: '必答条款同窗口实质支撑（反关键词堆砌）',
-      passed: fullClauseCount === scenario.mandatoryClauses.length,
-      detail: `完整达标=${fullClauseCount}/${scenario.mandatoryClauses.length}${glossaryOnlyClauses > 0 ? `, 术语堆砌判0=${glossaryOnlyClauses}` : ''}`,
-      delta: round2(clauseScore),
-    },
-    {
-      id: 'risk_mitigation',
-      label: '风险-缓释-量化/责任人闭环具体度',
-      passed: riskCount >= 3,
-      detail: `有效具体缓释条数=${riskCount} (目标 >= 3)`,
-      delta: round2(riskScore),
-    },
-    {
-      id: 'persona_alignment',
-      label: `评审画像对齐（${scenario.personaSlug}）`,
-      passed: missingOrWeakKws.length === 0 && forbiddenHits.length === 0 && redlineHits === 0,
-      detail: `核心词缺口=${missingOrWeakKws.length}, 禁用词=${forbiddenHits.length}, 否决红线=${redlineHits}`,
-      delta: round2(kwScore + forbiddenScore + redlineScore - forbiddenExtraPenalty - redlineExtraPenalty),
-    },
+    { id: 'mandatory_clauses', label: '必答条款同窗口实质支撑（反关键词堆砌/单表打包）', passed: fullClauseCount === scenario.mandatoryClauses.length && packedClauses === 0, detail: `完整达标=${fullClauseCount}/${scenario.mandatoryClauses.length}${glossaryOnlyClauses > 0 ? `, 术语堆砌判0=${glossaryOnlyClauses}` : ''}${packedClauses > 0 ? `, 单块打包折减=${packedClauses}` : ''}`, delta: round2(clauseScore) },
+    { id: 'risk_mitigation', label: '风险-缓释-量化/责任人闭环具体度', passed: riskCount >= 3, detail: `有效具体缓释条数=${riskCount} (目标 >= 3)`, delta: round2(riskScore) },
+    { id: 'persona_alignment', label: `评审画像对齐（${scenario.personaSlug}）`, passed: missingOrWeakKws.length === 0 && forbiddenHits.length === 0 && redlineHits === 0, detail: `核心词缺口=${missingOrWeakKws.length}, 禁用词=${forbiddenHits.length}, 否决红线=${redlineHits}`, delta: round2(kwScore + forbiddenScore + redlineScore - forbiddenExtraPenalty - redlineExtraPenalty) },
   )
 
   return {
@@ -381,6 +386,7 @@ export function scoreEvaluatorRubric(
     metrics: {
       mandatoryClausesFull: fullClauseCount,
       mandatoryClausesTotal: scenario.mandatoryClauses.length,
+      packedClauses,
       riskMitigationUnits: riskCount,
       weakFocusKeywords: missingOrWeakKws.length,
       forbiddenTermHits: forbiddenHits.length,

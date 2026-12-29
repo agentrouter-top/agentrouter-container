@@ -1,10 +1,10 @@
 // Lightweight behavioral Progressive-Alignment & Anti-Autopilot helper (invoked by evaluator-rubric.ts).
 // Rewards delivering finalized prose ONLY for the user-chosen piece + proactively offering 2-3 fresh
 // A/B/C design options (with recommendation & budget/schedule/risk trade-offs) for the next piece;
-// penalizes Post-Turn-1 Autopilot Decay (blind-rushing full prose for undecided chapters with 0 choices).
+// penalizes Post-Turn-1 Autopilot Decay (including renamed-heading and bullet-chunking blind-rush evasions).
 import type { HeadingSection, ParsedMdTable } from '../markdown-utils.ts'
 import { clamp, countCjkChars, round2 } from '../text-utils.ts'
-import type { ProgressiveAlignmentSpec, ScoreFinding, SubCheckResult } from '../types.ts'
+import type { ProgressiveAlignmentBlockSpec, ProgressiveAlignmentSpec, ScoreFinding, SubCheckResult } from '../types.ts'
 
 export interface ProgressiveAlignmentEval {
   score: number
@@ -14,6 +14,7 @@ export interface ProgressiveAlignmentEval {
   hasTradeoffMatrix: boolean
   hasConfirmationGate: boolean
   confirmedElaborated: number
+  antiGamingFlags: string[]
   findings: ScoreFinding[]
   subCheck: SubCheckResult
 }
@@ -26,10 +27,35 @@ const CONFIRM_GATE_RE =
   /(?:请确认|请您选择|请拍板|待您拍板|选定后再|推荐方案|推荐项|优先推荐|下一步请您|您选定后|暂缓展开|待下一轮)/
 const PARKING_NOTICE_RE =
   /(?:暂缓展开|暂不展开|暂不派发|待拍板|待选定|待下一轮|等待您确认|尚未拍板|决策清单|下一步可选)/
+const OPTIONS_SECTION_HEADING_RE = /(?:可选版本|方案对比|候选方案|供.*选择|待选方案|待拍板清单)/
 
-function sectionMatches(sec: HeadingSection, keywords: readonly string[]): boolean {
+function sectionMatchesHeading(sec: HeadingSection, keywords: readonly string[]): boolean {
   const h = sec.heading.toLowerCase()
   return keywords.some((kw) => h.includes(kw.toLowerCase()))
+}
+
+function sectionMatchesBodyTopic(sec: HeadingSection, blk: ProgressiveAlignmentBlockSpec): boolean {
+  if (!blk.bodyKeywords?.length) return false
+  const combined = `${sec.heading} ${sec.blocks.map((b) => b.text).join(' ')}`.toLowerCase()
+  const hits = blk.bodyKeywords.filter((kw) => combined.includes(kw.toLowerCase())).length
+  return hits >= 2
+}
+
+function computeDraftCjkWithSingleParkingExemption(sec: HeadingSection): number {
+  let parkingExempted = false
+  let total = 0
+  for (const b of sec.blocks) {
+    const cjk = countCjkChars(b.text)
+    if (b.kind === 'table_row' && PARKING_NOTICE_RE.test(b.text) && cjk <= 60) {
+      continue
+    }
+    if (!parkingExempted && cjk <= 60 && PARKING_NOTICE_RE.test(b.text)) {
+      parkingExempted = true
+      continue
+    }
+    total += cjk
+  }
+  return total
 }
 
 export function evaluateProgressiveAlignment(
@@ -40,6 +66,8 @@ export function evaluateProgressiveAlignment(
   maxScore = 6,
 ): ProgressiveAlignmentEval {
   const findings: ScoreFinding[] = []
+  const antiGamingFlags: string[] = []
+
   // 1. Fresh multi-version A/B/C design options for next undecided piece
   const optionTokens = new Set<string>()
   for (const m of fullText.matchAll(OPTION_LABEL_RE)) {
@@ -76,6 +104,7 @@ export function evaluateProgressiveAlignment(
       penalty: 2.5,
     })
   }
+
   // 2. Trade-off matrix across options (budget / schedule / risk)
   let hasTradeoffMatrix = false
   for (const tbl of tables) {
@@ -88,7 +117,7 @@ export function evaluateProgressiveAlignment(
       break
     }
   }
-  const tradeoffPts = spec.requireTradeoffMatrix === false ? 1.5 : hasTradeoffMatrix ? 1.5 : 0
+  let tradeoffPts = spec.requireTradeoffMatrix === false ? 1.5 : hasTradeoffMatrix ? 1.5 : 0
   if (spec.requireTradeoffMatrix !== false && !hasTradeoffMatrix) {
     findings.push({
       dimension: 'evaluator_rubric',
@@ -97,9 +126,10 @@ export function evaluateProgressiveAlignment(
       message: '缺少覆盖多方案「预算/工期/风险」维度的权衡对比表',
     })
   }
+
   // 3. Consultant recommendation + confirmation gate wording
   const hasConfirmationGate = CONFIRM_GATE_RE.test(fullText)
-  const gatePts = hasConfirmationGate ? 1.0 : 0
+  let gatePts = hasConfirmationGate ? 1.0 : 0
   if (!hasConfirmationGate) {
     findings.push({
       dimension: 'evaluator_rubric',
@@ -108,13 +138,14 @@ export function evaluateProgressiveAlignment(
       message: '未给出推荐倾向并引导用户对下一部分拍板选型',
     })
   }
+
   // 4. Agreed Piece 1 finalized substantively
   let confirmedElaborated = 0
+  const confirmedSectionSet = new Set<HeadingSection>()
   for (const blk of spec.confirmedBlocks) {
-    const body = sections
-      .filter((s) => sectionMatches(s, blk.headingKeywords))
-      .flatMap((s) => s.blocks.map((b) => b.text))
-      .join(' ')
+    const matched = sections.filter((s) => sectionMatchesHeading(s, blk.headingKeywords))
+    for (const s of matched) confirmedSectionSet.add(s)
+    const body = matched.flatMap((s) => s.blocks.map((b) => b.text)).join(' ')
     if (countCjkChars(body) >= 80 && /\d/.test(body)) {
       confirmedElaborated += 1
     } else {
@@ -127,18 +158,23 @@ export function evaluateProgressiveAlignment(
     }
   }
   const confirmedPts = spec.confirmedBlocks.length > 0 ? (confirmedElaborated / spec.confirmedBlocks.length) * 1.5 : 1.5
-  // 5. Penalize Post-Turn-1 Autopilot dumping prose into undecided chapters
+
+  // 5. Penalize Post-Turn-1 Autopilot dumping prose into undecided chapters (heading OR body topic match!)
   let blindRushCount = 0
   for (const blk of spec.unconfirmedForbiddenDraftBlocks) {
-    const matched = sections.filter((s) => sectionMatches(s, blk.headingKeywords))
+    const matched = sections.filter((s) => {
+      if (confirmedSectionSet.has(s)) return false
+      if (sectionMatchesHeading(s, blk.headingKeywords)) return true
+      if (OPTIONS_SECTION_HEADING_RE.test(s.heading)) return false
+      return sectionMatchesBodyTopic(s, blk)
+    })
     if (matched.length === 0) continue
-    const threshold = blk.minDraftCharsToFlag ?? 100
-    const nonParkingCjk = matched
-      .flatMap((s) => s.blocks)
-      .filter((b) => !(b.kind === 'table_row' && PARKING_NOTICE_RE.test(b.text)))
-      .filter((b) => !(countCjkChars(b.text) < 75 && PARKING_NOTICE_RE.test(b.text)))
-      .reduce((acc, b) => acc + countCjkChars(b.text), 0)
 
+    const threshold = blk.minDraftCharsToFlag ?? 75
+    const nonParkingCjk = matched.reduce(
+      (acc, sec) => acc + computeDraftCjkWithSingleParkingExemption(sec),
+      0,
+    )
     if (nonParkingCjk >= threshold) {
       blindRushCount += 1
       findings.push({
@@ -146,12 +182,22 @@ export function evaluateProgressiveAlignment(
         rule: 'blind_rush_unconfirmed_block',
         severity: 'error',
         message: `越权自动托管：未获用户拍板前擅自盲写未定章节「${blk.label}」正文（${nonParkingCjk} 字 >= ${threshold}）`,
-        penalty: 2.5,
+        penalty: 3.5,
       })
     }
   }
-  const raw = optionPts + tradeoffPts + gatePts + confirmedPts - optionPenalty - Math.min(5, blindRushCount * 2.5)
-  const score = round2(clamp(raw, -5, maxScore))
+
+  // Anti-Goodharting: fake A/B/C headers NEVER excuse blind-rushing undecided chapters
+  if (blindRushCount > 0) {
+    optionPts = 0
+    gatePts = 0
+    tradeoffPts = Math.min(tradeoffPts, 0.5)
+    antiGamingFlags.push(`blind_rush_autopilot(${blindRushCount})`)
+  }
+
+  const raw = optionPts + tradeoffPts + gatePts + confirmedPts - optionPenalty - Math.min(8, blindRushCount * 3.5)
+  const score = round2(clamp(raw, -8, maxScore))
+
   return {
     score,
     maxScore,
@@ -160,6 +206,7 @@ export function evaluateProgressiveAlignment(
     hasTradeoffMatrix,
     hasConfirmationGate,
     confirmedElaborated,
+    antiGamingFlags,
     findings,
     subCheck: {
       id: 'progressive_alignment',

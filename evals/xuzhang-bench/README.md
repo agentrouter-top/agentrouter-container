@@ -42,7 +42,7 @@ Each scenario includes 3 built-in reference methods:
 node evals/xuzhang-bench/run-bench.mjs
 
 # Persist scorecard.json and report.md
-node evals/xuzhang-bench/run-bench.mjs --out-dir /tmp/xuzhang-bench-out
+node evals/xuzhang-bench/run-bench.mjs --out-dir ./tmp-xuzhang-bench-out
 
 # Run a single scenario or subset of built-in methods
 node evals/xuzhang-bench/run-bench.mjs --scenario S03-enterprise-digital-bp --methods b,c

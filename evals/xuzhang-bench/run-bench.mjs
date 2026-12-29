@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// XuZhang Benchmark CLI — executes 6-scenario x 3-method reference suite or custom pluggable candidates.
+// XuZhang Benchmark CLI — executes 7-scenario x 3-method reference suite or custom pluggable candidates.
 import { parseMethodSelector } from './src/loader.ts'
 import { renderMarkdownReport, writeReportArtifacts } from './src/report.ts'
 import { runBenchmark } from './src/runner.ts'

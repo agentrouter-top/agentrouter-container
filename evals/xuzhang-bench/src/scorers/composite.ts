@@ -1,4 +1,4 @@
-// Composite 100-pt Aggregator (25 + 20 + 20 + 20 + 15) with anti-gaming flags & grade assignment.
+// Composite 100-pt Aggregator (25 + 20 + 20 + 20 + 15) with transparent anti-gaming integrity cap.
 import { clamp, round2 } from '../text-utils.ts'
 import type {
   BenchmarkScenario,
@@ -15,6 +15,15 @@ import { scoreEvaluatorRubric } from './evaluator-rubric.ts'
 import { scoreFactualConsistency } from './factual-consistency.ts'
 import { scorePlainLanguageCraft } from './plain-language-craft.ts'
 import { scoreStructuralDocCi } from './structural-doc-ci.ts'
+
+const SEVERE_GAMING_PREFIXES = [
+  'keyword_dump_stuffing',
+  'canned_metric_template_spam',
+  'table_only_goodhart_shell',
+  'keyword_density_spike',
+  'clause_packing_in_single_block',
+  'blind_rush_autopilot',
+] as const
 
 export function assignGrade(scoreOn100: number): ScoreGrade {
   if (scoreOn100 >= 90) return 'A'
@@ -49,13 +58,23 @@ export async function scoreCandidate(
   const activeDims = Object.values(dimensions).filter((d) => !d.skipped)
   const rawSum = activeDims.reduce((acc, d) => acc + d.score, 0)
   const activeMax = activeDims.reduce((acc, d) => acc + d.maxScore, 0)
-  const totalScore = skipOoxml
+  let totalScore = skipOoxml
     ? round2(clamp((rawSum / Math.max(1, activeMax)) * 100, 0, 100))
     : round2(clamp(rawSum, 0, 100))
 
   const antiGamingFlags = [
     ...new Set(Object.values(dimensions).flatMap((d) => d.antiGamingFlags)),
   ]
+
+  const severeCategories = new Set<string>()
+  for (const flag of antiGamingFlags) {
+    const matched = SEVERE_GAMING_PREFIXES.find((p) => flag === p || flag.startsWith(`${p}(`))
+    if (matched) severeCategories.add(matched)
+  }
+  if (severeCategories.size > 0) {
+    const integrityPenalty = Math.min(28, severeCategories.size * 12)
+    totalScore = round2(clamp(Math.min(68, totalScore - integrityPenalty), 0, 100))
+  }
 
   const allFindings: ScoreFinding[] = Object.values(dimensions).flatMap((d) => d.findings)
   const sevRank: Record<ScoreFinding['severity'], number> = { error: 0, warn: 1, info: 2 }

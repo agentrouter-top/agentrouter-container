@@ -7,7 +7,9 @@ import {
 } from '../../../../packages/container-protocol/src/doc-ci/index.ts'
 import { parseMarkdownHeadings, parseMarkdownTablesAndIssues } from '../markdown-utils.ts'
 import {
+  CN_PLACEHOLDER_RE,
   FENCE_LINE_RE,
+  RAW_MARKUP_LEAK_RE,
   buildCharNgrams,
   clamp,
   extractProseParagraphs,
@@ -33,12 +35,6 @@ const STRUCTURAL_DOC_CI_TYPES = new Set([
   'terminology_consistency',
   'audience_persona_check',
 ])
-
-const RAW_MARKUP_LEAK_RE =
-  /(?:<br\s*\/?>|<\/?(?:div|span|p|font|b|i|u|table|tr|td|th)\b[^>]*>|\[!(?:WARNING|NOTE|TIP|CAUTION|IMPORTANT)\])/gi
-
-const CN_PLACEHOLDER_RE =
-  /(?:\{\{[^}\r\n]{1,80}\}\}|(?<![A-Za-z0-9_])(?:TODO|TBD|FIXME|XXX)(?![A-Za-z0-9_])|XX+(?:万元|亿元|元|%|天|小时|分钟|个)?|[\[\【]\s*待(?:替换|确认|完善|核实|补充|填写|定)(?:[：:][^\]】\r\n]{1,120})?\s*[\]\】]|待补充|待确认|待完善|待填写|待核实|待替换|待定|某某(?:公司|集团|单位|项目))/g
 
 export function scoreStructuralDocCi(
   scenario: BenchmarkScenario,
@@ -131,7 +127,7 @@ export function scoreStructuralDocCi(
   const paragraphs = extractProseParagraphs(docs)
   const candidates = paragraphs
     .filter((p) => p.strippedText.length >= 28)
-    .map((p) => ({ para: p, grams: buildCharNgrams(p.strippedText, 3) }))
+    .map((p) => ({ para: p, grams3: buildCharNgrams(p.strippedText, 3), grams2: buildCharNgrams(p.strippedText, 2) }))
 
   let disguisedDupCount = 0
   const accepted: typeof candidates = []
@@ -143,8 +139,10 @@ export function scoreStructuralDocCi(
         Math.min(prev.para.strippedText.length, item.para.strippedText.length) /
         Math.max(prev.para.strippedText.length, item.para.strippedText.length)
       if (lenRatio < 0.5) continue
-      const sim = jaccardSimilarity(prev.grams, item.grams)
-      if (sim >= 0.68 && sim > bestSim) {
+      const sim3 = jaccardSimilarity(prev.grams3, item.grams3)
+      const sim2 = prev.para.strippedText.length >= 42 && item.para.strippedText.length >= 42 && lenRatio >= 0.6 ? jaccardSimilarity(prev.grams2, item.grams2) : 0
+      const sim = sim3 >= 0.68 ? sim3 : sim2 >= 0.54 ? sim2 : 0
+      if (sim > 0 && sim > bestSim) {
         bestSim = sim
         bestPrev = prev
       }

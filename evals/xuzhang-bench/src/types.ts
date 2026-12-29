@@ -90,6 +90,7 @@ export interface ProgressiveAlignmentBlockSpec {
   id: string
   label: string
   headingKeywords: string[]
+  bodyKeywords?: string[]
   minDraftCharsToFlag?: number
 }
 

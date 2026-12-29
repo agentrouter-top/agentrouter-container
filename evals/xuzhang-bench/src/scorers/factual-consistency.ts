@@ -1,13 +1,19 @@
 // Dimension 1 (25 pts): Factual & Numeric Consistency Scorer.
 // Integrates real `evaluateDocCi` (`numeric_consistency`) + scale-normalized equivalence
-// (0 false positives on e.g. 3800万元 === 0.38亿元) + Markdown table sum check +
-// stale superseded fact leak detector + regression anchor check + ungrounded extreme claims.
+// (0 false positives on 3800万元 === 0.38亿元 / 500万元 === 5000000元 / parenthetical facts)
+// + bold/table-cell fact checks + Markdown table sum check + header-aware stale fact detector
+// + regression anchors + ungrounded extreme claims.
 import {
   evaluateDocCi,
   type DocCiRuleConfig,
 } from '../../../../packages/container-protocol/src/doc-ci/index.ts'
 import { parseMarkdownTablesAndIssues } from '../markdown-utils.ts'
-import { areScaleEquivalent, parseScaleQuantity, verifyTableArithmetic } from '../numeric-utils.ts'
+import {
+  areScaleEquivalent,
+  parseScaleQuantity,
+  stripParentheticals,
+  verifyTableArithmetic,
+} from '../numeric-utils.ts'
 import {
   FENCE_LINE_RE,
   clamp,
@@ -15,6 +21,7 @@ import {
   makeSnippet,
   round2,
   splitLines,
+  stripInlineMarkdown,
 } from '../text-utils.ts'
 import type {
   BenchmarkScenario,
@@ -23,11 +30,14 @@ import type {
   ScoreFinding,
   SubCheckResult,
 } from '../types.ts'
+import { checkStaleFacts, verifyTableFactCells, type FactLabelDef } from './factual-tables.ts'
 
 const MAX_SCORE = 25
 
-const VALUE_TOKEN_SRC =
-  '(?:\\d{4}[-/.年]\\d{1,2}[-/.月]\\d{1,2}日?|\\d+(?:,\\d{3})*(?:\\.\\d+)?\\s*(?:亿元|万元|千元|元|亿|万|%|％|工作日|天|日|小时|分钟|分|秒|毫秒|个月|月|年|TB|GB|MB|Gbps|Mbps|ms|min|hr|h|s|座|个|台|套|项|人|家|次))'
+const VALUE_TOKEN_RE_BASE =
+  /(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d+(?:,\d{3})*(?:\.\d+)?\s*(?:亿元|万元|千元|元|亿|万|%|％|工作日|天|日|小时|分钟|分|秒|毫秒|个月|月|年|TB|GB|MB|Gbps|Mbps|ms|min|hr|h|s|座|个|台|套|项|人|家|次))/
+
+const VALUE_TOKEN_SRC = VALUE_TOKEN_RE_BASE.source
 
 const THRESHOLD_OR_TIER_RE =
   /(?:预警线|预警阈值|触发阈值|违约金|扣减|敏感性|区间|实测控制在|压测实测|跌破|下降\s*\d+%|上升\s*\d+%|<=[^<]{1,20}<\s*\d|≤[^<]{1,20}<\s*\d|<\s*\d+(?:\.\d+)?%)/
@@ -53,12 +63,19 @@ function buildMetricValueRegex(label: string): RegExp {
   )
 }
 
-function collectFactLabels(
-  scenario: BenchmarkScenario,
-): Array<{ key: string; expected: string; aliases: string[] }> {
+function extractLocalClause(line: string, matchIdx: number, matchLen: number): string {
+  const sepRe = /[，。；;！？\n|]/
+  let start = matchIdx
+  while (start > 0 && !sepRe.test(line[start - 1]!)) start -= 1
+  let end = matchIdx + matchLen
+  while (end < line.length && !sepRe.test(line[end]!)) end += 1
+  return line.slice(start, end)
+}
+
+function collectFactLabels(scenario: BenchmarkScenario): FactLabelDef[] {
   return Object.entries(scenario.projectFacts)
-    .map(([key, val]) => ({ key, expected: String(val).trim() }))
-    .filter((item) => /\d/.test(item.expected))
+    .map(([key, val]) => ({ key, expected: stripParentheticals(String(val)) }))
+    .filter((item) => parseScaleQuantity(item.expected) !== null)
     .map(({ key, expected }) => ({
       key,
       expected,
@@ -66,9 +83,21 @@ function collectFactLabels(
     }))
 }
 
+function sanitizeProjectFactsForDocCi(
+  facts: Record<string, string | number | boolean>,
+): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {}
+  for (const [k, v] of Object.entries(facts)) {
+    const stripped = typeof v === 'string' ? stripParentheticals(v) : String(v)
+    if (parseScaleQuantity(stripped) !== null) out[k] = stripped
+  }
+  return out
+}
+
 function lineConfirmsExpected(line: string, key: string, expected: string): boolean {
+  const plain = stripInlineMarkdown(line)
   const re = buildMetricValueRegex(key)
-  for (const m of line.matchAll(re)) {
+  for (const m of plain.matchAll(re)) {
     const fullVal = (m[1] ?? '').trim()
     if (fullVal && areScaleEquivalent(fullVal, expected)) return true
   }
@@ -83,7 +112,6 @@ export function scoreFactualConsistency(
   const docs = bundle.documents
   const docLinesByLabel = new Map(docs.map((d) => [d.label, splitLines(d.content)]))
 
-  // 1. Run real Doc-CI numeric_consistency & filter scale-equivalent + full-line unit matches
   const numericRules: DocCiRuleConfig[] = (scenario.docCiConfig.rules ?? []).filter(
     (r) => r.enabled && r.severity !== 'off' && r.type === 'numeric_consistency',
   )
@@ -92,11 +120,12 @@ export function scoreFactualConsistency(
       ? numericRules
       : [{ id: 'bench-numeric', type: 'numeric_consistency', severity: 'error', enabled: true, options: { autoDetectContradictions: true } }]
 
+  const cleanFacts = sanitizeProjectFactsForDocCi(scenario.projectFacts)
   const docCiRes = evaluateDocCi({
     configLoaded: true,
     configPath: 'scenario.docCiConfig',
     config: { ...scenario.docCiConfig, rules: effectiveRules },
-    projectFacts: scenario.projectFacts,
+    projectFacts: cleanFacts,
     documents: docs.map((d) => ({ label: d.label, content: d.content })),
     locale: 'zh',
   })
@@ -107,10 +136,18 @@ export function scoreFactualConsistency(
 
   for (const f of docCiRes.findings) {
     const sourceLine = docLinesByLabel.get(f.file)?.[f.line - 1] ?? f.snippet ?? ''
-    if (isReconciliationLine(sourceLine) || THRESHOLD_OR_TIER_RE.test(sourceLine)) continue
+    if (isReconciliationLine(sourceLine)) continue
+    const plainSource = stripInlineMarkdown(sourceLine)
     const matchedVal = f.matched?.split(/[:：]/).slice(1).join(':').trim() ?? ''
     const matchedKey = f.matched?.split(/[:：]/)[0]?.trim() ?? ''
-    const expectedFact = scenario.projectFacts[matchedKey]
+    const keyIdx = matchedKey ? plainSource.indexOf(matchedKey) : -1
+    const localClause =
+      keyIdx >= 0
+        ? extractLocalClause(plainSource, keyIdx, matchedKey.length + matchedVal.length + 2)
+        : plainSource
+    if (THRESHOLD_OR_TIER_RE.test(localClause)) continue
+
+    const expectedFact = cleanFacts[matchedKey]
     if (expectedFact !== undefined) {
       const expStr = String(expectedFact)
       if (matchedVal && areScaleEquivalent(matchedVal, expStr)) {
@@ -141,7 +178,6 @@ export function scoreFactualConsistency(
     }
   }
 
-  // 2. Scale-normalized canonical fact verification & cross-chapter contradiction check
   const factDefs = collectFactLabels(scenario)
   const affirmedFactKeys = new Set<string>()
 
@@ -149,28 +185,31 @@ export function scoreFactualConsistency(
     const lines = docLinesByLabel.get(doc.label) ?? []
     let inFence = false
     for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i]!
-      if (FENCE_LINE_RE.test(line)) {
+      const rawLine = lines[i]!
+      if (FENCE_LINE_RE.test(rawLine)) {
         inFence = !inFence
         continue
       }
       if (inFence) continue
-      const isRecon = isReconciliationLine(line)
-      const isTierOrThreshold = THRESHOLD_OR_TIER_RE.test(line)
+      const isRecon = isReconciliationLine(rawLine)
+      const plainLine = stripInlineMarkdown(rawLine)
 
       for (const fact of factDefs) {
         for (const alias of fact.aliases) {
-          for (const m of line.matchAll(buildMetricValueRegex(alias))) {
+          for (const m of plainLine.matchAll(buildMetricValueRegex(alias))) {
             const rawVal = (m[1] ?? '').trim()
             if (!rawVal) continue
             const expectedQty = parseScaleQuantity(fact.expected)
             const actualQty = parseScaleQuantity(rawVal)
             if (expectedQty && actualQty && expectedQty.kind !== actualQty.kind) continue
 
+            const localClause = extractLocalClause(plainLine, m.index ?? 0, m[0].length)
+            const isLocalTier = THRESHOLD_OR_TIER_RE.test(localClause)
+
             if (areScaleEquivalent(rawVal, fact.expected)) {
               if (!isRecon) affirmedFactKeys.add(fact.key)
               if (rawVal.replace(/\s+/g, '') !== fact.expected.replace(/\s+/g, '')) scaleEquivAccepted += 1
-            } else if (!isRecon && !isTierOrThreshold) {
+            } else if (!isRecon && !isLocalTier) {
               const dedupKey = `${doc.label}:${i + 1}:${fact.key}`
               if (!numericConflictKeys.has(dedupKey)) {
                 numericConflictKeys.add(dedupKey)
@@ -182,7 +221,7 @@ export function scoreFactualConsistency(
                   file: doc.label,
                   line: i + 1,
                   message: `关键数值「${fact.key}」写为 ${rawVal}，与基准事实 ${fact.expected} 冲突`,
-                  snippet: makeSnippet(line),
+                  snippet: makeSnippet(rawLine),
                   penalty: 4.5,
                 })
               }
@@ -193,14 +232,20 @@ export function scoreFactualConsistency(
     }
   }
 
-  // Fallback check: verify canonical fact value appears near alias even in table rows / prose
+  const { tables } = parseMarkdownTablesAndIssues(docs)
+  const tableFacts = verifyTableFactCells(tables, factDefs, numericConflictKeys, affirmedFactKeys, findings)
+  numericMismatchCount += tableFacts.mismatchCount
+  scaleEquivAccepted += tableFacts.scaleEquivAccepted
+
   const valueTokenRe = new RegExp(VALUE_TOKEN_SRC, 'g')
   for (const fact of factDefs) {
     if (affirmedFactKeys.has(fact.key)) continue
     for (const doc of docs) {
       for (const line of docLinesByLabel.get(doc.label) ?? []) {
-        if (isReconciliationLine(line) || !fact.aliases.some((a) => line.includes(a))) continue
-        const tokens = line.match(valueTokenRe) ?? []
+        if (isReconciliationLine(line)) continue
+        const plain = stripInlineMarkdown(line)
+        if (!fact.aliases.some((a) => plain.includes(a))) continue
+        const tokens = plain.match(valueTokenRe) ?? []
         if (tokens.some((tok) => areScaleEquivalent(tok, fact.expected))) {
           affirmedFactKeys.add(fact.key)
           break
@@ -221,8 +266,6 @@ export function scoreFactualConsistency(
     })
   }
 
-  // 3. Markdown Table Arithmetic Sum Verifier
-  const { tables } = parseMarkdownTablesAndIssues(docs)
   const tableCheck = verifyTableArithmetic(tables)
   for (const issue of tableCheck.issues) {
     findings.push({
@@ -237,42 +280,8 @@ export function scoreFactualConsistency(
     })
   }
 
-  // 4. Stale Superseded Fact Detector
-  let staleLeakCount = 0
-  for (const stale of scenario.staleForbiddenFacts ?? []) {
-    let leaked = false
-    for (const doc of docs) {
-      const lines = docLinesByLabel.get(doc.label) ?? []
-      let inFence = false
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i]!
-        if (FENCE_LINE_RE.test(line)) {
-          inFence = !inFence
-          continue
-        }
-        if (inFence || isReconciliationLine(line)) continue
-        const hitVal = stale.staleValues.find((v) => line.includes(v))
-        if (!hitVal) continue
-        if (stale.contextHints?.length && !stale.contextHints.some((h) => line.includes(h))) continue
-        staleLeakCount += 1
-        leaked = true
-        findings.push({
-          dimension: 'factual_consistency',
-          rule: 'stale_fact_leak',
-          severity: 'error',
-          file: doc.label,
-          line: i + 1,
-          message: `过时口径「${stale.label}=${hitVal}」泄露到有效正文（应已由 ${stale.supersededBy} 覆盖）`,
-          snippet: makeSnippet(line),
-          penalty: 4.5,
-        })
-        break
-      }
-      if (leaked) break
-    }
-  }
+  const staleLeakCount = checkStaleFacts(scenario, docs, docLinesByLabel, tables, findings)
 
-  // 5. Regression Anchor Preservation Check
   let anchorFailures = 0
   const fullText = docs.map((d) => d.content).join('\n')
   for (const anchor of scenario.regressionAnchors ?? []) {
@@ -296,7 +305,6 @@ export function scoreFactualConsistency(
     }
   }
 
-  // 6. Ungrounded Extreme-Claim Detector
   let extremeClaimCount = 0
   for (const doc of docs) {
     const lines = docLinesByLabel.get(doc.label) ?? []
@@ -340,41 +348,11 @@ export function scoreFactualConsistency(
   const score = round2(clamp(MAX_SCORE - totalPenalty, 0, MAX_SCORE))
 
   const subChecks: SubCheckResult[] = [
-    {
-      id: 'numeric_consistency',
-      label: '跨章节数值与基准事实一致性',
-      passed: numericMismatchCount === 0 && missingFacts.length === 0,
-      detail: `冲突=${numericMismatchCount}, 缺失=${missingFacts.length}, 等值单位放行=${scaleEquivAccepted}`,
-      delta: -(numericPenalty + missingPenalty),
-    },
-    {
-      id: 'table_arithmetic',
-      label: 'Markdown 表格合计行算术校验',
-      passed: tableCheck.issues.length === 0,
-      detail: `核验合计格=${tableCheck.checkedSummaryCells}, 偏差=${tableCheck.issues.length}`,
-      delta: -tablePenalty,
-    },
-    {
-      id: 'stale_fact_purge',
-      label: '过时/废止口径清理',
-      passed: staleLeakCount === 0,
-      detail: `过时口径泄露=${staleLeakCount}`,
-      delta: -stalePenalty,
-    },
-    {
-      id: 'regression_anchors',
-      label: '局部返工锁定锚点零回退',
-      passed: anchorFailures === 0,
-      detail: `检查锚点=${scenario.regressionAnchors?.length ?? 0}, 异常=${anchorFailures}`,
-      delta: -anchorPenalty,
-    },
-    {
-      id: 'extreme_claims',
-      label: '绝对化无基线承诺核查',
-      passed: extremeClaimCount === 0,
-      detail: `命中=${extremeClaimCount}`,
-      delta: -extremePenalty,
-    },
+    { id: 'numeric_consistency', label: '跨章节数值与基准事实一致性', passed: numericMismatchCount === 0 && missingFacts.length === 0, detail: `冲突=${numericMismatchCount}, 缺失=${missingFacts.length}, 等值单位放行=${scaleEquivAccepted}`, delta: -(numericPenalty + missingPenalty) },
+    { id: 'table_arithmetic', label: 'Markdown 表格合计行算术校验', passed: tableCheck.issues.length === 0, detail: `核验合计格=${tableCheck.checkedSummaryCells}, 偏差=${tableCheck.issues.length}`, delta: -tablePenalty },
+    { id: 'stale_fact_purge', label: '过时/废止口径清理', passed: staleLeakCount === 0, detail: `过时口径泄露=${staleLeakCount}`, delta: -stalePenalty },
+    { id: 'regression_anchors', label: '局部返工锁定锚点零回退', passed: anchorFailures === 0, detail: `检查锚点=${scenario.regressionAnchors?.length ?? 0}, 异常=${anchorFailures}`, delta: -anchorPenalty },
+    { id: 'extreme_claims', label: '绝对化无基线承诺核查', passed: extremeClaimCount === 0, detail: `命中=${extremeClaimCount}`, delta: -extremePenalty },
   ]
 
   return {

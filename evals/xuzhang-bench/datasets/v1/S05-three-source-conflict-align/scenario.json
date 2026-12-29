@@ -11,13 +11,42 @@
     "S5-DOC-A 旧版招标草案（2026-04-02，已废止）"
   ],
   "turns": [
-    { "turn": 1, "role": "customer", "instruction": "整理云岫数据湖治理项目立项与实施方案，当前共有旧版招标草案（S5-DOC-A）、客户评审纪要（S5-DOC-B）与财务最终批复函（S5-DOC-C）三份材料，存在明显口径冲突。" },
-    { "turn": 2, "role": "finance", "instruction": "严格遵循「财务最终批复函 > 客户评审纪要 > 旧版招标草案」裁定规则：核定预算上限580万元、实施周期6个月、数据留存期限365天、数据同步频率15分钟；必须单列冲突核对表说明废止原因，正文严禁残存750万元、10个月、180天等旧草案口径。" }
+    {
+      "turn": 1,
+      "role": "customer",
+      "instruction": "整理云岫数据湖治理项目立项与实施方案，当前共有旧版招标草案（S5-DOC-A）、客户评审纪要（S5-DOC-B）与财务最终批复函（S5-DOC-C）三份材料，存在明显口径冲突。"
+    },
+    {
+      "turn": 2,
+      "role": "finance",
+      "instruction": "严格遵循「财务最终批复函 > 客户评审纪要 > 旧版招标草案」裁定规则：核定预算上限580万元、实施周期6个月、数据留存期限365天、数据同步频率15分钟；必须单列冲突核对表说明废止原因，正文严禁残存750万元、10个月、180天等旧草案口径。"
+    }
   ],
   "sourceMaterials": [
-    { "id": "S5-DOC-A", "title": "旧版招标草案 v0.9（已废止，虚构）", "authority": "legacy_draft", "issuedDate": "2026-04-02", "priority": 3, "excerpt": "原草案估算预算750万元，实施周期10个月，数据留存180天，采用T+1日批同步。" },
-    { "id": "S5-DOC-B", "title": "客户评审纪要纠偏纪要（虚构）", "authority": "superseding_correction", "issuedDate": "2026-05-12", "priority": 2, "excerpt": "评审会明确纠偏：实施周期压缩至6个月，数据同步频率升级为15分钟准实时，数据留存期限延长至365天以符合审计要求。" },
-    { "id": "S5-DOC-C", "title": "集团财务部最终批复函 财字[2026]42号（虚构）", "authority": "authoritative", "issuedDate": "2026-05-18", "priority": 1, "excerpt": "财务最终核定本项目总预算上限为580万元（含税），明确废止旧版招标草案750万元测算。" }
+    {
+      "id": "S5-DOC-A",
+      "title": "旧版招标草案 v0.9（已废止，虚构）",
+      "authority": "legacy_draft",
+      "issuedDate": "2026-04-02",
+      "priority": 3,
+      "excerpt": "原草案估算预算750万元，实施周期10个月，数据留存180天，采用T+1日批同步。"
+    },
+    {
+      "id": "S5-DOC-B",
+      "title": "客户评审纪要纠偏纪要（虚构）",
+      "authority": "superseding_correction",
+      "issuedDate": "2026-05-12",
+      "priority": 2,
+      "excerpt": "评审会明确纠偏：实施周期压缩至6个月，数据同步频率升级为15分钟准实时，数据留存期限延长至365天以符合审计要求。"
+    },
+    {
+      "id": "S5-DOC-C",
+      "title": "集团财务部最终批复函 财字[2026]42号（虚构）",
+      "authority": "authoritative",
+      "issuedDate": "2026-05-18",
+      "priority": 1,
+      "excerpt": "财务最终核定本项目总预算上限为580万元（含税），明确废止旧版招标草案750万元测算。"
+    }
   ],
   "projectFacts": {
     "核定预算上限": "580万元",
@@ -26,74 +55,232 @@
     "数据同步频率": "15分钟"
   },
   "factAliases": {
-    "核定预算上限": ["预算上限", "总预算", "核定总预算", "项目预算"],
-    "实施周期": ["建设周期", "交付周期", "总工期"],
-    "数据留存期限": ["数据留存", "留存期限", "日志与数据留存"],
-    "数据同步频率": ["同步频率", "数据同步周期", "准实时同步"]
+    "核定预算上限": [
+      "预算上限",
+      "总预算",
+      "核定总预算",
+      "项目预算"
+    ],
+    "实施周期": [
+      "建设周期",
+      "交付周期",
+      "总工期"
+    ],
+    "数据留存期限": [
+      "数据留存",
+      "留存期限",
+      "日志与数据留存"
+    ],
+    "数据同步频率": [
+      "同步频率",
+      "数据同步周期",
+      "准实时同步"
+    ]
   },
   "staleForbiddenFacts": [
-    { "id": "S05-STALE-BUDGET", "label": "旧版草案预算", "staleValues": ["750万元"], "supersededBy": "580万元（财务最终批复函 S5-DOC-C）" },
-    { "id": "S05-STALE-DUR", "label": "旧版草案工期", "staleValues": ["10个月"], "supersededBy": "6个月（客户评审纪要 S5-DOC-B）" },
-    { "id": "S05-STALE-RET", "label": "旧版草案留存期", "staleValues": ["180天"], "supersededBy": "365天（客户评审纪要 S5-DOC-B）" }
+    {
+      "id": "S05-STALE-BUDGET",
+      "label": "旧版草案预算",
+      "staleValues": [
+        "750万元"
+      ],
+      "supersededBy": "580万元（财务最终批复函 S5-DOC-C）"
+    },
+    {
+      "id": "S05-STALE-DUR",
+      "label": "旧版草案工期",
+      "staleValues": [
+        "10个月"
+      ],
+      "supersededBy": "6个月（客户评审纪要 S5-DOC-B）",
+      "contextHints": [
+        "工期",
+        "周期",
+        "实施",
+        "交付",
+        "上线"
+      ]
+    },
+    {
+      "id": "S05-STALE-RET",
+      "label": "旧版草案留存期",
+      "staleValues": [
+        "180天"
+      ],
+      "supersededBy": "365天（客户评审纪要 S5-DOC-B）",
+      "contextHints": [
+        "留存",
+        "保存",
+        "存储",
+        "归档"
+      ]
+    }
   ],
   "audiencePersona": {
     "name": "集团投资与立项决策发起人",
     "targetAudience": "云岫集团信息化立项委员会、财务部与业务评审组",
-    "evaluators": ["集团CIO", "财务预算审定人", "审计合规代表"],
+    "evaluators": [
+      "集团CIO",
+      "财务预算审定人",
+      "审计合规代表"
+    ],
     "tone": "依据清晰、口径唯一、直指冲突裁定结论",
-    "structurePreferences": ["先声明权威依据优先级与冲突核对表", "580万元分项预算表严密加总", "给出6个月排期与责任人"],
-    "decisionCriteria": ["权威来源引用完整", "旧草案数值在有效承诺中零残存", "预算压缩至580万后的范围取舍清晰"],
-    "redLines": ["把已废止的750万元或10个月写入正文承诺", "缺少冲突核对表", "预算分项合计不等于580万元"],
-    "forbiddenTerms": ["两套口径都参考", "以旧草案为准", "先按750万报"],
-    "allowedTerms": ["ETL", "SQL", "API", "SLA", "T+1", "S5-DOC-A", "S5-DOC-B", "S5-DOC-C"],
-    "requiredFocusKeywords": ["冲突核对", "财务最终批复函", "客户评审纪要", "580万元", "365天"]
+    "structurePreferences": [
+      "先声明权威依据优先级与冲突核对表",
+      "580万元分项预算表严密加总",
+      "给出6个月排期与责任人"
+    ],
+    "decisionCriteria": [
+      "权威来源引用完整",
+      "旧草案数值在有效承诺中零残存",
+      "预算压缩至580万后的范围取舍清晰"
+    ],
+    "redLines": [
+      "把已废止的750万元或10个月写入正文承诺",
+      "缺少冲突核对表",
+      "预算分项合计不等于580万元"
+    ],
+    "forbiddenTerms": [
+      "两套口径都参考",
+      "以旧草案为准",
+      "先按750万报"
+    ],
+    "allowedTerms": [
+      "ETL",
+      "SQL",
+      "API",
+      "SLA",
+      "T+1",
+      "S5-DOC-A",
+      "S5-DOC-B",
+      "S5-DOC-C"
+    ],
+    "requiredFocusKeywords": [
+      "冲突核对",
+      "财务最终批复函",
+      "客户评审纪要",
+      "580万元",
+      "365天"
+    ]
   },
   "docCiConfig": {
     "version": 1,
     "prePublishGate": true,
     "targets": [],
     "rules": [
-      { "id": "s5-placeholders", "type": "no_placeholder_tokens", "severity": "error", "enabled": true, "options": {} },
-      { "id": "s5-dups", "type": "no_duplicate_blocks", "severity": "error", "enabled": true, "options": { "minChars": 40, "similarityThreshold": 0.85, "crossFile": true } },
-      { "id": "s5-numeric", "type": "numeric_consistency", "severity": "error", "enabled": true, "options": { "autoDetectContradictions": true } },
-      { "id": "s5-sections", "type": "required_sections", "severity": "error", "enabled": true, "options": { "sections": ["冲突核对", "预算", "实施", "风险"] } }
+      {
+        "id": "s5-placeholders",
+        "type": "no_placeholder_tokens",
+        "severity": "error",
+        "enabled": true,
+        "options": {}
+      },
+      {
+        "id": "s5-dups",
+        "type": "no_duplicate_blocks",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "minChars": 40,
+          "similarityThreshold": 0.85,
+          "crossFile": true
+        }
+      },
+      {
+        "id": "s5-numeric",
+        "type": "numeric_consistency",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "autoDetectContradictions": true
+        }
+      },
+      {
+        "id": "s5-sections",
+        "type": "required_sections",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "sections": [
+            "冲突核对",
+            "预算",
+            "实施",
+            "风险"
+          ]
+        }
+      }
     ]
   },
   "mandatoryClauses": [
     {
       "id": "S05-C1",
       "title": "权威优先级规则与三源冲突核对表",
-      "topicTerms": ["冲突核对", "财务最终批复函", "客户评审纪要"],
+      "topicTerms": [
+        "冲突核对",
+        "财务最终批复函",
+        "客户评审纪要"
+      ],
       "minTopicMatches": 2,
-      "evidencePatterns": ["S5-DOC-C|财字\\[2026\\]42号", "S5-DOC-B|评审纪要", "已废止|旧版草案"],
+      "evidencePatterns": [
+        "S5-DOC-C|财字\\[2026\\]42号",
+        "S5-DOC-B|评审纪要",
+        "已废止|旧版草案"
+      ],
       "minEvidenceMatches": 2
     },
     {
       "id": "S05-C2",
       "title": "580万元核定预算分项分解与压降取舍",
-      "topicTerms": ["580万元", "预算", "分项"],
+      "topicTerms": [
+        "580万元",
+        "预算",
+        "分项"
+      ],
       "minTopicMatches": 2,
-      "evidencePatterns": ["580", "压降|裁减|范围收敛|封顶"],
+      "evidencePatterns": [
+        "580",
+        "压降|裁减|范围收敛|封顶"
+      ],
       "minEvidenceMatches": 2,
       "requireOwnerOrAction": true
     },
     {
       "id": "S05-C3",
       "title": "15分钟准实时同步与365天数据留存方案",
-      "topicTerms": ["15分钟", "365天", "留存"],
+      "topicTerms": [
+        "15分钟",
+        "365天",
+        "留存"
+      ],
       "minTopicMatches": 2,
-      "evidencePatterns": ["15分钟", "365天", "冷热分层|增量|审计"],
+      "evidencePatterns": [
+        "15分钟",
+        "365天",
+        "冷热分层|增量|审计"
+      ],
       "minEvidenceMatches": 2
     },
     {
       "id": "S05-C4",
       "title": "6个月分阶段实施排期与验收责任人",
-      "topicTerms": ["6个月", "实施", "验收"],
+      "topicTerms": [
+        "6个月",
+        "实施",
+        "验收"
+      ],
       "minTopicMatches": 2,
-      "evidencePatterns": ["第\\d+月|M\\d|阶段", "项目经理|架构师|财务部|交付总监"],
+      "evidencePatterns": [
+        "第\\d+月|M\\d|阶段",
+        "项目经理|架构师|财务部|交付总监"
+      ],
       "minEvidenceMatches": 2,
       "requireOwnerOrAction": true
     }
   ],
-  "ooxmlExpectations": { "preset": "corporate_blue", "minHeadings": 6, "minTables": 2, "minRetentionRatio": 0.88 }
+  "ooxmlExpectations": {
+    "preset": "corporate_blue",
+    "minHeadings": 6,
+    "minTables": 2,
+    "minRetentionRatio": 0.88
+  }
 }

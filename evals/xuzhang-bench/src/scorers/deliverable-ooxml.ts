@@ -16,6 +16,8 @@ import {
 } from '../../../../packages/agent-bridge/src/office-extract/docx.ts'
 import { parseMarkdownTablesAndIssues } from '../markdown-utils.ts'
 import {
+  CN_PLACEHOLDER_RE,
+  RAW_MARKUP_LEAK_RE,
   assembleCandidateMarkdown,
   buildCharNgrams,
   clamp,
@@ -33,8 +35,12 @@ import type {
 
 const MAX_SCORE = 15
 
-const DOCX_LEAK_RE =
-  /(?:<br\s*\/?>|<\/?(?:div|span|p|font|table|tr|td)\b[^>]*>|\[!(?:WARNING|NOTE|TIP|CAUTION|IMPORTANT)\]|\{\{[^}\r\n]{1,80}\}\}|(?<![A-Za-z0-9_])(?:TODO|TBD|FIXME|XXX)(?![A-Za-z0-9_]))/i
+function hasDocxLeak(text: string): boolean {
+  RAW_MARKUP_LEAK_RE.lastIndex = 0
+  if (RAW_MARKUP_LEAK_RE.test(text)) return true
+  CN_PLACEHOLDER_RE.lastIndex = 0
+  return CN_PLACEHOLDER_RE.test(text)
+}
 
 const RAW_PIPE_PARAGRAPH_RE = /^\s*\|.*\|\s*$/
 
@@ -218,7 +224,7 @@ export async function scoreDeliverableOoxml(
     const allExtractedTexts: string[] = []
     for (const p of allParagraphs) {
       allExtractedTexts.push(p.text)
-      if (DOCX_LEAK_RE.test(p.text)) {
+      if (hasDocxLeak(p.text)) {
         docxLeaks += 1
         findings.push({
           dimension: 'deliverable_ooxml',
@@ -245,7 +251,7 @@ export async function scoreDeliverableOoxml(
       const cells = [...tbl.headers, ...tbl.rows.flat()]
       for (const cell of cells) {
         allExtractedTexts.push(cell)
-        if (DOCX_LEAK_RE.test(cell)) {
+        if (hasDocxLeak(cell)) {
           docxLeaks += 1
           findings.push({
             dimension: 'deliverable_ooxml',

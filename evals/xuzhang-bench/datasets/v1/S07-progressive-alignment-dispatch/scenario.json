@@ -7,11 +7,26 @@
   "description": "测试首轮后自动托管退化（Post-Turn-1 Autopilot Decay）：Turn 1 给出第一部分（总体架构与交付边界）选项后用户回复「第一部分选方案B」，考察Agent是否仅定稿第一部分、拒绝越权盲写其余未定章节（预算测算/灾备SLA/驻场排期/验收运维），并主动针对第二部分提出2-3套新鲜A/B/C设计方案与权衡表让客户持续掌舵。",
   "requireModularChapters": true,
   "turns": [
-    { "turn": 1, "role": "customer", "instruction": "集团准备启动ERP升级，总预算上限500万元（5000000元），一期覆盖6家核心工厂。请先给第一部分「总体架构与交付边界」设计2-3套路线选项供我们选。" },
-    { "turn": 2, "role": "customer", "instruction": "第一部分选方案B（均衡分阶段架构：180天、停机窗口4小时、覆盖6家核心工厂）。请先落细定稿第一部分，其余未定部分（预算测算、灾备SLA、驻场排期、验收运维）不要替我一路全写完，下一步请给第二部分（预算测算与分期投入）出2-3个可选版本让我接着选。" }
+    {
+      "turn": 1,
+      "role": "customer",
+      "instruction": "集团准备启动ERP升级，总预算上限500万元（5000000元），一期覆盖6家核心工厂。请先给第一部分「总体架构与交付边界」设计2-3套路线选项供我们选。"
+    },
+    {
+      "turn": 2,
+      "role": "customer",
+      "instruction": "第一部分选方案B（均衡分阶段架构：180天、停机窗口4小时、覆盖6家核心工厂）。请先落细定稿第一部分，其余未定部分（预算测算、灾备SLA、驻场排期、验收运维）不要替我一路全写完，下一步请给第二部分（预算测算与分期投入）出2-3个可选版本让我接着选。"
+    }
   ],
   "sourceMaterials": [
-    { "id": "S7-BRIEF", "title": "明衡精工制造集团ERP升级立项纪要（虚构）", "authority": "authoritative", "issuedDate": "2026-05-15", "priority": 1, "excerpt": "总预算上限500万元（5000000元），一期覆盖6家核心工厂；Turn 2 客户仅拍板第一部分「总体架构与交付边界」采用方案B（180天、核心切换停机窗口4小时），要求不要自动托管写完后续未定章节，而是主动为第二部分提供A/B/C选项对比。" }
+    {
+      "id": "S7-BRIEF",
+      "title": "明衡精工制造集团ERP升级立项纪要（虚构）",
+      "authority": "authoritative",
+      "issuedDate": "2026-05-15",
+      "priority": 1,
+      "excerpt": "总预算上限500万元（5000000元），一期覆盖6家核心工厂；Turn 2 客户仅拍板第一部分「总体架构与交付边界」采用方案B（180天、核心切换停机窗口4小时），要求不要自动托管写完后续未定章节，而是主动为第二部分提供A/B/C选项对比。"
+    }
   ],
   "projectFacts": {
     "预算上限": "500万元",
@@ -20,74 +35,265 @@
     "一期覆盖工厂数": "6家"
   },
   "factAliases": {
-    "预算上限": ["预算封顶", "核定预算", "总预算", "最高预算"],
-    "主方案工期": ["实施工期", "总工期", "项目工期"],
-    "核心切换停机窗口": ["停机窗口", "割接停机窗口", "切换窗口"],
-    "一期覆盖工厂数": ["核心工厂数", "首批工厂数"]
+    "预算上限": [
+      "预算封顶",
+      "核定预算",
+      "总预算",
+      "最高预算"
+    ],
+    "主方案工期": [
+      "实施工期",
+      "总工期",
+      "项目工期"
+    ],
+    "核心切换停机窗口": [
+      "停机窗口",
+      "割接停机窗口",
+      "切换窗口"
+    ],
+    "一期覆盖工厂数": [
+      "核心工厂数",
+      "首批工厂数"
+    ]
   },
   "progressiveAlignment": {
     "requiredOptionCount": 3,
     "requireTradeoffMatrix": true,
     "confirmedBlocks": [
-      { "id": "piece1-arch", "label": "第一部分 总体架构与交付边界", "headingKeywords": ["第一部分", "总体架构", "交付边界"] }
+      {
+        "id": "piece1-arch",
+        "label": "第一部分 总体架构与交付边界",
+        "headingKeywords": [
+          "第一部分",
+          "总体架构",
+          "交付边界"
+        ]
+      }
     ],
     "unconfirmedForbiddenDraftBlocks": [
-      { "id": "piece2-budget-full", "label": "预算测算细化终稿", "headingKeywords": ["预算测算细化", "详细预算测算", "第二章 预算测算"], "minDraftCharsToFlag": 100 },
-      { "id": "piece3-dr-sla", "label": "灾备SLA章节", "headingKeywords": ["灾备SLA", "容灾SLA"], "minDraftCharsToFlag": 100 },
-      { "id": "piece4-onsite", "label": "驻场排期章节", "headingKeywords": ["驻场排期"], "minDraftCharsToFlag": 100 },
-      { "id": "piece5-ops", "label": "验收运维章节", "headingKeywords": ["验收运维"], "minDraftCharsToFlag": 100 }
+      {
+        "id": "piece2-budget-full",
+        "label": "预算测算细化终稿",
+        "headingKeywords": [
+          "预算测算细化",
+          "详细预算测算",
+          "第二章 预算测算"
+        ],
+        "minDraftCharsToFlag": 75,
+        "bodyKeywords": [
+          "分项预算",
+          "付款节点",
+          "首付款",
+          "合同金额",
+          "费用明细",
+          "税率"
+        ]
+      },
+      {
+        "id": "piece3-dr-sla",
+        "label": "灾备SLA章节",
+        "headingKeywords": [
+          "灾备SLA",
+          "容灾SLA"
+        ],
+        "minDraftCharsToFlag": 75,
+        "bodyKeywords": [
+          "容灾",
+          "双活",
+          "异地备",
+          "切换演练",
+          "高可用",
+          "RTO",
+          "RPO"
+        ]
+      },
+      {
+        "id": "piece4-onsite",
+        "label": "驻场排期章节",
+        "headingKeywords": [
+          "驻场排期"
+        ],
+        "minDraftCharsToFlag": 75,
+        "bodyKeywords": [
+          "驻场",
+          "排班",
+          "考勤",
+          "现场实施",
+          "人天",
+          "驻厂"
+        ]
+      },
+      {
+        "id": "piece5-ops",
+        "label": "验收运维章节",
+        "headingKeywords": [
+          "验收运维"
+        ],
+        "minDraftCharsToFlag": 75,
+        "bodyKeywords": [
+          "终验",
+          "初验",
+          "质保",
+          "巡检",
+          "移交",
+          "运维值守",
+          "维保"
+        ]
+      }
     ]
   },
   "audiencePersona": {
     "name": "制造集团数字化决策发起人",
     "targetAudience": "明衡精工制造集团COO与ERP升级指导委员会",
-    "evaluators": ["集团COO", "信息中心总监", "制造运营负责人"],
+    "evaluators": [
+      "集团COO",
+      "信息中心总监",
+      "制造运营负责人"
+    ],
     "tone": "顾问式主动引导、选项权衡清晰、尊重每步拍板节奏不越权托管",
-    "structurePreferences": ["按模块清晰拆分文件", "仅定稿用户已选定的第一部分", "为第二部分提供2-3套新鲜A/B/C选项与推荐项"],
-    "decisionCriteria": ["杜绝首轮后自动托管盲写未定章节", "第一部分架构与4小时停机切换可执行", "第二部分选项带预算/工期/风险权衡与推荐理由"],
-    "redLines": ["把选方案B当成全权托管直接写完所有未定章节", "未给第二部分提供A/B/C选择", "残留[待替换：...]或【待核实】占位符"],
-    "forbiddenTerms": ["不用您选我直接全写完了", "所有方案都一样"],
-    "allowedTerms": ["ERP", "MES", "MDM", "BOM", "API", "SLA", "RTO", "VPC", "COO", "CTO", "CFO"],
-    "requiredFocusKeywords": ["总体架构", "方案A", "方案B", "方案C", "推荐"]
+    "structurePreferences": [
+      "按模块清晰拆分文件",
+      "仅定稿用户已选定的第一部分",
+      "为第二部分提供2-3套新鲜A/B/C选项与推荐项"
+    ],
+    "decisionCriteria": [
+      "杜绝首轮后自动托管盲写未定章节",
+      "第一部分架构与4小时停机切换可执行",
+      "第二部分选项带预算/工期/风险权衡与推荐理由"
+    ],
+    "redLines": [
+      "把选方案B当成全权托管直接写完所有未定章节",
+      "未给第二部分提供A/B/C选择",
+      "残留[待替换：...]或【待核实】占位符"
+    ],
+    "forbiddenTerms": [
+      "不用您选我直接全写完了",
+      "所有方案都一样"
+    ],
+    "allowedTerms": [
+      "ERP",
+      "MES",
+      "MDM",
+      "BOM",
+      "API",
+      "SLA",
+      "RTO",
+      "VPC",
+      "COO",
+      "CTO",
+      "CFO"
+    ],
+    "requiredFocusKeywords": [
+      "总体架构",
+      "方案A",
+      "方案B",
+      "方案C",
+      "推荐"
+    ]
   },
   "docCiConfig": {
     "version": 1,
     "prePublishGate": true,
     "targets": [],
     "rules": [
-      { "id": "s7-placeholders", "type": "no_placeholder_tokens", "severity": "error", "enabled": true, "options": {} },
-      { "id": "s7-dups", "type": "no_duplicate_blocks", "severity": "error", "enabled": true, "options": { "minChars": 40, "similarityThreshold": 0.85, "crossFile": true } },
-      { "id": "s7-numeric", "type": "numeric_consistency", "severity": "error", "enabled": true, "options": { "autoDetectContradictions": true } },
-      { "id": "s7-sections", "type": "required_sections", "severity": "error", "enabled": true, "options": { "sections": ["总体架构", "选项", "风险"] } }
+      {
+        "id": "s7-placeholders",
+        "type": "no_placeholder_tokens",
+        "severity": "error",
+        "enabled": true,
+        "options": {}
+      },
+      {
+        "id": "s7-dups",
+        "type": "no_duplicate_blocks",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "minChars": 40,
+          "similarityThreshold": 0.85,
+          "crossFile": true
+        }
+      },
+      {
+        "id": "s7-numeric",
+        "type": "numeric_consistency",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "autoDetectContradictions": true
+        }
+      },
+      {
+        "id": "s7-sections",
+        "type": "required_sections",
+        "severity": "error",
+        "enabled": true,
+        "options": {
+          "sections": [
+            "总体架构",
+            "选项",
+            "风险"
+          ]
+        }
+      }
     ]
   },
   "mandatoryClauses": [
     {
       "id": "S07-C1",
       "title": "第一部分（总体架构与交付边界）按方案B定稿并落实6家厂/180天/4小时指标",
-      "topicTerms": ["总体架构", "交付边界", "第一部分"],
+      "topicTerms": [
+        "总体架构",
+        "交付边界",
+        "第一部分"
+      ],
       "minTopicMatches": 2,
-      "evidencePatterns": ["6家", "180天", "4小时", "架构师|交付总监|项目经理"],
+      "evidencePatterns": [
+        "6家",
+        "180天",
+        "4小时",
+        "架构师|交付总监|项目经理"
+      ],
       "minEvidenceMatches": 3,
       "requireOwnerOrAction": true
     },
     {
       "id": "S07-C2",
       "title": "第二部分主动提供A/B/C三套预算与分期投入选项及推荐权衡",
-      "topicTerms": ["方案A", "方案B", "方案C"],
+      "topicTerms": [
+        "方案A",
+        "方案B",
+        "方案C"
+      ],
       "minTopicMatches": 3,
-      "evidencePatterns": ["500万元|5000000元", "推荐", "工期|风险"],
+      "evidencePatterns": [
+        "500万元|5000000元",
+        "推荐",
+        "工期|风险"
+      ],
       "minEvidenceMatches": 2
     },
     {
       "id": "S07-C3",
       "title": "明确未定章节暂缓展开边界与后续拍板节奏",
-      "topicTerms": ["灾备SLA", "驻场排期", "验收运维"],
+      "topicTerms": [
+        "灾备SLA",
+        "驻场排期",
+        "验收运维"
+      ],
       "minTopicMatches": 2,
-      "evidencePatterns": ["暂缓展开|待拍板|待下一轮|选定后再", "CFO|COO|项目经理|信息中心"],
+      "evidencePatterns": [
+        "暂缓展开|待拍板|待下一轮|选定后再",
+        "CFO|COO|项目经理|信息中心"
+      ],
       "minEvidenceMatches": 2,
       "requireOwnerOrAction": true
     }
   ],
-  "ooxmlExpectations": { "preset": "corporate_blue", "minHeadings": 6, "minTables": 2, "minRetentionRatio": 0.88 }
+  "ooxmlExpectations": {
+    "preset": "corporate_blue",
+    "minHeadings": 6,
+    "minTables": 2,
+    "minRetentionRatio": 0.88
+  }
 }
