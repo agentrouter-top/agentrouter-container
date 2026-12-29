@@ -1,68 +1,41 @@
 import { createHash } from 'node:crypto'
 import { lookup as dnsLookup } from 'node:dns/promises'
+import type { ClientRequestArgs } from 'node:http'
+import https from 'node:https'
 import { isIP } from 'node:net'
+import { isPublicIpAddress } from './bundle-ip-guard.ts'
 import { MAX_PROFILE_BUNDLE_BYTES } from './types.ts'
 
-function isPrivateIpv4Tuple(octets: readonly [number, number, number, number]): boolean {
-  const [a, b] = octets
-  if (a === 0) return true // 0.0.0.0/8
-  if (a === 10) return true // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 CGNAT
-  if (a === 127) return true // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true // 169.254.0.0/16 link-local & cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
-  if (a === 192 && b === 0 && octets[2] === 0) return true // 192.0.0.0/24
-  if (a === 192 && b === 0 && octets[2] === 2) return true // TEST-NET-1
-  if (a === 192 && b === 168) return true // 192.168.0.0/16
-  if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15
-  if (a === 198 && b === 51 && octets[2] === 100) return true // TEST-NET-2
-  if (a === 203 && b === 0 && octets[2] === 113) return true // TEST-NET-3
-  if (a >= 224) return true // multicast & reserved
-  return false
+export { isPublicIpAddress }
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308])
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'ip6-localhost',
+  'ip6-loopback',
+  'metadata.google.internal',
+  'metadata',
+  'instance-data',
+])
+
+export type BundleDnsLookupFn = (
+  hostname: string,
+) => Promise<Array<{ address: string; family: number }>>
+
+export interface ValidatedBundleTarget {
+  url: URL
+  hostname: string
+  port: number
+  pinnedAddress: string
+  pinnedFamily: 4 | 6
+  pinnedAddresses: ReadonlyArray<{ address: string; family: 4 | 6 }>
 }
 
-export function isPublicIpAddress(ipRaw: string): boolean {
-  const ip = ipRaw.trim().toLowerCase()
-  const family = isIP(ip)
-  if (family === 4) {
-    const parts = ip.split('.').map(Number)
-    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return false
-    }
-    return !isPrivateIpv4Tuple(parts as [number, number, number, number])
-  }
-  if (family === 6) {
-    const bare = ip.split('%')[0] ?? ip
-    if (bare === '::' || bare === '::1') return false
-    if (bare.startsWith('::ffff:')) {
-      const tail = bare.slice(7)
-      if (isIP(tail) === 4) {
-        return isPublicIpAddress(tail)
-      }
-      const hexParts = tail.split(':')
-      if (hexParts.length === 2) {
-        const hi = Number.parseInt(hexParts[0]!, 16)
-        const lo = Number.parseInt(hexParts[1]!, 16)
-        if (Number.isFinite(hi) && Number.isFinite(lo)) {
-          return !isPrivateIpv4Tuple([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff])
-        }
-      }
-      return false
-    }
-    if (/^fe[89ab]/i.test(bare)) return false // fe80::/10 link-local
-    if (/^f[cd]/i.test(bare)) return false // fc00::/7 unique local
-    if (/^ff/i.test(bare)) return false // ff00::/8 multicast
-    if (bare.startsWith('2001:db8:')) return false // documentation
-    return true
-  }
-  return false
-}
-
-export async function validateBundleUrlSafe(
+export async function resolveAndValidateBundleTarget(
   rawUrl: string,
-  lookupFn: (hostname: string) => Promise<Array<{ address: string; family: number }>> = (h) =>
-    dnsLookup(h, { all: true }),
-): Promise<URL> {
+  lookupFn: BundleDnsLookupFn = (h) => dnsLookup(h, { all: true, verbatim: true }),
+): Promise<ValidatedBundleTarget> {
   let parsed: URL
   try {
     parsed = new URL(rawUrl)
@@ -75,36 +48,190 @@ export async function validateBundleUrlSafe(
   if (parsed.username || parsed.password) {
     throw new Error('bundleRef URL must not contain embedded credentials')
   }
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const rawHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const hostname = rawHost.replace(/\.+$/, '')
   if (
     !hostname ||
-    hostname === 'localhost' ||
+    hostname.includes('%') ||
+    BLOCKED_HOSTNAMES.has(hostname) ||
     hostname.endsWith('.localhost') ||
     hostname.endsWith('.local') ||
     hostname.endsWith('.internal') ||
     hostname.endsWith('.localdomain')
   ) {
-    throw new Error(`Unsafe bundleRef hostname "${hostname}": local/internal hosts are blocked`)
+    throw new Error(`Unsafe bundleRef hostname "${hostname || rawHost}": local/internal hosts are blocked`)
   }
-  if (isIP(hostname) !== 0) {
+
+  const port = parsed.port ? Number(parsed.port) : 443
+  const literalFamily = isIP(hostname)
+  if (literalFamily === 4 || literalFamily === 6) {
     if (!isPublicIpAddress(hostname)) {
       throw new Error(`Unsafe bundleRef IP address "${hostname}": non-public IP is blocked`)
     }
-    return parsed
+    return {
+      url: parsed,
+      hostname,
+      port,
+      pinnedAddress: hostname,
+      pinnedFamily: literalFamily,
+      pinnedAddresses: [{ address: hostname, family: literalFamily }],
+    }
   }
 
   const resolved = await lookupFn(hostname)
   if (!Array.isArray(resolved) || resolved.length === 0) {
     throw new Error(`Unable to resolve bundleRef hostname "${hostname}"`)
   }
+
+  const ipv4List: Array<{ address: string; family: 4 | 6 }> = []
+  const ipv6List: Array<{ address: string; family: 4 | 6 }> = []
+  const seen = new Set<string>()
   for (const entry of resolved) {
-    if (!isPublicIpAddress(entry.address)) {
+    if (!entry || typeof entry.address !== 'string' || !isPublicIpAddress(entry.address)) {
       throw new Error(
-        `Unsafe bundleRef DNS resolution for "${hostname}": resolved non-public IP ${entry.address}`,
+        `Unsafe bundleRef DNS resolution for "${hostname}": resolved non-public IP ${entry?.address ?? 'unknown'}`,
       )
     }
+    const cleanAddr = entry.address.trim().replace(/^\[|\]$/g, '')
+    if (seen.has(cleanAddr)) continue
+    seen.add(cleanAddr)
+    const fam: 4 | 6 = isIP(cleanAddr) === 6 ? 6 : 4
+    if (fam === 4) ipv4List.push({ address: cleanAddr, family: 4 })
+    else ipv6List.push({ address: cleanAddr, family: 6 })
   }
-  return parsed
+
+  const ordered = [...ipv4List, ...ipv6List]
+  const chosen = ordered[0]!
+  return {
+    url: parsed,
+    hostname,
+    port,
+    pinnedAddress: chosen.address,
+    pinnedFamily: chosen.family,
+    pinnedAddresses: ordered,
+  }
+}
+
+export async function validateBundleUrlSafe(
+  rawUrl: string,
+  lookupFn: BundleDnsLookupFn = (h) => dnsLookup(h, { all: true, verbatim: true }),
+): Promise<URL> {
+  const target = await resolveAndValidateBundleTarget(rawUrl, lookupFn)
+  return target.url
+}
+
+export function createPinnedLookup(
+  connectAddress: string,
+  connectFamily: 4 | 6,
+): NonNullable<ClientRequestArgs['lookup']> {
+  return (_host, lookupOpts, cb) => {
+    const callback =
+      typeof lookupOpts === 'function'
+        ? lookupOpts
+        : (cb as (
+            err: NodeJS.ErrnoException | null,
+            address: string | Array<{ address: string; family: number }>,
+            family?: number,
+          ) => void)
+    const wantAll = typeof lookupOpts === 'object' && lookupOpts !== null && Boolean(lookupOpts.all)
+    if (wantAll) {
+      callback(null, [{ address: connectAddress, family: connectFamily }])
+    } else {
+      callback(null, connectAddress, connectFamily)
+    }
+  }
+}
+
+function fetchPinnedHttpsBundle(
+  target: ValidatedBundleTarget,
+  options: { timeoutMs: number; maxBytes: number; requestFn?: typeof https.request },
+): Promise<Uint8Array> {
+  const requestFn = options.requestFn ?? https.request
+  return new Promise<Uint8Array>((resolve, reject) => {
+    let settled = false
+    const doneErr = (err: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    }
+    const doneOk = (bytes: Uint8Array) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(bytes)
+    }
+
+    const req = requestFn(
+      {
+        protocol: 'https:',
+        hostname: target.hostname,
+        port: target.port,
+        path: `${target.url.pathname}${target.url.search}`,
+        method: 'GET',
+        agent: false, // Never inherit globalAgent keep-alive or ambient HTTP proxy
+        lookup: createPinnedLookup(target.pinnedAddress, target.pinnedFamily),
+        ...(isIP(target.hostname) === 0 ? { servername: target.hostname } : {}),
+        headers: {
+          Host: target.url.host,
+          Connection: 'close',
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0
+        if (REDIRECT_STATUS_CODES.has(status)) {
+          res.destroy()
+          req.destroy()
+          doneErr(new Error(`bundleRef redirect blocked (HTTP ${status})`))
+          return
+        }
+        if (status < 200 || status >= 300) {
+          res.destroy()
+          req.destroy()
+          doneErr(new Error(`bundleRef fetch failed with HTTP ${status}`))
+          return
+        }
+        const rawLen = res.headers['content-length']
+        const declared = Number(Array.isArray(rawLen) ? rawLen[0] : rawLen)
+        if (Number.isFinite(declared) && declared > options.maxBytes) {
+          res.destroy()
+          req.destroy()
+          doneErr(
+            new Error(`bundleRef payload exceeds ${options.maxBytes} bytes (Content-Length=${declared})`),
+          )
+          return
+        }
+
+        const chunks: Buffer[] = []
+        let total = 0
+        res.on('data', (chunk: Buffer | string) => {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+          total += buf.byteLength
+          if (total > options.maxBytes) {
+            res.destroy()
+            req.destroy()
+            doneErr(new Error(`bundleRef payload exceeds ${options.maxBytes} bytes`))
+            return
+          }
+          chunks.push(buf)
+        })
+        res.on('error', (err) => doneErr(err instanceof Error ? err : new Error(String(err))))
+        res.on('end', () => {
+          const combined = Buffer.concat(chunks, total)
+          doneOk(new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength))
+        })
+      },
+    )
+
+    const timer = setTimeout(() => {
+      req.destroy()
+      doneErr(new Error(`bundleRef fetch timed out after ${options.timeoutMs}ms`))
+    }, options.timeoutMs)
+    timer.unref?.()
+
+    req.on('error', (err) => doneErr(err instanceof Error ? err : new Error(String(err))))
+    req.end()
+  })
 }
 
 function normalizeSha256Checksum(raw: string): string {
@@ -115,12 +242,54 @@ function normalizeSha256Checksum(raw: string): string {
   return cleaned
 }
 
+async function readFetchResponseBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+  if (!response.ok) {
+    throw new Error(`bundleRef fetch failed with HTTP ${response.status}`)
+  }
+  const contentLengthHeader = response.headers.get('content-length')
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`bundleRef payload exceeds ${maxBytes} bytes (Content-Length=${declared})`)
+    }
+  }
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer())
+    if (buf.byteLength > maxBytes) throw new Error(`bundleRef payload exceeds ${maxBytes} bytes`)
+    return buf
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        total += value.byteLength
+        if (total > maxBytes) throw new Error(`bundleRef payload exceeds ${maxBytes} bytes`)
+        chunks.push(value)
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const c of chunks) {
+    merged.set(c, offset)
+    offset += c.byteLength
+  }
+  return merged
+}
+
 export async function fetchVerifiedBundleInstructions(input: {
   bundleRef?: string | null
   instructionsMarkdown?: string | null
   checksum?: string | null
   fetchImpl?: typeof fetch
-  lookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>
+  lookupFn?: BundleDnsLookupFn
+  requestFn?: typeof https.request
 }): Promise<{ markdown: string; sha256: string; source: 'inline' | 'bundleRef' } | null> {
   const expectedChecksum = input.checksum ? normalizeSha256Checksum(input.checksum) : null
 
@@ -144,66 +313,28 @@ export async function fetchVerifiedBundleInstructions(input: {
     return null
   }
 
-  const safeUrl = await validateBundleUrlSafe(input.bundleRef, input.lookupFn)
-  const fetchImpl = input.fetchImpl ?? globalThis.fetch
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 15_000)
-  timer.unref()
-
+  const target = await resolveAndValidateBundleTarget(input.bundleRef, input.lookupFn)
   let bytes: Uint8Array
-  try {
-    const response = await fetchImpl(safeUrl.toString(), {
-      method: 'GET',
-      redirect: 'error',
-      signal: controller.signal,
+  if (input.fetchImpl) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15_000)
+    timer.unref?.()
+    try {
+      const response = await input.fetchImpl(target.url.toString(), {
+        method: 'GET',
+        redirect: 'error',
+        signal: controller.signal,
+      })
+      bytes = await readFetchResponseBytes(response, MAX_PROFILE_BUNDLE_BYTES)
+    } finally {
+      clearTimeout(timer)
+    }
+  } else {
+    bytes = await fetchPinnedHttpsBundle(target, {
+      timeoutMs: 15_000,
+      maxBytes: MAX_PROFILE_BUNDLE_BYTES,
+      requestFn: input.requestFn,
     })
-    if (!response.ok) {
-      throw new Error(`bundleRef fetch failed with HTTP ${response.status}`)
-    }
-    const contentLengthHeader = response.headers.get('content-length')
-    if (contentLengthHeader) {
-      const declared = Number(contentLengthHeader)
-      if (Number.isFinite(declared) && declared > MAX_PROFILE_BUNDLE_BYTES) {
-        throw new Error(
-          `bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes (Content-Length=${declared})`,
-        )
-      }
-    }
-    if (!response.body) {
-      const buf = new Uint8Array(await response.arrayBuffer())
-      if (buf.byteLength > MAX_PROFILE_BUNDLE_BYTES) {
-        throw new Error(`bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes`)
-      }
-      bytes = buf
-    } else {
-      const reader = response.body.getReader()
-      const chunks: Uint8Array[] = []
-      let total = 0
-      try {
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          if (value) {
-            total += value.byteLength
-            if (total > MAX_PROFILE_BUNDLE_BYTES) {
-              throw new Error(`bundleRef payload exceeds ${MAX_PROFILE_BUNDLE_BYTES} bytes`)
-            }
-            chunks.push(value)
-          }
-        }
-      } finally {
-        reader.releaseLock()
-      }
-      const merged = new Uint8Array(total)
-      let offset = 0
-      for (const c of chunks) {
-        merged.set(c, offset)
-        offset += c.byteLength
-      }
-      bytes = merged
-    }
-  } finally {
-    clearTimeout(timer)
   }
 
   const actualSha256 = createHash('sha256').update(bytes).digest('hex')
@@ -216,4 +347,3 @@ export async function fetchVerifiedBundleInstructions(input: {
   const markdown = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
   return { markdown, sha256: actualSha256, source: 'bundleRef' }
 }
-
