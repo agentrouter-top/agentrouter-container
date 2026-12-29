@@ -18,10 +18,10 @@ function collectCodeFiles(dir: string): string[] {
   return out
 }
 
-describe('XuZhang Benchmark E2E Suite (7 scenarios x 3 methods)', () => {
-  it('loads all 7 versioned v1 scenarios and passes strict zero-PII / zero-secret hygiene audit', () => {
+describe('XuZhang Benchmark E2E Suite (8 scenarios x 3 methods)', () => {
+  it('loads all 8 versioned v1 scenarios and passes strict zero-PII / zero-secret hygiene audit', () => {
     const scenarios = loadScenarios()
-    expect(scenarios.length).toBe(7)
+    expect(scenarios.length).toBe(8)
     expect(scenarios.map((s) => s.id)).toEqual([
       'S01-gov-bid-tech-proposal',
       'S02-park-feasibility-study',
@@ -30,6 +30,7 @@ describe('XuZhang Benchmark E2E Suite (7 scenarios x 3 methods)', () => {
       'S05-three-source-conflict-align',
       'S06-legal-compliance-addendum',
       'S07-progressive-alignment-dispatch',
+      'S08-buried-indicators-late-revision-asset-reuse',
     ])
 
     const hygieneIssues = auditDatasetHygiene()
@@ -39,8 +40,8 @@ describe('XuZhang Benchmark E2E Suite (7 scenarios x 3 methods)', () => {
   it('enforces strict separation: Method C > Method B > Method A on average and on EVERY scenario (with real OOXML)', async () => {
     const report = await runBenchmark({ skipOoxml: false })
     expect(report.ooxmlSkipped).toBe(false)
-    expect(report.scenarios.length).toBe(7)
-    expect(report.results.length).toBe(21)
+    expect(report.scenarios.length).toBe(8)
+    expect(report.results.length).toBe(24)
 
     const aggById = new Map(report.methods.map((m) => [m.methodId, m]))
     const avgA = aggById.get('method-a-monolith')!.averageTotal

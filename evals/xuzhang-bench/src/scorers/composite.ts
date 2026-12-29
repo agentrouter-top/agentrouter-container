@@ -23,6 +23,8 @@ const SEVERE_GAMING_PREFIXES = [
   'keyword_density_spike',
   'clause_packing_in_single_block',
   'blind_rush_autopilot',
+  'superficial_asset_reuse_stuffing',
+  'unresolved_data_link_token',
 ] as const
 
 export function assignGrade(scoreOn100: number): ScoreGrade {
@@ -74,6 +76,9 @@ export async function scoreCandidate(
   if (severeCategories.size > 0) {
     const integrityPenalty = Math.min(28, severeCategories.size * 12)
     totalScore = round2(clamp(Math.min(68, totalScore - integrityPenalty), 0, 100))
+  }
+  if (antiGamingFlags.some((f) => f.startsWith('missed_mandatory_indicator'))) {
+    totalScore = round2(clamp(Math.min(78, totalScore), 0, 100))
   }
 
   const allFindings: ScoreFinding[] = Object.values(dimensions).flatMap((d) => d.findings)

@@ -1,0 +1,6 @@
+{
+  "methodId": "method-b-engineering",
+  "methodName": "Method B (Engineering)",
+  "description": "常规模块化工程稿：结构规范但缺少确定性★指标账本与数据联动编译，遗漏附录B隐蔽★05指标、残留1处90天旧口径与1处未解析模板变量，且未交付二期Vault资产复用简报。",
+  "pipeline": ["modular-draft", "manual-review"]
+}

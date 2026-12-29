@@ -101,6 +101,50 @@ export interface ProgressiveAlignmentSpec {
   requireTradeoffMatrix?: boolean
 }
 
+export interface BuriedIndicatorSpec {
+  reqId: string
+  sourcePageRef: string
+  mandatory: boolean
+  weight?: number
+  title: string
+  ownerModuleHint: string
+  topicTerms: string[]
+  minTopicMatches?: number
+  evidencePatterns: string[]
+  minEvidenceMatches?: number
+  requireDeviationRow?: boolean
+}
+
+export interface LateRevisionMetricSpec {
+  id: string
+  label: string
+  revisedValuePattern: string
+  stalePatterns: string[]
+  requiredSectionHints: string[]
+  minSyncedSections: number
+}
+
+export interface LateRevisionSyncSpec {
+  revisionNote: string
+  syncedMetrics: LateRevisionMetricSpec[]
+  forbidUnresolvedLinkTokens?: boolean
+}
+
+export interface AssetReuseSkillPattern {
+  id: string
+  label: string
+  pattern: string
+}
+
+export interface AssetReuseSpec {
+  secondaryDocPattern: string
+  vaultAssetPaths: string[]
+  minAssetPathMatches?: number
+  requiredSkillPatterns: AssetReuseSkillPattern[]
+  minSecondaryDocCjk?: number
+  requireConsistentSchemaTable?: boolean
+}
+
 export interface OoxmlExpectations {
   preset?: DocBuildPreset
   minHeadings: number
@@ -127,6 +171,9 @@ export interface BenchmarkScenario {
   personaRedlineChecks?: PersonaRedlineCheck[]
   docCiConfig: DocCiFileConfig
   progressiveAlignment?: ProgressiveAlignmentSpec
+  buriedIndicators?: BuriedIndicatorSpec[]
+  lateRevisionSync?: LateRevisionSyncSpec
+  assetReuse?: AssetReuseSpec
   mandatoryClauses: MandatoryClauseSpec[]
   ooxmlExpectations: OoxmlExpectations
 }

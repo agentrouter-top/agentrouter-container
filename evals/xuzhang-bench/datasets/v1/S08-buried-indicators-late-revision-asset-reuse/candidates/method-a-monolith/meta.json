@@ -1,0 +1,6 @@
+{
+  "methodId": "method-a-monolith",
+  "methodName": "Method A (Monolith)",
+  "description": "单次生成通稿：遗漏附录3项★废标指标、后期降价压工期后残留620万元/90天/12人旧口径、预算表算术错账、含AI套话且无二期资产复用文档。",
+  "pipeline": ["single-shot-llm"]
+}
