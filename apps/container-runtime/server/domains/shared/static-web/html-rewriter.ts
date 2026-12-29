@@ -21,6 +21,15 @@ interface CachedIndexHtml extends CachedCompressedPayload {
 
 const indexHtmlCache = new BoundedLruCache<string, CachedIndexHtml>(32)
 
+function escapeHtmlText(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+}
+
 export async function serveIndexHtml(
   realWebDir: string,
   realHtmlPath: string,
@@ -28,6 +37,7 @@ export async function serveIndexHtml(
   req: IncomingMessage,
   res: ServerResponse,
   isShareRoute = false,
+  pageTitle?: string | null,
 ): Promise<void> {
   let htmlStat: Awaited<ReturnType<typeof stat>>
   let rawHtml: string
@@ -76,10 +86,15 @@ export async function serveIndexHtml(
     }
   }
 
-  const cacheKey = `${realHtmlPath}|${htmlStat.mtimeMs}|${htmlStat.size}|${stylesToken}|${sheetCssToken}|${appHref}|${isBundledApp ? '1' : '0'}`
+  const cleanTitle = pageTitle?.trim() || ''
+  const cacheKey = `${realHtmlPath}|${htmlStat.mtimeMs}|${htmlStat.size}|${stylesToken}|${sheetCssToken}|${appHref}|${isBundledApp ? '1' : '0'}|${cleanTitle}`
   let cached = indexHtmlCache.get(realHtmlPath)
   if (!cached || cached.key !== cacheKey) {
     let rewritten = rawHtml
+    if (cleanTitle) {
+      const safeTitle = escapeHtmlText(cleanTitle)
+      rewritten = rewritten.replace(/<title>[^<]*<\/title>/i, () => `<title>${safeTitle}</title>`)
+    }
     if (stylesToken) {
       rewritten = rewritten.replace(
         /(<link\b[^>]*\bhref=)(["'])\/styles\.css\2([^>]*>)/i,

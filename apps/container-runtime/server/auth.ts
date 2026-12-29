@@ -4,7 +4,9 @@ import type { AuthMode, OidcConfig } from './config.ts'
 import { OidcClient } from './domains/auth/oidc-client.ts'
 import {
   DEFAULT_SESSION_TTL_SEC,
+  RevokedSidStore,
   SESSION_COOKIE_NAME,
+  SHARED_SIGNIN_HINT_COOKIE_NAME,
   buildAuthCookieHeader,
   extractBearerToken,
   hashPassword,
@@ -44,6 +46,7 @@ export class AuthService {
   private readonly sessionSecret: string
   private readonly cookieSecure: boolean
   private readonly oidcClient: OidcClient
+  private readonly revokedSids = new RevokedSidStore()
 
   constructor(options: {
     authMode: AuthMode
@@ -84,7 +87,8 @@ export class AuthService {
       fetchImpl: options.oidcFetchImpl,
       fetchTimeoutMs: options.oidcFetchTimeoutMs,
       proxyTrustOptions: options.proxyTrustOptions,
-      createSessionCookieHeader: (sub, name) => this.createSessionCookieHeader(sub, name),
+      createSessionCookieHeader: (sub, name, sid) =>
+        this.createSessionCookieHeader(sub, name, DEFAULT_SESSION_TTL_SEC, sid),
     })
   }
 
@@ -297,7 +301,7 @@ export class AuthService {
 
     const cookies = parseCookies(req.headers.cookie)
     const session = verifyToken<SessionPayload>(cookies[SESSION_COOKIE_NAME], this.sessionSecret)
-    if (session?.sub) {
+    if (session?.sub && (!session.sid || !this.isSidRevoked(session.sid))) {
       return {
         subject: session.sub,
         name: session.name ?? session.sub,
@@ -332,11 +336,13 @@ export class AuthService {
     subject: string,
     name?: string | null,
     ttlSec = DEFAULT_SESSION_TTL_SEC,
+    sid?: string | null,
   ): string {
     const now = Math.floor(Date.now() / 1000)
     const payload: SessionPayload = {
       sub: subject,
       name: name?.trim() || subject,
+      ...(sid ? { sid } : {}),
       iat: now,
       exp: now + ttlSec,
     }
@@ -352,7 +358,23 @@ export class AuthService {
     return this.oidcClient.getOidcLoginUrl()
   }
 
-  async verifyOidcJwt(token: string): Promise<{ subject: string; name: string | null }> {
+  getSigninInterfaceUrl(): string | null {
+    return this.oidcClient.getSigninInterfaceUrl()
+  }
+
+  hasSharedSigninHint(req: IncomingMessage): boolean {
+    return parseCookies(req.headers.cookie)[SHARED_SIGNIN_HINT_COOKIE_NAME] === '1'
+  }
+
+  revokeSessionId(sid: string, ttlSec = DEFAULT_SESSION_TTL_SEC): void {
+    this.revokedSids.revoke(sid, ttlSec)
+  }
+
+  isSidRevoked(sid: string): boolean {
+    return this.revokedSids.isRevoked(sid)
+  }
+
+  async verifyOidcJwt(token: string): Promise<{ subject: string; name: string | null; sid: string | null }> {
     return this.oidcClient.verifyOidcJwt(token)
   }
 
@@ -367,11 +389,24 @@ export class AuthService {
     return this.oidcClient.buildOidcLoginRedirect(req, returnTo)
   }
 
+  async startOidcAuthRequest(
+    req: IncomingMessage,
+    options?: { returnTo?: string | null; fresh?: boolean; prompt?: string | null; maxAge?: number | null },
+  ): Promise<{ authRequest: string; signinInterfaceUrl: string; setCookie: string; returnTo: string }> {
+    return this.oidcClient.startOidcAuthRequest(req, options)
+  }
+
   async handleOidcCallback(
     req: IncomingMessage,
     code: string,
     state: string,
-  ): Promise<{ setCookies: string[]; returnTo: string }> {
+  ): Promise<{ setCookies: string[]; returnTo: string; subject: string; name: string | null; sid: string | null }> {
     return this.oidcClient.handleOidcCallback(req, code, state)
+  }
+
+  async handleOidcBackchannelLogout(logoutToken: string): Promise<{ sid: string | null; sub: string | null }> {
+    const verified = await this.oidcClient.verifyBackchannelLogoutToken(logoutToken)
+    if (verified.sid) this.revokeSessionId(verified.sid)
+    return verified
   }
 }

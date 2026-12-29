@@ -34,6 +34,7 @@ export async function serveStaticWeb(
   headOnly: boolean,
   req: IncomingMessage,
   res: ServerResponse,
+  pageTitle?: string | null,
 ): Promise<void> {
   let decodedRaw: string
   let decodedPath: string
@@ -146,7 +147,7 @@ export async function serveStaticWeb(
 
   // 4. Rewritten + gzipped `index.html`
   if (effectiveRel === 'index.html') {
-    await serveIndexHtml(realWebDir, resolvedFilePath, headOnly, req, res, isSpaShareRoute)
+    await serveIndexHtml(realWebDir, resolvedFilePath, headOnly, req, res, isSpaShareRoute, pageTitle)
     return
   }
 

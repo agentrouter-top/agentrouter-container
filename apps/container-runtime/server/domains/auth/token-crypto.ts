@@ -9,6 +9,7 @@ const scryptAsync = promisify(scrypt)
 
 export const SESSION_COOKIE_NAME = 'ar_session'
 export const OIDC_TX_COOKIE_NAME = 'ar_oidc_tx'
+export const SHARED_SIGNIN_HINT_COOKIE_NAME = '__Secure-agentrouter-signed-in'
 export const DEFAULT_SESSION_TTL_SEC = 60 * 60 * 24 * 7 // 7 days
 
 export interface CustomerIdentity {
@@ -27,6 +28,7 @@ export interface OperatorPrincipal {
 export interface SessionPayload {
   sub: string
   name: string | null
+  sid?: string | null
   iat: number
   exp: number
 }
@@ -157,4 +159,36 @@ export function buildAuthCookieHeader(
   ]
   if (cookieSecure) parts.push('Secure')
   return parts.join('; ')
+}
+
+export class RevokedSidStore {
+  private readonly entries = new Map<string, number>()
+  private readonly maxEntries: number
+
+  constructor(maxEntries = 10_000) {
+    this.maxEntries = maxEntries
+  }
+
+  revoke(sid: string, ttlSec = DEFAULT_SESSION_TTL_SEC): void {
+    const clean = sid.trim()
+    if (!clean) return
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (this.entries.size >= this.maxEntries) {
+      for (const [key, exp] of this.entries) {
+        if (exp <= nowSec || this.entries.size >= this.maxEntries) this.entries.delete(key)
+        if (this.entries.size < this.maxEntries) break
+      }
+    }
+    this.entries.set(clean, nowSec + Math.max(60, ttlSec))
+  }
+
+  isRevoked(sid: string): boolean {
+    const exp = this.entries.get(sid)
+    if (exp === undefined) return false
+    if (exp <= Math.floor(Date.now() / 1000)) {
+      this.entries.delete(sid)
+      return false
+    }
+    return true
+  }
 }
