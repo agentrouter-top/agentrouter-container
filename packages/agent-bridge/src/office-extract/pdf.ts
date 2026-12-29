@@ -145,6 +145,87 @@ function extractOutlines(doc: ParsedPdfDocument): PdfOutlineItem[] {
   return items
 }
 
+function extractBalancedDictAt(
+  src: string,
+  start: number,
+): { dict: string; nextPos: number } | null {
+  if (src[start] !== '<' || src[start + 1] !== '<') return null
+  let depth = 0
+  let i = start
+  while (i < src.length) {
+    const ch = src[i]!
+    if (ch === '(') {
+      i += 1
+      let pDepth = 1
+      while (i < src.length && pDepth > 0) {
+        if (src[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (src[i] === '(') pDepth += 1
+        else if (src[i] === ')') pDepth -= 1
+        i += 1
+      }
+      continue
+    }
+    if (ch === '<' && src[i + 1] === '<') {
+      depth += 1
+      i += 2
+      continue
+    }
+    if (ch === '>' && src[i + 1] === '>') {
+      depth -= 1
+      i += 2
+      if (depth === 0) return { dict: src.slice(start, i), nextPos: i }
+      continue
+    }
+    i += 1
+  }
+  return null
+}
+
+function parseTopLevelFontDicts(
+  fontSub: string,
+  objects: ReadonlyMap<number, PdfIndirectObject>,
+): Array<{ fontName: string; fontDict: string }> {
+  const trimmed = fontSub.trim()
+  const inner =
+    trimmed.startsWith('<<') && trimmed.endsWith('>>')
+      ? trimmed.slice(2, -2)
+      : trimmed
+  const results: Array<{ fontName: string; fontDict: string }> = []
+  let i = 0
+  while (i < inner.length) {
+    while (i < inner.length && /\s/.test(inner[i]!)) i += 1
+    if (i >= inner.length) break
+    if (inner[i] !== '/') {
+      i += 1
+      continue
+    }
+    const nameMatch = /^\/([A-Za-z0-9_.-]+)\s*/.exec(inner.slice(i))
+    if (!nameMatch) {
+      i += 1
+      continue
+    }
+    const fontName = nameMatch[1]!
+    i += nameMatch[0].length
+    if (inner[i] === '<' && inner[i + 1] === '<') {
+      const inline = extractBalancedDictAt(inner, i)
+      if (!inline) break
+      results.push({ fontName, fontDict: inline.dict })
+      i = inline.nextPos
+      continue
+    }
+    const refMatch = /^(\d+)\s+\d+\s+R\b/.exec(inner.slice(i))
+    if (refMatch) {
+      const fontObj = objects.get(parseInt(refMatch[1]!, 10))
+      if (fontObj) results.push({ fontName, fontDict: fontObj.dict })
+      i += refMatch[0].length
+    }
+  }
+  return results
+}
+
 function loadPageFonts(
   resourcesDict: string | null,
   objects: ReadonlyMap<number, PdfIndirectObject>,
@@ -155,13 +236,8 @@ function loadPageFonts(
   const fontSub = extractSubDict(resourcesDict, 'Font', objects)
   if (!fontSub) return fontMap
 
-  const refRe = /\/([A-Za-z0-9_.-]+)\s+(\d+)\s+\d+\s+R\b/g
-  let m: RegExpExecArray | null
-  while ((m = refRe.exec(fontSub)) !== null) {
-    const fontName = m[1]!
-    const fontObj = objects.get(parseInt(m[2]!, 10))
-    if (!fontObj) continue
-    const toUniRef = extractIndirectRef(fontObj.dict, 'ToUnicode')
+  for (const { fontName, fontDict } of parseTopLevelFontDicts(fontSub, objects)) {
+    const toUniRef = extractIndirectRef(fontDict, 'ToUnicode')
     if (toUniRef === null) continue
     let cmap = cmapCache.get(toUniRef)
     if (!cmap) {

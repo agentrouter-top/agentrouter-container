@@ -1,11 +1,12 @@
 // Surgical WordprocessingML (.docx) `<w:tbl>` table patcher:
-// - Locates tables by 0-based `tableIndex` or `anchorText`
+// - Locates tables by 0-based `tableIndex` (aligned 1-to-1 in pre-order with `office_extract`) or `anchorText`
 // - Updates cell text while preserving `<w:tcPr>` (borders/shading/widths), `<w:pPr>`, and first `<w:rPr>`
-// - Appends rows by deep-cloning the last body `<w:tr>` via `cloneXmlElement` so template styling matches 100%
+// - Appends rows preserving full column count even after merged rows (`<w:gridSpan>`) and stripping `<w:vMerge/>`
 import {
   childElements,
   cloneXmlElement,
   firstChildElement,
+  getAttr,
   setAttr,
   walkElements,
   xmlLocalName,
@@ -35,8 +36,9 @@ export interface DocxTablePatchReport {
 }
 
 function collectAllTables(docRoot: XmlElement): XmlElement[] {
+  const bodyEl = firstChildElement(docRoot, 'body') ?? docRoot
   const tables: XmlElement[] = []
-  walkElements(docRoot, (el) => {
+  walkElements(bodyEl, (el) => {
     if (xmlLocalName(el.name) === 'tbl') tables.push(el)
   })
   return tables
@@ -124,12 +126,87 @@ export function setTableCellTextPreservingStyle(tcEl: XmlElement, text: string):
   ]
 }
 
+function isHeaderRow(trEl: XmlElement): boolean {
+  const trPr = firstChildElement(trEl, 'trPr')
+  return Boolean(trPr && firstChildElement(trPr, 'tblHeader'))
+}
+
 function stripTblHeaderFlag(trEl: XmlElement): void {
   const trPr = firstChildElement(trEl, 'trPr')
   if (!trPr) return
   trPr.children = trPr.children.filter(
     (ch) => !(ch.kind === 'element' && xmlLocalName(ch.name) === 'tblHeader'),
   )
+}
+
+function rowHasHorizontalMerge(trEl: XmlElement): boolean {
+  for (const tcEl of childElements(trEl, 'tc')) {
+    const tcPr = firstChildElement(tcEl, 'tcPr')
+    const gridSpan = tcPr ? firstChildElement(tcPr, 'gridSpan') : undefined
+    const val = gridSpan ? parseInt(getAttr(gridSpan, 'val') ?? '1', 10) : 1
+    if (Number.isFinite(val) && val > 1) return true
+  }
+  return false
+}
+
+function stripCellMergeFlags(tcEl: XmlElement): void {
+  const tcPr = firstChildElement(tcEl, 'tcPr')
+  if (!tcPr) return
+  tcPr.children = tcPr.children.filter((ch) => {
+    if (ch.kind !== 'element') return true
+    const local = xmlLocalName(ch.name)
+    return local !== 'vMerge' && local !== 'gridSpan'
+  })
+}
+
+function inferTableBaseColumnCount(tblEl: XmlElement, rows: readonly XmlElement[]): number {
+  const tblGrid = firstChildElement(tblEl, 'tblGrid')
+  const gridCols = tblGrid ? childElements(tblGrid, 'gridCol').length : 0
+  let maxPhysicalCells = 0
+  for (const row of rows) {
+    const count = childElements(row, 'tc').length
+    if (count > maxPhysicalCells) maxPhysicalCells = count
+  }
+  return Math.max(gridCols, maxPhysicalCells)
+}
+
+function pickAppendTemplateRow(
+  existingRows: readonly XmlElement[],
+  requiredCols: number,
+): XmlElement {
+  // 1. Prefer the last non-header body row with full unmerged columns
+  for (let i = existingRows.length - 1; i >= 0; i -= 1) {
+    const row = existingRows[i]!
+    if (isHeaderRow(row)) continue
+    if (childElements(row, 'tc').length >= requiredCols && !rowHasHorizontalMerge(row)) {
+      return row
+    }
+  }
+  // 2. Next prefer any row (even header) with full unmerged columns
+  for (let i = existingRows.length - 1; i >= 0; i -= 1) {
+    const row = existingRows[i]!
+    if (childElements(row, 'tc').length >= requiredCols && !rowHasHorizontalMerge(row)) {
+      return row
+    }
+  }
+  // 3. Fallback: pick the last body row with the maximum cell count (or overall last max-cell row)
+  let bestBody: XmlElement | null = null
+  let bestBodyCells = -1
+  let bestAny: XmlElement = existingRows[existingRows.length - 1]!
+  let bestAnyCells = -1
+  for (let i = existingRows.length - 1; i >= 0; i -= 1) {
+    const row = existingRows[i]!
+    const cellCount = childElements(row, 'tc').length
+    if (cellCount > bestAnyCells) {
+      bestAny = row
+      bestAnyCells = cellCount
+    }
+    if (!isHeaderRow(row) && cellCount > bestBodyCells) {
+      bestBody = row
+      bestBodyCells = cellCount
+    }
+  }
+  return bestBody ?? bestAny
 }
 
 export function applyDocxTablePatches(
@@ -191,11 +268,23 @@ export function applyDocxTablePatches(
       if (existingRows.length === 0) {
         throw new Error(`Cannot appendRows to empty table #${targetIdx} (no template row to clone)`)
       }
-      const templateRow = existingRows[existingRows.length - 1]!
+      const baseCols = inferTableBaseColumnCount(tblEl, existingRows)
       for (const rowValues of patch.appendRows) {
+        const requiredCols = Math.max(baseCols, rowValues.length)
+        const templateRow = pickAppendTemplateRow(existingRows, requiredCols)
         const clonedRow = cloneXmlElement(templateRow)
         stripTblHeaderFlag(clonedRow)
         const cells = childElements(clonedRow, 'tc')
+        for (const cell of cells) {
+          stripCellMergeFlags(cell)
+        }
+        // Pad cells cleanly when every existing row was horizontally merged (`<w:gridSpan>`)
+        while (cells.length < requiredCols && cells.length > 0) {
+          const clonedCell = cloneXmlElement(cells[cells.length - 1]!)
+          stripCellMergeFlags(clonedCell)
+          clonedRow.children.push(clonedCell)
+          cells.push(clonedCell)
+        }
         for (let c = 0; c < cells.length; c += 1) {
           setTableCellTextPreservingStyle(cells[c]!, rowValues[c] ?? '')
         }

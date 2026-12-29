@@ -1,6 +1,7 @@
 // Zero-Python structured .docx extractor built on pure-TypeScript OOXML ZIP/XML helpers.
-// Extracts heading outline (English + Chinese + outlineLvl), paginated paragraphs, tables with
-// merged-cell flags, review comments, headers/footers, and media inventory under a strict char budget.
+// Extracts heading outline (English + Chinese + outlineLvl), paginated paragraphs, tables (including
+// nested tables in exact pre-order aligned 1-to-1 with `docx-patch`), review comments, footnotes/endnotes,
+// headers/footers, and media inventory under a strict char budget.
 import {
   childElements,
   firstChildElement,
@@ -12,11 +13,23 @@ import {
   type XmlElement,
 } from '../ooxml-zip-xml.ts'
 import {
+  extractDocxHeadersFooters,
+  parseDocxComments,
+  parseDocxFootnotes,
+  parseDocxTable,
+  type DocxCommentItem,
+  type DocxFootnoteItem,
+  type DocxHeaderFooterItem,
+  type DocxTableItem,
+} from './docx-parts.ts'
+import {
   buildEntryMap,
   createCharBudget,
   extractParagraphXmlText,
   type OfficeExtractInput,
 } from './shared.ts'
+
+export type { DocxCommentItem, DocxFootnoteItem, DocxHeaderFooterItem, DocxTableItem } from './docx-parts.ts'
 
 export interface DocxOutlineItem {
   index: number
@@ -32,28 +45,6 @@ export interface DocxParagraphItem {
   headingLevel: number | null
 }
 
-export interface DocxTableItem {
-  tableIndex: number
-  rowCount: number
-  colCount: number
-  headers: string[]
-  rows: string[][]
-  hasMergedCells: boolean
-  rowsTruncated: boolean
-}
-
-export interface DocxCommentItem {
-  id: string
-  author: string
-  date: string
-  text: string
-}
-
-export interface DocxHeaderFooterItem {
-  part: string
-  text: string
-}
-
 export interface DocxMediaFileItem {
   path: string
   sizeBytes: number
@@ -67,12 +58,14 @@ export interface DocxExtractResult {
   paragraphs: DocxParagraphItem[]
   tables: DocxTableItem[]
   comments: DocxCommentItem[]
+  footnotes: DocxFootnoteItem[]
   headersFooters: DocxHeaderFooterItem[]
   mediaFiles: DocxMediaFileItem[]
   stats: {
     paragraphCount: number
     tableCount: number
     commentCount: number
+    footnoteCount: number
     charCount: number
   }
   pagination: {
@@ -168,80 +161,6 @@ function resolveHeadingLevel(
   return { styleId, headingLevel: null }
 }
 
-function parseDocxComments(commentsBuf: Buffer | undefined): DocxCommentItem[] {
-  if (!commentsBuf) return []
-  const out: DocxCommentItem[] = []
-  try {
-    const root = parseXmlDocument(commentsBuf.toString('utf8'))
-    for (const cEl of childElements(root, 'comment')) {
-      const id = getAttr(cEl, 'id') ?? ''
-      const author = getAttr(cEl, 'author') ?? ''
-      const date = getAttr(cEl, 'date') ?? ''
-      const lines: string[] = []
-      for (const pEl of childElements(cEl, 'p')) {
-        lines.push(extractParagraphXmlText(pEl))
-      }
-      out.push({ id, author, date, text: lines.join('\n').trim() })
-    }
-  } catch {
-    // Skip malformed comments.xml cleanly.
-  }
-  return out
-}
-
-function parseDocxTable(
-  tblEl: XmlElement,
-  tableIndex: number,
-  maxTableRows: number,
-  outlineOnly: boolean,
-): { table: DocxTableItem; totalChars: number } {
-  const trList = childElements(tblEl, 'tr')
-  let colCount = 0
-  let hasMergedCells = false
-  let totalChars = 0
-  const allRows: string[][] = []
-
-  for (const trEl of trList) {
-    const rowCells: string[] = []
-    for (const tcEl of childElements(trEl, 'tc')) {
-      const tcPr = firstChildElement(tcEl, 'tcPr')
-      if (tcPr) {
-        const gridSpan = firstChildElement(tcPr, 'gridSpan')
-        const spanVal = gridSpan ? parseInt(getAttr(gridSpan, 'val') ?? '1', 10) : 1
-        if (spanVal > 1) hasMergedCells = true
-        if (firstChildElement(tcPr, 'vMerge')) hasMergedCells = true
-      }
-      const pLines: string[] = []
-      for (const pEl of childElements(tcEl, 'p')) {
-        pLines.push(extractParagraphXmlText(pEl))
-      }
-      const cellText = pLines.join('\n').trim()
-      totalChars += cellText.length
-      rowCells.push(cellText)
-    }
-    if (rowCells.length > colCount) colCount = rowCells.length
-    allRows.push(rowCells)
-  }
-
-  const headers = allRows[0] ?? []
-  const dataRows = allRows.slice(1)
-  const limitedRows = outlineOnly ? [] : dataRows.slice(0, maxTableRows)
-  const rowsTruncated = !outlineOnly && dataRows.length > maxTableRows
-
-  return {
-    table: {
-      tableIndex,
-      rowCount: allRows.length,
-      colCount,
-      headers,
-      rows: limitedRows,
-      hasMergedCells,
-      rowsTruncated,
-    },
-    totalChars,
-  }
-}
-
 function collectBodyElements(bodyEl: XmlElement): {
   paragraphs: XmlElement[]
   tables: XmlElement[]
@@ -249,22 +168,27 @@ function collectBodyElements(bodyEl: XmlElement): {
   const paragraphs: XmlElement[] = []
   const tables: XmlElement[] = []
 
-  const scan = (container: XmlElement): void => {
+  // Collect top-level body paragraphs (including inside `<w:sdt>/<w:sdtContent>`)
+  const scanBodyParagraphs = (container: XmlElement): void => {
     for (const ch of container.children) {
       if (ch.kind !== 'element') continue
       const local = xmlLocalName(ch.name)
       if (local === 'p') {
         paragraphs.push(ch)
-      } else if (local === 'tbl') {
-        tables.push(ch)
       } else if (local === 'sdt') {
         const sdtContent = firstChildElement(ch, 'sdtContent')
-        if (sdtContent) scan(sdtContent)
+        if (sdtContent) scanBodyParagraphs(sdtContent)
       }
     }
   }
+  scanBodyParagraphs(bodyEl)
 
-  scan(bodyEl)
+  // Collect ALL `<w:tbl>` elements (including nested tables inside `<w:tc>` / `<w:sdt>`) in exact
+  // pre-order document order so `tableIndex` aligns 1-to-1 with `docx-patch/tables.ts`.
+  walkElements(bodyEl, (el) => {
+    if (xmlLocalName(el.name) === 'tbl') tables.push(el)
+  })
+
   return { paragraphs, tables }
 }
 
@@ -369,32 +293,23 @@ export function extractDocxFromBuffer(
     comments.push({ ...c, text: res.text })
   }
 
-  const headersFooters: DocxHeaderFooterItem[] = []
-  if (includeHeadersFooters) {
-    const hfEntries = entries
-      .filter((e) => /^word\/(?:header|footer)\d*\.xml$/i.test(e.name))
-      .sort((a, b) => a.name.localeCompare(b.name))
-    for (const hf of hfEntries) {
-      if (budget.truncated) break
-      try {
-        const hfRoot = parseXmlDocument(hf.data.toString('utf8'))
-        const lines: string[] = []
-        walkElements(hfRoot, (node) => {
-          if (xmlLocalName(node.name) === 'p') {
-            const line = extractParagraphXmlText(node).trim()
-            if (line) lines.push(line)
-          }
-        })
-        const joined = lines.join('\n')
-        if (joined) {
-          const res = budget.consume(joined)
-          headersFooters.push({ part: hf.name, text: res.text })
-        }
-      } catch {
-        // Ignore malformed header/footer parts.
-      }
+  const rawFootnotes = parseDocxFootnotes(
+    entryMap.get('word/footnotes.xml'),
+    entryMap.get('word/endnotes.xml'),
+  )
+  const footnotes: DocxFootnoteItem[] = []
+  for (const fn of rawFootnotes) {
+    totalCharCount += fn.text.length
+    if (budget.truncated) continue
+    const res = budget.consume(fn.text)
+    if (res.text.length > 0 || !res.truncatedHere) {
+      footnotes.push({ ...fn, text: res.text })
     }
   }
+
+  const headersFooters = includeHeadersFooters
+    ? extractDocxHeadersFooters(entries, budget)
+    : []
 
   const mediaFiles: DocxMediaFileItem[] = entries
     .filter((e) => e.name.startsWith('word/media/'))
@@ -417,12 +332,14 @@ export function extractDocxFromBuffer(
     paragraphs,
     tables,
     comments,
+    footnotes,
     headersFooters,
     mediaFiles,
     stats: {
       paragraphCount: allParagraphs.length,
       tableCount: tblEls.length,
       commentCount: rawComments.length,
+      footnoteCount: rawFootnotes.length,
       charCount: totalCharCount,
     },
     pagination: {
