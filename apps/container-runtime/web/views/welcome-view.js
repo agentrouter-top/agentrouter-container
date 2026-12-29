@@ -9,6 +9,7 @@ import {
   getStarterTemplateCatalogById,
   loadStarterTemplateSeed,
 } from '../modules/templates-loader.js'
+import { isMiniprogramDevopsMode, openPlatformFeedbackModal } from '../modules/viewers/ops-canvas/miniprogram-ops-panel.js'
 import { stopActiveVoicePlayback } from '../modules/voice-bubble.js'
 import { el, loadRememberedProjectId, rememberActiveProjectId } from './shell-ui.js'
 
@@ -19,6 +20,8 @@ export const WTG_CATEGORIES = [
   { key: 'consult', label: '咨询与治理' },
   { key: 'industry', label: '工程与制造' },
 ]
+
+
 
 export function isDocStudioBlankProjectSupported() {
   const explicitAllow = state.definition?.metadata?.storefront?.entryModes?.allowBlankProject
@@ -46,14 +49,64 @@ export function createWelcomeView(ctx) {
       el('btn-wtg-new-blank')?.classList.add('hidden')
       el('wtg-grid')?.classList.add('hidden')
       emptyQueueEl?.classList.remove('hidden')
+      const isDevops = !isOperatorShared && isMiniprogramDevopsMode(state.definition)
+      const badgeEl = emptyQueueEl?.querySelector?.('.ops-empty-badge')
+      const titleEl = el('ops-empty-title')
       const emptyCopy = el('ops-empty-copy')
-      if (emptyCopy && state.definition?.branding?.welcomeCopy) {
-        emptyCopy.textContent = state.definition.branding.welcomeCopy
+      const actionsEl = el('ops-empty-actions')
+      const refreshBtn = el('btn-ops-refresh-queue')
+      if (isDevops) {
+        if (badgeEl) badgeEl.textContent = '研发工作台就绪'
+        if (titleEl) titleEl.textContent = '开始新的多端研发或运维项目'
+        if (emptyCopy) {
+          emptyCopy.textContent =
+            state.definition?.branding?.welcomeCopy ||
+            '直接新建项目，支持网页/H5、微信小程序、微信小游戏协同研发与审批放行服务器运维。'
+        }
+        if (refreshBtn) refreshBtn.textContent = '刷新项目列表'
+        if (actionsEl) {
+          let newBtn = el('btn-ops-new-project')
+          if (!newBtn) {
+            newBtn = document.createElement('button')
+            newBtn.id = 'btn-ops-new-project'
+            newBtn.type = 'button'
+            newBtn.className = 'btn btn-primary btn-touch'
+            newBtn.dataset.testid = 'btn-devops-new-project'
+            newBtn.addEventListener('click', () => void startBlankProject())
+            actionsEl.insertBefore(newBtn, actionsEl.firstChild || null)
+          }
+          const isCreating = state.launchingTemplateId === '__blank__'
+          newBtn.disabled = Boolean(state.launchingTemplateId)
+          newBtn.textContent = isCreating ? '正在创建项目…' : '+ 新建项目 · 开始多端研发'
+          newBtn.classList.remove('hidden')
+
+          let fbBtn = el('btn-ops-empty-feedback')
+          if (!fbBtn) {
+            fbBtn = document.createElement('button')
+            fbBtn.id = 'btn-ops-empty-feedback'
+            fbBtn.type = 'button'
+            fbBtn.className = 'btn btn-ghost btn-touch'
+            fbBtn.dataset.testid = 'btn-platform-feedback'
+            fbBtn.textContent = '平台联络与反馈'
+            fbBtn.addEventListener('click', () => openPlatformFeedbackModal('welcome_empty'))
+            actionsEl.appendChild(fbBtn)
+          }
+          fbBtn.classList.remove('hidden')
+        }
+      } else {
+        if (badgeEl) badgeEl.textContent = '信号接入就绪'
+        if (titleEl) titleEl.textContent = '等待外部告警信号接入…'
+        if (emptyCopy && state.definition?.branding?.welcomeCopy) {
+          emptyCopy.textContent = state.definition.branding.welcomeCopy
+        }
+        if (refreshBtn) refreshBtn.textContent = '刷新工单队列'
+        el('btn-ops-new-project')?.classList.add('hidden')
+        el('btn-ops-empty-feedback')?.classList.add('hidden')
       }
       const needsOperatorLogin =
         isOperatorShared && (!state.me?.authenticated || Boolean(state.me?.isGuest) || !state.me?.isOperator)
       el('btn-ops-open-login')?.classList.toggle('hidden', !needsOperatorLogin)
-      el('btn-ops-refresh-queue')?.classList.toggle('hidden', needsOperatorLogin)
+      refreshBtn?.classList.toggle('hidden', needsOperatorLogin)
       return
     }
 
@@ -225,6 +278,67 @@ export function createWelcomeView(ctx) {
     ctx.refreshAccountAndProjectDrawers()
   }
 
+  function mountCreatedWorkroomProject({ project, starterFile = null, openingEvent = null, resetBlank = false }) {
+    if (resetBlank) {
+      ctx.closeAllDrawers()
+      ctx.workspaceCanvas?.close()
+    }
+    state.closeSse?.()
+    state.closeSse = null
+    stopActiveVoicePlayback()
+    syncChatAndPreviewProject({
+      project,
+      files: starterFile ? [starterFile] : [],
+      annotations: [],
+      masterDoc: null,
+    })
+    if (resetBlank) {
+      setActiveSpace('repo')
+      setActiveLeftTab('brief')
+      ctx.seenTimelineProjectId = null
+      ctx.seenTimelineEventKeys.clear()
+      state.coordinatorReceiptState = null
+      state.liveOpsExpanded = false
+    }
+    rememberActiveProjectId(project.id)
+    state.events = openingEvent ? [openingEvent] : []
+    state.lastSeq = openingEvent?.seq || project.lastEventSeq || 0
+    state.studioStatus = project.studioStatus || null
+    state.usageSummary = project.usageSummary || null
+    state.awaitingFrontdesk = false
+    state.composerPendingFiles = []
+    ctx.clearComposerQuote()
+    ctx.renderComposerAttachments()
+    ctx.showBanner('')
+    ctx.workspaceCanvas?.setProjectContext({
+      definition: state.definition,
+      project: state.previewProject,
+      chatProjectId: state.chatProjectId,
+      isExplicitOperator: Boolean(state.me?.isExplicitOperator),
+      files: state.previewFiles,
+      events: state.events,
+      sharedSpaces: state.sharedSpaces,
+      annotations: state.previewAnnotations,
+      annotationPresets: state.definition?.annotationPresets,
+      masterDoc: { available: false },
+    })
+    ctx.enterWorkroomLayer()
+    ctx.setViewMode('workroom')
+    ctx.syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId: project.id })
+    ctx.renderWorkroomChrome()
+    if (resetBlank) ctx.renderComposerStagedBar()
+    ctx.renderTimeline()
+    ctx.connectWorkroomSse(project.id)
+    if (resetBlank) {
+      ctx.setComposerMode('text')
+      const input = el('chat-input')
+      if (input && !input.disabled) input.focus()
+    } else if (starterFile && window.innerWidth >= 1024) {
+      void ctx.openFileInWorkspaceCanvas(starterFile)
+    }
+    void Promise.all([ctx.refreshProjectsOnly(), ctx.refreshCreditsAndSync()]).catch(() => {})
+  }
+
   async function startBlankProject(customTitle = '') {
     if (state.launchingTemplateId) return
     if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
@@ -238,7 +352,27 @@ export function createWelcomeView(ctx) {
 
     try {
       await ctx.ensureGuestAuthenticated()
-      const cleanTitle = String(customTitle || '').trim() || '未命名空白项目'
+      const isDevops = isMiniprogramDevopsMode(state.definition)
+      const cleanTitle =
+        String(customTitle || '').trim() || (isDevops ? '新研发项目' : '未命名空白项目')
+
+      if (isDevops) {
+        const created = await api.createProject({
+          title: cleanTitle,
+          workflowMode: 'direct',
+          intakeData: { entry: 'devops_new_project' },
+        })
+        const project = created.project
+        ctx.closeAllDrawers()
+        if (typeof ctx.openProject === 'function') {
+          await ctx.openProject(project.id)
+        }
+        ctx.setComposerMode('text')
+        const input = el('chat-input')
+        if (input && !input.disabled) input.focus()
+        void Promise.all([ctx.refreshProjectsOnly(), ctx.refreshCreditsAndSync()]).catch(() => {})
+        return
+      }
 
       const created = await api.createZeroFileProject({
         title: cleanTitle,
@@ -246,61 +380,7 @@ export function createWelcomeView(ctx) {
         intakeData: { entry: 'blank_project' },
       })
 
-      const project = created.project
-
-      ctx.closeAllDrawers()
-      state.closeSse?.()
-      state.closeSse = null
-      stopActiveVoicePlayback()
-      ctx.workspaceCanvas?.close()
-
-      syncChatAndPreviewProject({ project, files: [], annotations: [], masterDoc: null })
-      setActiveSpace('repo')
-      setActiveLeftTab('brief')
-      ctx.seenTimelineProjectId = null
-      ctx.seenTimelineEventKeys.clear()
-      rememberActiveProjectId(project.id)
-      state.events = []
-      state.lastSeq = project.lastEventSeq || 0
-      state.studioStatus = project.studioStatus || null
-      state.usageSummary = project.usageSummary || null
-      state.awaitingFrontdesk = false
-      state.coordinatorReceiptState = null
-      state.liveOpsExpanded = false
-      state.composerPendingFiles = []
-      ctx.clearComposerQuote()
-      ctx.renderComposerAttachments()
-      ctx.showBanner('')
-
-      ctx.workspaceCanvas?.setProjectContext({
-        definition: state.definition,
-        project: state.previewProject,
-        chatProjectId: state.chatProjectId,
-        isExplicitOperator: Boolean(state.me?.isExplicitOperator),
-        files: state.previewFiles,
-        events: state.events,
-        sharedSpaces: state.sharedSpaces,
-        annotations: state.previewAnnotations,
-        annotationPresets: state.definition?.annotationPresets,
-        masterDoc: { available: false },
-      })
-
-      ctx.enterWorkroomLayer()
-      ctx.setViewMode('workroom')
-      ctx.syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId: project.id })
-      ctx.renderWorkroomChrome()
-      ctx.renderComposerStagedBar()
-      ctx.renderTimeline()
-      ctx.connectWorkroomSse(project.id)
-
-      ctx.setComposerMode('text')
-      const input = el('chat-input')
-      if (input && !input.disabled) {
-        input.focus()
-      }
-
-      // Sync project list & billing asynchronously without blocking instant opening
-      void Promise.all([ctx.refreshProjectsOnly(), ctx.refreshCreditsAndSync()]).catch(() => {})
+      mountCreatedWorkroomProject({ project: created.project, resetBlank: true })
     } catch (err) {
       if (isActiveProjectLimitError(err)) {
         ctx.handleActiveProjectLimitError?.(err)
@@ -342,58 +422,11 @@ export function createWelcomeView(ctx) {
         starterTemplate,
       })
 
-      const project = created.project
-      const starterFile = created.starterFile || null
-      const openingEvent = created.openingEvent || null
-
-      state.closeSse?.()
-      state.closeSse = null
-      stopActiveVoicePlayback()
-
-      syncChatAndPreviewProject({
-        project,
-        files: starterFile ? [starterFile] : [],
-        annotations: [],
-        masterDoc: null,
+      mountCreatedWorkroomProject({
+        project: created.project,
+        starterFile: created.starterFile || null,
+        openingEvent: created.openingEvent || null,
       })
-      rememberActiveProjectId(project.id)
-      state.events = openingEvent ? [openingEvent] : []
-      state.lastSeq = openingEvent?.seq || project.lastEventSeq || 0
-      state.studioStatus = project.studioStatus || null
-      state.usageSummary = project.usageSummary || null
-      state.awaitingFrontdesk = false
-      state.composerPendingFiles = []
-      ctx.clearComposerQuote()
-      ctx.renderComposerAttachments()
-      ctx.showBanner('')
-
-      ctx.workspaceCanvas?.setProjectContext({
-        definition: state.definition,
-        project: state.previewProject,
-        chatProjectId: state.chatProjectId,
-        isExplicitOperator: Boolean(state.me?.isExplicitOperator),
-        files: state.previewFiles,
-        events: state.events,
-        sharedSpaces: state.sharedSpaces,
-        annotations: state.previewAnnotations,
-        annotationPresets: state.definition?.annotationPresets,
-        masterDoc: { available: false },
-      })
-
-      ctx.enterWorkroomLayer()
-      ctx.setViewMode('workroom')
-      ctx.syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId: project.id })
-      ctx.renderWorkroomChrome()
-      ctx.renderTimeline()
-      ctx.connectWorkroomSse(project.id)
-
-      // Zero-cliff dual-pane: immediately open the real v0.1 starter template on desktop (>= 1024px)
-      if (starterFile && window.innerWidth >= 1024) {
-        void ctx.openFileInWorkspaceCanvas(starterFile)
-      }
-
-      // Sync project list & billing asynchronously without blocking instant opening
-      void Promise.all([ctx.refreshProjectsOnly(), ctx.refreshCreditsAndSync()]).catch(() => {})
     } catch (err) {
       if (isActiveProjectLimitError(err)) {
         ctx.handleActiveProjectLimitError?.(err)

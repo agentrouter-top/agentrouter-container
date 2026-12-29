@@ -7,6 +7,16 @@ import { buildStateFlowEl } from './signal-panel.js'
 
 export { isMiniprogramDevopsMode, normalizeMiniprogramOpsData, sanitizeSafePreviewUrl }
 
+export function openPlatformFeedbackModal(source = 'miniprogram_ops') {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+  const detail = { source }
+  window.dispatchEvent(
+    typeof CustomEvent === 'function'
+      ? new CustomEvent('xuzhang:open-comms-modal', { detail })
+      : { type: 'xuzhang:open-comms-modal', detail },
+  )
+}
+
 const STUDIO_TARGETS = ['网页 / H5', '微信小程序', '微信小游戏', '服务器运维']
 
 export function renderMiniprogramHeaderBar(data) {
@@ -28,7 +38,14 @@ export function renderMiniprogramHeaderBar(data) {
   if (data.security.zeroSecretIsolated) badges.appendChild(makeEl('span', 'ops-badge ops-badge-secret', '零密钥隔离'))
   left.appendChild(badges)
 
-  bar.append(left, buildStateFlowEl(data))
+  const right = makeEl('div', 'mp-ops-header-right')
+  const fbBtn = makeEl('button', 'ops-btn-subtle mp-feedback-btn', '平台联络与反馈')
+  fbBtn.type = 'button'
+  fbBtn.id = 'btn-mp-platform-feedback'
+  fbBtn.dataset.testid = 'btn-platform-feedback'
+  fbBtn.addEventListener('click', () => openPlatformFeedbackModal('miniprogram_ops_header'))
+  right.append(buildStateFlowEl(data), fbBtn)
+  bar.append(left, right)
   return bar
 }
 
