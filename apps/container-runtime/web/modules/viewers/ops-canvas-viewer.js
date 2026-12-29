@@ -1,20 +1,12 @@
 // Pluggable Operations Decision Canvas Viewer (`ops-canvas`) — thin lifecycle & focus controller.
 
+import { renderMiniprogramCanvasContent } from './ops-canvas/miniprogram-ops-panel.js'
 import { normalizeOpsCanvasData } from './ops-canvas/normalize.js'
 import { renderApprovalGatePanel, renderPlanGrid } from './ops-canvas/plan-and-approval.js'
+import { PROBE_TYPE_META, detectProbeType, filterAndSortVendors, makeEl } from './ops-canvas/probes-and-vendors.js'
 import {
-  PROBE_TYPE_META,
-  detectProbeType,
-  filterAndSortVendors,
-  makeEl,
-} from './ops-canvas/probes-and-vendors.js'
-import {
-  captureEditableFocus,
-  fileIdentityKey,
-  renderSecurityBar,
-  renderSignalEvidenceCard,
-  restoreEditableFocus,
-  syncOpsToolbarActions,
+  captureEditableFocus, fileIdentityKey, renderSecurityBar,
+  renderSignalEvidenceCard, restoreEditableFocus, syncOpsToolbarActions,
 } from './ops-canvas/signal-panel.js'
 import { renderVendorComparisonSection } from './ops-canvas/vendor-table.js'
 
@@ -26,13 +18,10 @@ export const opsCanvasViewer = {
   label: '供给运维决策画布',
   priority: 120,
   match(file, ctx) {
-    if (ctx?.definition?.canvasPluginId !== 'ops-canvas') return false
-    if (!file) return false
+    if (ctx?.definition?.canvasPluginId !== 'ops-canvas' || !file) return false
     if (file.isVirtualOpsCanvas) return true
     const name = String(file.filename || '').toLowerCase()
-    if (name.endsWith('.ops.json') || name === 'ops-decision.json') return true
-    if (file.area === 'deliverables' && name.endsWith('.json')) return true
-    return false
+    return name.endsWith('.ops.json') || name === 'ops-decision.json' || (file.area === 'deliverables' && name.endsWith('.json'))
   },
   async mount(container, initialCtx) {
     let currentCtx = initialCtx
@@ -63,14 +52,8 @@ export const opsCanvasViewer = {
     await loadArtifactIfRealFile(currentCtx)
 
     const viewState = {
-      searchQuery: '',
-      onlyPassed: false,
-      onlyRecommended: false,
-      sortKey: 'realCacheHitPct',
-      sortDir: 'desc',
-      reasonDraft: '',
-      submittingAction: null,
-      errorMessage: '',
+      searchQuery: '', onlyPassed: false, onlyRecommended: false,
+      sortKey: 'realCacheHitPct', sortDir: 'desc', reasonDraft: '', submittingAction: null, errorMessage: '',
     }
 
     const root = makeEl('div', 'ops-canvas-root')
@@ -83,19 +66,23 @@ export const opsCanvasViewer = {
       syncOpsToolbarActions(currentCtx)
 
       const frag = document.createDocumentFragment()
-      frag.append(
-        renderSecurityBar(data),
-        renderSignalEvidenceCard(data, () => currentCtx),
-        renderVendorComparisonSection({ data, viewState, onSortChange: renderAll }),
-        renderPlanGrid(data),
-        renderApprovalGatePanel({
-          data,
-          viewState,
-          getCurrentCtx: () => currentCtx,
-          isDestroyed: () => destroyed,
-          renderAll,
-        }),
-      )
+      const planGrid = renderPlanGrid(data)
+      const approvalPanel = renderApprovalGatePanel({
+        data, viewState, getCurrentCtx: () => currentCtx, isDestroyed: () => destroyed, renderAll,
+      })
+      if (data.isMiniprogramDevops) {
+        root.dataset.recipeFamily = 'miniprogram_devops'
+        frag.append(...renderMiniprogramCanvasContent(data, { getCurrentCtx: () => currentCtx, planGrid, approvalPanel }))
+      } else {
+        delete root.dataset.recipeFamily
+        frag.append(
+          renderSecurityBar(data),
+          renderSignalEvidenceCard(data, () => currentCtx),
+          renderVendorComparisonSection({ data, viewState, onSortChange: renderAll }),
+          planGrid,
+          approvalPanel,
+        )
+      }
       root.replaceChildren(frag)
       restoreEditableFocus(root, focusSnapshot)
     }
@@ -109,12 +96,8 @@ export const opsCanvasViewer = {
         currentCtx = { ...currentCtx, ...nextCtx }
         const nextKey = fileIdentityKey(currentCtx?.file)
         if (nextKey !== loadedFileKey) {
-          if (!nextKey || currentCtx?.file?.id !== prevFileId) {
-            parsedArtifact = null
-          }
-          void loadArtifactIfRealFile(currentCtx).then((applied) => {
-            if (applied && !destroyed) renderAll()
-          })
+          if (!nextKey || currentCtx?.file?.id !== prevFileId) parsedArtifact = null
+          void loadArtifactIfRealFile(currentCtx).then((applied) => { if (applied && !destroyed) renderAll() })
         }
         renderAll()
       },

@@ -1,0 +1,130 @@
+/* Mini-Program Dev + Customer-Server Ops Canvas Porcelain Styles (solid porcelain, zero glass) */
+
+.mp-ops-header-bar { border-color: rgba(15, 118, 110, 0.16); }
+.mp-ops-header-left { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mp-ops-header-title { font-size: 13.5px; font-weight: 650; color: #111827; letter-spacing: -0.01em; }
+
+.mp-badge-readonly { background: #F0FDFA; color: #0F766E; border: 1px solid rgba(15, 118, 110, 0.2); }
+.mp-badge-ready { background: #ECFDF5; color: #047857; border: 1px solid rgba(4, 120, 87, 0.2); }
+.mp-badge-muted { background: #F3F4F6; color: #4B5563; border: 1px solid rgba(17, 24, 39, 0.08); }
+
+.mp-ops-top-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.35fr);
+  gap: 14px;
+  align-items: start;
+}
+@media (max-width: 860px) { .mp-ops-top-grid { grid-template-columns: 1fr; } }
+
+.mp-ops-qr-body { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-top: 10px; }
+.mp-ops-qr-frame {
+  flex: 0 0 auto;
+  width: 148px;
+  height: 148px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(17, 24, 39, 0.1);
+  background: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.mp-ops-qr-img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.mp-ops-qr-info { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.mp-ops-pill-row, .mp-ops-qr-actions, .mp-service-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mp-ops-qr-desc { margin: 0; font-size: 12.5px; line-height: 1.5; color: #374151; }
+.mp-ops-qr-dl { text-decoration: none; }
+
+.mp-ops-checklist {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #4B5563;
+}
+
+.mp-health-cards {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 10px;
+}
+.mp-health-card {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(17, 24, 39, 0.08);
+  background: #FAFBFC;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mp-health-card.tone-degraded { border-color: rgba(180, 83, 9, 0.25); background: #FFFBEB; }
+.mp-health-card.tone-down { border-color: rgba(185, 28, 28, 0.25); background: #FEF2F2; }
+.mp-health-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mp-health-host-wrap { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.mp-health-host-name { font-size: 13px; font-weight: 600; color: #111827; }
+.mp-health-host-addr { font-size: 11px; color: #6B7280; }
+
+.mp-status-pill, .mp-svc-pill {
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mp-status-pill.tone-healthy, .mp-svc-pill.tone-healthy { background: #ECFDF5; color: #047857; }
+.mp-status-pill.tone-degraded { background: #FEF3C7; color: #B45309; }
+.mp-status-pill.tone-down, .mp-svc-pill.tone-down { background: #FEE2E2; color: #B91C1C; }
+.mp-status-pill.tone-unknown { background: #F3F4F6; color: #4B5563; }
+
+.mp-health-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 6px; }
+.mp-metric-cell {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: #FFFFFF;
+  border: 1px solid rgba(17, 24, 39, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mp-metric-val { font-size: 12px; font-weight: 600; color: #111827; }
+.mp-health-foot, .mp-receipt-meta { font-size: 11.5px; color: #6B7280; }
+
+.mp-ops-rollback-cmd {
+  display: block;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #F8FAFC;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  color: #0F172A;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-all;
+}
+.mp-ops-warn-pill {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #FEF3C7;
+  color: #92400E;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.mp-receipt-list { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.mp-receipt-item {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(17, 24, 39, 0.07);
+  background: #FAFBFC;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mp-receipt-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.mp-receipt-kind { font-size: 12.5px; font-weight: 600; color: #111827; }
+.mp-receipt-summary { margin: 0; font-size: 12.5px; color: #374151; }

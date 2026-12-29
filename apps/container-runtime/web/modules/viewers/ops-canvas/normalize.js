@@ -5,6 +5,7 @@ import {
   DELEGATION_LEVEL_LABELS,
   resolveOpsApprovalSummary,
 } from '../../cards.js'
+import { isMiniprogramDevopsMode, normalizeMiniprogramOpsData } from './miniprogram-ops-panel.js'
 import {
   PROBE_TYPE_META,
   buildEvidenceEntries,
@@ -36,6 +37,7 @@ export function normalizeOpsCanvasData(ctx = {}, rawArtifact = null) {
   const opsCardOverlay =
     gateCard?.opsDecision && typeof gateCard.opsDecision === 'object' ? gateCard.opsDecision : {}
   const mergedArtifact = { ...opsCardOverlay, ...artifact }
+  const isMiniprogramDevops = isMiniprogramDevopsMode(definition, mergedArtifact)
 
   const cardResponses = events.filter(
     (e) => e?.payload?.kind === 'card_response' && (!gateCardId || e.payload.cardId === gateCardId),
@@ -169,7 +171,7 @@ export function normalizeOpsCanvasData(ctx = {}, rawArtifact = null) {
     .map(normalizeVendorRow)
     .filter(Boolean)
 
-  const rawDiff = mergedArtifact.routeDiff || mergedArtifact.proposedDiff || {}
+  const rawDiff = mergedArtifact.routeDiff || mergedArtifact.proposedDiff || mergedArtifact.changeDiff || mergedArtifact.changePlan || {}
   const diffLines = Array.isArray(rawDiff.diffLines) ? rawDiff.diffLines.map((l) => String(l)) : []
   if (diffLines.length === 0 && (rawDiff.before || rawDiff.after)) {
     if (rawDiff.before) {
@@ -244,7 +246,13 @@ export function normalizeOpsCanvasData(ctx = {}, rawArtifact = null) {
       /\.(json|log|txt)$/i.test(String(f.filename || '')),
   )
 
+  const miniprogramOps = isMiniprogramDevops
+    ? normalizeMiniprogramOpsData({ artifact: mergedArtifact, files, events, definition })
+    : null
+
   return {
+    isMiniprogramDevops,
+    miniprogramOps,
     signal: {
       caseId: signalCase.caseId || signalCase.id || latestSigPayload.caseId || '-',
       eventType: mergedSignalSource.latestEventType,
@@ -263,14 +271,17 @@ export function normalizeOpsCanvasData(ctx = {}, rawArtifact = null) {
     },
     vendors,
     routeDiff: {
-      summary: String(rawDiff.summary || '待运维团队生成拟变更路由 Diff'),
+      summary: String(rawDiff.summary || (isMiniprogramDevops ? '待生成变更清单（涉及目标服务 / 小程序版本）' : '待运维团队生成拟变更路由 Diff')),
       before: rawDiff.before || null,
       after: rawDiff.after || null,
       diffLines,
+      targetService: String(rawDiff.targetService || mergedArtifact.targetService || ''),
+      targetVersion: String(rawDiff.targetVersion || mergedArtifact.targetVersion || ''),
       affectedModels: Array.isArray(rawDiff.affectedModels) ? rawDiff.affectedModels : [],
     },
     rollbackPlan: {
-      summary: String(rawRollback.summary || '审批驳回或异常回退时保持原渠道权重不变'),
+      summary: String(rawRollback.summary || (isMiniprogramDevops ? '执行前必须明确可验证的回滚命令与回滚说明' : '审批驳回或异常回退时保持原渠道权重不变')),
+      rollbackCommand: String(rawRollback.command || rawRollback.rollbackCommand || mergedArtifact.rollbackCommand || gateCard?.rollbackCommand || ''),
       steps: rollbackSteps,
       targetChannelId: rawRollback.targetChannelId ?? null,
       restoreStatus: rawRollback.restoreStatus ?? null,
@@ -284,7 +295,7 @@ export function normalizeOpsCanvasData(ctx = {}, rawArtifact = null) {
     },
     approval: {
       cardId: gateCardId,
-      title: gateCard?.title || '供给路由变更审批门禁',
+      title: gateCard?.title || (isMiniprogramDevops ? '小程序发布与服务器变更审批门禁' : '供给路由变更审批门禁'),
       summary: resolveOpsApprovalSummary({
         approvalStatus,
         rawSummary: gateCard?.summary || '',
