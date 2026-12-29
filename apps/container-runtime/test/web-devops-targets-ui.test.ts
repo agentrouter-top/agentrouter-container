@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { buildWebPreviewsFromTargets, normalizeProtectedBranches, summarizeDevopsTargets, validateAndBuildDevopsTargetPayload } from '../web/modules/viewers/ops-canvas/devops-targets-api.js'
+import { buildWebPreviewsFromTargets, normalizeProtectedBranches, sanitizeSafeDeployBaseUrl, summarizeDevopsTargets, validateAndBuildDevopsTargetPayload } from '../web/modules/viewers/ops-canvas/devops-targets-api.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { renderDevopsTargetsPanel } from '../web/modules/viewers/ops-canvas/devops-targets-panel.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -136,6 +136,9 @@ describe('DevOps targets API validation & preview merging', () => {
     expect(normalizeProtectedBranches('release, staging')).toEqual(['main', 'master', 'production', 'release', 'staging'])
     expect(validateAndBuildDevopsTargetPayload('git_repo', { label: 'Repo', repoUrl: 'https://ghp_secret123@github.com/acme/repo.git' }).error).toContain('不能内嵌')
     expect(validateAndBuildDevopsTargetPayload('git_repo', { label: 'Repo', repoUrl: 'file:///etc/passwd' }).error).toContain('仅支持')
+    expect(validateAndBuildDevopsTargetPayload('git_repo', { label: 'Repo', repoUrl: 'http://github.com/acme/repo.git' }).error).toContain('仅支持')
+    expect(validateAndBuildDevopsTargetPayload('git_repo', { label: 'Repo', repoUrl: 'ssh://user:pass@github.com/acme/repo.git' }).error).toContain('不能内嵌')
+    expect(validateAndBuildDevopsTargetPayload('git_repo', { label: 'Repo', repoUrl: 'ssh://git@github.com/acme/repo.git' }).error).toBeUndefined()
 
     const editKeep = validateAndBuildDevopsTargetPayload('git_repo', { label: '主仓库', repoUrl: 'https://github.com/acme/repo.git', authKind: 'pat', secretToken: '' }, SAMPLE_TARGETS[0])
     expect(editKeep.error).toBeUndefined()
@@ -150,6 +153,14 @@ describe('DevOps targets API validation & preview merging', () => {
   })
 
   it('validates agentdeploy_app and ssh_host constraints and merges only safe https:// preview URLs', () => {
+    expect(sanitizeSafeDeployBaseUrl('http://127.0.0.1:4010/')).toBe('http://127.0.0.1:4010')
+    expect(sanitizeSafeDeployBaseUrl('http://localhost:8080/api/')).toBe('http://localhost:8080/api')
+    expect(sanitizeSafeDeployBaseUrl('https://api.agentrouter.top/?foo=1')).toBe('')
+    expect(sanitizeSafeDeployBaseUrl('https://api.agentrouter.top/#hash')).toBe('')
+    const loopbackRes = validateAndBuildDevopsTargetPayload('agentdeploy_app', { label: 'Local', providerBaseUrl: 'http://127.0.0.1:4010/', appId: 'dev-1' })
+    expect(loopbackRes.error).toBeUndefined()
+    expect(loopbackRes.payload.config.providerBaseUrl).toBe('http://127.0.0.1:4010')
+    expect(validateAndBuildDevopsTargetPayload('agentdeploy_app', { label: 'Web', providerBaseUrl: 'https://api.agentrouter.top?x=1', appId: 'app-1' }).error).toContain('查询参数')
     expect(validateAndBuildDevopsTargetPayload('agentdeploy_app', { label: 'Web', providerBaseUrl: 'https://api.agentrouter.top', appId: 'app-1', previewUrl: 'javascript:alert(1)' }).error).toContain('https://')
     expect(validateAndBuildDevopsTargetPayload('ssh_host', { label: 'Box', host: 'build.example.com', user: 'deploy', port: '22', workspaceRoot: '/srv/../etc' }).error).toContain('POSIX')
 
@@ -172,6 +183,7 @@ describe('DevOps targets API validation & preview merging', () => {
     const mergedNew = buildWebPreviewsFromTargets([SAMPLE_TARGETS[1]], [])
     expect(mergedNew).toHaveLength(1)
     expect(mergedNew[0].url).toBe('https://preview.xgf.example.com/')
+    expect(mergedNew[0].statusCls).toBe('tone-healthy')
     expect(summarizeDevopsTargets(SAMPLE_TARGETS)).toMatchObject({ hasGit: true, hasWebDeploy: true, hasSsh: true })
   })
 })
@@ -295,6 +307,43 @@ describe('ops-canvas-viewer + DevOps target binding panel & persistent modal', (
     expect(emptyPanel.querySelector('[data-testid="btn-devops-quick-agentdeploy_app"]')).not.toBeNull()
     expect(emptyPanel.querySelector('[data-testid="btn-devops-quick-ssh_host"]')).not.toBeNull()
   })
+
+  it('uses miniprogram-ops.css tone classes (tone-healthy/tone-degraded/tone-down) and drops stale project-A responses after switching projects', async () => {
+    stubDom()
+    const envPanel = renderDevopsTargetsPanel({
+      targets: [
+        { ...SAMPLE_TARGETS[1], id: 'w-p', config: { ...SAMPLE_TARGETS[1]!.config, environmentScope: 'preview' } },
+        { ...SAMPLE_TARGETS[1], id: 'w-s', config: { ...SAMPLE_TARGETS[1]!.config, environmentScope: 'staging' } },
+        { ...SAMPLE_TARGETS[1], id: 'w-r', config: { ...SAMPLE_TARGETS[1]!.config, environmentScope: 'production' } },
+      ],
+      onOpenModal: vi.fn(),
+    })
+    const pillClasses = (envPanel as MiniNode).querySelectorAll('.mp-status-pill').map((n: MiniNode) => n.className)
+    expect(pillClasses).toEqual(['mp-status-pill tone-healthy', 'mp-status-pill tone-degraded', 'mp-status-pill tone-down'])
+
+    let resolveProjA!: (v: unknown) => void
+    const deferredA = new Promise((r) => { resolveProjA = r })
+    const raceFetch = vi.fn((url: string) => {
+      if (url.includes('proj-A')) return deferredA
+      return Promise.resolve({ targets: [{ ...SAMPLE_TARGETS[0], id: 'tgt-B', projectId: 'proj-B', label: 'Project B Repo' }] })
+    })
+    const container = new MiniNode('DIV')
+    const handle = await opsCanvasViewer.mount(container as unknown as HTMLElement, {
+      definition: { id: 'miniprogram-devops-v1', canvasPluginId: 'ops-canvas' },
+      project: { id: 'proj-A', name: 'A', uiMode: 'ops_canvas', recipeId: 'miniprogram-devops-v1' },
+      file: { isVirtualOpsCanvas: true },
+      cards: [],
+      devopsFetchFn: raceFetch,
+    })
+    handle.updateContext({ project: { id: 'proj-B', name: 'B', uiMode: 'ops_canvas', recipeId: 'miniprogram-devops-v1' } })
+    await flush()
+    resolveProjA({ targets: [{ ...SAMPLE_TARGETS[0], id: 'tgt-A', projectId: 'proj-A', label: 'Stale Project A Repo' }] })
+    await flush(); await flush()
+    expect(container.textContent).toContain('Project B Repo')
+    expect(container.textContent).not.toContain('Stale Project A Repo')
+    handle.destroy()
+  })
+
 })
 
 describe('Track 3 static craft, XSS, and module hygiene invariants', () => {

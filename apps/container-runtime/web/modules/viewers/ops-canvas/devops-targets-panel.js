@@ -47,7 +47,7 @@ function renderTargetBadgesAndMeta(target) {
     detailLine = `${cfg.repoUrl || '未填仓库地址'} · 默认分支 ${cfg.defaultBranch || 'main'}`
   } else if (target.kind === 'agentdeploy_app') {
     const scope = ENV_SCOPE_LABELS[cfg.environmentScope] || '预览'
-    const scopeCls = cfg.environmentScope === 'production' ? 'is-danger' : cfg.environmentScope === 'staging' ? 'is-warn' : 'is-ok'
+    const scopeCls = cfg.environmentScope === 'production' ? 'tone-down' : cfg.environmentScope === 'staging' ? 'tone-degraded' : 'tone-healthy'
     pills.appendChild(makeEl('span', `mp-status-pill ${scopeCls}`, `环境：${scope}`))
     if (cfg.appId) pills.appendChild(makeEl('code', 'ops-tl-code', cfg.appId))
     detailLine = cfg.previewUrl
@@ -212,7 +212,7 @@ export function createDevopsTargetsController({ getProjectId, getFetchFn, isDest
     },
   })
 
-  async function load(projectId, { force = false } = {}) {
+  async function load(projectId, { force = false, skipInitialRender = false } = {}) {
     if (!projectId) return
     if (!force && state.projectId === projectId && (state.loading || state.reqToken > 0)) return
     if (state.projectId && state.projectId !== projectId) {
@@ -225,47 +225,48 @@ export function createDevopsTargetsController({ getProjectId, getFetchFn, isDest
     state.loading = true
     state.error = ''
     const reqToken = ++state.reqToken
-    renderAll()
+    if (!skipInitialRender) renderAll()
     try {
       const fetchFn = getFetchFn?.()
       const list = await listProjectDevopsTargets(projectId, fetchFn ? { fetchFn } : {})
-      if (isDestroyed() || reqToken !== state.reqToken) return
+      if (isDestroyed() || reqToken !== state.reqToken || getProjectId() !== projectId) return
       state.targets = list
       state.loading = false
     } catch (err) {
-      if (isDestroyed() || reqToken !== state.reqToken) return
+      if (isDestroyed() || reqToken !== state.reqToken || getProjectId() !== projectId) return
       state.loading = false
       state.error = err?.message || '加载接入配置失败'
     }
-    if (!isDestroyed()) renderAll()
+    if (!isDestroyed() && getProjectId() === projectId) renderAll()
   }
 
   async function confirmDelete(target) {
     const pid = getProjectId()
     if (!pid || !target?.id || state.deletingId) return
+    const reqToken = state.reqToken
     state.deletingId = target.id
     state.error = ''
     renderAll()
     try {
       const fetchFn = getFetchFn?.()
       await deleteProjectDevopsTarget(pid, target.id, fetchFn ? { fetchFn } : {})
-      if (isDestroyed()) return
+      if (isDestroyed() || reqToken !== state.reqToken || getProjectId() !== pid) return
       state.deletingId = null
       state.confirmDeleteId = null
       state.targets = state.targets.filter((t) => t.id !== target.id)
     } catch (err) {
-      if (isDestroyed()) return
+      if (isDestroyed() || reqToken !== state.reqToken || getProjectId() !== pid) return
       state.deletingId = null
       state.error = err?.message || '解绑接入配置失败'
     }
-    if (!isDestroyed()) renderAll()
+    if (!isDestroyed() && getProjectId() === pid) renderAll()
   }
 
   return {
     getTargets: () => state.targets,
     ensureLoaded() {
       const pid = getProjectId()
-      if (pid && state.projectId !== pid) void load(pid)
+      if (pid && state.projectId !== pid) void load(pid, { skipInitialRender: true })
     },
     renderPanel() {
       return renderDevopsTargetsPanel({
@@ -281,7 +282,12 @@ export function createDevopsTargetsController({ getProjectId, getFetchFn, isDest
       })
     },
     onProjectChanged() {
+      state.reqToken += 1
       modal.close()
+      state.projectId = null
+      state.targets = []
+      state.loading = false
+      state.error = ''
       state.confirmDeleteId = null
       state.deletingId = null
     },

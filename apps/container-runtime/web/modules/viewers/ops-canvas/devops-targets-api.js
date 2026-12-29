@@ -20,6 +20,22 @@ export const SSH_POLICY_LABELS = {
   trusted_operator: '受控开发机',
 }
 
+
+export function sanitizeSafeDeployBaseUrl(raw) {
+  const trimmed = String(raw || "").trim()
+  if (!trimmed || /[\r\n\0\s]/.test(trimmed)) return ""
+  try {
+    const u = new URL(trimmed)
+    if (u.username || u.password || u.search || u.hash) return ""
+    const host = u.hostname.toLowerCase()
+    const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]"
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback)) return ""
+    return u.toString().replace(/\/+$/, "")
+  } catch {
+    return ""
+  }
+}
+
 export function normalizeProtectedBranches(raw) {
   const parts = Array.isArray(raw)
     ? raw
@@ -54,7 +70,7 @@ export function normalizeDevopsTarget(raw) {
     cfg.protectedBranches = normalizeProtectedBranches(cfg.protectedBranches)
     cfg.authKind = ['none', 'pat', 'ssh_key'].includes(cfg.authKind) ? cfg.authKind : 'pat'
   } else if (kind === 'agentdeploy_app') {
-    cfg.providerBaseUrl = String(cfg.providerBaseUrl || '').trim()
+    cfg.providerBaseUrl = sanitizeSafeDeployBaseUrl(cfg.providerBaseUrl) || String(cfg.providerBaseUrl || '').trim()
     cfg.appId = String(cfg.appId || '').trim()
     cfg.previewUrl = cfg.previewUrl ? sanitizeSafePreviewUrl(cfg.previewUrl) || null : null
     cfg.port = Number.isInteger(Number(cfg.port)) && Number(cfg.port) > 0 ? Number(cfg.port) : 3000
@@ -119,7 +135,7 @@ export function buildWebPreviewsFromTargets(targets, existingPreviews = []) {
       url: safeUrl,
       status: 'ready',
       statusLabel: '已绑定可访问',
-      statusCls: 'is-ok',
+      statusCls: 'tone-healthy',
       version: t.config.appId || '',
       updatedAt: t.updatedAt || t.createdAt || '',
     })
@@ -150,10 +166,10 @@ export function validateAndBuildDevopsTargetPayload(kind, source, existingTarget
   if (kind === 'git_repo') {
     const repoUrl = String(readVal(source, 'repoUrl') || '').trim()
     if (!repoUrl) return { error: '请填写 Git 仓库地址' }
-    if (/[\r\n\0]/.test(repoUrl) || /^https?:\/\/[^/\s]+@/i.test(repoUrl)) {
+    if (/[\r\n\0\s]/.test(repoUrl) || /^https?:\/\/[^/\s]+@/i.test(repoUrl) || /^ssh:\/\/[^/\s:@]+:[^/\s@]+@/i.test(repoUrl)) {
       return { error: '仓库地址不能内嵌账号密码或 Token，请将密钥填在下方只写密钥框中' }
     }
-    if (!/^(https?:\/\/|ssh:\/\/|git@)/i.test(repoUrl)) {
+    if (!/^(https:\/\/|ssh:\/\/|git@)/i.test(repoUrl)) {
       return { error: 'Git 仓库地址仅支持 https://、ssh:// 或 git@ 格式' }
     }
     const authKindRaw = String(readVal(source, 'authKind') || 'pat').trim()
@@ -177,10 +193,10 @@ export function validateAndBuildDevopsTargetPayload(kind, source, existingTarget
       }
     }
   } else if (kind === 'agentdeploy_app') {
-    const providerBaseUrl = String(readVal(source, 'providerBaseUrl') || '').trim()
+    const providerBaseUrl = sanitizeSafeDeployBaseUrl(readVal(source, 'providerBaseUrl'))
     const appId = String(readVal(source, 'appId') || '').trim()
-    if (!providerBaseUrl || !sanitizeSafePreviewUrl(providerBaseUrl)) {
-      return { error: '请填写合法的 HTTPS 网页部署底座地址（开发环境支持本地回环）' }
+    if (!providerBaseUrl) {
+      return { error: '请填写合法的 HTTPS 网页部署底座地址（开发环境支持本地回环，不能包含查询参数或凭据）' }
     }
     if (!appId) return { error: '请填写应用 ID（appId）' }
     const rawPreviewUrl = String(readVal(source, 'previewUrl') || '').trim()
