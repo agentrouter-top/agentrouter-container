@@ -30,7 +30,7 @@ const COMPRESSIBLE_EXTENSIONS = new Set([
   '.txt',
 ])
 
-const VIRTUAL_JS_BUNDLES = new Set(['app.bundle.js', 'hero-3d-studio.bundle.js'])
+const VIRTUAL_JS_BUNDLES = new Set(['app.bundle.js', 'hero-3d-studio.bundle.js', 'starter-templates.bundle.js'])
 
 interface CachedStaticAsset extends CachedCompressedPayload {
   mtimeMs: number
@@ -454,6 +454,41 @@ async function tryBuildJsBundleSetOnDemand(
     heroDigest = null
   }
 
+  // 1b. Optional lazy Starter Templates bundle
+  let templatesDigest: string | null = null
+  const templatesEntry = path.join(realWebDir, 'modules', 'templates.js')
+  try {
+    const tplStat = await stat(templatesEntry)
+    if (tplStat.isFile()) {
+      const tplRes = await esbuild.build({
+        entryPoints: [templatesEntry],
+        bundle: true,
+        format: 'esm',
+        platform: 'browser',
+        target: ['es2022'],
+        minify: true,
+        sourcemap: false,
+        legalComments: 'none',
+        write: false,
+        metafile: true,
+      })
+      const tplOutput = tplRes.outputFiles[0]
+      if (tplOutput) {
+        const tplPayload = makeCompressedPayload(Buffer.from(tplOutput.contents))
+        templatesDigest = tplPayload.digest
+        bundles.set('starter-templates.bundle.js', {
+          ...tplPayload,
+          bundleName: 'starter-templates.bundle.js',
+          source: 'esbuild',
+          distMtimeMs: null,
+          files: await trackMetaInputs(tplRes.metafile, realWebDir),
+        })
+      }
+    }
+  } catch {
+    templatesDigest = null
+  }
+
   // 2. Primary application ESM bundle
   const appRes = await esbuild.build({
     entryPoints: [appEntry],
@@ -484,6 +519,12 @@ async function tryBuildJsBundleSetOnDemand(
             if (rel === 'modules/hero-3d-studio.js' && heroDigest) {
               return {
                 path: `/hero-3d-studio.bundle.js?v=${heroDigest.slice(0, 16)}`,
+                external: true,
+              }
+            }
+            if (rel === 'modules/templates.js' && templatesDigest) {
+              return {
+                path: `/starter-templates.bundle.js?v=${templatesDigest.slice(0, 16)}`,
                 external: true,
               }
             }

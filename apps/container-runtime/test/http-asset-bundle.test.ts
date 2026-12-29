@@ -170,9 +170,8 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     expect(bundleRes.status).toBe(200)
     expect(bundleRes.headers['content-type']).toBe('application/javascript; charset=utf-8')
     expect(bundleRes.headers['content-encoding']).toBe('gzip')
-    // Bundled + minified + gzipped should stay compact vs multi-MB vendor bundles.
-    // Temporary 800 KB gz ceiling unblocks Wave 11 voice/evidence/diff PRs pending queued lazy-load of web/modules/templates/*.js (which will reclaim ~70 KB+ gz).
-    expect(bundleRes.body.byteLength).toBeLessThan(800 * 1024)
+    // Bundled + minified + gzipped stays compact (<680 KB gz) with heavy starter templates & 3D Hero lazy-loaded
+    expect(bundleRes.body.byteLength).toBeLessThan(680 * 1024)
 
     const code = gunzipSync(bundleRes.body).toString('utf8')
 
@@ -180,7 +179,10 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     expect(code).not.toMatch(/^\s*import\s+[^()]*from\s+["']/m)
     // Heavy vendor bundles and 3D Hero MUST NOT be inlined into app.bundle.js
     expect(code).not.toContain('WebGLRenderer')
+    expect(code).not.toContain('ZB-2026-YQYW-001')
+    expect(code).not.toContain('千万级政企园区全栈信息化与智能化运维投标响应文件')
     expect(code).toMatch(/import\(["']\/hero-3d-studio\.bundle\.js\?v=[a-f0-9]{16}["']\)/)
+    expect(code).toMatch(/import\(["']\/starter-templates\.bundle\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/vendor\/tiptap-doc-bundle\.min\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/vendor\/docx-preview-bundle\.min\.js\?v=[a-f0-9]{16}["']\)/)
     expect(code).toMatch(/import\(["']\/vendor\/pdfjs\/pdf\.min\.mjs\?v=[a-f0-9]{16}["']\)/)
@@ -211,6 +213,21 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     const heroCode = gunzipSync(heroRes.body).toString('utf8')
     expect(heroCode).toContain('WebGLRenderer')
     expect(heroCode).not.toMatch(/from\s+["']\.\.\/vendor\/three/)
+
+    // Lazy Starter Templates bundle is servable in 1 single gzipped immutable request
+    const tplUrlMatch = code.match(/\/starter-templates\.bundle\.js\?v=[a-f0-9]{16}/)
+    expect(tplUrlMatch?.[0]).toBeTruthy()
+    const tplRes = await rawRequest(baseUrl, tplUrlMatch![0], {
+      headers: { 'Accept-Encoding': 'gzip' },
+    })
+    expect(tplRes.status).toBe(200)
+    expect(tplRes.headers['content-type']).toBe('application/javascript; charset=utf-8')
+    expect(tplRes.headers['content-encoding']).toBe('gzip')
+    expect(tplRes.headers['cache-control']).toBe('public, max-age=31536000, immutable')
+    const tplCode = gunzipSync(tplRes.body).toString('utf8')
+    expect(tplCode).toContain('case-smart-park')
+    expect(tplCode).toContain('<!-- cover:start -->')
+    expect(tplCode).not.toMatch(/from\s+["']\.\/templates\//)
 
     // Lazy Tiptap vendor bundle URL inside app.bundle.js also resolves gzipped + immutable
     const tiptapUrlMatch = code.match(/\/vendor\/tiptap-doc-bundle\.min\.js\?v=[a-f0-9]{16}/)

@@ -15,7 +15,7 @@ import {
   isProjectClosed,
   state,
 } from './state.js'
-import { STARTER_TEMPLATES } from './templates.js'
+import { STARTER_TEMPLATE_CATALOG } from './templates/catalog.js'
 
 function createLazyHero3DController(stageEl, opts) {
   let instance = null
@@ -170,7 +170,7 @@ export const BID_DELIVERY_STOREFRONT_MANIFEST = {
       { key: 'consult', label: '咨询与治理' },
       { key: 'industry', label: '工程与制造' },
     ],
-    items: STARTER_TEMPLATES,
+    items: STARTER_TEMPLATE_CATALOG,
     labels: {
       viewHint: '查看案例 ↗',
       quickStart: '以此范本开始 →',

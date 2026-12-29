@@ -122,6 +122,36 @@ export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
     }
   }
 
+  // 1b. Optional lazy Starter Templates bundle (bundles templates.js + templates/case-*.js into 1 request)
+  let templatesBundleDigest = null
+  const templatesEntry = path.join(resolvedWebDir, 'modules', 'templates.js')
+  if (existsSync(templatesEntry)) {
+    const templatesResult = await build({
+      entryPoints: [templatesEntry],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      target: ['es2022'],
+      minify: true,
+      sourcemap: false,
+      legalComments: 'none',
+      write: false,
+      metafile: true,
+    })
+    const templatesBuf = Buffer.from(templatesResult.outputFiles[0].contents)
+    const templatesGz = gzipSync(templatesBuf, { level: 6 })
+    templatesBundleDigest = sha256Hex24(templatesBuf)
+    await writeFile(path.join(distDir, 'starter-templates.bundle.js'), templatesBuf)
+    bundles['starter-templates.bundle.js'] = {
+      entry: 'modules/templates.js',
+      file: '.dist/starter-templates.bundle.js',
+      digest: templatesBundleDigest,
+      bytes: templatesBuf.byteLength,
+      gzipBytes: templatesGz.byteLength,
+      inputs: normalizeMetaInputs(templatesResult.metafile, resolvedWebDir),
+    }
+  }
+
   // 2. Primary application ESM bundle (bundles all eager local modules; externalizes lazy viewers & 3D Hero)
   const appResult = await build({
     entryPoints: [appEntry],
@@ -147,6 +177,12 @@ export async function buildWebBundles(webDir = defaultWebDir, options = {}) {
             if (rel === 'modules/hero-3d-studio.js' && heroBundleDigest) {
               return {
                 path: `/hero-3d-studio.bundle.js?v=${heroBundleDigest.slice(0, 16)}`,
+                external: true,
+              }
+            }
+            if (rel === 'modules/templates.js' && templatesBundleDigest) {
+              return {
+                path: `/starter-templates.bundle.js?v=${templatesBundleDigest.slice(0, 16)}`,
                 external: true,
               }
             }
