@@ -200,7 +200,7 @@ export function renderWalletAndPassTab(
 
   renderUnlockBanner(container, unlockContext)
   renderActivePayerBar(container, { activeAccount, accounts, isOrg, cpy, onSwitchContext })
-  renderActivePassHero(container, sub)
+  renderActivePassHero(container, sub, Boolean(billing?.monthlyPassOnly === true || billing?.allowWalletDraw === false || billing?.billingSnapshot?.wallet?.allowWalletDraw === false))
   renderWalletMetricsAndPools(container, { billing, wallet, isOrg, zeroCost, cpy })
   renderMonthlyPlansSection(container, {
     billing,
@@ -218,7 +218,13 @@ export function renderWalletAndPassTab(
     onSubscribePlan,
   })
 
-  if (canManageActive && (allowSimulated || topupCfg.epayEnabled)) {
+  const passOnly = Boolean(
+    billing?.monthlyPassOnly === true ||
+    billing?.allowWalletDraw === false ||
+    billing?.billingSnapshot?.wallet?.allowWalletDraw === false ||
+    topupCfg?.allowWalletDraw === false,
+  )
+  if (!passOnly && canManageActive && (allowSimulated || topupCfg.epayEnabled)) {
     renderLocalTopUpSection(container, {
       activeAccount,
       isOrg,

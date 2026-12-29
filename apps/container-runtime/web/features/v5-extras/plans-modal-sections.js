@@ -5,7 +5,9 @@
 import { h } from './dom-utils.js'
 import { buildProjectLedgerRowNode, computeCacheHitPct, formatTokensCompact } from './dual-pool-meter.js'
 import {
+  MONTHLY_PASS_EXHAUSTED_COPY,
   buildExternalCheckoutLink,
+  isMonthlyPassOnlyConfig,
   sanitizeExternalCheckoutUrl,
   shouldUseStoreCheckout,
 } from './plans-store-checkout.js'
@@ -45,43 +47,64 @@ export function buildQuotaAlertBannerNode(d, config, { isZero, isLow, remainPct,
   const showZeroBanner = isZero && !isReserveOnly
   if (!showZeroBanner && !isReserveOnly && !isLow) return null
 
+  const passOnly = isMonthlyPassOnlyConfig(config)
   const reserveMsg = config.laneQuota?.policyMeta?.messages?.workerReserveProtected
-  const storeTopUp = shouldUseStoreCheckout(config)
+  const checkoutHref = sanitizeExternalCheckoutUrl(config.storeCheckout?.checkoutUrl)
+  const storeTopUp = !passOnly && shouldUseStoreCheckout(config)
     ? sanitizeExternalCheckoutUrl(config.storeCheckout?.topUpUrl || config.storeCheckout?.checkoutUrl)
     : ''
-  const alertAction = storeTopUp
-    ? buildExternalCheckoutLink(d, {
-        href: storeTopUp,
-        className: `v5x-alert-btn${showZeroBanner ? ' is-primary' : ' is-amber'}`,
-        testId: 'v5x-alert-store-topup',
-        text: '前往充值 ↗',
-      })
-    : h('button', {
-        type: 'button', class: `v5x-alert-btn${showZeroBanner ? ' is-primary' : ' is-amber'}`,
-        text: '账单与充值', on: { click: () => onOpenBillingPortal?.({ tab: 'wallet' }) },
-      }, [], d)
+  const alertAction = passOnly
+    ? (checkoutHref
+        ? buildExternalCheckoutLink(d, {
+            href: checkoutHref,
+            className: `v5x-alert-btn${showZeroBanner ? ' is-primary' : ' is-amber'}`,
+            testId: 'v5x-alert-store-pass',
+            text: '开通或升级月卡 ↗',
+          })
+        : null)
+    : storeTopUp
+      ? buildExternalCheckoutLink(d, {
+          href: storeTopUp,
+          className: `v5x-alert-btn${showZeroBanner ? ' is-primary' : ' is-amber'}`,
+          testId: 'v5x-alert-store-topup',
+          text: '前往充值 ↗',
+        })
+      : h('button', {
+          type: 'button', class: `v5x-alert-btn${showZeroBanner ? ' is-primary' : ' is-amber'}`,
+          text: '账单与充值', on: { click: () => onOpenBillingPortal?.({ tab: 'wallet' }) },
+        }, [], d)
 
   return h('div', { id: 'v5x-bm-quota-alert', class: `v5x-bm-alert${showZeroBanner ? ' is-zero' : ' is-low'}`, role: 'status' }, [
     h('span', {}, [
       h('strong', { text: showZeroBanner ? periodCopy.zeroBannerTitle : isReserveOnly ? '主顾问保底保护生效' : `剩余额度偏低（${remainPct}%）` }, [], d),
-      showZeroBanner
-        ? '：历史文件与导出不受影响，可开启余额续接或前往充值。'
-        : isReserveOnly
-          ? `：${reserveMsg}`
-          : `：当前共享余额 ¥${config.usage.sharedBalanceCny}，建议对长对话使用 /compact 压缩上下文。`,
+      passOnly
+        ? (showZeroBanner
+            ? `：${MONTHLY_PASS_EXHAUSTED_COPY}。`
+            : isReserveOnly
+              ? `：${reserveMsg}`
+              : '：免费体验或月卡余量偏低，可按需开通或升级月卡 · 绝不扣除按量钱包。')
+        : showZeroBanner
+          ? '：历史文件与导出不受影响，可开启余额续接或前往充值。'
+          : isReserveOnly
+            ? `：${reserveMsg}`
+            : `：当前共享余额 ¥${config.usage.sharedBalanceCny}，建议对长对话使用 /compact 压缩上下文。`,
     ], d),
     alertAction,
-  ], d)
+  ].filter(Boolean), d)
 }
 
 export function buildQuotaRibbonNode(d, config, { activeTier, used, limit, pct, remainPct, quotaToneClass, renewText, periodCopy, allProjects, totals, onOpenBillingPortal }) {
   const totalRawTokens = totals.input + totals.cache + totals.output
   const totalCacheHitPct = computeCacheHitPct(totals.input, totals.cache)
+  const passOnly = isMonthlyPassOnlyConfig(config)
   const useStore = shouldUseStoreCheckout(config)
-  const topUpHref = sanitizeExternalCheckoutUrl(config?.storeCheckout?.topUpUrl || config?.storeCheckout?.checkoutUrl)
-  const balanceAction = useStore && topUpHref
-    ? buildExternalCheckoutLink(d, { href: topUpHref, className: 'v5x-qr-link', testId: 'v5x-ribbon-store-topup', text: '前往充值 ↗' })
-    : h('button', { type: 'button', class: 'v5x-qr-link', text: '账单与充值 ↗', on: { click: () => onOpenBillingPortal?.({ tab: 'wallet' }) } }, [], d)
+  const checkoutHref = sanitizeExternalCheckoutUrl(config?.storeCheckout?.checkoutUrl)
+  const topUpHref = passOnly ? '' : sanitizeExternalCheckoutUrl(config?.storeCheckout?.topUpUrl || config?.storeCheckout?.checkoutUrl)
+  const balanceAction = passOnly
+    ? (checkoutHref ? buildExternalCheckoutLink(d, { href: checkoutHref, className: 'v5x-qr-link', testId: 'v5x-ribbon-store-pass', text: '选购月卡 ↗' }) : null)
+    : useStore && topUpHref
+      ? buildExternalCheckoutLink(d, { href: topUpHref, className: 'v5x-qr-link', testId: 'v5x-ribbon-store-topup', text: '前往充值 ↗' })
+      : h('button', { type: 'button', class: 'v5x-qr-link', text: '账单与充值 ↗', on: { click: () => onOpenBillingPortal?.({ tab: 'wallet' }) } }, [], d)
   const swarmUnlocked = Boolean(config.billingSnapshot?.entitlements?.values?.collaborationModes?.includes?.('swarm') || config.billingSnapshot?.entitlements?.isOperator || activeTier.swarmEnabled)
 
   return h('section', { class: 'v5x-bm-ribbon', 'aria-label': '当前套餐、统一余额与缓存效率' }, [
@@ -108,7 +131,16 @@ export function buildQuotaRibbonNode(d, config, { activeTier, used, limit, pct, 
         : null,
     ], d),
     h('div', { class: 'v5x-qr-vsep', 'aria-hidden': 'true' }, [], d),
-    h('div', { class: 'v5x-qr-col' }, [
+    h('div', { class: 'v5x-qr-col' }, passOnly ? [
+      h('div', { class: 'v5x-qr-top' }, [
+        h('span', { class: 'v5x-qr-label', text: '月卡专享模式' }, [], d),
+        h('span', { id: 'v5x-qr-pass-only-badge', class: 'v5x-qr-tier-tag', text: '绝不扣按量钱包' }, [], d),
+      ], d),
+      h('div', { class: 'v5x-qr-foot' }, [
+        h('span', { class: 'v5x-mono', text: `${allProjects.length} 项目 · ${totals.turns} 轮 · ${formatTokensCompact(totalRawTokens)} 算力` }, [], d),
+        balanceAction,
+      ].filter(Boolean), d),
+    ] : [
       h('div', { class: 'v5x-qr-top' }, [
         h('span', { class: 'v5x-qr-label', text: `${config.billingHost} 统一余额` }, [], d),
         h('span', { id: 'v5x-qr-shared-balance', class: 'v5x-qr-bal-val', text: `¥ ${config.usage.sharedBalanceCny}` }, [], d),
@@ -168,8 +200,11 @@ export function buildLedgerSectionNode(d, {
 }
 
 export function buildPlansFootNode(d, config, { onToggleFallback, onOpenUsageDetails, onClose }) {
+  const passOnly = isMonthlyPassOnlyConfig(config)
   return h('footer', { class: 'v5x-bm-foot' }, [
-    h('div', { class: 'v5x-bm-foot-l' }, [
+    h('div', { class: 'v5x-bm-foot-l' }, passOnly ? [
+      h('span', { class: 'v5x-bm-foot-copy', text: '仅消耗免费体验额度与月卡池 · 绝不扣除按量钱包' }, [], d),
+    ] : [
       h('button', {
         id: 'v5x-btn-toggle-fallback', type: 'button', role: 'switch',
         'aria-checked': String(config.autoBalanceFallback), 'aria-label': '开启余额自动续接',

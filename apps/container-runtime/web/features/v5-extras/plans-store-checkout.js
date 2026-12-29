@@ -4,6 +4,20 @@
 
 import { h } from './dom-utils.js'
 
+export const MONTHLY_PASS_EXHAUSTED_COPY = '体验额度或今日月卡额度已用完，开通或升级月卡继续使用 · 绝不扣除按量钱包'
+
+export function isMonthlyPassOnlyConfig(src) {
+  if (!src || typeof src !== 'object') return false
+  return Boolean(
+    src.monthlyPassOnly === true ||
+    src.allowWalletDraw === false ||
+    src.laneQuota?.monthlyPassOnly === true ||
+    src.laneQuota?.allowWalletDraw === false ||
+    src.billingSnapshot?.wallet?.allowWalletDraw === false ||
+    src.topupConfig?.allowWalletDraw === false,
+  )
+}
+
 export function sanitizeExternalCheckoutUrl(raw) {
   const s = String(raw || '').trim()
   if (!s || s.length > 2048) return ''
@@ -78,8 +92,9 @@ export function buildExternalCheckoutLink(doc, { href, text, className = 'v5x-al
 
 export function buildStoreCheckoutStripNode(doc, config) {
   if (!shouldUseStoreCheckout(config)) return null
+  const passOnly = isMonthlyPassOnlyConfig(config)
   const checkoutUrl = sanitizeExternalCheckoutUrl(config?.storeCheckout?.checkoutUrl)
-  const topUpUrl = sanitizeExternalCheckoutUrl(config?.storeCheckout?.topUpUrl)
+  const topUpUrl = passOnly ? '' : sanitizeExternalCheckoutUrl(config?.storeCheckout?.topUpUrl)
   if (!checkoutUrl && !topUpUrl) return null
 
   const actions = []
@@ -89,7 +104,7 @@ export function buildStoreCheckoutStripNode(doc, config) {
       href: checkoutUrl,
       className: 'v5x-alert-btn is-primary',
       testId: 'v5x-store-checkout-cta',
-      text: '前往商店选购套餐 ↗',
+      text: passOnly ? '前往商店选购月卡 ↗' : '前往商店选购套餐 ↗',
     }))
   }
   if (topUpUrl) {
@@ -107,11 +122,13 @@ export function buildStoreCheckoutStripNode(doc, config) {
     class: 'v5x-bm-alert is-low',
     role: 'region',
     'aria-label': 'AgentRouter 商店结算入口',
-    dataset: { testid: 'v5x-store-checkout-strip' },
+    dataset: { testid: 'v5x-store-checkout-strip', ...(passOnly ? { monthlyPassOnly: '1' } : {}) },
   }, [
     h('span', {}, [
-      h('strong', { text: `${config.billingHost || 'AgentRouter'} 统一账户结算` }, [], doc),
-      '：订阅升级与算力充值由平台商店统一完成，支付后自动同步回当前工作台。',
+      h('strong', { text: passOnly ? `${config.billingHost || 'AgentRouter'} 月卡与体验额度` : `${config.billingHost || 'AgentRouter'} 统一账户结算` }, [], doc),
+      passOnly
+        ? '：仅使用免费体验额度与月卡池，绝不扣除按量钱包；月卡开通与升级由平台商店统一完成。'
+        : '：订阅升级与算力充值由平台商店统一完成，支付后自动同步回当前工作台。',
     ], doc),
     h('span', { class: 'v5x-bm-foot-r' }, actions, doc),
   ], doc)

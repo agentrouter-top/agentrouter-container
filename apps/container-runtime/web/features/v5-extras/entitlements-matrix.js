@@ -6,6 +6,7 @@
 
 import { h } from './dom-utils.js'
 import { formatCnyCredits } from './dual-pool-meter.js'
+import { isMonthlyPassOnlyConfig } from './plans-store-checkout.js'
 
 export const AUTHORITY_MODE_LABELS_ZH = Object.freeze({
   standalone: '独立账本',
@@ -329,6 +330,9 @@ export function normalizeBillingSnapshotFromApi({ billing = null, entitlements =
       : fallbackBal,
     heldPoints: rawWallet ? nonNegInt(rawWallet.heldPoints) : fallbackHeld,
     autoPlatformOverflow: rawWallet ? rawWallet.autoPlatformOverflow !== false : true,
+    allowWalletDraw: rawWallet && typeof rawWallet.allowWalletDraw === 'boolean'
+      ? rawWallet.allowWalletDraw
+      : !(billing?.allowWalletDraw === false || billing?.monthlyPassOnly === true),
   }
 
   const pools = Array.isArray(rawSnap?.pools)
@@ -507,8 +511,9 @@ export function buildBillingSnapshotPoolsNode(d, config, { onOpenBillingPortal =
   const hasMultiWallet = snap.authorityMode !== 'standalone' || snap.wallet.platformBalancePoints > 0
   if (!hasPools && !hasMultiWallet && !snap.syncMeta?.degraded) return null
 
+  const passOnly = snap.wallet?.allowWalletDraw === false || isMonthlyPassOnlyConfig(config)
   const cpy = snap.pointsPerYuan || config?.creditsPerYuan || 100
-  const modeLabel = AUTHORITY_MODE_LABELS_ZH[snap.authorityMode] || '独立账本'
+  const modeLabel = passOnly ? '仅用体验与月卡' : (AUTHORITY_MODE_LABELS_ZH[snap.authorityMode] || '独立账本')
   const totalYuan = formatCnyCredits(snap.wallet.effectiveTotalBalancePoints, cpy)
 
   const headerChildren = [
@@ -516,7 +521,9 @@ export function buildBillingSnapshotPoolsNode(d, config, { onOpenBillingPortal =
       h('h2', { class: 'v5x-ledger-h2', text: '额度池构成与优先抵扣顺序' }, [], d),
       h('span', { class: 'v5x-ent-mode-pill', dataset: { authorityMode: snap.authorityMode }, text: modeLabel }, [], d),
     ], d),
-    h('div', { class: 'v5x-sp-pool-bal-wrap' }, [
+    h('div', { class: 'v5x-sp-pool-bal-wrap' }, passOnly ? [
+      h('span', { class: 'v5x-mono v5x-sp-pool-bal', text: '绝不扣除按量钱包' }, [], d),
+    ] : [
       h('span', { class: 'v5x-mono v5x-sp-pool-bal', text: `真实总余额 ¥${totalYuan}` }, [], d),
       onOpenBillingPortal
         ? h('button', {
@@ -535,7 +542,7 @@ export function buildBillingSnapshotPoolsNode(d, config, { onOpenBillingPortal =
     )
   }
 
-  if (hasMultiWallet || snap.wallet.heldPoints > 0) {
+  if (!passOnly && (hasMultiWallet || snap.wallet.heldPoints > 0)) {
     const parts = [`应用余额 ¥${formatCnyCredits(snap.wallet.localBalancePoints, cpy)}`]
     if (snap.authorityMode !== 'standalone' || snap.wallet.platformBalancePoints > 0) {
       parts.push(`平台统一余额 ¥${formatCnyCredits(snap.wallet.platformBalancePoints, cpy)}`)
@@ -577,7 +584,7 @@ export function buildBillingSnapshotPoolsNode(d, config, { onOpenBillingPortal =
       if (pool.workerFrozenReason) {
         tasteSplitNode = h('div', {
           class: 'v5x-sp-pool-sub',
-          text: '体验专才额度已保护暂停，主顾问对话与现有文件保持畅通；充值或开通套餐后立即恢复全量协作。',
+          text: passOnly ? '体验专才额度已保护暂停，主顾问对话与现有文件保持畅通；开通或升级月卡后立即恢复全量协作。' : '体验专才额度已保护暂停，主顾问对话与现有文件保持畅通；充值或开通套餐后立即恢复全量协作。',
         }, [], d)
       } else if (pool.workerPoolCapAmount !== null) {
         const fdReserve = Math.max(0, pool.totalAmount - pool.workerPoolCapAmount)

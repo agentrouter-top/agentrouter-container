@@ -6,13 +6,15 @@ import { cloneLaneQuota, formatCnyCredits as formatCnyFromCredits, normalizeLane
 import { cloneBillingSnapshot, normalizeBillingSnapshotFromApi } from './entitlements-matrix.js'
 import {
   buildExternalCheckoutLink, buildTierStoreCheckoutUrl, cloneStoreCheckout,
-  normalizeStoreCheckoutFromApi, resolveLocalPaymentAvailable, shouldUseStoreCheckout,
+  isMonthlyPassOnlyConfig, normalizeStoreCheckoutFromApi, resolveLocalPaymentAvailable, shouldUseStoreCheckout,
 } from './plans-store-checkout.js'
 
 export const DEFAULT_ENTITLEMENT_CONFIG = Object.freeze({
   appName: '序章',
   billingHost: 'AgentRouter',
   billingAuthorityMode: 'standalone',
+  allowWalletDraw: true,
+  monthlyPassOnly: false,
   localPaymentAvailable: true,
   storeCheckout: null,
   creditsPerYuan: 100,
@@ -51,6 +53,8 @@ export function cloneEntitlementConfig(base = DEFAULT_ENTITLEMENT_CONFIG) {
     appName: String(base?.appName || '序章'),
     billingHost: String(base?.billingHost || 'AgentRouter'),
     billingAuthorityMode: mode,
+    allowWalletDraw: base?.allowWalletDraw !== false && base?.monthlyPassOnly !== true,
+    monthlyPassOnly: Boolean(base?.monthlyPassOnly === true || base?.allowWalletDraw === false),
     localPaymentAvailable: base?.localPaymentAvailable !== false,
     storeCheckout: cloneStoreCheckout(base?.storeCheckout),
     creditsPerYuan: Math.max(1, Number(base?.creditsPerYuan || 100) || 100),
@@ -155,8 +159,21 @@ export function hydrateEntitlementConfigFromApi({ billing = null, entitlements =
   if (snap) cfg.billingSnapshot = snap
 
   cfg.billingAuthorityMode = String(billing?.billingAuthorityMode || snap?.authorityMode || cfg.billingAuthorityMode || 'standalone')
+  const explicitPolicy =
+    typeof billing?.allowWalletDraw === 'boolean' || typeof billing?.monthlyPassOnly === 'boolean' ||
+    typeof entitlements?.allowWalletDraw === 'boolean' || typeof entitlements?.monthlyPassOnly === 'boolean' ||
+    typeof billing?.laneQuota?.allowWalletDraw === 'boolean' || typeof billing?.laneQuota?.monthlyPassOnly === 'boolean' ||
+    typeof billing?.billingSnapshot?.wallet?.allowWalletDraw === 'boolean' || typeof entitlements?.billingSnapshot?.wallet?.allowWalletDraw === 'boolean'
+  const passOnly = explicitPolicy
+    ? (isMonthlyPassOnlyConfig(billing) || isMonthlyPassOnlyConfig(entitlements) || isMonthlyPassOnlyConfig(snap ? { billingSnapshot: snap } : null))
+    : Boolean(cfg.monthlyPassOnly)
+  cfg.monthlyPassOnly = passOnly
+  cfg.allowWalletDraw = !passOnly
   cfg.storeCheckout = normalizeStoreCheckoutFromApi(billing, cfg.storeCheckout, entitlements)
-  cfg.localPaymentAvailable = resolveLocalPaymentAvailable(billing, cfg.localPaymentAvailable)
+  if (passOnly && cfg.storeCheckout) {
+    cfg.storeCheckout = cfg.storeCheckout.checkoutUrl ? { checkoutUrl: cfg.storeCheckout.checkoutUrl, topUpUrl: '' } : null
+  }
+  cfg.localPaymentAvailable = passOnly ? false : resolveLocalPaymentAvailable(billing, cfg.localPaymentAvailable)
 
   const planArrays = [
     billing?.tiers, billing?.monthlyPlans, billing?.plans, billing?.catalog, billing?.offers,
@@ -226,7 +243,8 @@ export function hydrateEntitlementConfigFromApi({ billing = null, entitlements =
   const hydratedLaneQuota = normalizeLaneQuotaFromApi(billing)
   if (hydratedLaneQuota) cfg.laneQuota = hydratedLaneQuota
   const storedFallback = readStoredAutoFallback(storage)
-  if (typeof billing?.autoBalanceFallback === 'boolean') cfg.autoBalanceFallback = billing.autoBalanceFallback
+  if (cfg.monthlyPassOnly) cfg.autoBalanceFallback = false
+  else if (typeof billing?.autoBalanceFallback === 'boolean') cfg.autoBalanceFallback = billing.autoBalanceFallback
   else if (storedFallback !== null) cfg.autoBalanceFallback = storedFallback
   if (billing?.billingCycle === 'annual' || billing?.billingCycle === 'monthly') cfg.billingCycle = billing.billingCycle
   return cfg
@@ -260,7 +278,7 @@ export function buildTiersSectionNode(d, config, { isAnnual, highlightTierId, bu
   const tiers = Array.isArray(config.tiers) ? config.tiers : []
   const head = h('div', { class: 'v5x-ledger-title-wrap' }, [
     h('h2', { class: 'v5x-ledger-h2', text: '套餐档位与协同权益' }, [], d),
-    h('span', { class: 'v5x-ledger-meta', text: '应用权益与 AgentRouter 统一余额解耦，随时平滑升级' }, [], d),
+    h('span', { class: 'v5x-ledger-meta', text: config.monthlyPassOnly ? '月卡与免费体验额度独立核算 · 绝不扣除按量钱包' : '应用权益与 AgentRouter 统一余额解耦，随时平滑升级' }, [], d),
   ], d)
 
   if (tiers.length === 0) {
