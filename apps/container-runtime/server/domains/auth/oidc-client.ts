@@ -17,6 +17,9 @@ import {
 } from './token-crypto.ts'
 
 export const DEFAULT_OIDC_FETCH_TIMEOUT_MS = 10_000
+const SAFE_AUTH_REQUEST_ID_RE = /^[A-Za-z0-9._~-]{1,200}$/
+const BACKCHANNEL_LOGOUT_EVENT = 'http://schemas.openid.net/event/backchannel-logout'
+const ALLOWED_OIDC_PROMPTS = new Set(['none', 'login', 'consent', 'select_account'])
 
 export interface OidcDiscoveryDoc {
   issuer: string
@@ -34,7 +37,7 @@ export interface OidcClientOptions {
   fetchImpl?: typeof fetch
   fetchTimeoutMs?: number
   proxyTrustOptions?: ProxyTrustOptions
-  createSessionCookieHeader: (subject: string, name?: string | null) => string
+  createSessionCookieHeader: (subject: string, name?: string | null, sid?: string | null) => string
 }
 
 export class OidcClient {
@@ -45,7 +48,7 @@ export class OidcClient {
   private readonly fetchImpl: typeof fetch
   private readonly fetchTimeoutMs: number
   private readonly proxyTrustOptions?: ProxyTrustOptions
-  private readonly createSessionCookieHeader: (subject: string, name?: string | null) => string
+  private readonly createSessionCookieHeader: (subject: string, name?: string | null, sid?: string | null) => string
   private jwks?: JWTVerifyGetKey
   private discoveryCache?: OidcDiscoveryDoc
   private discoveryInFlight: Promise<OidcDiscoveryDoc> | null = null
@@ -67,6 +70,11 @@ export class OidcClient {
     if (this.oidc.loginUrl) return this.oidc.loginUrl
     if (this.oidc.clientId) return '/api/container/v1/auth/oidc/login'
     return null
+  }
+
+  getSigninInterfaceUrl(): string | null {
+    if (this.authMode !== 'oidc' || !this.oidc?.signinInterfaceUrl) return null
+    return this.oidc.signinInterfaceUrl
   }
 
   async getDiscovery(): Promise<OidcDiscoveryDoc> {
@@ -134,7 +142,7 @@ export class OidcClient {
     return this.jwks
   }
 
-  async verifyOidcJwt(token: string): Promise<{ subject: string; name: string | null }> {
+  async verifyOidcJwt(token: string): Promise<{ subject: string; name: string | null; sid: string | null }> {
     if (!this.oidc) {
       throw new HttpError(500, 'oidc_not_configured', 'OIDC is not configured')
     }
@@ -153,11 +161,52 @@ export class OidcClient {
         (typeof payload.preferred_username === 'string' && payload.preferred_username) ||
         (typeof payload.email === 'string' && payload.email) ||
         sub
-      return { subject: sub, name: nameCandidate }
+      const sid = typeof payload.sid === 'string' && payload.sid.trim() ? payload.sid.trim() : null
+      return { subject: sub, name: nameCandidate, sid }
     } catch (err) {
       if (err instanceof HttpError) throw err
       throw new HttpError(401, 'invalid_token', 'OIDC JWT verification failed')
     }
+  }
+
+  async verifyBackchannelLogoutToken(logoutToken: string): Promise<{ sid: string | null; sub: string | null }> {
+    if (this.authMode !== 'oidc' || !this.oidc) {
+      throw new HttpError(400, 'oidc_login_unavailable', 'OIDC back-channel logout is not configured')
+    }
+    const cleanToken = logoutToken.trim()
+    if (!cleanToken) {
+      throw new HttpError(400, 'invalid_logout_token', 'Missing logout_token')
+    }
+    let payload: Record<string, unknown>
+    try {
+      const jwks = await this.getJwks()
+      const expectedAud = this.oidc.clientId ?? this.oidc.audience
+      const verified = await jwtVerify(cleanToken, jwks, {
+        issuer: this.oidc.issuer,
+        ...(expectedAud ? { audience: expectedAud } : {}),
+        maxTokenAge: '10 minutes',
+      })
+      payload = verified.payload as Record<string, unknown>
+    } catch {
+      throw new HttpError(400, 'invalid_logout_token', 'OIDC logout_token verification failed')
+    }
+    const events = payload.events
+    const logoutEvent =
+      events && typeof events === 'object' && !Array.isArray(events)
+        ? (events as Record<string, unknown>)[BACKCHANNEL_LOGOUT_EVENT]
+        : undefined
+    if (!logoutEvent || typeof logoutEvent !== 'object' || Array.isArray(logoutEvent)) {
+      throw new HttpError(400, 'invalid_logout_token', 'logout_token missing backchannel-logout event')
+    }
+    if ('nonce' in payload) {
+      throw new HttpError(400, 'invalid_logout_token', 'logout_token must not contain a nonce claim')
+    }
+    const sid = typeof payload.sid === 'string' && payload.sid.trim() ? payload.sid.trim() : null
+    const sub = typeof payload.sub === 'string' && payload.sub.trim() ? payload.sub.trim() : null
+    if (!sid && !sub) {
+      throw new HttpError(400, 'invalid_logout_token', 'logout_token must contain sid or sub')
+    }
+    return { sid, sub }
   }
 
   clearOidcTransactionCookieHeader(): string {
@@ -169,17 +218,17 @@ export class OidcClient {
     return resolveRequestBaseUrl(req, this.proxyTrustOptions)
   }
 
-  async buildOidcLoginRedirect(
+  private async createOidcAuthorizationTx(
     req: IncomingMessage,
-    returnTo?: string | null,
-  ): Promise<{ redirectUrl: string; setCookie: string; returnTo: string }> {
+    options: { returnTo?: string | null; prompt?: string | null; maxAge?: number | null } = {},
+  ): Promise<{ authUrl: URL; setCookie: string; returnTo: string }> {
     if (this.authMode !== 'oidc' || !this.oidc?.clientId) {
       throw new HttpError(400, 'oidc_login_unavailable', 'OIDC interactive login is not configured')
     }
     const discovery = await this.getDiscovery()
     const baseUrl = this.resolvePublicBaseUrl(req)
     const redirectUri = `${baseUrl}/api/container/v1/auth/oidc/callback`
-    const safeReturnTo = sanitizeOidcReturnTo(returnTo)
+    const safeReturnTo = sanitizeOidcReturnTo(options.returnTo)
     const state = randomBytes(16).toString('base64url')
     const verifier = randomBytes(32).toString('base64url')
     const challenge = createHash('sha256').update(verifier).digest('base64url')
@@ -192,6 +241,13 @@ export class OidcClient {
     authUrl.searchParams.set('state', state)
     authUrl.searchParams.set('code_challenge', challenge)
     authUrl.searchParams.set('code_challenge_method', 'S256')
+    const prompt = options.prompt?.trim()
+    if (prompt && ALLOWED_OIDC_PROMPTS.has(prompt)) {
+      authUrl.searchParams.set('prompt', prompt)
+    }
+    if (typeof options.maxAge === 'number' && Number.isInteger(options.maxAge) && options.maxAge >= 0) {
+      authUrl.searchParams.set('max_age', String(options.maxAge))
+    }
 
     const txToken = signToken(
       {
@@ -205,22 +261,66 @@ export class OidcClient {
     )
 
     return {
-      redirectUrl: authUrl.toString(),
-      setCookie: buildAuthCookieHeader(
-        OIDC_TX_COOKIE_NAME,
-        encodeURIComponent(txToken),
-        600,
-        this.cookieSecure,
-      ),
+      authUrl,
+      setCookie: buildAuthCookieHeader(OIDC_TX_COOKIE_NAME, encodeURIComponent(txToken), 600, this.cookieSecure),
       returnTo: safeReturnTo,
     }
+  }
+
+  async buildOidcLoginRedirect(
+    req: IncomingMessage,
+    returnTo?: string | null,
+  ): Promise<{ redirectUrl: string; setCookie: string; returnTo: string }> {
+    const tx = await this.createOidcAuthorizationTx(req, { returnTo })
+    return { redirectUrl: tx.authUrl.toString(), setCookie: tx.setCookie, returnTo: tx.returnTo }
+  }
+
+  async startOidcAuthRequest(
+    req: IncomingMessage,
+    options: { returnTo?: string | null; fresh?: boolean; prompt?: string | null; maxAge?: number | null } = {},
+  ): Promise<{ authRequest: string; signinInterfaceUrl: string; setCookie: string; returnTo: string }> {
+    const signinInterfaceUrl = this.getSigninInterfaceUrl()
+    if (!signinInterfaceUrl || !this.oidc?.clientId) {
+      throw new HttpError(400, 'oidc_signin_interface_unavailable', 'OIDC sign-in interface is not configured')
+    }
+    const tx = await this.createOidcAuthorizationTx(req, {
+      returnTo: options.returnTo,
+      prompt: options.fresh ? 'login' : options.prompt,
+      maxAge: options.maxAge,
+    })
+    let res: Response
+    try {
+      res = await this.fetchImpl(tx.authUrl.toString(), {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.fetchTimeoutMs),
+      })
+    } catch {
+      throw new HttpError(502, 'oidc_auth_request_failed', 'Failed to contact OIDC authorization endpoint')
+    }
+    await res.body?.cancel().catch(() => {})
+    if (res.status < 300 || res.status >= 400) {
+      throw new HttpError(502, 'oidc_auth_request_failed', 'OIDC authorization endpoint did not return a redirect')
+    }
+    const location = res.headers.get('location')
+    let authRequest = ''
+    if (location) {
+      try {
+        authRequest = new URL(location, this.oidc.issuer).searchParams.get('authRequest')?.trim() ?? ''
+      } catch {
+        authRequest = ''
+      }
+    }
+    if (!authRequest || authRequest === '.' || authRequest === '..' || !SAFE_AUTH_REQUEST_ID_RE.test(authRequest)) {
+      throw new HttpError(502, 'oidc_auth_request_failed', 'OIDC authorization redirect missing valid authRequest')
+    }
+    return { authRequest, signinInterfaceUrl, setCookie: tx.setCookie, returnTo: tx.returnTo }
   }
 
   async handleOidcCallback(
     req: IncomingMessage,
     code: string,
     state: string,
-  ): Promise<{ setCookies: string[]; returnTo: string }> {
+  ): Promise<{ setCookies: string[]; returnTo: string; subject: string; name: string | null; sid: string | null }> {
     if (this.authMode !== 'oidc' || !this.oidc?.clientId) {
       throw new HttpError(400, 'oidc_login_unavailable', 'OIDC callback is not configured')
     }
@@ -264,8 +364,11 @@ export class OidcClient {
     const verified = await this.verifyOidcJwt(jwt)
     const clearTx = this.clearOidcTransactionCookieHeader()
     return {
-      setCookies: [this.createSessionCookieHeader(verified.subject, verified.name), clearTx],
+      setCookies: [this.createSessionCookieHeader(verified.subject, verified.name, verified.sid), clearTx],
       returnTo: sanitizeOidcReturnTo(tx.returnTo),
+      subject: verified.subject,
+      name: verified.name,
+      sid: verified.sid,
     }
   }
 }

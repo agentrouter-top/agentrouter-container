@@ -424,6 +424,7 @@ export function createContainerRuntimeServer(options: {
           method === 'HEAD',
           req,
           res,
+          config.container.branding?.title || config.container.name,
         )
         return
       }

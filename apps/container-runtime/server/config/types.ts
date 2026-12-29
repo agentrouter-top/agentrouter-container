@@ -27,6 +27,7 @@ export interface OidcConfig {
   clientSecret?: string
   loginUrl?: string
   publicBaseUrl?: string
+  signinInterfaceUrl?: string
 }
 
 export interface ModelGatewayConfig {

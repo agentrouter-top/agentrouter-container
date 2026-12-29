@@ -19,6 +19,31 @@ export interface AuthRuntimeConfigSlice {
   autoReleaseSubjects: Set<string>
 }
 
+const DEV_HTTP_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+
+export function parseSigninInterfaceUrl(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error(`Invalid SIGNIN_INTERFACE_URL "${trimmed}": must be a valid HTTPS or localhost URL`)
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Invalid SIGNIN_INTERFACE_URL: credentials, query strings, and fragments are not allowed')
+  }
+  const isHttps = parsed.protocol === 'https:'
+  const isLocalHttp = parsed.protocol === 'http:' && DEV_HTTP_HOSTS.has(parsed.hostname.toLowerCase())
+  if (!parsed.hostname || (!isHttps && !isLocalHttp)) {
+    throw new Error(
+      `Invalid SIGNIN_INTERFACE_URL "${trimmed}": must use https:// (or http://localhost / http://127.0.0.1 in development)`,
+    )
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  return `${parsed.origin}${cleanPath}`
+}
+
 export function loadAuthAndGatewayConfig(
   env: EnvMap,
   container: ContainerDefinition,
@@ -64,6 +89,8 @@ export function loadAuthAndGatewayConfig(
 
   const allowDevSimulatedPayment = env.ALLOW_DEV_SIMULATED_PAYMENT === 'true' && authMode !== 'oidc'
 
+  const signinInterfaceUrl = parseSigninInterfaceUrl(env.SIGNIN_INTERFACE_URL)
+
   let oidc: OidcConfig | undefined
   if (authMode === 'oidc') {
     const issuer = (env.OIDC_ISSUER ?? '').trim()
@@ -78,6 +105,7 @@ export function loadAuthAndGatewayConfig(
       clientSecret: env.OIDC_CLIENT_SECRET?.trim() || undefined,
       loginUrl: env.OIDC_LOGIN_URL?.trim() || undefined,
       publicBaseUrl,
+      signinInterfaceUrl,
     }
   }
 

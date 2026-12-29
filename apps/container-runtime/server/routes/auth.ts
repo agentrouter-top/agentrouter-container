@@ -6,10 +6,7 @@ import {
   estimateContainerPricing,
 } from '@agentrouter-top/container-protocol'
 import { isAuthorizedOperator, type CustomerIdentity } from '../auth.ts'
-import {
-  buildOidcErrorRedirectLocation,
-  mapOidcCallbackErrorCode,
-} from '../domains/auth/oidc-helpers.ts'
+import { tryRouteOidcAuth } from './auth-oidc.ts'
 import { resolveEffectiveReleaseMode } from '../config.ts'
 import {
   loadSubjectAutoReleaseOverride,
@@ -170,7 +167,12 @@ export async function tryRoutePublicAuth(
         workspaceAccess,
         authMode: auth.authMode,
         oidcLoginUrl: auth.getOidcLoginUrl(),
-      })
+        auth: {
+          mode: auth.authMode,
+          signinInterfaceUrl: auth.getSigninInterfaceUrl(),
+          signinHint: auth.hasSharedSigninHint(req),
+        },
+      }, { 'Cache-Control': 'no-store', Vary: 'Cookie' })
       return true
     }
 
@@ -311,55 +313,8 @@ export async function tryRoutePublicAuth(
       return true
     }
 
-    if (method === 'GET' && pathname === '/api/container/v1/auth/oidc/login') {
-      const rawReturnTo = url.searchParams.get('returnTo') ?? url.searchParams.get('return_to')
-      const { redirectUrl, setCookie } = await auth.buildOidcLoginRedirect(req, rawReturnTo)
-      res.writeHead(302, {
-        Location: redirectUrl,
-        'Set-Cookie': setCookie,
-        'Cache-Control': 'no-store',
-      })
-      res.end()
+    if (await tryRouteOidcAuth(ctx, method, pathname, url, req, res)) {
       return true
-    }
-
-    if (method === 'GET' && pathname === '/api/container/v1/auth/oidc/callback') {
-      if (auth.authMode !== 'oidc' || !auth.oidc?.clientId) {
-        throw new HttpError(400, 'oidc_login_unavailable', 'OIDC callback is not configured')
-      }
-      const redirectOidcError = (errorCode: string): true => {
-        res.writeHead(302, {
-          Location: buildOidcErrorRedirectLocation(errorCode),
-          'Set-Cookie': auth.clearOidcTransactionCookieHeader(),
-          'Cache-Control': 'no-store',
-        })
-        res.end()
-        return true
-      }
-      const providerError = url.searchParams.get('error')?.trim()
-      if (providerError) {
-        return redirectOidcError(mapOidcCallbackErrorCode({ providerError }))
-      }
-      const code = url.searchParams.get('code')?.trim() ?? ''
-      const state = url.searchParams.get('state')?.trim() ?? ''
-      if (!code || !state) {
-        return redirectOidcError('oidc_invalid_callback')
-      }
-      try {
-        const { setCookies, returnTo } = await auth.handleOidcCallback(req, code, state)
-        res.writeHead(302, {
-          Location: returnTo,
-          'Set-Cookie': setCookies,
-          'Cache-Control': 'no-store',
-        })
-        res.end()
-        return true
-      } catch (err) {
-        if (err instanceof HttpError && err.code === 'oidc_login_unavailable') {
-          throw err
-        }
-        return redirectOidcError(mapOidcCallbackErrorCode({ err }))
-      }
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/model-tokens') {
