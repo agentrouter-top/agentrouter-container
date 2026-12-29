@@ -22,6 +22,7 @@ export function createCanvasHeaderManager({
   resolveStageEl,
   onOpenSpaceDrawer,
   onOpenFile,
+  onOpenDeliverableDiff = null,
   onClose,
 }) {
   const tabsOverflow = createFileTabsOverflowController()
@@ -126,6 +127,23 @@ export function createCanvasHeaderManager({
         onSelectVersion: (file) => void onOpenFile(file, { confirmIfDirty: true }),
       })
       if (versionCtrl) tabsRow.appendChild(versionCtrl)
+      const inPlaceHasHistory =
+        !isSharedTarget &&
+        versions.length <= 1 &&
+        (Number(targetFile.versionCount || 0) > 1 || Number(targetFile.versionNum || 0) > 1)
+      if (inPlaceHasHistory && typeof onOpenDeliverableDiff === 'function') {
+        const diffBtn = document.createElement('button')
+        diffBtn.type = 'button'
+        diffBtn.className = 'canvas-inline-diff-btn'
+        diffBtn.dataset.testid = 'canvas-inplace-diff-btn'
+        diffBtn.title = '一键对比当前版与上一版的文字和数值改动'
+        diffBtn.append(
+          createIconSvg('M6 4.5v11M3.5 7L6 4.5 8.5 7M14 15.5v-11M11.5 13L14 15.5 16.5 13'),
+          document.createTextNode('对比上一版'),
+        )
+        diffBtn.addEventListener('click', () => onOpenDeliverableDiff(targetFile))
+        tabsRow.appendChild(diffBtn)
+      }
     } else {
       const explorerTitle = document.createElement('span')
       explorerTitle.className = 'canvas-explorer-heading'
