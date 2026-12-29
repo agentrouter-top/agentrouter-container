@@ -76,6 +76,7 @@ export interface BillingAuthority {
   readonly appId: string
   readonly storeTierMetersEnabled: boolean
   readonly soft5hPaceConfig: Soft5hPaceAdvisoryConfig
+  isWalletDrawAllowed(): boolean
   getBillingSnapshot(subject: string, ctx?: BillingAuthorityContext): Promise<BillingSnapshot>
   getSnapshotWithFreshness(subject: string, ctx?: BillingAuthorityContext): Promise<RemoteSnapshotWithFreshness>
   runWithPrefetchedProjectSnapshot<T>(projectId: string, fn: () => Promise<T>): Promise<T>
@@ -90,7 +91,7 @@ export interface BillingAuthority {
     lane: string; lanePolicy: LaneQuotaPolicy; activeLeasedCredits?: number
   }): BillingResilienceDecision
   getCheckoutLinks(input?: {
-    offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null
+    offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null; allowWalletDraw?: boolean
   }): StoreCheckoutLinks | null
   getLiveStoreCatalog?(input?: {
     subject?: string | null; isGuest?: boolean; returnUrl?: string | null; creditsPerYuan?: number; bypassCache?: boolean
@@ -130,14 +131,14 @@ export interface StandaloneBillingAuthorityOptions {
   usageQuotaPolicy?: () => UsageQuotaPolicy | null; laneQuotaEnvOverride?: LaneQuotaPolicyOverride | null
   fingerprintSalt?: string; env?: Record<string, string | undefined>
   storeClient?: PlatformStoreClient | null; debitOutbox?: BillingDebitOutboxService | null
-  autoLinkOidcSubjects?: boolean; storeTierMetersEnabled?: boolean
+  autoLinkOidcSubjects?: boolean; storeTierMetersEnabled?: boolean; allowWalletDraw?: boolean
 }
 
 export interface NormalizedSnapshotBuildInput {
   authorityMode: BillingAuthorityMode; appId: string; subject: string; storeAccountId: string | null
   billingAccountId: string; payerType: 'personal' | 'organization'; localBalancePoints: number
   platformBalancePoints: number; effectiveTotalBalancePoints: number; heldPoints: number
-  autoPlatformOverflow: boolean; pools: BillingQuotaPool[]; activePlan: BillingSnapshot['activePlan']
+  autoPlatformOverflow: boolean; allowWalletDraw?: boolean; pools: BillingQuotaPool[]; activePlan: BillingSnapshot['activePlan']
   entitlements: ResolvedAccountEntitlementsSnapshot; fetchedAt: string; staleAfterAt: string
   degraded: boolean; authoritativeSource: BillingSnapshot['syncMeta']['authoritativeSource']
 }
@@ -150,6 +151,7 @@ export function buildNormalizedBillingSnapshot(input: NormalizedSnapshotBuildInp
     wallet: {
       localBalancePoints: input.localBalancePoints, platformBalancePoints: input.platformBalancePoints,
       effectiveTotalBalancePoints: input.effectiveTotalBalancePoints, heldPoints: input.heldPoints, autoPlatformOverflow: input.autoPlatformOverflow,
+      allowWalletDraw: input.allowWalletDraw !== false,
     },
     pools: input.pools, activePlan: input.activePlan,
     entitlements: {

@@ -112,6 +112,7 @@ export interface StoreBillingConfig {
   outboxPollIntervalMs: number
   checkoutOrigin: string | null
   tierMetersEnabled?: boolean
+  allowWalletDraw?: boolean
 }
 
 export type PersonaStoreMode = 'auto' | 'local' | 'remote'

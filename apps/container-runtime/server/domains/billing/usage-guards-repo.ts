@@ -446,10 +446,13 @@ export class UsageGuardsDomain {
     const hasRemoteActivePool = Boolean(
       remoteMeta && remoteMeta.snapshot.pools.some((p) => p.remainingAmount > 0),
     )
+    const allowWalletDraw = remoteMeta
+      ? remoteMeta.snapshot.wallet.allowWalletDraw !== false
+      : (billingAuth?.isWalletDrawAllowed?.() !== false)
     const remoteHasCachedFloor = Boolean(
       remoteDegradedFrontdeskOpen &&
         remoteMeta &&
-        (hasRemoteActivePool || remoteMeta.snapshot.wallet.effectiveTotalBalancePoints > 0),
+        (hasRemoteActivePool || (allowWalletDraw && remoteMeta.snapshot.wallet.effectiveTotalBalancePoints > 0)),
     )
     if (monthlyPassRemaining > 0 || localPointsPoolRemaining > 0 || hasRemoteActivePool || remoteHasCachedFloor) {
       if (prevQuotaStatus === 'blocked_insufficient_credits') {
@@ -527,9 +530,11 @@ export class UsageGuardsDomain {
     ) {
       // Lock Order #3: credit_accounts FOR UPDATE (strictly AFTER projects & billing_subscriptions)
       const acc = await this.ctx.ensureCreditAccountTx(client, billingCtx.walletSubject)
-      const effectiveAvailableCredits = remoteMeta
-        ? remoteMeta.snapshot.wallet.effectiveTotalBalancePoints
-        : acc.balanceCredits
+      const effectiveAvailableCredits = !allowWalletDraw
+        ? 0
+        : remoteMeta
+          ? remoteMeta.snapshot.wallet.effectiveTotalBalancePoints
+          : acc.balanceCredits
       const { policy: lanePolicy } = this.ctx.resolveLaneQuotaPolicy(
         billingCtx.account.laneQuotaOverride,
       )
@@ -546,7 +551,7 @@ export class UsageGuardsDomain {
       const minCredits = policy.minCreditsToContinue ?? policy.overageCreditsPerUnit
 
       if (prevQuotaStatus === 'blocked_insufficient_credits') {
-        if (effectiveAvailableCredits >= protectedUnpaid + minCredits) {
+        if (allowWalletDraw && effectiveAvailableCredits >= protectedUnpaid + minCredits) {
           let nextCreditsCharged = prevCreditsCharged
           let nextUnitsBilled = prevUnitsBilled
           let nextWorkerArrears = prevWorkerArrears
@@ -723,30 +728,38 @@ export class UsageGuardsDomain {
         throw new HttpError(
           402,
           'insufficient_credits_for_overage',
-          '当前账户余额不足，已暂停自动处理。请充值或开通月卡后继续。',
+          allowWalletDraw
+            ? '当前账户余额不足，已暂停自动处理。请充值或开通月卡后继续。'
+            : '体验额度或今日月卡额度已用完，开通或升级月卡继续使用 · 绝不扣除按量钱包',
           {
             quotaStatus: 'blocked_insufficient_credits',
             requiredCredits: protectedUnpaid + minCredits,
             unpaidOverageCredits: protectedUnpaid,
             minCreditsToContinue: minCredits,
-            availableCredits: acc.balanceCredits,
+            availableCredits: allowWalletDraw ? acc.balanceCredits : 0,
+            allowWalletDraw,
+            monthlyPassOnly: !allowWalletDraw,
             billingAccountId: billingCtx.account.id,
           },
         )
       }
 
       // Cross-project wallet drain or zero-balance PAYG check (Frontdesk stays open across protected floor!)
-      if (protectedUnpaid > 0 || effectiveAvailableCredits < minCredits) {
+      if (!allowWalletDraw || protectedUnpaid > 0 || effectiveAvailableCredits < minCredits) {
         throw new HttpError(
           402,
           'insufficient_credits_for_overage',
-          '当前账户余额不足以继续按量计费，已暂停自动处理。请充值或开通月卡后继续。',
+          allowWalletDraw
+            ? '当前账户余额不足以继续按量计费，已暂停自动处理。请充值或开通月卡后继续。'
+            : '体验额度或今日月卡额度已用完，开通或升级月卡继续使用 · 绝不扣除按量钱包',
           {
             quotaStatus: 'blocked_insufficient_credits',
             requiredCredits: protectedUnpaid + minCredits,
             unpaidOverageCredits: protectedUnpaid,
             minCreditsToContinue: minCredits,
             availableCredits: effectiveAvailableCredits,
+            allowWalletDraw,
+            monthlyPassOnly: !allowWalletDraw,
             billingAccountId: billingCtx.account.id,
             syncBlocked: true,
           },

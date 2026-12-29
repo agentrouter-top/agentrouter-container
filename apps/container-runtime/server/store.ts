@@ -364,7 +364,7 @@ export class ContainerStore {
       : billingMode !== 'standalone' && sb?.baseUrl && sb?.appSecret
         ? new PlatformStoreClient({
             baseUrl: sb.baseUrl, appId: sb.appId || options.containerAppId || this.container.id, appSecret: sb.appSecret,
-            checkoutOrigin: sb.checkoutOrigin, snapshotCacheTtlMs: sb.snapshotCacheTtlMs, debitTimeoutMs: sb.debitTimeoutMs, snapshotTimeoutMs: sb.snapshotTimeoutMs,
+            checkoutOrigin: sb.checkoutOrigin, allowWalletDraw: sb.allowWalletDraw, snapshotCacheTtlMs: sb.snapshotCacheTtlMs, debitTimeoutMs: sb.debitTimeoutMs, snapshotTimeoutMs: sb.snapshotTimeoutMs,
           })
         : null
     this.billingDebitOutbox = new BillingDebitOutboxService({
@@ -378,6 +378,7 @@ export class ContainerStore {
       fingerprintSalt: options.trialFingerprintSalt, env: options.env, storeClient: this.platformStoreClient,
       debitOutbox: this.billingDebitOutbox, autoLinkOidcSubjects: options.authMode === 'oidc',
       storeTierMetersEnabled: sb?.tierMetersEnabled,
+      allowWalletDraw: sb?.allowWalletDraw,
     })
     ;(ctx as { billingAuthority?: BillingAuthority }).billingAuthority = this.billingAuthority
     ;(ctx as { entitlementsService?: EntitlementsService }).entitlementsService = this.entitlementsService

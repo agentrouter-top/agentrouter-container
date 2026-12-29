@@ -62,7 +62,6 @@ export async function tryRoutePreAuthBilling(
         : null
       const returnUrl = config.publicBaseUrl || (req?.headers ? resolveRequestBaseUrl(req) : '')
       const creditsPerYuan = config.container?.pricingPolicy?.creditsPerYuan ?? 100
-      const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({ returnUrl }) ?? null
       const localPlans = store.getEntitlementPlans()
       const useStoreCatalog =
         config.billingAuthorityMode === 'platform_shared' ||
@@ -75,9 +74,18 @@ export async function tryRoutePreAuthBilling(
             creditsPerYuan,
           }) ?? null
         : null
+      const allowWalletDraw =
+        config.storeBilling?.allowWalletDraw !== false &&
+        (billingSnapshot
+          ? billingSnapshot.wallet.allowWalletDraw !== false
+          : store.billingAuthority?.isWalletDrawAllowed?.() !== false)
+      const storeCheckout =
+        store.billingAuthority?.getCheckoutLinks?.({ returnUrl, allowWalletDraw }) ?? null
       sendJson(res, 200, {
         billingMode: config.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid',
         billingAuthorityMode: config.billingAuthorityMode,
+        allowWalletDraw,
+        monthlyPassOnly: !allowWalletDraw,
         currency: config.container?.pricingPolicy?.currency ?? 'CNY',
         creditsPerYuan,
         catalogSource: liveCatalog ? 'store_live' : 'local',
@@ -323,7 +331,6 @@ export async function tryRouteCustomerBilling(
       })
       const returnUrl = config.publicBaseUrl || (req?.headers ? resolveRequestBaseUrl(req) : '')
       const creditsPerYuan = config.container?.pricingPolicy?.creditsPerYuan ?? 100
-      const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({ returnUrl }) ?? null
       const localPlans = store.getEntitlementPlans()
       const useStoreCatalog =
         config.billingAuthorityMode === 'platform_shared' ||
@@ -336,8 +343,15 @@ export async function tryRouteCustomerBilling(
             creditsPerYuan,
           }) ?? null
         : null
+      const allowWalletDraw =
+        config.storeBilling?.allowWalletDraw !== false &&
+        billingSnapshot.wallet.allowWalletDraw !== false
+      const storeCheckout =
+        store.billingAuthority?.getCheckoutLinks?.({ returnUrl, allowWalletDraw }) ?? null
       sendJson(res, 200, {
         ...summary,
+        allowWalletDraw,
+        monthlyPassOnly: !allowWalletDraw,
         billingAuthorityMode: config.billingAuthorityMode,
         billingSnapshot,
         ...(storeCheckout ? { storeCheckout } : {}),
@@ -347,26 +361,41 @@ export async function tryRouteCustomerBilling(
         planCatalog: liveCatalog ? liveCatalog.planCatalog : store.getPlanCatalog(),
         entitlementDefinitions: store.getEntitlementDefinitions(),
         entitlements,
-        topupConfig: {
-          epayEnabled: Boolean(config.epay),
-          allowDevSelfTopup: auth.authMode === 'dev_header' && config.allowDevSelfTopup,
-          ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
-        },
+        topupConfig: allowWalletDraw
+          ? {
+              epayEnabled: Boolean(config.epay),
+              allowDevSelfTopup: auth.authMode === 'dev_header' && config.allowDevSelfTopup,
+              ...(config.allowDevSimulatedPayment ? { allowDevSimulatedPayment: true } : {}),
+            }
+          : {
+              epayEnabled: false,
+              allowDevSelfTopup: false,
+              allowWalletDraw: false,
+            },
       })
       return true
     }
 
     if (method === 'GET' && pathname === '/api/container/v1/billing/store-checkout') {
+      const allowWalletDraw =
+        config.storeBilling?.allowWalletDraw !== false &&
+        store.billingAuthority?.isWalletDrawAllowed?.() !== false
       const links = store.billingAuthority?.getCheckoutLinks?.({
         offerId: url.searchParams.get('offerId'),
         revision: url.searchParams.get('revision'),
         returnUrl: url.searchParams.get('returnUrl') || config.publicBaseUrl || (req?.headers ? resolveRequestBaseUrl(req) : ''),
         topUpAmountYuan: url.searchParams.get('amount') ? Number(url.searchParams.get('amount')) : undefined,
+        allowWalletDraw,
       })
       if (!links) {
         throw new HttpError(400, 'store_checkout_unavailable', 'Store checkout is only enabled in platform_shared or hybrid mode')
       }
-      sendJson(res, 200, { billingAuthorityMode: config.billingAuthorityMode, storeCheckout: links })
+      sendJson(res, 200, {
+        billingAuthorityMode: config.billingAuthorityMode,
+        allowWalletDraw,
+        monthlyPassOnly: !allowWalletDraw,
+        storeCheckout: links,
+      })
       return true
     }
 

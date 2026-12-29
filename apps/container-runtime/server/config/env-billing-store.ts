@@ -285,6 +285,7 @@ export function loadBillingAndStoreConfig(
     ),
     checkoutOrigin: rawStoreCheckoutOrigin,
     tierMetersEnabled: parseOptionalEnvBoolean(env, 'STORE_BILLING_TIER_METERS_ENABLED') ?? false,
+    allowWalletDraw: parseOptionalEnvBoolean(env, 'BILLING_ALLOW_WALLET_DRAW') ?? true,
   }
 
   const personaStore = loadPersonaStoreConfig(env, rawStoreBillingBaseUrl)

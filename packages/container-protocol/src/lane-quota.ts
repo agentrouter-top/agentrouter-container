@@ -221,6 +221,8 @@ export const LaneQuotaDecisionSchema = z.object({
   includedReserveTargetTokens: z.number().int().nonnegative(),
   dailyTokensUsed: z.number().int().nonnegative(),
   dailyTokenCap: z.number().int().nonnegative().nullable(),
+  allowWalletDraw: z.boolean().optional(),
+  monthlyPassOnly: z.boolean().optional(),
   windowResetAt: z.string().datetime().nullable().optional(),
   customerMessage: z.string().optional(),
 })
@@ -228,6 +230,8 @@ export type LaneQuotaDecision = z.infer<typeof LaneQuotaDecisionSchema>
 
 export const LaneQuotaSummarySchema = z.object({
   enabled: z.boolean(),
+  allowWalletDraw: z.boolean().optional(),
+  monthlyPassOnly: z.boolean().optional(),
   totalBalanceCredits: z.number().int().nonnegative(),
   targetReserveCredits: z.number().int().nonnegative(),
   protectedFloorCredits: z.number().int().nonnegative(),
@@ -250,6 +254,8 @@ export type LaneQuotaSummary = z.infer<typeof LaneQuotaSummarySchema>
 export interface LaneQuotaAccountSnapshot {
   payerType: BillingAccountType
   totalBalanceCredits: number
+  /** When false (monthly-pass + free-trial only app), wallet balance is NEVER spendable quota. */
+  allowWalletDraw?: boolean
   overageMode: UsageOverageMode | null
   minCreditsToContinue: number
   projectQuotaBlocked: boolean
@@ -428,7 +434,9 @@ export function evaluateLaneQuota(
 ): LaneQuotaDecision {
   const laneClass = classifyLane(lane, policy)
   const messages = resolveLaneQuotaMessages(policy)
-  const B = clampNonNegInt(snapshot.totalBalanceCredits)
+  const allowWalletDraw = snapshot.allowWalletDraw !== false
+  const monthlyPassOnly = !allowWalletDraw
+  const B = allowWalletDraw ? clampNonNegInt(snapshot.totalBalanceCredits) : 0
   const targetReserveCredits = computeWalletTargetReserveCredits(B, snapshot.payerType, policy)
   const protectedFrontdeskFloor = Math.min(B, targetReserveCredits)
   const workerSpendableCredits = Math.max(0, B - targetReserveCredits)
@@ -490,6 +498,7 @@ export function evaluateLaneQuota(
     includedReserveTargetTokens,
     dailyTokensUsed,
     dailyTokenCap,
+    ...(monthlyPassOnly ? { allowWalletDraw: false, monthlyPassOnly: true } : {}),
   }
 
   // 1. Per-lane fair-use daily cap
@@ -582,6 +591,7 @@ export function evaluateLaneQuota(
       return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_quota_pool' }
     }
     const paidWalletFallback =
+      allowWalletDraw &&
       snapshot.overageMode === 'metered_overage' &&
       clampNonNegInt(snapshot.workerArrearsCredits) === 0 &&
       workerAvailableCredits >= clampNonNegInt(snapshot.minCreditsToContinue) &&
@@ -617,7 +627,16 @@ export function evaluateLaneQuota(
   if (workerSpendableIncludedTokens > 0) {
     return { ...baseFields, allowed: true, state: 'available', reason: 'allowed_project_included' }
   }
-  // Layer 3: Wallet PAYG (`metered_overage`)
+  // Layer 3: Wallet PAYG (`metered_overage`) — strictly skipped when allowWalletDraw === false (monthly-pass only)
+  if (!allowWalletDraw) {
+    return {
+      ...baseFields,
+      allowed: false,
+      state: 'exhausted',
+      reason: 'monthly_pass_required',
+      customerMessage: '体验额度或今日月卡额度已用完，开通或升级月卡继续使用 · 绝不扣除按量钱包',
+    }
+  }
   const minCredits = clampNonNegInt(snapshot.minCreditsToContinue)
   const workerArrears = clampNonNegInt(snapshot.workerArrearsCredits)
   if (snapshot.overageMode === 'metered_overage') {
@@ -654,7 +673,9 @@ export function buildLaneQuotaSummary(
   source: LaneQuotaPolicySource = 'platform_default',
 ): LaneQuotaSummary {
   const messages = resolveLaneQuotaMessages(policy)
-  const B = clampNonNegInt(snapshot.totalBalanceCredits)
+  const allowWalletDraw = snapshot.allowWalletDraw !== false
+  const monthlyPassOnly = !allowWalletDraw
+  const B = allowWalletDraw ? clampNonNegInt(snapshot.totalBalanceCredits) : 0
   const targetReserveCredits = computeWalletTargetReserveCredits(B, snapshot.payerType, policy)
   const protectedFloorCredits = Math.min(B, targetReserveCredits)
   const workerSpendableCredits = Math.max(0, B - targetReserveCredits)
@@ -704,6 +725,8 @@ export function buildLaneQuotaSummary(
 
   return {
     enabled: policy.enabled,
+    allowWalletDraw,
+    monthlyPassOnly,
     totalBalanceCredits: B,
     targetReserveCredits,
     protectedFloorCredits,

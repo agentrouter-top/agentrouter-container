@@ -348,6 +348,22 @@ export function normalizeStoreQuotaPool(
   })
 }
 
+export function resolvePlatformWalletFields(
+  storeSnap: { wallet?: { balancePoints?: number; allowWalletDraw?: boolean; autoPlatformOverflow?: boolean } } | null | undefined,
+  storeClient: { isWalletDrawAllowed?: (w?: { allowWalletDraw?: boolean; autoPlatformOverflow?: boolean } | null) => boolean } | null | undefined,
+  envAllowWalletDraw: boolean,
+  fallbackOverflow = true,
+): { allowWalletDraw: boolean; platformBalancePoints: number; effectiveTotalBalancePoints: number; autoPlatformOverflow: boolean } {
+  const allowWalletDraw = typeof storeClient?.isWalletDrawAllowed === "function" ? storeClient.isWalletDrawAllowed(storeSnap?.wallet) : (envAllowWalletDraw && storeSnap?.wallet?.allowWalletDraw !== false && storeSnap?.wallet?.autoPlatformOverflow !== false)
+  const platformBalancePoints = storeSnap ? Math.max(0, Math.floor(Number(storeSnap.wallet?.balancePoints ?? 0))) : 0
+  return {
+    allowWalletDraw,
+    platformBalancePoints,
+    effectiveTotalBalancePoints: allowWalletDraw ? platformBalancePoints : 0,
+    autoPlatformOverflow: allowWalletDraw ? fallbackOverflow : false,
+  }
+}
+
 export function computeCachedWorkerBufferPoints(
   snapshot: BillingSnapshot,
   lanePolicy: LaneQuotaPolicy,
@@ -370,7 +386,7 @@ export function computeCachedWorkerBufferPoints(
     }
     poolWorkerPoints += Math.max(0, avail)
   }
-  const walletTotal = snapshot.wallet.effectiveTotalBalancePoints
+  const walletTotal = snapshot.wallet.allowWalletDraw === false ? 0 : snapshot.wallet.effectiveTotalBalancePoints
   const floor = computeWalletTargetReserveCredits(walletTotal, snapshot.payerType, lanePolicy)
   return Math.max(0, poolWorkerPoints + Math.max(0, walletTotal - floor) - Math.max(0, activeLeasedCredits))
 }

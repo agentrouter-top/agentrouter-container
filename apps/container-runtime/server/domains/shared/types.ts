@@ -130,6 +130,7 @@ export interface ProjectBillingOverlay {
   memberMonthlyTokenLimit?: number | null
   memberMonthlyTokensUsed?: number
   availableBalanceCredits?: number
+  allowWalletDraw?: boolean
   pools?: LaneQuotaAccountSnapshot['pools']
   autoReleaseSubjects?: ReadonlySet<string>
   laneQuotaOverride?: unknown
@@ -341,6 +342,7 @@ export interface StoreDomainContext {
       monthlyPassTokensUsed?: number
       memberMonthlyTokensUsed?: number
       availableBalanceCredits?: number
+      allowWalletDraw?: boolean
     },
   ): ProjectBillingOverlay
 
