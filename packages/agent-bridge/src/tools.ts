@@ -1,4 +1,4 @@
-// The 63 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
+// The 64 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
 // (Antigravity, Claude Code, Codex, Cursor, OpenClaw).
 // Strictly generic Product 1 primitives — Cloud-First direct space access + works with ANY Business Container consumer app.
 //
@@ -12,6 +12,7 @@ import {
 } from './tool-profiles.ts'
 import { createArtifactTools } from './tools-artifacts.ts'
 import { createCanvasFeedbackTools } from './tools-canvas-feedback.ts'
+import { createDocBuildTools } from './tools-doc-build.ts'
 import { createDocDiffAndFactsTools } from './tools-doc-diff-facts.ts'
 import { createDocQualityTools } from './tools-doc-quality.ts'
 import { createImTools } from './tools-im.ts'
@@ -39,6 +40,7 @@ export * from './tool-profiles.ts'
 export * from './vault-links.ts'
 export * from './tools-vault.ts'
 export * from './tools-artifacts.ts'
+export * from './tools-doc-build.ts'
 export * from './tools-doc-diff-facts.ts'
 export * from './tools-doc-quality.ts'
 export * from './tools-im.ts'
@@ -73,7 +75,7 @@ export interface CreateBridgeToolsOptions {
   profile?: BridgeToolProfile | string | null
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 63
+export const BRIDGE_MCP_TOOL_COUNT = 64
 
 export function createBridgeTools(
   ctx: BridgeToolContext,
@@ -101,6 +103,7 @@ export function createBridgeTools(
     ...createDocQualityTools(ctx),
     ...createOfficeExtractTools(ctx),
     ...createDocDiffAndFactsTools(ctx),
+    ...createDocBuildTools(ctx),
     ...createVaultTools(ctx),
   ]
 
