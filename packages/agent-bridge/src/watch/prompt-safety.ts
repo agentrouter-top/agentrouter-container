@@ -466,7 +466,11 @@ export function formatEventForPrompt(event: ProjectEvent): string {
     }
     const safeBody =
       event.actor.role === 'customer' ? sanitizeCustomerBodyForWatchPrompt(p.body) : p.body
-    return `${header} [text]\n  ${safeBody.replace(/\r?\n/g, '\n  ')}${attachNote}${stagedNoteParts.join('')}`
+    const replyQuoteNote =
+      p.replyToSeq !== undefined
+        ? `\n  ReplyTo: #${p.replyToSeq}${p.replyToExcerpt ? ` (${JSON.stringify(p.replyToExcerpt)})` : ''}`
+        : ''
+    return `${header} [text]${replyQuoteNote}\n  ${safeBody.replace(/\r?\n/g, '\n  ')}${attachNote}${stagedNoteParts.join('')}`
   }
   if (p.kind === 'card_response') {
     const parts: string[] = [

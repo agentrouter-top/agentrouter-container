@@ -87,6 +87,8 @@ export const PostCustomerMessageBodySchema = z
     body: z.string().max(20_000).default(''),
     format: z.enum(['plain', 'markdown']).default('plain'),
     lane: EventLaneSchema.optional(),
+    replyToSeq: z.number().int().positive().optional(),
+    replyToExcerpt: z.string().trim().min(1).max(240).optional(),
     quote: MessageQuoteSchema.optional(),
     previewProjectId: z.string().trim().min(1).max(128).optional(),
     moduleId: z.string().trim().min(1).max(128).optional(),

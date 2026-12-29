@@ -32,6 +32,7 @@ export {
   DEFAULT_FAST_WORKER_AGY_EFFORT,
   DEFAULT_FAST_WORKER_AGY_MODEL,
   isForbiddenFastTierModel,
+  isLegacyFrontdeskProfileModel,
   normalizeDispatchModelTier,
   resolveFastWorkerEffort,
   resolveFastWorkerModel,

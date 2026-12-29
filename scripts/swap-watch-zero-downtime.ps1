@@ -412,7 +412,7 @@ $resolvedWorkDir = $initialWorkDir
 
 $watchMode = Get-ConfigValue -Explicit '' -EnvMap $envMap -EnvKey 'AR_WATCH_MODE' -PidMeta $pidMeta -PidMetaKey 'mode' -DefaultValue 'dual'
 $watchRunner = Get-ConfigValue -Explicit '' -EnvMap $envMap -EnvKey 'AR_WATCH_RUNNER' -PidMeta $pidMeta -PidMetaKey 'runner' -DefaultValue 'agy'
-$frontdeskModel = Get-ConfigValue -Explicit '' -EnvMap $envMap -EnvKey 'AR_WATCH_FRONTDESK_MODEL' -PidMeta $pidMeta -PidMetaKey 'frontdeskModel' -DefaultValue 'Gemini Neon (High)'
+$frontdeskModel = Get-ConfigValue -Explicit '' -EnvMap $envMap -EnvKey 'AR_WATCH_FRONTDESK_MODEL' -PidMeta $pidMeta -PidMetaKey 'frontdeskModel' -DefaultValue 'Gemini Helium (High)'
 $workerModel = Get-ConfigValue -Explicit '' -EnvMap $envMap -EnvKey 'AR_WATCH_WORKER_MODEL' -PidMeta $pidMeta -PidMetaKey 'workerModel' -DefaultValue 'Gemini Neon (High)'
 $watchModel = Get-ConfigValue -Explicit '' -EnvMap $envMap -EnvKey 'AR_WATCH_MODEL' -PidMeta $pidMeta -PidMetaKey 'model' -DefaultValue $workerModel
 $watchPollMs = Get-ConfigValue -Explicit '' -EnvMap $envMap -EnvKey 'AR_WATCH_POLL_MS' -PidMeta $pidMeta -PidMetaKey 'pollMs' -DefaultValue '3000'

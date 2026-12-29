@@ -1,11 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import { mergeAutoReleaseSubjectsFromOverrides } from '../../domains/operator/operator-overrides-query.ts'
-import {
-  getSseProjectHub,
-  type SseProjectSubscriber,
-} from '../../domains/projects/sse-project-hub.ts'
+import { getSseProjectHub, type SseProjectSubscriber } from '../../domains/projects/sse-project-hub.ts'
 import type { ProjectAccessContext } from '../../domains/shared/types.ts'
+import {
+  getExecutorLivenessSnapshot,
+  type ProjectFreshnessSnapshot,
+} from '../../domains/signals/turn-sla-watchdog.ts'
 import type { RouteContext, SseCleanupFn, SseCleanupOptions } from '../helpers.ts'
 
 // Drop stalled SSE subscribers whose socket write buffer exceeds 2 MiB to prevent unbounded RAM growth.
@@ -24,9 +25,7 @@ function writeRestartNotice(res: ServerResponse, opts: SseCleanupOptions): void 
     typeof opts.reason === 'string' && opts.reason.trim() ? opts.reason.trim() : 'rolling_update'
   try {
     res.write(`event: server_restarting\ndata: ${JSON.stringify({ reason, retryMs })}\n\n`)
-  } catch {
-    // ignore broken pipe during graceful shutdown
-  }
+  } catch { /* ignore broken pipe during graceful shutdown */ }
 }
 
 export function openSseStream(
@@ -39,6 +38,7 @@ export function openSseStream(
   initialDeliveryReleaseMode: 'auto' | 'manual_release' = 'auto',
   projectOwnerSubject?: string,
   liveTeamBoardEntitled = true,
+  initialFreshness?: ProjectFreshnessSnapshot,
 ): void {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -55,16 +55,17 @@ export function openSseStream(
   let sseTrafficTimer: ReturnType<typeof setTimeout> | null = null
   let unregisterDeferredFlush: (() => void) | null = null
   let unsubscribeFromHub: (() => void) | null = null
+  let lastTurnProgressAt: string | null = initialFreshness?.lastTurnProgressAt ?? null
+
+  const bumpTurnProgressAt = (iso: string | null | undefined) => {
+    if (iso && (!lastTurnProgressAt || Date.parse(iso) > Date.parse(lastTurnProgressAt))) {
+      lastTurnProgressAt = iso
+    }
+  }
 
   const flushSseTraffic = () => {
-    if (sseTrafficTimer) {
-      clearTimeout(sseTrafficTimer)
-      sseTrafficTimer = null
-    }
-    if (unregisterDeferredFlush) {
-      unregisterDeferredFlush()
-      unregisterDeferredFlush = null
-    }
+    if (sseTrafficTimer) { clearTimeout(sseTrafficTimer); sseTrafficTimer = null }
+    if (unregisterDeferredFlush) { unregisterDeferredFlush(); unregisterDeferredFlush = null }
     const bytesToFlush = pendingSseBytesOut
     if (bytesToFlush > 0) {
       pendingSseBytesOut = 0
@@ -74,29 +75,18 @@ export function openSseStream(
 
   const scheduleSseTrafficFlush = (delayMs = 1000) => {
     if (sseTrafficTimer) return
-    sseTrafficTimer = setTimeout(() => {
-      sseTrafficTimer = null
-      flushSseTraffic()
-    }, delayMs)
+    sseTrafficTimer = setTimeout(() => { sseTrafficTimer = null; flushSseTraffic() }, delayMs)
     sseTrafficTimer.unref?.()
   }
 
   const writeSseFrame = (frame: string, recordTraffic = true): boolean => {
     if (closed) return false
-    if (res.writableEnded || res.destroyed) {
-      cleanup(false)
-      return false
-    }
+    if (res.writableEnded || res.destroyed) { cleanup(false); return false }
     if (typeof res.writableLength === 'number' && res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
       cleanup(false)
       return false
     }
-    try {
-      res.write(frame)
-    } catch {
-      cleanup(false)
-      return false
-    }
+    try { res.write(frame) } catch { cleanup(false); return false }
     if (recordTraffic) {
       pendingSseBytesOut += Buffer.byteLength(frame, 'utf8')
       if (!closed) scheduleSseTrafficFlush(1000)
@@ -104,13 +94,11 @@ export function openSseStream(
     return true
   }
 
-  const sendEvent = (eventName: string, data: unknown) => {
+  const sendEvent = (eventName: string, data: unknown, recordTraffic = true) => {
     if (closed) return
     try {
-      writeSseFrame(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`)
-    } catch {
-      cleanup(false)
-    }
+      writeSseFrame(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`, recordTraffic)
+    } catch { cleanup(false) }
   }
 
   const isCustomerNonOperator = Boolean(access && !access.isExplicitOperator)
@@ -130,9 +118,7 @@ export function openSseStream(
         [targetId, projectId],
       )
       return String(rows[0]?.area ?? '') === 'working'
-    } catch {
-      return true
-    }
+    } catch { return true }
   }
 
   const hubSubscriber: SseProjectSubscriber = {
@@ -143,13 +129,23 @@ export function openSseStream(
     isManualReleaseActive: () => manualReleaseActive,
     isClosed: () => closed,
     deliverEvent: (evt) => {
+      if (evt.actor.role !== 'customer') bumpTurnProgressAt(evt.createdAt)
       try {
         writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
-      } catch {
-        cleanup(false)
-      }
+      } catch { cleanup(false) }
     },
-    deliverSynced: (lastSeq) => sendEvent('sse_synced', { projectId, lastSeq }),
+    deliverSynced: (lastSeq) => {
+      const freshness = initialFreshness
+        ? {
+            executorOnline: initialFreshness.executorOnline,
+            executorOnlineCount: initialFreshness.executorOnlineCount,
+            lastExecutorHeartbeatAt: initialFreshness.lastExecutorHeartbeatAt,
+            lastTurnProgressAt,
+          }
+        : null
+      sendEvent('sse_synced', { projectId, lastSeq, ...(freshness ?? {}) })
+      if (freshness) sendEvent('executor_status', { projectId, ...freshness }, false)
+    },
   }
 
   let lastStoredReleaseMode: string = initialDeliveryReleaseMode ?? 'auto'
@@ -163,20 +159,14 @@ export function openSseStream(
       .then((effectiveSet) => {
         if (closed) return
         manualReleaseActive =
-          resolveProjectEffectiveReleaseMode(
-            lastStoredReleaseMode,
-            projectOwnerSubject,
-            effectiveSet,
-          ) === 'manual_release'
+          resolveProjectEffectiveReleaseMode(lastStoredReleaseMode, projectOwnerSubject, effectiveSet) ===
+          'manual_release'
       })
       .catch(() => {})
   }
   const onAutoReleaseOverride = (overrideVal: unknown) => {
     if (closed || !projectOwnerSubject) return
-    if (overrideVal === true) {
-      manualReleaseActive = false
-      return
-    }
+    if (overrideVal === true) { manualReleaseActive = false; return }
     void ctx.store.pool
       .query(`SELECT delivery_release_mode FROM projects WHERE id = $1 LIMIT 1`, [projectId])
       .then((r) => {
@@ -196,10 +186,7 @@ export function openSseStream(
 
   const onAnnotationEvent = (annotation: unknown) => {
     if (closed) return
-    if (!isManualCustomer()) {
-      sendEvent('annotation_event', { projectId, annotation })
-      return
-    }
+    if (!isManualCustomer()) { sendEvent('annotation_event', { projectId, annotation }); return }
     void (async () => {
       if (closed || (await isWorkingAnnotationForCustomer(annotation))) return
       sendEvent('annotation_event', { projectId, annotation })
@@ -212,10 +199,7 @@ export function openSseStream(
     stripArea: boolean,
   ) => {
     if (closed) return
-    if (!isManualCustomer()) {
-      sendEvent(eventName, rawPayload)
-      return
-    }
+    if (!isManualCustomer()) { sendEvent(eventName, rawPayload); return }
     const rec = asRecord(rawPayload)
     const area = stripArea ? rec?.area : asRecord(rec?.artifact)?.area
     if (area === 'working') return
@@ -225,12 +209,8 @@ export function openSseStream(
         const safeCounts = await ctx.store.artifacts.computeCounts(projectId, true)
         if (closed) return
         const base = stripArea ? (({ area: _area, ...rest }) => rest)(rec ?? {}) : (rec ?? {})
-        writeSseFrame(
-          `event: ${eventName}\ndata: ${JSON.stringify({ ...base, counts: safeCounts })}\n\n`,
-        )
-      } catch {
-        // ignore transient count error
-      }
+        writeSseFrame(`event: ${eventName}\ndata: ${JSON.stringify({ ...base, counts: safeCounts })}\n\n`)
+      } catch { /* ignore transient count error */ }
     })()
   }
 
@@ -238,7 +218,10 @@ export function openSseStream(
     [
       `studio_status:${projectId}`,
       (studioStatus) => {
-        if (!closed && !isManualCustomer()) sendEvent('studio_status', { projectId, studioStatus })
+        if (closed || isManualCustomer()) return
+        const rec = asRecord(studioStatus)
+        bumpTurnProgressAt(typeof rec?.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString())
+        sendEvent('studio_status', { projectId, studioStatus, lastTurnProgressAt })
       },
     ],
     [`usage_status:${projectId}`, (usageSummary) => sendEvent('usage_status', { projectId, usageSummary })],
@@ -264,7 +247,13 @@ export function openSseStream(
   for (const [channel, listener] of busSubscriptions) ctx.store.eventsBus.on(channel, listener)
 
   const keepaliveTimer = setInterval(() => {
-    writeSseFrame(': keepalive\n\n', false)
+    if (!writeSseFrame(': keepalive\n\n', false)) return
+    if (!initialFreshness) return
+    void getExecutorLivenessSnapshot(ctx.store.pool, ctx.config.executorOnlineTtlMs)
+      .then((snap) => {
+        if (!closed) sendEvent('executor_status', { projectId, ...snap, lastTurnProgressAt }, false)
+      })
+      .catch(() => {})
   }, ctx.config.sseKeepaliveIntervalMs)
   keepaliveTimer.unref?.()
 
@@ -277,18 +266,12 @@ export function openSseStream(
     const immediate = Boolean(opts.immediate || opts.restarting)
     if (opts.restarting) writeRestartNotice(res, opts)
     closed = true
-    if (unsubscribeFromHub) {
-      unsubscribeFromHub()
-      unsubscribeFromHub = null
-    }
+    if (unsubscribeFromHub) { unsubscribeFromHub(); unsubscribeFromHub = null }
     clearInterval(keepaliveTimer)
     if (immediate) {
       flushSseTraffic()
     } else if (pendingSseBytesOut > 0) {
-      if (sseTrafficTimer) {
-        clearTimeout(sseTrafficTimer)
-        sseTrafficTimer = null
-      }
+      if (sseTrafficTimer) { clearTimeout(sseTrafficTimer); sseTrafficTimer = null }
       unregisterDeferredFlush = ctx.store.registerDeferredTrafficFlush(flushSseTraffic)
       scheduleSseTrafficFlush(1000)
     }
@@ -297,11 +280,7 @@ export function openSseStream(
     req.off?.('aborted', onDisconnect)
     res.off?.('close', onDisconnect)
     ctx.activeSseCleanups.delete(cleanup)
-    try {
-      res.end()
-    } catch {
-      // ignore
-    }
+    try { res.end() } catch { /* ignore */ }
   }
 
   ctx.activeSseCleanups.add(cleanup)

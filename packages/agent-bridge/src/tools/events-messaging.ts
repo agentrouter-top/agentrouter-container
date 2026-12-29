@@ -2,6 +2,7 @@
 // `container_get_events`, `container_wait_reply`, `container_post_message`, `container_post_card`.
 import { z } from 'zod'
 import {
+  FileReceiptSchema,
   InteractiveCardSchema,
   MilestoneStatusSchema,
   type EventAttachment,
@@ -193,12 +194,15 @@ export function createEventsMessagingTools(rt: BridgeToolRuntime): BridgeToolDef
 
     defineTool(
       'container_post_message',
-      'Send a proactive text message or workflow milestone update into the customer project timeline. Pass optional downloadLinks (fileId + optional label/exportFormat) to attach crisp direct download links for project or shared files directly in chat.',
+      'Send a proactive text message or workflow milestone update into the customer project timeline. Pass optional replyToSeq/replyToExcerpt to quote-reply a specific timeline event, fileReceipts for server-verified read/write/archive file receipts, or downloadLinks (fileId + optional label/exportFormat) for direct download links.',
       z.object({
         projectId: z.string().min(1),
         kind: z.enum(['text', 'milestone']).default('text'),
         body: z.string().min(1).optional(),
         format: z.enum(['plain', 'markdown']).default('markdown'),
+        replyToSeq: z.number().int().positive().optional(),
+        replyToExcerpt: z.string().trim().min(1).max(240).optional(),
+        fileReceipts: z.array(FileReceiptSchema).max(12).optional(),
         downloadLinks: z.array(DownloadLinkInputSchema).max(20).optional(),
         stageId: z.string().min(1).optional(),
         label: z.string().min(1).optional(),
@@ -272,6 +276,11 @@ export function createEventsMessagingTools(rt: BridgeToolRuntime): BridgeToolDef
             format: finalFormat,
             attachments: resolvedDownloads.attachments,
             ...(lane ? { lane } : {}),
+            ...(args.replyToSeq !== undefined ? { replyToSeq: args.replyToSeq } : {}),
+            ...(args.replyToExcerpt ? { replyToExcerpt: args.replyToExcerpt } : {}),
+            ...(args.fileReceipts && args.fileReceipts.length > 0
+              ? { fileReceipts: args.fileReceipts }
+              : {}),
             ...(resolvedDownloads.links.length > 0
               ? { meta: { downloadLinks: resolvedDownloads.links } }
               : {}),

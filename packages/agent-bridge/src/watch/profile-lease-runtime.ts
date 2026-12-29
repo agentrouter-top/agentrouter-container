@@ -15,6 +15,7 @@ import {
 import { BRIDGE_MCP_TOOL_COUNT } from '../tools.ts'
 import { fetchVerifiedBundleInstructions } from './bundle-ssrf.ts'
 import type { WatchDaemonContext } from './daemon-context.ts'
+import { isLegacyFrontdeskProfileModel } from './model-tier-routing.ts'
 import { ensureRecipeSkillsSynced } from './recipe-skills-sync.ts'
 import {
   hasLegacyPendingDispatchFile,
@@ -230,8 +231,13 @@ export async function ensureAgentProfileSynced(
     const frontdeskWasExplicit =
       overrides?.frontdeskModel ??
       (ctx.config.frontdeskModel !== undefined &&
-        ctx.config.frontdeskModel !== DEFAULT_FRONTDESK_AGY_MODEL)
-    if (!frontdeskWasExplicit && profile.frontdeskModel) {
+        ctx.config.frontdeskModel !== DEFAULT_FRONTDESK_AGY_MODEL &&
+        !isLegacyFrontdeskProfileModel(ctx.config.frontdeskModel, ctx.config.runner))
+    if (
+      !frontdeskWasExplicit &&
+      profile.frontdeskModel &&
+      !isLegacyFrontdeskProfileModel(profile.frontdeskModel, ctx.config.runner)
+    ) {
       ctx.rt.effectiveFrontdeskModel = profile.frontdeskModel
     }
     const workerWasExplicit =

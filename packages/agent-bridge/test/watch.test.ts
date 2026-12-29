@@ -5584,9 +5584,9 @@ describe('Frontdesk Lane 1 Zero-Arbitrary-Wall-Clock-Kill & Activity-Resettable 
     }
   })
 
-  it('defaults frontdeskTimeoutMs to 0 (disabled) and frontdeskIdleStallMs to 300_000, honors overrides, and wires AR_COORD_ROLE env per lane', () => {
+  it('defaults frontdeskTimeoutMs to 0 (disabled) and frontdeskIdleStallMs to 90_000, honors overrides, and wires AR_COORD_ROLE env per lane', () => {
     expect(DEFAULT_FRONTDESK_TIMEOUT_MS).toBe(0)
-    expect(DEFAULT_FRONTDESK_IDLE_STALL_MS).toBe(300_000)
+    expect(DEFAULT_FRONTDESK_IDLE_STALL_MS).toBe(90_000)
 
     const defaults = parseCliArgs(['watch'], {
       AR_BRIDGE_URL: 'https://example.test',
@@ -5595,11 +5595,11 @@ describe('Frontdesk Lane 1 Zero-Arbitrary-Wall-Clock-Kill & Activity-Resettable 
     expect(defaults.mode).toBe('watch')
     if (defaults.mode === 'watch') {
       expect(defaults.config.frontdeskTimeoutMs).toBe(0)
-      expect(defaults.config.frontdeskIdleStallMs).toBe(300_000)
+      expect(defaults.config.frontdeskIdleStallMs).toBe(90_000)
     }
 
     const overridden = parseCliArgs(
-      ['watch', '--frontdesk-timeout-ms', '240000', '--frontdesk-idle-stall-ms', '90000'],
+      ['watch', '--frontdesk-timeout-ms', '240000', '--frontdesk-idle-stall-ms', '120000'],
       {
         AR_BRIDGE_URL: 'https://example.test',
         AR_BRIDGE_TOKEN: 'ar_brg_fd_override',
@@ -5608,7 +5608,7 @@ describe('Frontdesk Lane 1 Zero-Arbitrary-Wall-Clock-Kill & Activity-Resettable 
     expect(overridden.mode).toBe('watch')
     if (overridden.mode === 'watch') {
       expect(overridden.config.frontdeskTimeoutMs).toBe(240_000)
-      expect(overridden.config.frontdeskIdleStallMs).toBe(90_000)
+      expect(overridden.config.frontdeskIdleStallMs).toBe(120_000)
     }
 
     const baseConfig: WatchConfig = {

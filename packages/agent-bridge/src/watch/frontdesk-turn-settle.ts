@@ -45,7 +45,7 @@ import {
   listPendingQueuedDispatchFilenames,
   writeStudioDispatchAtomic,
 } from './state.ts'
-import { emitCoordinatorStage } from './team-status-runtime.ts'
+import { emitCoordinatorStage, emitStructuredStudioStatus } from './team-status-runtime.ts'
 import {
   hasConfiguredAgentProfile,
   hasDeliverableOrWorkingArtifacts,
@@ -440,6 +440,12 @@ export async function settleFrontdeskTurnFailure(
     compactSeedPromptText ? { resetConversation: true } : undefined,
   )
   recordRetryBackoff(ctx.baseRetryMs, ctx.frontdeskRetryState, project.id)
+  if (!ctx.leaseManager.isLeaseFencedOut(project.id)) {
+    await emitStructuredStudioStatus(ctx, project.id, {
+      coordinatorStage: null,
+      lane,
+    }).catch(() => {})
+  }
 
   ctx.log('ERROR', 'run_finish', {
     projectId: project.id,

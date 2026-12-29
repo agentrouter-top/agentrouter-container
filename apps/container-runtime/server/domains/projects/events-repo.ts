@@ -33,6 +33,7 @@ import {
   queryCompactedHydrationEvents,
   shouldHideLiveTeamBoardEvents,
 } from './event-hydration.ts'
+import { resolveReplyToQuoteTx, verifyFileReceiptsTx } from './text-event-enricher.ts'
 
 function deriveWebImActorMeta(
   projectId: string,
@@ -181,6 +182,8 @@ export class EventsDomain {
       body: string
       format?: 'plain' | 'markdown'
       lane?: EventLane
+      replyToSeq?: number
+      replyToExcerpt?: string
       attachments?: EventAttachment[]
       stagedAnnotationIds?: string[]
       stagedFileIds?: string[]
@@ -334,6 +337,12 @@ export class EventsDomain {
           }
         }
 
+        const resolvedQuote = await resolveReplyToQuoteTx(client, project, {
+          replyToSeq: input.replyToSeq,
+          replyToExcerpt: input.replyToExcerpt,
+          hideWorking,
+        })
+
         const appended = await this.appendEventTx(
           client,
           project.id,
@@ -344,6 +353,12 @@ export class EventsDomain {
             format: input.format ?? 'plain',
             attachments,
             ...(input.lane ? { lane: input.lane } : {}),
+            ...(resolvedQuote.replyToSeq !== undefined
+              ? { replyToSeq: resolvedQuote.replyToSeq }
+              : {}),
+            ...(resolvedQuote.replyToExcerpt !== undefined
+              ? { replyToExcerpt: resolvedQuote.replyToExcerpt }
+              : {}),
             ...(Object.keys(metaObj).length > 0 ? { meta: metaObj } : {}),
           },
           input.idempotencyKey,
@@ -419,6 +434,35 @@ export class EventsDomain {
           nextStatus = 'awaiting_customer'
           shouldUpdateStageOrStatus = true
         }
+      } else if (body.payload.kind === 'text') {
+        const resolvedQuote = await resolveReplyToQuoteTx(client, project, {
+          replyToSeq: body.payload.replyToSeq,
+          replyToExcerpt: body.payload.replyToExcerpt,
+        })
+        const verifiedReceipts = await verifyFileReceiptsTx(
+          client,
+          project,
+          body.payload.fileReceipts,
+        )
+        const nextTextPayload: Extract<EventPayload, { kind: 'text' }> = {
+          ...body.payload,
+        }
+        if (resolvedQuote.replyToSeq !== undefined) {
+          nextTextPayload.replyToSeq = resolvedQuote.replyToSeq
+        } else {
+          delete nextTextPayload.replyToSeq
+        }
+        if (resolvedQuote.replyToExcerpt !== undefined) {
+          nextTextPayload.replyToExcerpt = resolvedQuote.replyToExcerpt
+        } else {
+          delete nextTextPayload.replyToExcerpt
+        }
+        if (verifiedReceipts && verifiedReceipts.length > 0) {
+          nextTextPayload.fileReceipts = verifiedReceipts
+        } else {
+          delete nextTextPayload.fileReceipts
+        }
+        payload = nextTextPayload
       } else {
         payload = body.payload
         if (body.payload.kind === 'milestone') {

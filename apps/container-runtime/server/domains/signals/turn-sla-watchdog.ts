@@ -46,43 +46,178 @@ export interface TurnSlaSweepResult {
   emittedSignalIds: string[]
 }
 
+export interface ExecutorLivenessSnapshot {
+  executorOnlineCount: number
+  executorOnline: boolean
+  lastExecutorHeartbeatAt: string | null
+}
+
+export interface ProjectFreshnessSnapshot extends ExecutorLivenessSnapshot {
+  lastTurnProgressAt: string | null
+}
+
+function toIsoTimestampOrNull(val: unknown): string | null {
+  if (val === null || val === undefined) return null
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.toISOString() : null
+  if (typeof val === 'string' && val.trim()) {
+    const parsed = Date.parse(val)
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null
+  }
+  return null
+}
+
+function pickLatestIsoTimestamp(a: string | null, b: string | null): string | null {
+  if (!a) return b
+  if (!b) return a
+  return Date.parse(b) > Date.parse(a) ? b : a
+}
+
+export async function getExecutorLivenessSnapshot(
+  pool: Pool,
+  onlineTtlMs = DEFAULT_EXECUTOR_ONLINE_TTL_MS,
+): Promise<ExecutorLivenessSnapshot> {
+  const ttlMs = Math.max(5_000, Math.floor(onlineTtlMs))
+  try {
+    const { rows } = await pool.query<{
+      online_cnt: number
+      last_heartbeat_at: Date | string | null
+    }>(
+      `SELECT
+         COUNT(DISTINCT CASE WHEN is_online THEN id END)::int AS online_cnt,
+         MAX(seen_at) AS last_heartbeat_at
+       FROM (
+         SELECT
+           worker_id AS id,
+           last_heartbeat_at AS seen_at,
+           (status = 'online'
+             AND draining = FALSE
+             AND last_heartbeat_at >= NOW() - ($1::bigint * INTERVAL '1 millisecond')) AS is_online
+         FROM watch_workers
+         UNION ALL
+         SELECT
+           executor_id AS id,
+           last_seen_at AS seen_at,
+           (status = 'online'
+             AND last_seen_at >= NOW() - ($1::bigint * INTERVAL '1 millisecond')) AS is_online
+         FROM bridge_executors
+       ) AS combined_executors`,
+      [ttlMs],
+    )
+    const count = Math.max(0, Number(rows[0]?.online_cnt ?? 0))
+    return {
+      executorOnlineCount: count,
+      executorOnline: count > 0,
+      lastExecutorHeartbeatAt: toIsoTimestampOrNull(rows[0]?.last_heartbeat_at),
+    }
+  } catch {
+    // Fallback for minimal test pools where watch_workers DDL has not been initialized yet
+    try {
+      const { rows } = await pool.query<{
+        online_cnt: number
+        last_heartbeat_at: Date | string | null
+      }>(
+        `SELECT
+           COUNT(DISTINCT CASE WHEN status = 'online' AND last_seen_at >= NOW() - ($1::bigint * INTERVAL '1 millisecond') THEN executor_id END)::int AS online_cnt,
+           MAX(last_seen_at) AS last_heartbeat_at
+         FROM bridge_executors`,
+        [ttlMs],
+      )
+      const count = Math.max(0, Number(rows[0]?.online_cnt ?? 0))
+      return {
+        executorOnlineCount: count,
+        executorOnline: count > 0,
+        lastExecutorHeartbeatAt: toIsoTimestampOrNull(rows[0]?.last_heartbeat_at),
+      }
+    } catch {
+      return {
+        executorOnlineCount: 0,
+        executorOnline: false,
+        lastExecutorHeartbeatAt: null,
+      }
+    }
+  }
+}
+
 export async function countOnlineExecutors(
   pool: Pool,
   onlineTtlMs = DEFAULT_EXECUTOR_ONLINE_TTL_MS,
 ): Promise<number> {
-  const ttlMs = Math.max(5_000, Math.floor(onlineTtlMs))
-  try {
-    const { rows } = await pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt
-       FROM (
-         SELECT worker_id AS id
-         FROM watch_workers
-         WHERE status = 'online'
-           AND draining = FALSE
-           AND last_heartbeat_at >= NOW() - ($1::bigint * INTERVAL '1 millisecond')
-         UNION
-         SELECT executor_id AS id
-         FROM bridge_executors
-         WHERE status = 'online'
-           AND last_seen_at >= NOW() - ($1::bigint * INTERVAL '1 millisecond')
-       ) AS online_executors`,
-      [ttlMs],
-    )
-    return Math.max(0, Number(rows[0]?.cnt ?? 0))
-  } catch {
-    // Fallback for minimal test pools where watch_workers DDL has not been initialized yet
-    try {
-      const { rows } = await pool.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt
-         FROM bridge_executors
-         WHERE status = 'online'
-           AND last_seen_at >= NOW() - ($1::bigint * INTERVAL '1 millisecond')`,
-        [ttlMs],
-      )
-      return Math.max(0, Number(rows[0]?.cnt ?? 0))
-    } catch {
-      return 0
+  const snapshot = await getExecutorLivenessSnapshot(pool, onlineTtlMs)
+  return snapshot.executorOnlineCount
+}
+
+export async function getProjectLastTurnProgressAt(
+  pool: Pool,
+  project: { id: string; studioStatus?: { updatedAt?: string | null } | null },
+  options: {
+    hideWorking?: boolean
+    visibleEvents?: ReadonlyArray<{ actor: { role: string }; createdAt: string }>
+  } = {},
+): Promise<string | null> {
+  if (options.hideWorking) {
+    if (options.visibleEvents) {
+      let latest: string | null = null
+      for (const evt of options.visibleEvents) {
+        if (evt.actor.role === 'customer') continue
+        latest = pickLatestIsoTimestamp(latest, toIsoTimestampOrNull(evt.createdAt))
+      }
+      return latest
     }
+    try {
+      const { rows } = await pool.query<{ created_at: Date | string | null }>(
+        `SELECT created_at
+         FROM project_events
+         WHERE project_id = $1
+           AND actor_role <> 'customer'
+           AND COALESCE(payload->>'kind', '') IN ('text', 'card', 'milestone', 'annotation_resolution')
+         ORDER BY seq DESC
+         LIMIT 1`,
+        [project.id],
+      )
+      return toIsoTimestampOrNull(rows[0]?.created_at)
+    } catch {
+      return null
+    }
+  }
+
+  let latestEventAt: string | null = null
+  try {
+    const { rows } = await pool.query<{ created_at: Date | string | null }>(
+      `SELECT created_at
+       FROM project_events
+       WHERE project_id = $1 AND actor_role <> 'customer'
+       ORDER BY seq DESC
+       LIMIT 1`,
+      [project.id],
+    )
+    latestEventAt = toIsoTimestampOrNull(rows[0]?.created_at)
+  } catch {
+    latestEventAt = null
+  }
+  const studioUpdatedAt = toIsoTimestampOrNull(project.studioStatus?.updatedAt ?? null)
+  return pickLatestIsoTimestamp(latestEventAt, studioUpdatedAt)
+}
+
+export async function getProjectFreshnessSnapshot(
+  pool: Pool,
+  project: { id: string; studioStatus?: { updatedAt?: string | null } | null },
+  options: {
+    onlineTtlMs?: number
+    hideWorking?: boolean
+    visibleEvents?: ReadonlyArray<{ actor: { role: string }; createdAt: string }>
+  } = {},
+): Promise<ProjectFreshnessSnapshot> {
+  const liveness = await getExecutorLivenessSnapshot(
+    pool,
+    options.onlineTtlMs ?? DEFAULT_EXECUTOR_ONLINE_TTL_MS,
+  )
+  const lastTurnProgressAt = await getProjectLastTurnProgressAt(pool, project, {
+    hideWorking: options.hideWorking,
+    visibleEvents: options.visibleEvents,
+  })
+  return {
+    ...liveness,
+    lastTurnProgressAt,
   }
 }
 
