@@ -20,6 +20,11 @@ import {
   isChatFirstAlignmentActive,
 } from './chat-first-mode.ts'
 import {
+  buildFrontdeskAlignmentRhythmLines,
+  buildWorkerDispatchFocusLine,
+  sanitizeDispatchFocus,
+} from './progressive-alignment.ts'
+import {
   appendEntitlementNoticeSection,
   resolveFrontdeskUpgradeAdvisorNote,
 } from './entitlements-effort.ts'
@@ -579,6 +584,9 @@ export function buildFrontdeskPrompt(
   } else if (effectiveStudioRunning && !isChatFirst) {
     runtimeConstraints.push(`- **Mid-Flight Studio Relay**: Append urgent mid-flight tweaks to \`${notesPath}\`.`)
   }
+  runtimeConstraints.push(
+    ...buildFrontdeskAlignmentRhythmLines({ isResuming, isConsultPrePayment, isChatFirst }),
+  )
   if (runtimeConstraints.length > 0) lines.push('', ...runtimeConstraints)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {
@@ -639,6 +647,8 @@ export function buildWorkerPrompt(input: {
   if (input.dispatch.specialistRole) lines.push(`- Specialist Role: \`${input.dispatch.specialistRole}\``)
   if (input.dispatch.workItemId) lines.push(`- Work Item ID: \`${input.dispatch.workItemId}\``)
   if (input.dispatch.targetScope) lines.push(`- Assigned Disjoint Target Scope: \`${input.dispatch.targetScope}\``)
+  const cleanDispatchFocus = sanitizeDispatchFocus(input.dispatch.focus)
+  if (cleanDispatchFocus) lines.push(`- Agreed Focus: ${cleanDispatchFocus}`)
   if (input.dispatch.previewProjectId) lines.push(`- Target Preview Project ID: \`${input.dispatch.previewProjectId}\``)
   if (input.dispatch.moduleId) {
     lines.push(
@@ -685,6 +695,8 @@ export function buildWorkerPrompt(input: {
       `- **Disjoint Scope**: Write outputs ONLY under \`${input.dispatch.targetScope}\` so parallel specialists never collide.`,
     )
   }
+  const workerFocusRule = buildWorkerDispatchFocusLine(input.dispatch)
+  if (workerFocusRule) workerRules.push(workerFocusRule)
   const workerOfficeToolHint = buildBinaryOfficeToolHintLine([], input.syncResult)
   if (workerOfficeToolHint) workerRules.push(workerOfficeToolHint)
   workerRules.push(

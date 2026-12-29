@@ -22,6 +22,7 @@ import {
 import { filterOutboundTurnEvent } from '../edge-filter.ts'
 import { resolveSafeSandboxPath, sanitizeSegment } from '../path-safety.ts'
 import { getProjectSandboxDir } from '../sandbox.ts'
+import { sanitizeDispatchFocus } from '../watch/progressive-alignment.ts'
 import type { BridgeToolDefinition, BridgeToolRuntime } from './shared.ts'
 
 export function createCollaborationTeamTools(rt: BridgeToolRuntime): BridgeToolDefinition[] {
@@ -105,6 +106,15 @@ export function createCollaborationTeamTools(rt: BridgeToolRuntime): BridgeToolD
         summary: z.string().trim().min(1).max(4000),
         workItemId: z.string().trim().min(1).max(128).optional(),
         targetScope: SafeRelativePathSchema,
+        focus: z
+          .string()
+          .trim()
+          .min(1)
+          .max(300)
+          .optional()
+          .describe(
+            'Optional plain-language focus note naming the agreed piece this specialist should deliver (avoiding jumping ahead on undecided parts).',
+          ),
         annotationIds: z.array(z.string().min(1)).max(100).optional(),
         triggerEventSeqs: z.array(z.number().int().nonnegative()).max(100).optional(),
         waveId: z.string().trim().min(1).max(128).optional(),
@@ -172,6 +182,7 @@ export function createCollaborationTeamTools(rt: BridgeToolRuntime): BridgeToolD
         )
         const requestedAt = new Date().toISOString()
 
+        const focus = sanitizeDispatchFocus(args.focus)
         const payload = {
           dispatchId,
           ...(waveId ? { waveId } : {}),
@@ -179,6 +190,7 @@ export function createCollaborationTeamTools(rt: BridgeToolRuntime): BridgeToolD
           specialistRole: args.specialistRole,
           ...(args.workItemId ? { workItemId: args.workItemId } : {}),
           targetScope: canonicalScope,
+          ...(focus ? { focus } : {}),
           ...(args.annotationIds ? { annotationIds: args.annotationIds } : {}),
           ...(args.triggerEventSeqs ? { triggerEventSeqs: args.triggerEventSeqs } : {}),
           ...(args.wavePhase ? { wavePhase: args.wavePhase } : {}),
@@ -244,6 +256,7 @@ export function createCollaborationTeamTools(rt: BridgeToolRuntime): BridgeToolD
           waveId: waveId ?? null,
           dispatchFile: dispatchPath,
           targetScope: canonicalScope,
+          ...(focus ? { focus } : {}),
           specialistRole: args.specialistRole,
           ...(args.modelTier ? { modelTier: args.modelTier } : {}),
         }

@@ -13,6 +13,7 @@ import {
   normalizeCliToolName,
   unwrapMcpToolCall,
 } from '../live-process-telemetry.ts'
+import { formatDispatchCustomerMilestone } from '../progressive-alignment.ts'
 import {
   formatSwarmAgentLabel,
   isPureEnglishInternalText,
@@ -277,7 +278,7 @@ export function translateToolCallToCustomerLabel(
   if (raw === 'container_post_message') return '正在整理回复内容…'
   if (raw === 'container_publish_deliverables') return '正在汇总发布正式成果…'
   if (raw === 'container_propose_vault') return '正在整理可复用企业资产…'
-  if (raw === 'container_dispatch_specialist') return '已派出后台专才并行处理…'
+  if (raw === 'container_dispatch_specialist') return formatDispatchCustomerMilestone(args?.focus)
   if (raw === 'container_get_events') return '正在回顾项目沟通上下文…'
   if (raw === 'container_post_team_event') return '正在同步团队协作进度…'
   if (raw === 'container_canvas_focus') return '正在定位左侧文档预览…'
