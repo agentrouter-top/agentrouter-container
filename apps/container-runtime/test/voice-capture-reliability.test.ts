@@ -976,4 +976,90 @@ describe('Wave 11 Track B — Mic Switcher, Device Fallback & Low-ZCR Electrical
 
     eng.destroy()
   })
+
+  it('meeting-audio-engine accumulates sustained 90Hz hum across 128ms chunks while tickSample runs every 80ms', async () => {
+    vi.useFakeTimers()
+    const humWarnings: Array<{ zcrPerSec: number; deviceLabel: string }> = []
+    const humCleared = vi.fn()
+    const silenceWarnings: Array<{ humSuspected?: boolean; deviceLabel?: string }> = []
+    const levels: number[] = []
+
+    const gumSpy = vi.fn().mockResolvedValue({
+      getAudioTracks: () => [{ id: 't1', label: 'Front Jack Mic', muted: false, readyState: 'live', getSettings: () => ({ deviceId: 'mic-jack' }), stop: vi.fn() }],
+      getTracks: () => [{ stop: vi.fn() }],
+    })
+    const fakeCtx = {
+      state: 'running',
+      sampleRate: 16_000,
+      destination: {},
+      resume: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      createMediaStreamSource: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() })),
+      createGain: () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.55,
+        getFloatTimeDomainData: (arr: Float32Array) => {
+          for (let i = 0; i < arr.length; i += 1) arr[i] = 0.22 * Math.sin((2 * Math.PI * 90 * i) / 16_000)
+        },
+        disconnect: vi.fn(),
+      }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+    }
+    const fakeWin = {
+      navigator: { mediaDevices: { getUserMedia: gumSpy } },
+    }
+    vi.stubGlobal('requestAnimationFrame', undefined)
+
+    const eng = createMeetingAudioEngine({
+      win: fakeWin,
+      onLevel: (lvl: number) => levels.push(lvl),
+      onHumWarning: (info: { zcrPerSec: number; deviceLabel: string }) => humWarnings.push(info),
+      onHumCleared: humCleared,
+      onSilenceWarning: (info: { humSuspected?: boolean; deviceLabel?: string }) => silenceWarnings.push(info),
+    })
+
+    await eng.start({ prewarmedCtx: fakeCtx })
+
+    // Stream 24 realistic 128ms chunks (~3.07s total) of 90Hz hum while tickSample fires every 80ms!
+    const sr = 16_000
+    const chunkLen = Math.round(sr * 0.128) // 2048 samples = 128ms
+    let sampleCursor = 0
+    for (let c = 0; c < 24; c += 1) {
+      const chunk = new Float32Array(chunkLen)
+      for (let i = 0; i < chunkLen; i += 1) {
+        chunk[i] = 0.22 * Math.sin((2 * Math.PI * 90 * (sampleCursor + i)) / sr)
+      }
+      sampleCursor += chunkLen
+      eng.ingestPcmFrame(chunk)
+      vi.advanceTimersByTime(128)
+    }
+
+    // tickSample MUST have fired many times (>25) without wiping humWindowBuffers or humAlertActive!
+    expect(levels.length).toBeGreaterThanOrEqual(25)
+    expect(eng.getHumAlertActive()).toBe(true)
+    expect(humWarnings.length).toBe(1)
+    expect(humWarnings[0]!.zcrPerSec).toBeGreaterThanOrEqual(170)
+    expect(humWarnings[0]!.zcrPerSec).toBeLessThanOrEqual(190)
+    expect(silenceWarnings[0]).toMatchObject({ humSuspected: true, deviceLabel: 'Front Jack Mic' })
+    expect(humCleared).not.toHaveBeenCalled()
+
+    // Once real modulated speech arrives across >3.5s, hum alert clears cleanly!
+    for (let c = 0; c < 30; c += 1) {
+      const chunk = new Float32Array(chunkLen)
+      for (let i = 0; i < chunkLen; i += 1) {
+        const t = (sampleCursor + i) / sr
+        const syl = Math.max(0, Math.sin(2 * Math.PI * 3.5 * t))
+        const env = syl > 0.25 ? syl : 0.01
+        chunk[i] = env * (0.16 * Math.sin(2 * Math.PI * 480 * t) + 0.12 * Math.sin(2 * Math.PI * 1200 * t) + 0.08 * Math.sin(2 * Math.PI * 2400 * t))
+      }
+      sampleCursor += chunkLen
+      eng.ingestPcmFrame(chunk)
+      vi.advanceTimersByTime(128)
+    }
+    expect(eng.getHumAlertActive()).toBe(false)
+    expect(humCleared).toHaveBeenCalledTimes(1)
+
+    eng.destroy()
+  })
 })

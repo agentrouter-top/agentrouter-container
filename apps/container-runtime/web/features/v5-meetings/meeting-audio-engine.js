@@ -319,8 +319,10 @@ export function createMeetingAudioEngine({
         }
       } else {
         silenceAccumMs = 0
-        resetHumDetector({ clearPublished: true })
-    if (silenceAlertActive) { silenceAlertActive = false; onSilenceCleared?.() }
+        if (silenceAlertActive) {
+          silenceAlertActive = false
+          if (!humAlertActive) onSilenceCleared?.()
+        }
       }
     }
 
@@ -462,6 +464,7 @@ export function createMeetingAudioEngine({
   async function pause() {
     if (state !== 'recording') return false
     state = 'pausing'; silenceAccumMs = 0
+    resetHumDetector({ clearPublished: true })
     if (silenceAlertActive) { silenceAlertActive = false; onSilenceCleared?.() }
     stopMeterLoop()
     await drainWorklet('pause', 120)
