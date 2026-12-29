@@ -278,7 +278,7 @@ export async function fetchMappedStoreCatalog(
   const mapped = mapStoreCatalogToPlansAndEntries(offers, {
     creditsPerYuan: options.creditsPerYuan,
     checkoutBuilder: (offerId, revision) =>
-      storeClient.buildCheckoutLinks({ offerId, revision, returnUrl: options.returnUrl })?.checkoutUrl ?? null,
+      storeClient.buildPublicCheckoutLinks({ offerId, revision, returnUrl: options.returnUrl })?.checkoutUrl ?? null,
   })
   return mapped.plans.length > 0 ? mapped : null
 }

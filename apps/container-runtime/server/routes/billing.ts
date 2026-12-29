@@ -60,8 +60,8 @@ export async function tryRoutePreAuthBilling(
             isExplicitOperator,
           })
         : null
-      const returnUrl = config.publicBaseUrl || resolveRequestBaseUrl(req)
-      const creditsPerYuan = config.container.pricingPolicy?.creditsPerYuan ?? 100
+      const returnUrl = config.publicBaseUrl || (req?.headers ? resolveRequestBaseUrl(req) : '')
+      const creditsPerYuan = config.container?.pricingPolicy?.creditsPerYuan ?? 100
       const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({ returnUrl }) ?? null
       const localPlans = store.getEntitlementPlans()
       const useStoreCatalog =
@@ -76,9 +76,9 @@ export async function tryRoutePreAuthBilling(
           }) ?? null
         : null
       sendJson(res, 200, {
-        billingMode: config.container.pricingPolicy?.billingMode ?? 'outcome_hybrid',
+        billingMode: config.container?.pricingPolicy?.billingMode ?? 'outcome_hybrid',
         billingAuthorityMode: config.billingAuthorityMode,
-        currency: config.container.pricingPolicy?.currency ?? 'CNY',
+        currency: config.container?.pricingPolicy?.currency ?? 'CNY',
         creditsPerYuan,
         catalogSource: liveCatalog ? 'store_live' : 'local',
         plans: liveCatalog ? liveCatalog.plans : localPlans,
@@ -321,8 +321,8 @@ export async function tryRouteCustomerBilling(
         isExplicitOperator: customer.isExplicitOperator,
         billingAccountId: summary.activeAccount.id,
       })
-      const returnUrl = config.publicBaseUrl || resolveRequestBaseUrl(req)
-      const creditsPerYuan = config.container.pricingPolicy?.creditsPerYuan ?? 100
+      const returnUrl = config.publicBaseUrl || (req?.headers ? resolveRequestBaseUrl(req) : '')
+      const creditsPerYuan = config.container?.pricingPolicy?.creditsPerYuan ?? 100
       const storeCheckout = store.billingAuthority?.getCheckoutLinks?.({ returnUrl }) ?? null
       const localPlans = store.getEntitlementPlans()
       const useStoreCatalog =
@@ -360,7 +360,7 @@ export async function tryRouteCustomerBilling(
       const links = store.billingAuthority?.getCheckoutLinks?.({
         offerId: url.searchParams.get('offerId'),
         revision: url.searchParams.get('revision'),
-        returnUrl: url.searchParams.get('returnUrl') || config.publicBaseUrl || resolveRequestBaseUrl(req),
+        returnUrl: url.searchParams.get('returnUrl') || config.publicBaseUrl || (req?.headers ? resolveRequestBaseUrl(req) : ''),
         topUpAmountYuan: url.searchParams.get('amount') ? Number(url.searchParams.get('amount')) : undefined,
       })
       if (!links) {

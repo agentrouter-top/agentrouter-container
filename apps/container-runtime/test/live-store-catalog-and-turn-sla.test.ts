@@ -13,6 +13,7 @@ import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import { afterEach, describe, expect, it } from 'vitest'
 import { mapStoreCatalogToPlansAndEntries } from '../server/domains/billing/store-catalog-mapper.ts'
 import { countOnlineExecutors, runTurnSlaSweepOnce } from '../server/domains/signals/turn-sla-watchdog.ts'
+import { isBrowserSafeStoreOrigin, PlatformStoreClient } from '../server/domains/billing/platform-store-client.ts'
 import { startContainerRuntime } from '../server/index.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -131,6 +132,7 @@ describe('Live Store Catalog + Unclaimed-Turn / Executor-Offline SLA Watchdog (#
     expect(plansRes.status).toBe(200)
     const plansJson = (await plansRes.json()) as {
       catalogSource: string
+      storeCheckout?: { planOffersUrl: string; planOrdersApiUrl: string; topUpsOffersUrl: string; checkoutUrl: string; topUpUrl: string }
       plans: Array<{ id: string; label: string; monthlyPrice: number; checkoutUrl?: string }>
       planCatalog: Array<{ planId: string; priceFen: number }>
     }
@@ -144,6 +146,12 @@ describe('Live Store Catalog + Unclaimed-Turn / Executor-Offline SLA Watchdog (#
     expect(plansJson.plans[0]?.checkoutUrl).toContain('https://api.agentrouter.top/plans')
     expect(plansJson.plans[0]?.checkoutUrl).toContain('offerId=month-1')
     expect(plansJson.planCatalog).toHaveLength(4)
+    // DESK-3: public storeCheckout URLs must derive from checkoutOrigin, NEVER server-internal STORE_BILLING_BASE_URL
+    expect(plansJson.storeCheckout).toBeTruthy()
+    for (const urlVal of Object.values(plansJson.storeCheckout!)) {
+      expect(urlVal).toMatch(/^https:\/\/api\.agentrouter\.top\//)
+      expect(urlVal).not.toContain(storeStub.baseUrl)
+    }
 
     const catalogCallsAfterFirst = storeStub.calls.filter((c) => c.includeCatalog).length
     expect(catalogCallsAfterFirst).toBe(1)
@@ -155,11 +163,30 @@ describe('Live Store Catalog + Unclaimed-Turn / Executor-Offline SLA Watchdog (#
     expect(summaryRes.status).toBe(200)
     const summaryJson = (await summaryRes.json()) as {
       catalogSource: string
+      storeCheckout?: { planOffersUrl: string; planOrdersApiUrl: string; topUpsOffersUrl: string; checkoutUrl: string; topUpUrl: string }
       monthlyPlans: Array<{ id: string; monthlyPrice: number }>
     }
     expect(summaryJson.catalogSource).toBe('store_live')
     expect(summaryJson.monthlyPlans.map((p) => p.id)).toEqual(['month-1', 'month-2', 'month-3', 'month-4'])
     expect(storeStub.calls.filter((c) => c.includeCatalog).length).toBe(1)
+    expect(summaryJson.storeCheckout).toBeTruthy()
+    for (const urlVal of Object.values(summaryJson.storeCheckout!)) {
+      expect(urlVal).toMatch(/^https:\/\/api\.agentrouter\.top\//)
+      expect(urlVal).not.toContain(storeStub.baseUrl)
+    }
+
+    // DESK-3 defense-in-depth: internal Docker hostnames never leak when checkoutOrigin is unset
+    expect(isBrowserSafeStoreOrigin('http://store-control-production:8080')).toBe(false)
+    expect(isBrowserSafeStoreOrigin('http://10.0.0.5:8080')).toBe(false)
+    expect(isBrowserSafeStoreOrigin('http://store.internal:8080')).toBe(false)
+    expect(isBrowserSafeStoreOrigin('https://api.agentrouter.top')).toBe(true)
+    expect(isBrowserSafeStoreOrigin('http://127.0.0.1:43210')).toBe(true)
+    const internalOnly = new PlatformStoreClient({
+      baseUrl: 'http://store-control-production:8080',
+      appId: 'xuzhang',
+      appSecret: 'test-secret',
+    })
+    expect(internalOnly.buildPublicCheckoutLinks()).toBeNull()
   })
 
   it('emits deduplicated ops.supply_alert on stalled/unclaimed customer turns and exposes executorOnlineCount on /me & /projects/:id', async () => {

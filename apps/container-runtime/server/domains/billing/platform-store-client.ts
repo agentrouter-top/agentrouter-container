@@ -153,6 +153,17 @@ export class PlatformStoreClientError extends Error {
   }
 }
 
+const PRIVATE_IPV4_RE = /^(?:10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/
+export function isBrowserSafeStoreOrigin(rawOrigin: string): boolean {
+  try {
+    const u = new URL(rawOrigin)
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
+    const h = u.hostname.toLowerCase()
+    if (h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1') return true
+    return h.includes('.') && !h.endsWith('.internal') && !h.endsWith('.local') && !h.endsWith('.svc') && !PRIVATE_IPV4_RE.test(h)
+  } catch { return false }
+}
+
 export function redactStoreSecret(text: string, secret: string | null | undefined): string {
   const s = secret?.trim()
   const clean = s && s.length >= 4 ? text.split(s).join('[REDACTED]') : text
@@ -349,12 +360,7 @@ export class PlatformStoreClient {
   ): Promise<StoreEntitlementDeliveryResponse | null> {
     const cleanOrderId = orderId.trim()
     if (!cleanOrderId) {
-      throw new PlatformStoreClientError({
-        message: 'orderId is required to fetch Store entitlement delivery',
-        status: 400,
-        code: 'INVALID_ORDER_ID',
-        retryable: false,
-      })
+      throw new PlatformStoreClientError({ message: 'orderId is required to fetch Store entitlement delivery', status: 400, code: 'INVALID_ORDER_ID', retryable: false })
     }
     const url = `${this.baseUrl}/api/agentrouter/v1/metered-apps/${encodeURIComponent(this.appId)}/entitlement-deliveries/${encodeURIComponent(cleanOrderId)}`
     const timeoutMs = Math.max(100, Math.floor(options.timeoutMs ?? this.snapshotTimeoutMs))
@@ -366,15 +372,7 @@ export class PlatformStoreClient {
         signal: AbortSignal.timeout(timeoutMs),
       })
     } catch (err) {
-      throw new PlatformStoreClientError({
-        message: redactStoreSecret(
-          `Store entitlement delivery fetch error: ${err instanceof Error ? err.message : String(err)}`,
-          this.appSecret,
-        ),
-        status: null,
-        code: 'STORE_DELIVERY_NETWORK_ERROR',
-        retryable: true,
-      })
+      throw new PlatformStoreClientError({ message: redactStoreSecret(`Store entitlement delivery fetch error: ${err instanceof Error ? err.message : String(err)}`, this.appSecret), status: null, code: 'STORE_DELIVERY_NETWORK_ERROR', retryable: true })
     }
     if (res.status === 404) {
       await res.body?.cancel().catch(() => {})
@@ -398,11 +396,15 @@ export class PlatformStoreClient {
     }
     if (input.returnUrl?.trim()) topUp.searchParams.set('return_url', input.returnUrl.trim())
     return {
-      planOffersUrl: `${this.baseUrl}/api/agentrouter/v1/plan-offers`,
-      planOrdersApiUrl: `${this.baseUrl}/api/agentrouter/v1/plan-orders`,
-      topUpsOffersUrl: `${this.baseUrl}/api/agentrouter/v1/top-up-offers`,
+      planOffersUrl: `${this.checkoutOrigin}/api/agentrouter/v1/plan-offers`,
+      planOrdersApiUrl: `${this.checkoutOrigin}/api/agentrouter/v1/plan-orders`,
+      topUpsOffersUrl: `${this.checkoutOrigin}/api/agentrouter/v1/top-up-offers`,
       checkoutUrl: checkout.toString(),
       topUpUrl: topUp.toString(),
     }
+  }
+
+  buildPublicCheckoutLinks(input: { offerId?: string | null; revision?: string | null; returnUrl?: string | null; topUpAmountYuan?: number | null } = {}): StoreCheckoutLinks | null {
+    return isBrowserSafeStoreOrigin(this.checkoutOrigin) ? this.buildCheckoutLinks(input) : null
   }
 }
