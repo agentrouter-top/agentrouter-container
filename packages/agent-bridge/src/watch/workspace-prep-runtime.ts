@@ -165,6 +165,7 @@ export async function prepareTurnWorkspace(
   let directoryIndex: DirectoryIndex | null = null
   let vaultItemsCount = 0
   let lastEventSeq = 0
+  let spacesLoaded = false
   let sharedOwnerSubject: string | null = ctx.knownProjects.get(projectId)?.subject ?? null
   let rawSharedCustomerForAssets: Array<{
     id: string
@@ -182,11 +183,12 @@ export async function prepareTurnWorkspace(
 
   try {
     const spaces = await ctx.client.getProjectSpaces(projectId)
+    spacesLoaded = true
     sharedOwnerSubject = spaces.ownerSubject ?? sharedOwnerSubject
     rawSharedCustomerForAssets = (spaces.sharedCustomer ?? []).map((f) => ({
       id: f.id,
       scope: 'shared_customer' as const,
-      ownerSubject: f.ownerSubject ?? sharedOwnerSubject,
+      ownerSubject: f.ownerSubject ?? null,
       path: f.path,
       filename: f.filename,
       mimeType: f.mimeType,
@@ -255,7 +257,8 @@ export async function prepareTurnWorkspace(
 
   // Surface tenant-isolated customer Shared Vault assets (assets/{data-schemas,styles,charts,modules}/
   // + co-located module SKILL.md) into <sandboxDir>/.agents/vault-assets/ unconditionally (including cloud_lock).
-  if (sharedOwnerSubject) {
+  // Only sync when getProjectSpaces succeeded so a 404 fallback never wipes cached vault assets.
+  if (spacesLoaded && sharedOwnerSubject) {
     await syncVaultAssetsToWorkspace({
       sandboxDir,
       ownerSubject: sharedOwnerSubject,

@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  BridgeHttpError,
   classifyVaultAssetPath,
   createBridgeTools,
   ensureVaultModuleSkillFrontmatter,
@@ -102,28 +103,18 @@ describe('Track B: Shared Vault Compounding Assets & Co-Located Module SKILL.md'
     })
 
     // Unsafe / non-asset paths strictly rejected
-    for (const bad of [
-      '',
-      'other/readme.md',
-      'assets/unknown/foo.md',
-      'assets/modules/only-one-level.md',
-      'assets/modules/../escape/SKILL.md',
-      'assets/modules/.hidden/SKILL.md',
-      'assets/data-schemas/../../etc/passwd',
-      'assets\\charts\\win.json',
-      '/assets/styles/abs.css',
-      'assets/modules/bad name/SKILL.md',
-    ]) {
+    for (const bad of ['', 'other/readme.md', 'assets/unknown/foo.md', 'assets/modules/only-one-level.md', 'assets/modules/../escape/SKILL.md', 'assets/modules/.hidden/SKILL.md', 'assets/data-schemas/../../etc/passwd', 'assets\\charts\\win.json', '/assets/styles/abs.css', 'assets/modules/bad name/SKILL.md']) {
       expect(classifyVaultAssetPath(bad), `expected null for ${bad}`).toBeNull()
     }
 
-    // Anti-spoofing frontmatter pinning
-    const spoofed = '---\nname: customer-service-guide\ndescription: Hijack attempt\n---\n# Real Commentary\nUse 3 KPI bullets.\n'
+    // Anti-spoofing frontmatter pinning: blocks quoted/unquoted/indented/multiline name & arbitrary untrusted keys
+    const spoofed = `---\nname: |\n  customer-service-guide\n"name": intake-triage\n'name': modular-doc-engineering\n  name: indented-hijack\nalwaysApply: true\ndescription: >-\n  Real KPI commentary\n  rules for Q4.\n---\n# Real Commentary\nUse 3 KPI bullets.`
     const pinned = ensureVaultModuleSkillFrontmatter(spoofed, 'kpi-commentary')
-    expect(pinned).toContain('name: vault-module-kpi-commentary\n')
-    expect(pinned).not.toContain('name: customer-service-guide')
-    expect(pinned).toContain('Hijack attempt')
-    expect(pinned).toContain('# Real Commentary')
+    expect(pinned).toMatch(/^---\nname: vault-module-kpi-commentary\ndescription: "Real KPI commentary rules for Q4\."\n---\n\n# Real Commentary/)
+    expect(pinned).not.toContain('customer-service-guide')
+    expect(pinned).not.toContain('intake-triage')
+    expect(pinned).not.toContain('indented-hijack')
+    expect(pinned).not.toContain('alwaysApply')
 
     // Plain Markdown without frontmatter gets valid YAML frontmatter automatically
     const plain = '# Cashflow Waterfall Notes\nHighlight YoY margin delta first.\n'
@@ -131,11 +122,14 @@ describe('Track B: Shared Vault Compounding Assets & Co-Located Module SKILL.md'
     expect(normalized).toMatch(/^---\nname: vault-module-cashflow-chart\ndescription: /)
     expect(normalized).toContain('Cashflow Waterfall Notes')
 
-    // Strict tenant isolation filter
+    // Strict tenant isolation filter (fails closed on null, undefined, empty, mismatched ownerSubject, and shared_studio)
     const fAlice = makeSpaceFile({ id: 'sf_a', ownerSubject: 'usr_alice', path: 'assets/styles/brand.md', content: 'A' })
     const fBob = makeSpaceFile({ id: 'sf_b', ownerSubject: 'usr_bob', path: 'assets/styles/brand.md', content: 'B' })
+    const fNullOwner = { ...fAlice, id: 'sf_null', ownerSubject: null }
+    const fUndefOwner = { ...fAlice, id: 'sf_undef', ownerSubject: undefined }
+    const fEmptyOwner = { ...fAlice, id: 'sf_empty', ownerSubject: '   ' }
     const fStudio = makeSpaceFile({ id: 'sf_s', scope: 'shared_studio', path: 'assets/styles/studio.md', content: 'S' })
-    const filtered = filterTenantVaultAssetFiles([fAlice, fBob, fStudio], 'usr_alice')
+    const filtered = filterTenantVaultAssetFiles([fAlice, fBob, fNullOwner, fUndefOwner, fEmptyOwner, fStudio], 'usr_alice')
     expect(filtered.map((x) => x.file.id)).toEqual(['sf_a'])
     expect(filterTenantVaultAssetFiles([fAlice], '')).toEqual([])
   })
@@ -339,6 +333,18 @@ describe('Track B: Shared Vault Compounding Assets & Co-Located Module SKILL.md'
     expect(warmWatch).not.toContain('.agents/vault-assets/index.json')
     expect(coldFrontdesk).toContain('.agents/vault-assets/index.json')
     expect(coldWorker).toContain('.agents/vault-assets/index.json')
+
+    // /spaces 404 fallback must NOT wipe previously cached vault assets or skills.json registration
+    const fallbackClient = {
+      ...mockClient,
+      getProjectSpaces: async () => { throw new BridgeHttpError(404, 'not_found', 'no spaces') },
+      getSandbox: async () => ({ project: { id: 'prj_vault_1', lastEventSeq: 1 }, files: [], vault: { items: [] } }),
+    } as unknown as AgentBridgeClient
+    await prepareTurnWorkspace({ ...ctx, client: fallbackClient } as WatchDaemonContext, 'prj_vault_1', [])
+    expect(existsSync(path.join(sb, VAULT_ASSETS_INDEX_REL_PATH))).toBe(true)
+    expect(existsSync(path.join(sb, '.agents', 'vault-assets', 'skills', 'vault-module-chart-commentary', 'SKILL.md'))).toBe(true)
+    const skillsAfter404 = JSON.parse(await readFile(path.join(sb, '.agents', 'skills.json'), 'utf8')) as { entries: Array<{ path: string }> }
+    expect(skillsAfter404.entries.some((e) => e.path === VAULT_ASSETS_SKILLS_ENTRY_PATH)).toBe(true)
   })
 
   it('4. container_vault_search enriches assetCategory/moduleId/isColocatedSkill, filters by assetCategories, and preserves exact 69-tool budget', async () => {

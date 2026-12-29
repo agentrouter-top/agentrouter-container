@@ -194,35 +194,42 @@ export function ensureVaultModuleSkillFrontmatter(
 
   let body = normalized.trim()
   let extractedDesc = ''
-  const preservedExtraLines: string[] = []
 
   if (match) {
     const fmBlock = match[1] ?? ''
     body = normalized.slice(match[0].length).trim()
     const fmLines = fmBlock.split('\n')
-    let skipFoldedDesc = false
+    let readingBlockDesc = false
+    let skipBlockScalar = false
     for (const line of fmLines) {
-      if (skipFoldedDesc) {
-        if (/^[ \t]+/.test(line)) {
-          extractedDesc = `${extractedDesc} ${line.trim()}`.trim()
+      if (readingBlockDesc) {
+        if (/^[ \t]+/.test(line) || line.trim() === '') {
+          const piece = line.trim()
+          if (piece) extractedDesc = `${extractedDesc} ${piece}`.trim()
           continue
         }
-        skipFoldedDesc = false
+        readingBlockDesc = false
       }
-      if (/^name\s*:/i.test(line)) {
-        continue // Always replaced by pinned `vault-module-<module-id>`
+      if (skipBlockScalar) {
+        if (/^[ \t]+/.test(line) || line.trim() === '') continue
+        skipBlockScalar = false
       }
-      const descFolded = line.match(/^description\s*:\s*[>|]-?\s*$/i)
-      if (descFolded) {
-        skipFoldedDesc = true
-        continue
+      const kv = line.match(/^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:\s*(.*)$/)
+      if (!kv) continue
+      const key = (kv[1] ?? kv[2] ?? kv[3] ?? '').trim().toLowerCase()
+      const rest = (kv[4] ?? '').trim()
+      const isBlockScalar = /^[>|][+-]?\d?$/.test(rest)
+      if (key === 'description') {
+        if (isBlockScalar) {
+          extractedDesc = ''
+          readingBlockDesc = true
+        } else {
+          extractedDesc = rest.replace(/^["']|["']$/g, '')
+        }
+      } else if (isBlockScalar) {
+        skipBlockScalar = true
       }
-      const descInline = line.match(/^description\s*:\s*(.+)$/i)
-      if (descInline?.[1]) {
-        extractedDesc = descInline[1].trim().replace(/^["']|["']$/g, '')
-        continue
-      }
-      if (line.trim()) preservedExtraLines.push(line)
+      // Strictly drop all untrusted/arbitrary frontmatter keys (quoted/unquoted name, alwaysApply, etc.)
     }
   }
 
@@ -236,7 +243,6 @@ export function ensureVaultModuleSkillFrontmatter(
     '---',
     `name: ${skillName}`,
     `description: ${JSON.stringify(finalDesc)}`,
-    ...preservedExtraLines,
     '---',
   ]
   return `${headerLines.join('\n')}\n\n${body}\n`
@@ -257,9 +263,8 @@ export function filterTenantVaultAssetFiles<T extends VaultAssetSpaceFileInput>(
   const results: Array<{ file: T; classified: ClassifiedVaultAssetPath }> = []
   for (const file of files) {
     if (!file || file.scope !== 'shared_customer') continue
-    if (file.ownerSubject !== undefined && file.ownerSubject !== null) {
-      if (String(file.ownerSubject).trim() !== owner) continue
-    }
+    // Fail strictly closed: require explicit non-empty ownerSubject matching the expected tenant
+    if (typeof file.ownerSubject !== 'string' || file.ownerSubject.trim() !== owner) continue
     const classified = classifyVaultAssetPath(file.path)
     if (!classified) continue
     results.push({ file, classified })
