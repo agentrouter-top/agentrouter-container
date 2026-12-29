@@ -148,10 +148,11 @@ export async function getProjectUsage(projectId) {
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/usage`)
 }
 
-export async function uploadVoiceBlob(projectId, blob, mimeType) {
+export async function uploadVoiceBlob(projectId, blob, mimeType, { signal } = {}) {
   const normalizedMime = (mimeType || blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm'
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/voice`, {
     method: 'POST',
+    ...(signal ? { signal } : {}),
     headers: {
       'Content-Type': normalizedMime,
       'X-Sandbox-Mime-Type': normalizedMime,
@@ -196,40 +197,25 @@ export async function postProjectMessage(
     stagedAnnotationIds = undefined,
     stagedFileIds = undefined,
     collaborationMode = undefined,
+    slashCommand = undefined,
     idempotencyKey,
+    signal = undefined,
   },
 ) {
   const cleanAnns = Array.isArray(stagedAnnotationIds) ? stagedAnnotationIds.filter(Boolean) : []
   const cleanFiles = Array.isArray(stagedFileIds) ? stagedFileIds.filter(Boolean) : []
-  const validQuote =
-    quote &&
-    String(quote.fileId || '').trim() &&
-    String(quote.filename || '').trim() &&
-    String(quote.selectedText || '').trim()
-      ? {
-          fileId: String(quote.fileId).trim(),
-          filename: String(quote.filename).trim(),
-          selectedText: String(quote.selectedText).trim(),
-          ...(String(quote.sectionTitle || '').trim()
-            ? { sectionTitle: String(quote.sectionTitle).trim() }
-            : {}),
-          ...(quote.spaceScope ? { spaceScope: quote.spaceScope } : {}),
-        }
-      : undefined
+  const qFile = String(quote?.fileId || '').trim()
+  const qName = String(quote?.filename || '').trim()
+  const qText = String(quote?.selectedText || '').trim()
+  const qSec = String(quote?.sectionTitle || '').trim()
+  const validQuote = qFile && qName && qText
+    ? { fileId: qFile, filename: qName, selectedText: qText, ...(qSec ? { sectionTitle: qSec } : {}), ...(quote.spaceScope ? { spaceScope: quote.spaceScope } : {}) }
+    : undefined
   const ctxMeta = {}
-  const ctxSource = previewContext && typeof previewContext === 'object' ? previewContext : null
-  if (ctxSource) {
-    if (String(ctxSource.previewProjectId || '').trim()) {
-      ctxMeta.previewProjectId = String(ctxSource.previewProjectId).trim()
-    }
-    if (String(ctxSource.moduleId || '').trim()) {
-      ctxMeta.moduleId = String(ctxSource.moduleId).trim()
-    }
-    if (String(ctxSource.modulePath || '').trim()) {
-      ctxMeta.modulePath = String(ctxSource.modulePath).trim()
-    }
-    if (String(ctxSource.sectionTitle || '').trim()) {
-      ctxMeta.sectionTitle = String(ctxSource.sectionTitle).trim()
+  if (previewContext && typeof previewContext === 'object') {
+    for (const k of ['previewProjectId', 'moduleId', 'modulePath', 'sectionTitle']) {
+      const v = String(previewContext[k] || '').trim()
+      if (v) ctxMeta[k] = v
     }
   }
   const cleanCollabMode =
@@ -239,9 +225,14 @@ export async function postProjectMessage(
   if (cleanCollabMode) {
     ctxMeta.collaborationMode = cleanCollabMode
   }
+  const cleanSlash = typeof slashCommand === 'string' && slashCommand.trim() ? slashCommand.trim().toLowerCase() : undefined
+  if (cleanSlash) {
+    ctxMeta.slashCommand = cleanSlash
+  }
   const hasCtxMeta = Object.keys(ctxMeta).length > 0
   return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/events`, {
     method: 'POST',
+    ...(signal ? { signal } : {}),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       body,
@@ -249,6 +240,7 @@ export async function postProjectMessage(
       attachments,
       ...(validQuote ? { quote: validQuote } : {}),
       ...(cleanCollabMode ? { collaborationMode: cleanCollabMode } : {}),
+      ...(cleanSlash ? { slashCommand: cleanSlash } : {}),
       ...(hasCtxMeta ? { ...ctxMeta, meta: ctxMeta } : {}),
       ...(cleanAnns.length > 0 ? { stagedAnnotationIds: cleanAnns } : {}),
       ...(cleanFiles.length > 0 ? { stagedFileIds: cleanFiles } : {}),
