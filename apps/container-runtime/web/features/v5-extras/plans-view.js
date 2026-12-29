@@ -142,7 +142,7 @@ export function createPlansViewController({
   async function handleSelectTier(tier) {
     if (!tier || tier.id === config.currentTierId || busyTierId) return
     if (shouldUseStoreCheckout(config) && !config.localPaymentAvailable) {
-      const storeUrl = buildTierStoreCheckoutUrl(config, tier.id)
+      const storeUrl = buildTierStoreCheckoutUrl(config, tier.offerId || tier.id)
       if (storeUrl) {
         emitToast(`请通过「前往商店选购套餐」完成「${tier.name}」升级，支付后自动生效`, 'info')
         if (hostEl) render(hostEl)
@@ -158,7 +158,7 @@ export function createPlansViewController({
       emitToast(`已切换至「${tier.name}」，权益已立即生效`, 'ok')
       notifyConfigUpdated()
     } catch (err) {
-      const storeUrl = buildTierStoreCheckoutUrl(config, tier.id)
+      const storeUrl = buildTierStoreCheckoutUrl(config, tier.offerId || tier.id)
       if (err?.status === 402 || err?.code === 'insufficient_credits') {
         emitToast(`当前 AgentRouter 余额不足，请先充值后再升级「${tier.name}」`, 'warn')
         if (config.localPaymentAvailable || !storeUrl) {

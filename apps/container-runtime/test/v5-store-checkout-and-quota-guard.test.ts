@@ -172,6 +172,10 @@ describe('XuZhang Prod Store Checkout CTAs & Quota Guard ¥0.00 Hardening', () =
         },
         usage: { used: 6000, limit: 6000, sharedBalanceCny: '0.00' },
         currentTierId: 'basic',
+        monthlyPlans: [
+          { id: 'basic', offerId: 'basic', label: '基础版', monthlyPrice: 99 },
+          { id: 'pro', offerId: 'pro', label: '专业协同版', monthlyPrice: 299, entitlements: { collaborationModes: ['direct', 'swarm'] } },
+        ],
       },
     })
 

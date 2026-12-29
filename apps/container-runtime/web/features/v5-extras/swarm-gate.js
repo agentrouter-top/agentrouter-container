@@ -72,7 +72,8 @@ export function createSwarmGateController({
       cfg?.billingSnapshot?.entitlements?.upgradeTargets?.collaborationModes ||
       null
     const matched = swarmTarget?.planId ? tiers.find((t) => t.id === swarmTarget.planId) : null
-    const base = matched || tiers.find((t) => t.swarmEnabled) || tiers[1] || tiers[0]
+    const base = matched || tiers.find((t) => t.swarmEnabled) || tiers[1] || tiers[0] || null
+    if (!base) return null
     return swarmTarget?.planName ? { ...base, name: swarmTarget.planName } : base
   }
 
@@ -84,8 +85,8 @@ export function createSwarmGateController({
     const cfg = getConfig() || DEFAULT_ENTITLEMENT_CONFIG
     const activeTier = getActiveTier(cfg)
     const proTier = resolveProTier(cfg)
-    const proPrice = cfg.billingCycle === 'annual' ? proTier.annualPrice : proTier.monthlyPrice
-    const proQuota = Number(proTier.monthlyQuota || 25000).toLocaleString('en-US')
+    const proPrice = proTier ? (cfg.billingCycle === 'annual' && Number.isFinite(proTier.annualPrice) ? proTier.annualPrice : proTier.monthlyPrice) : null
+    const proQuota = proTier ? Number(proTier.monthlyQuota || 0).toLocaleString('en-US') : ''
 
     const caps = [
       {
@@ -129,10 +130,10 @@ export function createSwarmGateController({
         d,
       ),
       h('div', { class: 'v5x-gate-actions' }, [
-        h('span', { class: 'v5x-gate-price-whisper' }, [
-          h('strong', { text: `¥ ${proPrice} / 月` }, [], d),
-          h('span', { text: ` · 含 ${proQuota} 额度` }, [], d),
-        ], d),
+        h('span', { class: 'v5x-gate-price-whisper' }, proPrice !== null ? [
+          h('strong', { text: `¥ ${proPrice} ${proTier?.cycleLabel || '/ 月'}` }, [], d),
+          ...(proTier?.monthlyQuota > 0 ? [h('span', { text: ` · 含 ${proQuota} 额度` }, [], d)] : []),
+        ] : [h('span', { text: '实时方案请前往商店查看' }, [], d)], d),
         h('div', { class: 'v5x-gate-btn-group' }, [
           h('button', {
             id: 'v5x-gate-btn-single',
@@ -145,12 +146,13 @@ export function createSwarmGateController({
             id: 'v5x-gate-btn-upgrade',
             type: 'button',
             class: 'v5x-gate-btn-upgrade',
-            text: `升级至${proTier.name.split(' · ')[0]} →`,
+            text: proTier ? `升级至${proTier.name.split(' · ')[0]} →` : '查看升级方案 →',
             on: {
               click: () => {
-                const detail = { highlightTierId: proTier.id, featureKey: 'collaborationModes' }
+                const tid = proTier?.id || null
+                const detail = { highlightTierId: tid, featureKey: 'collaborationModes' }
                 if (typeof onUpgradeToPro === 'function') {
-                  onUpgradeToPro(proTier.id, detail)
+                  onUpgradeToPro(tid, detail)
                 } else {
                   dispatchWindowEvent('xuzhang:open-plans', detail, getWin())
                 }
