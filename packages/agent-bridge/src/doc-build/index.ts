@@ -189,16 +189,18 @@ export async function runSandboxDocBuild(
   }
 
   const hfCfg = opts.headerFooter
-  const customHeaderText = hfCfg?.headerText ?? parsed.frontmatter.headerText
+  const customHeaderText = (hfCfg?.headerText ?? parsed.frontmatter.headerText)?.trim() || undefined
   const customFooterText = hfCfg?.footerText ?? parsed.frontmatter.footerText
   const showPageNumbers = hfCfg?.showPageNumbers ?? true
   const differentFirstPage = hfCfg?.differentFirstPage ?? Boolean(coverConfig)
 
   let headerRelId: string | null = null
+  const skipDefaultGovHeader =
+    opts.preset === 'gov_formal' && !customHeaderText && !templateAssets?.headerTarget
   if (templateAssets?.headerTarget && !customHeaderText) {
     headerRelId = allocRelId()
     docRels.push({ id: headerRelId, type: REL_TYPES.header, target: templateAssets.headerTarget })
-  } else {
+  } else if (!skipDefaultGovHeader) {
     const headerArchive = usedArchivePaths.has('word/header1.xml')
       ? 'word/header-docbuild.xml'
       : 'word/header1.xml'
