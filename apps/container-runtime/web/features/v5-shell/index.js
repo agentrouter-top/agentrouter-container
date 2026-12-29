@@ -36,15 +36,9 @@ const TELEMETRY_ONLY_SYNC_KINDS = new Set([
 
 function isV5ShellEligibleRecipe(definition) {
   if (!definition) return true
-  if (
-    String(definition.id || '').trim() === 'miniprogram-devops-v1' ||
-    String(definition.metadata?.recipeFamily || '').trim() === 'miniprogram_devops'
-  ) {
-    return true
-  }
+  if (String(definition.id || '').trim() === 'miniprogram-devops-v1' || String(definition.metadata?.recipeFamily || '').trim() === 'miniprogram_devops') return true
   const pluginId = definition.canvasPluginId
-  if (pluginId === 'sheet' || pluginId === 'ops-canvas') return false
-  return true
+  return pluginId !== 'sheet' && pluginId !== 'ops-canvas'
 }
 
 export function createV5ShellController(ctx = {}, opts = {}) {
@@ -60,37 +54,21 @@ export function createV5ShellController(ctx = {}, opts = {}) {
   let leftChromeEl = null
   let zeroFileBusy = false
 
-  function getDoc() {
-    return resolveDoc(docOverride)
-  }
-
-  function getWin() {
-    return resolveWin(winOverride)
-  }
+  const getDoc = () => resolveDoc(docOverride)
+  const getWin = () => resolveWin(winOverride)
 
   function dispatchShellEvent(name, detail) {
     const w = getWin()
     if (!w || typeof w.dispatchEvent !== 'function') return false
     try {
-      const evt =
-        typeof CustomEvent === 'function'
-          ? new CustomEvent(name, { detail })
-          : { type: name, detail }
-      return w.dispatchEvent(evt)
-    } catch {
-      return false
-    }
+      return w.dispatchEvent(typeof CustomEvent === 'function' ? new CustomEvent(name, { detail }) : { type: name, detail })
+    } catch { return false }
   }
 
   function focusComposerInput() {
     const d = getDoc()
-    const input =
-      d?.getElementById?.('v5-c3-input') ||
-      d?.getElementById?.('chat-input')
-    if (input && !input.disabled && typeof input.focus === 'function') {
-      input.focus()
-      return true
-    }
+    const input = d?.getElementById?.('v5-c3-input') || d?.getElementById?.('chat-input')
+    if (input && !input.disabled && typeof input.focus === 'function') { input.focus(); return true }
     return false
   }
 
