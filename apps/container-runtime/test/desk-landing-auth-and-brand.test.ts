@@ -71,6 +71,8 @@ class MiniNode {
     if (sel.startsWith('.')) return this.classList.contains(sel.slice(1))
     const a = sel.match(/^a\.([a-z-]+)$/i)
     if (a) return this.tagName === 'A' && this.classList.contains(a[1]!)
+    const attr = sel.match(/^([a-z]+)\[([a-z-]+)="([^"]*)"\]$/i)
+    if (attr) return this.tagName === attr[1]!.toUpperCase() && this.getAttribute(attr[2]!) === attr[3]
     const d = sel.match(/^\[data-([a-z-]+)="([^"]*)"\]$/i)
     if (d) return this.dataset[d[1]!.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] === d[2]
     return this.tagName === sel.toUpperCase()
@@ -167,7 +169,9 @@ describe('Round 1 Black-Box QA Fixes: DESK-1, DESK-2, DESK-5', () => {
     expect(html).not.toContain('<span class="sf-brand-name">序章</span>')
     expect(html).not.toContain('<span class="sf-footer-brand">序章</span>')
     expect(html).not.toContain('© 2026 序章')
+    expect(html).not.toContain('序章')
     expect(html).toContain('<span class="sf-brand-name">小书桌</span>')
+    expect(html).toContain('aria-label="小书桌 · 智能协作交付空间，四位专业 Agent 实时协同"')
     expect(BID_DELIVERY_STOREFRONT_MANIFEST.brand.name).toBe('小书桌')
     expect(BID_DELIVERY_STOREFRONT_MANIFEST.ctaActions.footerBrand).toBe('小书桌')
     expect(BID_DELIVERY_STOREFRONT_MANIFEST.ctaActions.footerLegal).toContain('小书桌')
@@ -181,7 +185,9 @@ describe('Round 1 Black-Box QA Fixes: DESK-1, DESK-2, DESK-5', () => {
     const bw = new MiniNode('SPAN'); bw.className = 'sf-brand-wordmark'; bw.textContent = 'old'
     const fb = new MiniNode('SPAN'); fb.className = 'sf-footer-brand'; fb.textContent = '序章'
     const fl = new MiniNode('DIV'); fl.className = 'sf-footer-legal'; fl.textContent = '© 2026 序章'
-    a.appendChild(bn); a.appendChild(bw); root.appendChild(a); root.appendChild(fb); root.appendChild(fl)
+    const stage = new MiniNode('DIV'); stage.id = 'hero-teamwork-stage'; stage.setAttribute('aria-label', '序章 · 智能协作交付空间，四位专业 Agent 实时协同')
+    const meta = new MiniNode('META'); meta.setAttribute('name', 'description'); meta.setAttribute('content', '序章 · 智能协作交付空间：多 Agent 实时协同')
+    a.appendChild(bn); a.appendChild(bw); root.appendChild(a); root.appendChild(fb); root.appendChild(fl); root.appendChild(stage); root.appendChild(meta)
 
     applyStorefrontBrandDom(root, def)
     expect(bn.textContent).toBe('小书桌')
@@ -189,6 +195,8 @@ describe('Round 1 Black-Box QA Fixes: DESK-1, DESK-2, DESK-5', () => {
     expect(fb.textContent).toBe('小书桌')
     expect(fl.textContent).toBe('© 2026 小书桌 · 所有案例均已脱敏处理，仅用于展示交付标准')
     expect(a.getAttribute('aria-label')).toBe('小书桌 · 智能协作交付空间 首页')
+    expect(stage.getAttribute('aria-label')).toBe('小书桌 · 智能协作交付空间，四位专业 Agent 实时协同')
+    expect(meta.getAttribute('content')).toBe('小书桌 · 智能协作交付空间：多 Agent 实时协同')
     expect(typeof createStorefrontController).toBe('function')
   })
 
