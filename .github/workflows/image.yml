@@ -11,12 +11,17 @@ on:
       - "!**.md"
       - "!apps/container-runtime/test/**"
       - "!packages/container-protocol/test/**"
+      - "!apps/container-runtime/**/*.test.ts"
+      - "!apps/container-runtime/**/*.test.js"
+      - "!packages/container-protocol/**/*.test.ts"
+      - "!apps/container-runtime/vitest.config.*"
+      - "!apps/container-runtime/tsconfig.json"
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   image:
     runs-on: ubuntu-latest
@@ -28,6 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
       - name: Build, smoke-check, push
         env:
           DOCKER_BUILDKIT: "1"
@@ -38,7 +44,10 @@ jobs:
           repo=ghcr.io/agentrouter-top/agentrouter-container
           tag="$(date -u +%Y%m%d)-${GITHUB_SHA::12}"
           t0=$(date +%s)
-          docker build -f apps/container-runtime/Dockerfile \
+          docker buildx build --load \
+            -f apps/container-runtime/Dockerfile \
+            --cache-from type=gha,scope=image-container-runtime \
+            --cache-to type=gha,mode=max,scope=image-container-runtime \
             -t "$repo:dev" \
             -t "$repo:$tag" \
             -t "$repo:$GITHUB_SHA" \
