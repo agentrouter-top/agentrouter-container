@@ -111,6 +111,72 @@ export async function applyStoreEntitlementGrant(
         )
       }
 
+      // Monotonic subscription_seq fence: out-of-order older subscription grants/extends MUST NOT downgrade newer state
+      if (payload.grantKind === 'subscription_grant' || payload.grantKind === 'subscription_extend') {
+        const seqRes = await client.query<{ max_seq: string | null }>(
+          `SELECT MAX(subscription_seq) AS max_seq
+           FROM store_entitlement_deliveries
+           WHERE billing_account_id = $1
+             AND app_id = $2
+             AND grant_kind IN ('subscription_grant', 'subscription_extend')
+             AND id <> $3
+             AND COALESCE(result_json->>'status', 'applied') <> 'stale_superseded'`,
+          [billingAccount.id, payload.appId, deliveryId],
+        )
+        const rawMaxSeq = seqRes.rows[0]?.max_seq
+        if (rawMaxSeq !== null && rawMaxSeq !== undefined && BigInt(Math.trunc(payload.subscriptionSeq)) < BigInt(rawMaxSeq)) {
+          const supersededBySeq = Number(rawMaxSeq)
+          const activeSubRes = await client.query(
+            `SELECT id, period_start, period_end, next_reset_at, pool_points_total
+             FROM billing_subscriptions
+             WHERE billing_account_id = $1
+               AND status = 'active'
+               AND COALESCE(plan_kind, 'monthly_pool') <> 'project_pack'
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [billingAccount.id],
+          )
+          const currentSub = activeSubRes.rows[0] ?? null
+          const staleSnapshot = {
+            status: 'stale_superseded',
+            staleSuperseded: true,
+            supersededBySeq,
+            subscriptionId: currentSub ? String(currentSub.id) : '',
+            periodStart: currentSub ? new Date(currentSub.period_start).toISOString() : payload.periodStart,
+            periodEnd: currentSub ? new Date(currentSub.period_end).toISOString() : payload.periodEnd,
+            nextResetAt: currentSub?.next_reset_at
+              ? new Date(currentSub.next_reset_at).toISOString()
+              : (payload.nextResetAt ?? null),
+            poolPointsTotal: currentSub ? Number(currentSub.pool_points_total ?? 0) : 0,
+          }
+          await client.query(
+            `UPDATE store_entitlement_deliveries SET result_json = $2::jsonb WHERE id = $1`,
+            [deliveryId, JSON.stringify(staleSnapshot)],
+          )
+          return {
+            ok: true as const,
+            idempotentReplay: false,
+            staleSuperseded: true,
+            supersededBySeq,
+            source,
+            deliveryId,
+            storeDeliveryId,
+            orderId: payload.orderId,
+            idempotencyKey: payload.idempotencyKey,
+            appId: payload.appId,
+            account: payload.account,
+            billingAccountId: billingAccount.id,
+            grantKind: payload.grantKind,
+            subscriptionId: staleSnapshot.subscriptionId,
+            periodStart: staleSnapshot.periodStart,
+            periodEnd: staleSnapshot.periodEnd,
+            nextResetAt: staleSnapshot.nextResetAt,
+            poolPointsTotal: staleSnapshot.poolPointsTotal,
+            reconciledProjectIds: [],
+          }
+        }
+      }
+
       // Paid Store funding clears any frozen unpaid trial restrictions
       await clearFrozenUnpaidTrialsOnPaidFundingTx(
         client,
@@ -214,7 +280,7 @@ export async function applyStoreEntitlementGrant(
     throw err
   }
 
-  if (!txOutcome.idempotentReplay) {
+  if (!txOutcome.idempotentReplay && !txOutcome.staleSuperseded) {
     input.invalidateStoreAccountCache?.(payload.account)
     if (input.reconcileBillingAccount) {
       const reconciled = await input.reconcileBillingAccount(txOutcome.billingAccountId)

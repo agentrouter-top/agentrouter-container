@@ -109,7 +109,7 @@ describe('AgentEvents Mesh Red-Team Security Regressions (Round 1 P0/P1)', () =>
     for (const topic of CANONICAL_MESH_TOPICS) {
       const res = await fetch(`${baseUrl}/api/bridge/v1/signals`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}`, 'X-Bridge-Project-Id': prjB },
         body: JSON.stringify({
           topic,
           projectId: prjB,
@@ -283,7 +283,7 @@ describe('AgentEvents Mesh Red-Team Security Regressions (Round 1 P0/P1)', () =>
     // P1-1c: Replying to a non-mesh signal rejected 400 mesh_invalid_parent_signal
     const nonMeshRes = await fetch(`${baseUrl}/api/bridge/v1/signals`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bridgeToken}`, 'X-Bridge-Project-Id': prjA },
       body: JSON.stringify({
         topic: 'agent.custom',
         projectId: prjA,

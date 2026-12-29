@@ -683,7 +683,7 @@ describe('AgentPulse v1.0 — Cron, Physical Gates, Event Cues, Security & Opera
     ]
     for (const sp of spoofPayloads) {
       const r = await fetch(`${rt.baseUrl}/api/bridge/v1/signals`, {
-        method: 'POST', headers: bridgeHeaders,
+        method: 'POST', headers: { ...bridgeHeaders, 'X-Bridge-Project-Id': victimProj },
         body: JSON.stringify({
           topic: sp.topic, source: sp.source, actorRole: sp.actorRole,
           subject: 'victim', projectId: victimProj, title: 'Forged', summary: 'Spoof', payload: { firstTimeBind: true },

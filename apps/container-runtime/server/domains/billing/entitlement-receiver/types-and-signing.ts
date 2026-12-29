@@ -185,6 +185,8 @@ export function verifyStoreEntitlementWebhookSignature(input: {
 export interface StoreEntitlementProcessResult {
   ok: true
   idempotentReplay: boolean
+  staleSuperseded?: boolean
+  supersededBySeq?: number | null
   source: 'webhook' | 'reconcile'
   deliveryId: string
   storeDeliveryId: string | null

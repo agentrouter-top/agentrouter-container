@@ -562,7 +562,7 @@ describe('Bridge Releases API, Signal Coalescing (3->1) & Live SSOT release_ref 
     const emitSignal = async (subject: string, title: string) => {
       const r = await fetch(`${baseUrl}/api/bridge/v1/signals`, {
         method: 'POST',
-        headers: { ...bridgeAuth, 'Content-Type': 'application/json' },
+        headers: { ...adminHeaderAuth, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           topic: 'user.feedback',
           severity: 'medium',
