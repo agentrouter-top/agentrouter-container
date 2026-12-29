@@ -18,6 +18,8 @@ import {
 import { bootstrapV5Artifacts } from './v5-artifacts/index.js'
 import { bootstrapV5EvidenceLedger } from './v5-evidence-ledger/index.js'
 import { bootstrapLazyV5DocGovernance, bootstrapLazyV5Meetings } from './v5-lazy-features.js'
+import { createV6MobileShell } from './v6-mobile/index.js'
+import { createV6ShellController, isV6SkinDocument } from './v6-shell/index.js'
 
 const PORTAL_MOUNT_IDS = [
   'v5-shell-identity-dialog-mount',
@@ -63,6 +65,43 @@ export function createV5Integration(ctx = {}, opts = {}) {
   let pendingStateSyncSkipExtras = true
   let lastSyncedRailCollapsed = Boolean(state.railCollapsed)
   let railCollapsedBeforeLastToggle = Boolean(state.railCollapsed)
+  let v6Shell = null
+  let v6Mobile = null
+  let mobileMountEl = null
+  let mobileAdapter = null
+
+  function ensureMobileMountSlot() {
+    if (mobileMountEl && mobileMountEl.parentNode) return mobileMountEl
+    mobileMountEl = getEl('v6-mobile-mount')
+    if (!mobileMountEl && doc && typeof doc.createElement === 'function') {
+      const mounts = getEl('v5-workroom-mounts')
+      if (mounts && typeof mounts.appendChild === 'function') {
+        mobileMountEl = doc.createElement('div')
+        mobileMountEl.id = 'v6-mobile-mount'
+        mobileMountEl.className = 'v6-mobile-mount hidden'
+        mobileMountEl.setAttribute?.('data-v6-mobile-slot', 'true')
+        mounts.appendChild(mobileMountEl)
+      }
+    }
+    return mobileMountEl
+  }
+
+  function isMobileViewport() {
+    return Boolean(win && typeof win.innerWidth === 'number' && win.innerWidth > 0 && win.innerWidth < 768)
+  }
+
+  function syncMobileViewport() {
+    const el = ensureMobileMountSlot()
+    const mounts = getEl('v5-workroom-mounts')
+    const active = Boolean(mobileAdapter && isMobileViewport() && isV5ShellActive())
+    if (mounts) {
+      if (active) mounts.setAttribute?.('data-v6-mobile-active', '1')
+      else mounts.removeAttribute?.('data-v6-mobile-active')
+    }
+    setClass(el, 'hidden', !active)
+    mobileAdapter?.syncViewport?.({ active, width: win?.innerWidth || 0, mountEl: el, v6Shell })
+    return active
+  }
 
   function setClass(el, cls, want) {
     if (!el?.classList) return false
@@ -266,12 +305,20 @@ export function createV5Integration(ctx = {}, opts = {}) {
         setClass(swarmRoot, 'hidden', true)
         setClass(streamRoot, 'hidden', true)
         setClass(extrasMount, 'hidden', true)
+        v6Shell?.sync?.()
+        v6Mobile?.sync?.()
+        syncMobileViewport()
         return
       }
 
-      // Right 40% pure-white stream & bottom dock stays continuously alive across all V5 workroom states.
-      // Pure Left-Canvas navigation passes `skipStreamSync: true` so switching tabs/files never forces a Right-stream reflow!
-      setClass(streamRoot, 'hidden', false)
+      if (v6Shell) {
+        v6Shell.sync()
+      } else {
+        // Legacy V5: Right 40% pure-white stream & bottom dock stays continuously alive.
+        setClass(streamRoot, 'hidden', false)
+      }
+      v6Mobile?.sync?.()
+      syncMobileViewport()
       if (!skipStreamSync) {
         getStream()?.syncFromState?.()
       }
@@ -294,11 +341,12 @@ export function createV5Integration(ctx = {}, opts = {}) {
         lastSyncedRailCollapsed = Boolean(state.railCollapsed)
       }
       if (activeExtrasOverlay === 'plans') {
-        // Locked U1 Billing Modal floats centered over the untouched BP-2 workroom!
+        // Locked U1 Billing Modal floats centered over the untouched workroom!
         // Keep #v5-extras-viewport-mount visible as a fixed modal portal WITHOUT hiding center canvas/swarm/rail!
         setClass(extrasMount, 'is-plans-modal-open', true)
         setClass(extrasMount, 'hidden', false)
         setClass(shellViewportHost, 'is-extras-overlay', false)
+        v6Shell?.sync?.()
       } else if (activeExtrasOverlay) {
         // In-canvas FE-5 overlay owns Left Center Desk (`preferences` | `swarm-gate`)
         setClass(extrasMount, 'is-plans-modal-open', false)
@@ -307,11 +355,24 @@ export function createV5Integration(ctx = {}, opts = {}) {
         setClass(canvasRoot, 'hidden', true)
         setClass(swarmRoot, 'hidden', true)
         setClass(extrasMount, 'hidden', false)
+        if (v6Shell && activeExtrasOverlay === 'preferences' && v6Shell.getActiveView?.() !== 'vault') {
+          v6Shell.openVault?.('preferences')
+        } else {
+          v6Shell?.sync?.()
+        }
         return
       } else {
         setClass(extrasMount, 'is-plans-modal-open', false)
         setClass(shellViewportHost, 'is-extras-overlay', false)
         setClass(extrasMount, 'hidden', true)
+        v6Shell?.sync?.()
+      }
+
+      // V6 Desktop Chat-First: Right Document/Diff Drawer stays CLOSED by default until explicitly opened.
+      if (v6Shell && !v6Shell.isDrawerOpen?.()) {
+        setClass(canvasRoot, 'hidden', true)
+        setClass(swarmRoot, 'hidden', true)
+        return
       }
 
       const previewProj = getPreviewProject() || state.activeProject
@@ -399,6 +460,24 @@ export function createV5Integration(ctx = {}, opts = {}) {
     }
   }
 
+  function openV6DrawerFromDetail(detail, overrides = {}) {
+    if (!v6Shell) return
+    v6Shell.openPreviewDrawer({
+      fileId: detail.fileId,
+      file: detail.file,
+      path: detail.path,
+      basename: detail.basename,
+      space: overrides.space ?? detail.space ?? 'repo',
+      mode: overrides.mode ?? detail.mode ?? 'read',
+      tab: overrides.tab ?? detail.tab ?? 'current',
+      projectId: overrides.projectId ?? detail.projectId ?? null,
+      section: detail.section || null,
+      page: detail.page || null,
+      highlight: detail.highlight || null,
+      skipCanvasLoad: Boolean(overrides.skipCanvasLoad),
+    })
+  }
+
   function handleCanvasFocus(evt) {
     const detail = evt?.detail
     if (!detail || typeof detail !== 'object') return
@@ -408,16 +487,25 @@ export function createV5Integration(ctx = {}, opts = {}) {
       const hasFileTarget = Boolean(detail.fileId || detail.path || detail.basename)
       personalFilePreviewActive = hasFileTarget
       setActiveSpace('personal')
-    } else if (view === 'swarm' || view === 'brief' || view === 'doc') {
+      if (hasFileTarget) openV6DrawerFromDetail(detail, { space: 'personal', mode: 'read', tab: 'current', skipCanvasLoad: true })
+    } else if (view === 'swarm' || view === 'brief' || view === 'doc' || view === 'file') {
       personalFilePreviewActive = false
       setActiveSpace('repo')
-      setActiveLeftTab(view)
+      const normalizedTab = view === 'file' ? 'doc' : view
+      setActiveLeftTab(normalizedTab)
       const pid = detail.projectId || getPreviewProjectId() || getChatProjectId() || ''
-      if (view === 'brief' || view === 'doc') {
-        lastCanvasLoadKey = `${pid}:${view}:${view === 'doc' ? detail.fileId || state.activePreviewFile?.id || '' : ''}`
+      if (normalizedTab === 'brief' || normalizedTab === 'doc') {
+        lastCanvasLoadKey = `${pid}:${normalizedTab}:${normalizedTab === 'doc' ? detail.fileId || state.activePreviewFile?.id || '' : ''}`
+      }
+      if (view === 'doc' || view === 'file' || view === 'swarm') {
+        openV6DrawerFromDetail(detail, { projectId: pid || null, mode: 'read', tab: 'current', skipCanvasLoad: true })
       }
     }
     syncSurfaceVisibility({ skipCanvasLoad: true, skipStreamSync: true })
+  }
+
+  function handleOpenFile(evt) {
+    openV6DrawerFromDetail(evt?.detail || {})
   }
 
   function handlePreviewSpaceChange(evt) {
@@ -443,6 +531,9 @@ export function createV5Integration(ctx = {}, opts = {}) {
     if (evt?.type === 'xuzhang:open-versions') {
       setActiveLeftTab('versions')
       lastCanvasLoadKey = `${pid}:versions:`
+      if (v6Shell) {
+        v6Shell.openPreviewDrawer({ tab: 'history', projectId: pid || null, skipCanvasLoad: true })
+      }
       syncSurfaceVisibility({ skipCanvasLoad: true, skipStreamSync: true })
       return
     }
@@ -675,11 +766,41 @@ export function createV5Integration(ctx = {}, opts = {}) {
       ctx.v5DocGovernance = bootstrapLazyV5DocGovernance(ctx, { doc, win })
     }
     if (!ctx.v5EvidenceLedger && !win?.__v5EvidenceLedger) ctx.v5EvidenceLedger = bootstrapV5EvidenceLedger(ctx, { doc, win })
+    if (!v6Shell && isV6SkinDocument(doc)) {
+      v6Shell = createV6ShellController(ctx, {
+        doc,
+        win,
+        exposeGlobal: opts.exposeGlobal,
+        onStateSync: () => {
+          if (!syncing) syncSurfaceVisibility({ skipShellSync: true, skipStreamSync: true })
+        },
+      })
+      v6Shell.mount()
+      if (!ctx.v6Mobile && !win?.__v6Mobile) {
+        const mobileCtx = Object.assign(Object.create(ctx), {
+          startBlankProject: () => v6Shell?.startNewChat?.() ?? getShell()?.startZeroFileProject?.('新对话'),
+          openAccount: () => getShell()?.openAccountPopover?.(),
+          onOpenFileDrawer: (detail) => {
+            if (detail?.mode !== 'mobile-sheet') v6Shell?.openPreviewDrawer?.(detail || {})
+          },
+        })
+        v6Mobile = createV6MobileShell(mobileCtx, { doc, win })
+        ctx.v6Mobile = v6Mobile
+        if (win && opts.exposeGlobal !== false) win.__v6Mobile = v6Mobile
+        v6Mobile?.mount?.()
+      }
+    }
+    const mobileEl = ensureMobileMountSlot()
+    if (win && opts.exposeGlobal !== false) {
+      win.__v6MobileMountPoint = mobileEl
+      win.__v6MobileBridge = mobileBridge
+    }
     wrapExtrasOverlayMethods()
     bindObservers()
 
     if (win && typeof win.addEventListener === 'function') {
       win.addEventListener('xuzhang:canvas-focus', handleCanvasFocus)
+      win.addEventListener('xuzhang:open-file', handleOpenFile)
       win.addEventListener('xuzhang:preview-space-change', handlePreviewSpaceChange)
       win.addEventListener('xuzhang:left-tab-change', handleLeftTabOrVersions)
       win.addEventListener('xuzhang:switch-left-tab', handleLeftTabOrVersions)
@@ -691,6 +812,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
       win.addEventListener('xuzhang:quota-status', handleQuotaStatus)
       win.addEventListener('xuzhang:open-plans', handleExtrasOverlayTrigger)
       win.addEventListener('xuzhang:open-preferences', handleExtrasOverlayTrigger)
+      win.addEventListener('resize', syncMobileViewport)
     }
 
     // Wrap ctx.openProject & ctx.renderWorkroomChrome non-destructively so project opens
@@ -740,12 +862,20 @@ export function createV5Integration(ctx = {}, opts = {}) {
     getMeetings()?.destroy?.()
     getDocGovernance()?.destroy?.()
     getEvidenceLedger()?.destroy?.()
+    v6Shell?.destroy?.()
+    v6Shell = null
+    v6Mobile?.destroy?.()
+    v6Mobile = null
+    if (ctx.v6Mobile) ctx.v6Mobile = null
+    mobileAdapter?.destroy?.()
+    mobileAdapter = null
     shellAnchorsObserver?.disconnect?.()
     shellAnchorsObserver = null
     extrasOverlayObserver?.disconnect?.()
     extrasOverlayObserver = null
     if (win && typeof win.removeEventListener === 'function') {
       win.removeEventListener('xuzhang:canvas-focus', handleCanvasFocus)
+      win.removeEventListener('xuzhang:open-file', handleOpenFile)
       win.removeEventListener('xuzhang:preview-space-change', handlePreviewSpaceChange)
       win.removeEventListener('xuzhang:left-tab-change', handleLeftTabOrVersions)
       win.removeEventListener('xuzhang:switch-left-tab', handleLeftTabOrVersions)
@@ -757,7 +887,31 @@ export function createV5Integration(ctx = {}, opts = {}) {
       win.removeEventListener('xuzhang:quota-status', handleQuotaStatus)
       win.removeEventListener('xuzhang:open-plans', handleExtrasOverlayTrigger)
       win.removeEventListener('xuzhang:open-preferences', handleExtrasOverlayTrigger)
+      win.removeEventListener('resize', syncMobileViewport)
     }
+  }
+
+  const mobileBridge = {
+    get mountEl() {
+      return ensureMobileMountSlot()
+    },
+    isMobileViewport,
+    syncViewport: syncMobileViewport,
+    getShellApi: () => v6Shell,
+    registerMobileShell(adapter) {
+      mobileAdapter = adapter || null
+      const el = ensureMobileMountSlot()
+      if (mobileAdapter && typeof mobileAdapter.mount === 'function') {
+        mobileAdapter.mount(el, { v6Shell, integration: controller, ctx })
+      }
+      syncMobileViewport()
+      return el
+    },
+    unregisterMobileShell() {
+      mobileAdapter?.destroy?.()
+      mobileAdapter = null
+      syncMobileViewport()
+    },
   }
 
   const controller = {
@@ -791,6 +945,9 @@ export function createV5Integration(ctx = {}, opts = {}) {
       meetings: getMeetings(),
       docGovernance: getDocGovernance(),
       evidenceLedger: getEvidenceLedger(),
+      v6Shell,
+      v6Mobile,
+      mobileBridge,
     }),
   }
 

@@ -170,8 +170,8 @@ describe('HTTP ES Module JS bundler, full static gzip & immutable versioned cach
     expect(bundleRes.status).toBe(200)
     expect(bundleRes.headers['content-type']).toBe('application/javascript; charset=utf-8')
     expect(bundleRes.headers['content-encoding']).toBe('gzip')
-    // Bundled + minified + gzipped stays compact (<680 KB gz) with heavy starter templates & 3D Hero lazy-loaded
-    expect(bundleRes.body.byteLength).toBeLessThan(680 * 1024)
+    // Bundled + minified + gzipped stays compact (<720 KB gz across V5 base + V6 stream/trust + V6 desktop shell + V6 mobile shell, with heavy viewers/3D Hero/templates/meetings/doc-governance lazy-loaded)
+    expect(bundleRes.body.byteLength).toBeLessThan(720 * 1024)
 
     const code = gunzipSync(bundleRes.body).toString('utf8')
 

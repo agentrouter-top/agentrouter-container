@@ -189,7 +189,7 @@ describe('V5 Lazy Feature Bundles (v5-meetings & v5-doc-governance)', () => {
     const mtgInfo = manifest.bundles['v5-meetings.bundle.js']!
     const dgInfo = manifest.bundles['v5-doc-governance.bundle.js']!
 
-    expect(appInfo.gzipBytes).toBeLessThan(680 * 1024)
+    expect(appInfo.gzipBytes).toBeLessThan(720 * 1024)
     expect(mtgInfo.gzipBytes + dgInfo.gzipBytes).toBeGreaterThan(30 * 1024)
     expect(mtgInfo?.digest).toMatch(/^[a-f0-9]{24}$/)
     expect(dgInfo?.digest).toMatch(/^[a-f0-9]{24}$/)

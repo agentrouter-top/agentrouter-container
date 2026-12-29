@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-skin="v6-white">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#F6F5F9" />
+  <meta name="theme-color" content="#FFFFFF" />
   <meta name="color-scheme" content="light" />
   <script id="boot-mode-gate">
     (function () {
@@ -51,7 +51,7 @@
       z-index: 900;
       display: flex;
       flex-direction: column;
-      background: #EFEFF5;
+      background: #FFFFFF;
       overflow: hidden;
       pointer-events: none;
     }
@@ -62,7 +62,7 @@
       z-index: 900;
       display: flex;
       flex-direction: column;
-      background: #FAF9FC;
+      background: #F5F6F7;
       overflow: hidden;
       pointer-events: none;
     }
@@ -527,8 +527,8 @@
           id="btn-projects-drawer"
           type="button"
           class="icon-touch-btn"
-          aria-label="打开委托记录与菜单"
-          title="委托记录"
+          aria-label="打开对话与空间菜单"
+          title="对话与空间"
         >
           <span class="menu-bars" aria-hidden="true"></span>
         </button>
@@ -544,7 +544,7 @@
         </button>
         <div class="brand-badge" aria-hidden="true"></div>
         <div class="brand-copy">
-          <h1 id="brand-title" class="brand-title">服务交付工作室</h1>
+          <h1 id="brand-title" class="brand-title">AgentRouter</h1>
           <div id="frontdesk-status-pill" class="frontdesk-status-pill">
             <span class="frontdesk-dot is-online" aria-hidden="true"></span>
             <span class="frontdesk-label">顾问在线 · 即时响应</span>
@@ -749,7 +749,7 @@
             </button>
             <span class="wtg-secondary-sep" aria-hidden="true">·</span>
             <button id="btn-welcome-quick-upload" type="button" class="wtg-secondary-btn">
-              老客户快捷上传材料 ›
+              快捷上传资料 ›
             </button>
           </div>
         </div>
@@ -789,8 +789,8 @@
         <div class="quick-upload-card">
           <div class="quick-upload-head">
             <div>
-              <h2 class="quick-upload-title">老客户快捷上传交付</h2>
-              <p class="muted small">上传招标或参考资料后，工作室将直接启动拆解与编制制作。</p>
+              <h2 class="quick-upload-title">快捷上传资料</h2>
+              <p class="muted small">上传项目或参考资料后，将立即启动分析与协同处理。</p>
             </div>
             <button id="btn-quick-back" type="button" class="btn btn-ghost btn-touch">
               返回咨询
@@ -983,6 +983,9 @@
         <div id="v5-c3-composer-mount" class="v5-mount-anchor"></div>
         <div id="v5-a3-console-mount" class="v5-mount-anchor"></div>
       </div>
+
+      <!-- V6 Mobile Shell Mount Slot (<768px, Track 4 v6-mobile-wechat) -->
+      <div id="v6-mobile-mount" class="v6-mobile-mount hidden" data-v6-mobile-slot="true"></div>
     </div>
 
     <!-- Floating Recording HUD -->
@@ -1025,9 +1028,9 @@
     <div id="team-board-drawer-host" class="team-board-drawer-host hidden"></div>
 
     <!-- Slide-over Drawer: Projects & Consultation Switcher (Left) -->
-    <aside id="drawer-projects" class="studio-drawer drawer-left hidden" aria-label="委托记录">
+    <aside id="drawer-projects" class="studio-drawer drawer-left hidden" aria-label="对话与空间">
       <div class="studio-drawer-head">
-        <h3>委托记录与入口</h3>
+        <h3>对话与空间</h3>
         <button id="btn-close-projects" type="button" class="btn btn-ghost btn-touch">关闭</button>
       </div>
       <div id="projects-drawer-body" class="studio-drawer-body"></div>

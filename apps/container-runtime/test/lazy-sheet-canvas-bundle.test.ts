@@ -87,7 +87,7 @@ describe('Lazy sheet-canvas-viewer bundle split & proxy parity', () => {
 
     expect(appInfo).toBeTruthy()
     expect(sheetInfo).toBeTruthy()
-    expect(appInfo.gzipBytes).toBeLessThan(680 * 1024)
+    expect(appInfo.gzipBytes).toBeLessThan(720 * 1024)
     expect(sheetInfo.digest).toMatch(/^[a-f0-9]{24}$/)
     // Keeps sheet-canvas-viewer + reconcile (~26 KB gz) lazy while keeping vendor/sheet-engine externalized (<60 KB gz)
     expect(sheetInfo.gzipBytes).toBeGreaterThan(15 * 1024)
