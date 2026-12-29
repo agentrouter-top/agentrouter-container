@@ -143,7 +143,7 @@ export function createV5DocGovernanceController(ctx = {}, opts = {}) {
         class: `v5-dg-entry-pill is-${status.tone}${openNow ? ' is-open' : ''}`,
         'aria-expanded': String(openNow),
         'aria-haspopup': 'dialog',
-        title: `文档治理与 CI 质检（${status.label}）`,
+        title: `文档合规质检（${status.label}）`,
         dataset: { dgTone: status.tone },
         on: {
           click: (e) => {
@@ -199,7 +199,7 @@ export function createV5DocGovernanceController(ctx = {}, opts = {}) {
     const proj = getPreviewProject(state)
     const pid = String(projectId || proj?.id || resolveCurrentProjectId() || '').trim()
     if (!pid) {
-      emitToast('请先进入一个工程后再配置文档治理与 CI 规则', 'info', 2600)
+      emitToast('请先进入一个工程后再配置项目质检规则', 'info', 2600)
       return false
     }
     const initialSnapshot = snapshotByProject.get(pid) || null
