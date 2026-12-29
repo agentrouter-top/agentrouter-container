@@ -16,6 +16,10 @@ import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { mapSandboxFile, mapSpaceFile } from '../shared/mappers.ts'
 import { buildProjectDirectoryIndex } from './dir-index-builder.ts'
+import {
+  isVaultAssetConventionPath,
+  VAULT_ASSET_SAFE_EXTENSIONS,
+} from './master-doc/vault-ref-resolver.ts'
 import { createProjectStorageQuotaError } from './sandbox-files-repo.ts'
 import {
   DANGEROUS_SPACE_EXTENSIONS,
@@ -39,6 +43,7 @@ export class SharedSpacesDomain {
     mimeType?: string
     data: Uint8Array
     maxFileBytes?: number
+    scope?: SharedSpaceScope
   }): {
     normalizedPath: string
     filename: string
@@ -78,7 +83,11 @@ export class SharedSpacesDomain {
     }
 
     const allowedExts = buildAllowedSpaceExtensionSet(this.ctx.container.bridgePolicy.allowedFileExtensions)
-    if (allowedExts && ext && !allowedExts.has(ext)) {
+    const isSafeCustomerVaultAssetExt =
+      input.scope === 'shared_customer' &&
+      isVaultAssetConventionPath(normalizedPath) &&
+      VAULT_ASSET_SAFE_EXTENSIONS.has(ext)
+    if (allowedExts && ext && !allowedExts.has(ext) && !isSafeCustomerVaultAssetExt) {
       throw new HttpError(
         400,
         'disallowed_file_type',
@@ -136,6 +145,7 @@ export class SharedSpacesDomain {
       mimeType: input.mimeType,
       data: input.data,
       maxFileBytes: input.maxFileBytes,
+      scope,
     })
 
     const cleanTags = Array.isArray(input.tags)
@@ -286,6 +296,7 @@ export class SharedSpacesDomain {
       mimeType: meta.mimeType,
       data: bytes,
       maxFileBytes: options.maxFileBytes,
+      scope: targetScope,
     })
 
     // Clean deduplication: if identical SHA-256 + filename already exists in target shared space, return it

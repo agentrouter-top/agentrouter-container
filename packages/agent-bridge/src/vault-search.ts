@@ -6,6 +6,11 @@ import path from 'node:path'
 import type { AgentBridgeClient } from './client.ts'
 import type { VaultAuthority, VaultLinkEntry } from './doc-engineering-types.ts'
 import {
+  classifyVaultAssetPath,
+  isVaultAssetCategory,
+  type VaultAssetCategory,
+} from './vault-assets.ts'
+import {
   MAX_VAULT_SNIPPET_READS,
   extractBoundedSnippet,
   inferVaultAuthority,
@@ -26,6 +31,7 @@ export interface VaultSearchParams {
   scopes?: VaultSearchScope[]
   extensions?: string[]
   authority?: VaultAuthority[]
+  assetCategories?: VaultAssetCategory[]
   includeSnippets: boolean
   maxResults: number
   vaultLinksPath?: string
@@ -45,6 +51,10 @@ interface SearchCandidate {
   alreadyLinkedId?: string
   localSnapshotPath?: string
   inlineText?: string
+  assetCategory?: VaultAssetCategory
+  moduleId?: string
+  isColocatedSkill?: boolean
+  vaultModuleSkillName?: string
   score: number
   snippet?: string
 }
@@ -121,6 +131,10 @@ export async function executeVaultSearch(params: VaultSearchParams) {
   const scopeSet = new Set<VaultSearchScope>(requestedScopes)
   const normalizedExts = normalizeExtensions(params.extensions)
   const authorityFilter = params.authority ? new Set<VaultAuthority>(params.authority) : null
+  const assetCategoryFilter =
+    params.assetCategories && params.assetCategories.length > 0
+      ? new Set<VaultAssetCategory>(params.assetCategories)
+      : null
   const queryTerms = tokenizeSearchQuery(params.query)
 
   let existingLinks: VaultLinkEntry[] = []
@@ -148,15 +162,42 @@ export async function executeVaultSearch(params: VaultSearchParams) {
     if (!scopeSet.has(c.spaceScope)) return
     if (!matchesExtensionList(c.filename || c.relativePath, normalizedExts)) return
     if (authorityFilter && !authorityFilter.has(c.authority)) return
-    const score = scoreVaultCandidateMetadata({
+    const classified =
+      c.spaceScope === 'shared_customer' || c.spaceScope === 'vault'
+        ? classifyVaultAssetPath(c.relativePath)
+        : null
+    const assetCategory = c.assetCategory ?? classified?.category
+    const moduleId = c.moduleId ?? classified?.moduleId ?? undefined
+    const isColocatedSkill = c.isColocatedSkill ?? (classified?.isColocatedSkill || undefined)
+    const vaultModuleSkillName =
+      c.vaultModuleSkillName ?? classified?.vaultModuleSkillName ?? undefined
+    if (assetCategoryFilter && (!assetCategory || !assetCategoryFilter.has(assetCategory))) {
+      return
+    }
+    let score = scoreVaultCandidateMetadata({
       queryTerms,
       filename: c.filename,
       relativePath: c.relativePath,
       title: c.title,
       description: c.description,
-      tags: c.tags,
+      tags: [
+        ...(c.tags ?? []),
+        ...(assetCategory ? [assetCategory] : []),
+        ...(moduleId ? [moduleId] : []),
+      ],
     })
-    candidates.push({ ...c, score })
+    if (queryTerms.length > 0 && moduleId) {
+      const modLower = moduleId.toLowerCase()
+      if (queryTerms.some((t) => modLower.includes(t))) score += 4
+    }
+    candidates.push({
+      ...c,
+      ...(assetCategory ? { assetCategory } : {}),
+      ...(moduleId ? { moduleId } : {}),
+      ...(isColocatedSkill ? { isColocatedSkill } : {}),
+      ...(vaultModuleSkillName ? { vaultModuleSkillName } : {}),
+      score,
+    })
   }
 
   // 1. Fetch Cloud Space files (gracefully handling servers without /spaces)
@@ -221,14 +262,20 @@ export async function executeVaultSearch(params: VaultSearchParams) {
         if (seenFileIds.has(item.id)) continue
         seenFileIds.add(item.id)
         const linked = linkByFileId.get(item.id)
-        const relPath = `vault/${item.category}/${item.title}.md`
+        const contentAssetPath =
+          item.content && typeof item.content === 'object' && !Array.isArray(item.content) &&
+          typeof (item.content as Record<string, unknown>).assetPath === 'string'
+            ? String((item.content as Record<string, unknown>).assetPath)
+            : null
+        const relPath = contentAssetPath || `vault/${item.category}/${item.title}.md`
         const contentStr =
           typeof item.content === 'string' ? item.content : JSON.stringify(item.content ?? '')
         addCandidate({
           fileId: item.id,
           spaceScope: 'vault',
           relativePath: relPath,
-          filename: `${item.title}.md`,
+          filename: path.posix.basename(relPath.replace(/\\/g, '/')),
+          ...(isVaultAssetCategory(item.category) ? { assetCategory: item.category } : {}),
           title: linked?.title ?? item.title,
           description: item.summary ?? null,
           tags: item.tags ?? [],
@@ -317,6 +364,10 @@ export async function executeVaultSearch(params: VaultSearchParams) {
     sizeBytes: c.sizeBytes,
     updatedAt: c.updatedAt,
     authority: c.authority,
+    ...(c.assetCategory ? { assetCategory: c.assetCategory } : {}),
+    ...(c.moduleId ? { moduleId: c.moduleId } : {}),
+    ...(c.isColocatedSkill ? { isColocatedSkill: c.isColocatedSkill } : {}),
+    ...(c.vaultModuleSkillName ? { vaultModuleSkillName: c.vaultModuleSkillName } : {}),
     ...(c.alreadyLinkedId ? { alreadyLinkedId: c.alreadyLinkedId } : {}),
     ...(c.snippet ? { snippet: c.snippet } : {}),
   }))

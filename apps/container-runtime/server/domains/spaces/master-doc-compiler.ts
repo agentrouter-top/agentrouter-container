@@ -23,6 +23,7 @@ import {
   stripUtf8Bom,
 } from './master-doc/manifest-facts.ts'
 import { findManifestRecord, lookupFilesForRef } from './master-doc/path-resolver.ts'
+import { resolveMasterDocRefFiles } from './master-doc/vault-ref-resolver.ts'
 import {
   deriveSlugFromPath,
   detectUnresolvedPlaceholders,
@@ -100,17 +101,18 @@ export class MasterDocCompilerDomain {
 
     const facts: Record<string, string> = createSafeRecord() as Record<string, string>
     const unresolvedRefs = new Set<string>()
+    const refBase = {
+      ctx: this.ctx, ownerSubject: project.subject, allowedFiles,
+      manifestArea: manifestFile.area, manifestRelPath: manifestFile.path,
+      hideWorking, unresolvedRefs,
+    }
     for (const factRef of manifest.factsImport) {
-      const matched = lookupFilesForRef(
-        allowedFiles, manifestFile.area, manifestFile.path, factRef, hideWorking, 'facts_import',
-      )
+      const matched = await resolveMasterDocRefFiles({ ...refBase, rawRef: factRef, allowGlob: true, label: 'facts_import' })
       if (matched.length === 0) {
-        unresolvedRefs.add(`facts_import:${factRef}`)
+        if (!unresolvedRefs.has(`vault_draft_ref:${factRef.trim()}`)) unresolvedRefs.add(`facts_import:${factRef}`)
         continue
       }
-      for (const ff of matched) {
-        parseFactFileText(ff, await this.readTextFile(ff), facts, unresolvedRefs)
-      }
+      for (const ff of matched) parseFactFileText(ff, await this.readTextFile(ff), facts, unresolvedRefs)
     }
     flattenFactsValue(manifest.inlineFacts, '', facts)
 
@@ -119,11 +121,9 @@ export class MasterDocCompilerDomain {
     const version = manifest.version ?? 'v1.0'
     const rawSections: RawSectionInput[] = []
     for (const secDecl of manifest.sections) {
-      const hits = lookupFilesForRef(
-        allowedFiles, manifestFile.area, manifestFile.path, secDecl.path, hideWorking, 'sections',
-      )
+      const hits = await resolveMasterDocRefFiles({ ...refBase, rawRef: secDecl.path, allowGlob: false, label: 'sections' })
       if (!hits[0]) {
-        unresolvedRefs.add(`section:${secDecl.path}`)
+        if (!unresolvedRefs.has(`vault_draft_ref:${secDecl.path.trim()}`)) unresolvedRefs.add(`section:${secDecl.path}`)
         continue
       }
       rawSections.push({ decl: secDecl, file: hits[0], rawText: await this.readTextFile(hits[0]) })

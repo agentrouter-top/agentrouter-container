@@ -263,6 +263,50 @@ export async function upsertSkillsJson(
   })
 }
 
+export async function removeSkillsJsonEntry(
+  skillsJsonPath: string,
+  entryPath: string,
+): Promise<{ written: boolean; removed: boolean }> {
+  return withPathLock(skillsJsonPath, async () => {
+    let raw: string
+    try {
+      raw = await readFile(skillsJsonPath, 'utf8')
+    } catch {
+      return { written: false, removed: false }
+    }
+    let parsed: Record<string, unknown>
+    try {
+      const obj = JSON.parse(raw)
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        return { written: false, removed: false }
+      }
+      parsed = obj as Record<string, unknown>
+    } catch {
+      return { written: false, removed: false }
+    }
+    const existingEntries = Array.isArray(parsed.entries)
+      ? (parsed.entries as Array<Record<string, unknown>>)
+      : []
+    const normalizedTarget = entryPath.replace(/\\/g, '/')
+    const nextEntries = existingEntries.filter(
+      (e) =>
+        !(
+          e &&
+          typeof e === 'object' &&
+          typeof e.path === 'string' &&
+          e.path.replace(/\\/g, '/') === normalizedTarget
+        ),
+    )
+    if (nextEntries.length === existingEntries.length) {
+      return { written: false, removed: false }
+    }
+    const nextDoc = { ...parsed, entries: nextEntries }
+    const nextJson = `${JSON.stringify(nextDoc, null, 2)}\n`
+    const { written } = await writeTextFileAtomicIfChanged(skillsJsonPath, nextJson)
+    return { written, removed: true }
+  })
+}
+
 /**
  * Clean up legacy Watch-stamped managed copies under `<sandboxDir>/.agents/skills/<name>/SKILL.md`
  * ONLY when they contain zero custom operator text outside managed markers, so stale pre-decoupling

@@ -22,6 +22,7 @@ import { STUDIO_NOTES_FILENAME, type PromptSyncResult } from './types.ts'
 import { isVoiceEventAttachment } from './voice.ts'
 import { ensureCloudWorkspaceAgentsMd } from './workspace-agents-md.ts'
 import { syncRecipeSkillsToWorkDir } from './recipe-skills-sync.ts'
+import { syncVaultAssetsToWorkspace } from './vault-assets-sync.ts'
 import { ensureCloudWorkspaceSkills } from './workspace-skills.ts'
 
 export function buildKnownFileNameMap(syncResult: PromptSyncResult): Map<string, string> {
@@ -75,6 +76,34 @@ export async function prepareTurnWorkspace(
       sandboxOpts,
     )
     await syncSandboxRecipeSkills(syncResult.sandboxDir)
+    const legacyOwner =
+      ctx.knownProjects.get(projectId)?.subject ??
+      (syncResult.sharedCustomerCount > 0 && typeof ctx.client.getProjectSpaces === 'function'
+        ? await ctx.client.getProjectSpaces(projectId).then((s) => s.ownerSubject).catch(() => null)
+        : null)
+    if (legacyOwner) {
+      await syncVaultAssetsToWorkspace({
+        sandboxDir: syncResult.sandboxDir,
+        ownerSubject: legacyOwner,
+        sharedFiles: (syncResult.sharedFiles ?? []).map((sf) => ({
+          id: sf.fileId,
+          scope: sf.scope,
+          ownerSubject: sf.scope === 'shared_customer' ? legacyOwner : null,
+          path: sf.remotePath,
+          filename: sf.filename,
+          sizeBytes: sf.bytes,
+          sha256: sf.sha256,
+          description: sf.description ?? null,
+          localPath: sf.localPath,
+        })),
+        client: ctx.client,
+      }).catch((err) => {
+        ctx.log('WARN', 'sandbox_vault_assets_sync_failed', {
+          projectId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      })
+    }
     return { syncResult, turnTempDir: null, assetLockSha256: null }
   }
 
@@ -136,9 +165,37 @@ export async function prepareTurnWorkspace(
   let directoryIndex: DirectoryIndex | null = null
   let vaultItemsCount = 0
   let lastEventSeq = 0
+  let sharedOwnerSubject: string | null = ctx.knownProjects.get(projectId)?.subject ?? null
+  let rawSharedCustomerForAssets: Array<{
+    id: string
+    scope: 'shared_customer'
+    ownerSubject: string | null
+    path: string
+    filename: string
+    mimeType?: string
+    sizeBytes: number
+    sha256: string
+    description?: string | null
+    tags?: readonly string[]
+    updatedAt?: string | null
+  }> = []
 
   try {
     const spaces = await ctx.client.getProjectSpaces(projectId)
+    sharedOwnerSubject = spaces.ownerSubject ?? sharedOwnerSubject
+    rawSharedCustomerForAssets = (spaces.sharedCustomer ?? []).map((f) => ({
+      id: f.id,
+      scope: 'shared_customer' as const,
+      ownerSubject: f.ownerSubject ?? sharedOwnerSubject,
+      path: f.path,
+      filename: f.filename,
+      mimeType: f.mimeType,
+      sizeBytes: f.sizeBytes,
+      sha256: f.sha256,
+      description: f.description ?? null,
+      tags: f.tags ?? [],
+      updatedAt: f.updatedAt ?? null,
+    }))
     sharedStudioCount = spaces.sharedStudio.length
     sharedCustomerCount = spaces.sharedCustomer.length
     externalRefs = spaces.externalRefs ?? []
@@ -194,6 +251,22 @@ export async function prepareTurnWorkspace(
       createdAt: f.createdAt,
       originalRelativePath: f.originalRelativePath ?? null,
     }))
+  }
+
+  // Surface tenant-isolated customer Shared Vault assets (assets/{data-schemas,styles,charts,modules}/
+  // + co-located module SKILL.md) into <sandboxDir>/.agents/vault-assets/ unconditionally (including cloud_lock).
+  if (sharedOwnerSubject) {
+    await syncVaultAssetsToWorkspace({
+      sandboxDir,
+      ownerSubject: sharedOwnerSubject,
+      sharedFiles: rawSharedCustomerForAssets,
+      client: ctx.client,
+    }).catch((err) => {
+      ctx.log('WARN', 'sandbox_vault_assets_sync_failed', {
+        projectId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    })
   }
 
   // On-demand single-file download ONLY for newly arrived voice audio attachments into disposable turnTempDir
