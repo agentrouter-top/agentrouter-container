@@ -40,6 +40,12 @@ import {
   type analyzeCustomerBatchSlashIsolation,
 } from './slash-isolation.ts'
 import {
+  computeNextActiveSessionMetrics,
+  recordCompletedSessionRotation,
+  upsertArchivedSessionRecord,
+  type ActiveSessionRotationContext,
+} from './session-handoff.ts'
+import {
   fetchAllEventsAfter,
   hasPendingDispatchFile,
   listPendingQueuedDispatchFilenames,
@@ -80,6 +86,8 @@ export async function settleFrontdeskTurnSuccess(
     imContextEval: ReturnType<ImSenderContextTracker['evaluate']>
     nextInjectedUserMemorySha256?: string | null
     nextInjectedSpacesIndexVersion?: string | null
+    autoHandoff?: ActiveSessionRotationContext | null
+    turnPromptAndResponseBytes?: number
     injectedReplyKeys: string[]
     injectedMeshItems: PendingMeshInboxItem[]
     injectedMeshKeys: string[]
@@ -104,6 +112,8 @@ export async function settleFrontdeskTurnSuccess(
     imContextEval,
     nextInjectedUserMemorySha256,
     nextInjectedSpacesIndexVersion,
+    autoHandoff,
+    turnPromptAndResponseBytes,
     injectedReplyKeys,
     injectedMeshItems,
     injectedMeshKeys,
@@ -187,17 +197,39 @@ export async function settleFrontdeskTurnSuccess(
         : compactSeedPromptText || slashBatch.controlCommand?.command === 'clear'
           ? null
           : (cur.lastIndexedFilesSignature ?? null)
-      const isReset = Boolean(compactSeedPromptText || slashBatch.controlCommand?.command === 'clear')
-      const nextUserMemorySha256 = isReset
+      const isSlashReset = Boolean(
+        compactSeedPromptText || slashBatch.controlCommand?.command === 'clear',
+      )
+      const isConversationReset = isSlashReset || Boolean(autoHandoff)
+      const nowIso = new Date().toISOString()
+      const nextUserMemorySha256 = isSlashReset
         ? null
         : nextInjectedUserMemorySha256 !== undefined
           ? nextInjectedUserMemorySha256
           : (cur.lastInjectedUserMemorySha256 ?? null)
-      const nextSpacesIndexVer = isReset
+      const nextSpacesIndexVer = isSlashReset
         ? null
         : nextInjectedSpacesIndexVersion !== undefined
           ? nextInjectedSpacesIndexVersion
           : (cur.lastInjectedSpacesIndexVersion ?? null)
+      const prevActiveConvId =
+        lane === 'frontdesk' ? cur.frontdeskConversationId : cur.conversationId
+      const nextActiveSession = computeNextActiveSessionMetrics({
+        existing: cur.activeSession,
+        previousConversationId: prevActiveConvId,
+        priorProjectTurnCount: cur.turnCount,
+        nextConversationId,
+        turnPromptAndResponseBytes: turnPromptAndResponseBytes ?? 0,
+        projectTrafficBytesIn: projectAfterUsage.usageSummary?.trafficBytesIn ?? 0,
+        wasReset: isConversationReset,
+        nowIso,
+      })
+      const nextArchivedSessions = autoHandoff
+        ? upsertArchivedSessionRecord(cur.archivedSessions, {
+            ...autoHandoff.archivedRecord,
+            replacedByConversationId: nextConversationId,
+          })
+        : cur.archivedSessions
       return {
         ...cur,
         runner: ctx.config.runner,
@@ -206,7 +238,7 @@ export async function settleFrontdeskTurnSuccess(
           lane === 'frontdesk' ? nextConversationId : cur.frontdeskConversationId,
         lastHandledSeq: nextHandledSeq,
         initialized: true,
-        lastRunAt: new Date().toISOString(),
+        lastRunAt: nowIso,
         lastRunStatus: 'ok',
         lastError: null,
         turnCount: cur.turnCount + 1,
@@ -214,14 +246,27 @@ export async function settleFrontdeskTurnSuccess(
         lastIndexedFilesSignature: nextIndexedFilesSignature,
         lastInjectedUserMemorySha256: nextUserMemorySha256,
         lastInjectedSpacesIndexVersion: nextSpacesIndexVer,
+        activeSession: nextActiveSession,
+        ...(nextArchivedSessions ? { archivedSessions: nextArchivedSessions } : {}),
       }
     },
     state,
-    compactSeedPromptText || slashBatch.controlCommand?.command === 'clear'
+    compactSeedPromptText || slashBatch.controlCommand?.command === 'clear' || autoHandoff
       ? { resetConversation: true }
       : undefined,
   )
   ctx.frontdeskRetryState.delete(project.id)
+
+  if (autoHandoff) {
+    await recordCompletedSessionRotation(ctx, {
+      projectId: project.id,
+      lane,
+      targetSeq,
+      rotation: autoHandoff,
+      newConversationId: nextConversationId,
+      suppressInternalReplyStage,
+    })
+  }
 
   // Prepare Cloud Rolling Handoff Memory (L2) update; dispatched right after idle-lease
   // release in finally so `/release` and `/handoff-summary` never contend on the same project row.
@@ -394,6 +439,7 @@ export async function settleFrontdeskTurnFailure(
     result: RunnerTurnResult
     nextConversationId: string | null
     compactSeedPromptText: string | null
+    autoHandoff?: ActiveSessionRotationContext | null
     injectedReplyKeys: string[]
     injectedMeshKeys: string[]
   },
@@ -405,6 +451,7 @@ export async function settleFrontdeskTurnFailure(
     result,
     nextConversationId,
     compactSeedPromptText,
+    autoHandoff,
     injectedReplyKeys,
     injectedMeshKeys,
   } = args
@@ -439,6 +486,15 @@ export async function settleFrontdeskTurnFailure(
   if (rateLimitHit.is429) {
     await ctx.reportUpstreamRateLimit429(rateLimitHit.retryAfterMs, `frontdesk:${project.id}`)
   }
+  const failedAtIso = new Date().toISOString()
+  const projectTrafficIn = Math.max(
+    0,
+    Math.floor(
+      ctx.knownProjects.get(project.id)?.usageSummary?.trafficBytesIn ??
+        project.usageSummary?.trafficBytesIn ??
+        0,
+    ),
+  )
   await updateWatchStateAtomic(
     ctx,
     project.id,
@@ -448,13 +504,36 @@ export async function settleFrontdeskTurnFailure(
       conversationId: nextConversationId,
       frontdeskConversationId:
         lane === 'frontdesk' ? nextConversationId : cur.frontdeskConversationId,
-      ...(compactSeedPromptText ? { lastIndexedFilesSignature: null } : {}),
-      lastRunAt: new Date().toISOString(),
+      ...(compactSeedPromptText || autoHandoff
+        ? {
+            lastIndexedFilesSignature: null,
+            // Distinguish a failed brand-new post-rotation session from a pre-upgrade legacy session
+            // so the next poll does not treat it as already bloated and loop rotations.
+            activeSession: nextConversationId
+              ? {
+                  conversationId: nextConversationId,
+                  startedAt: failedAtIso,
+                  turnCount: 0,
+                  promptBytesIn: 0,
+                  trafficBaselineBytesIn: projectTrafficIn,
+                }
+              : null,
+          }
+        : {}),
+      ...(autoHandoff
+        ? {
+            archivedSessions: upsertArchivedSessionRecord(cur.archivedSessions, {
+              ...autoHandoff.archivedRecord,
+              replacedByConversationId: nextConversationId,
+            }),
+          }
+        : {}),
+      lastRunAt: failedAtIso,
       lastRunStatus: 'error',
       lastError: errorText.slice(0, 500),
     }),
     state,
-    compactSeedPromptText ? { resetConversation: true } : undefined,
+    compactSeedPromptText || autoHandoff ? { resetConversation: true } : undefined,
   )
   recordRetryBackoff(ctx.baseRetryMs, ctx.frontdeskRetryState, project.id)
   if (!ctx.leaseManager.isLeaseFencedOut(project.id)) {

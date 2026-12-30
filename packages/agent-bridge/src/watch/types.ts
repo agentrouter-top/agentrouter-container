@@ -326,6 +326,31 @@ export interface WatchConfig {
   storeHeartbeatIntervalMs?: number
   standbyGatePath?: string
   standbyTimeoutMs?: number
+  sessionAutoHandoffEnabled?: boolean
+  sessionMaxTurns?: number
+  sessionMaxBytesIn?: number
+  sessionMaxTranscriptBytes?: number
+  sessionMaxTurnInputBytes?: number
+}
+
+export interface ActiveSessionMetrics {
+  conversationId: string
+  startedAt: string
+  turnCount: number
+  promptBytesIn: number
+  trafficBaselineBytesIn: number
+}
+
+export interface ArchivedSessionRecord {
+  conversationId: string
+  replacedByConversationId: string | null
+  lane: WatchLane
+  trigger: 'proactive' | 'reactive'
+  reason: string
+  rotatedAt: string
+  sessionTurnCount: number
+  sessionBytesIn: number
+  transcriptBytes: number
 }
 
 export interface UploadSoftHintState {
@@ -360,6 +385,8 @@ export interface ProjectWatchState {
   lastIndexedFilesSignature?: string | null
   lastInjectedUserMemorySha256?: string | null
   lastInjectedSpacesIndexVersion?: string | null
+  activeSession?: ActiveSessionMetrics | null
+  archivedSessions?: ArchivedSessionRecord[]
 }
 
 export interface RunnerTurnUsage {

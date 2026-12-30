@@ -5,6 +5,11 @@ import {
   DEFAULT_FRONTDESK_AGY_MODEL,
   DEFAULT_FRONTDESK_IDLE_STALL_MS,
   DEFAULT_FRONTDESK_TIMEOUT_MS,
+  DEFAULT_SESSION_AUTO_HANDOFF_ENABLED,
+  DEFAULT_SESSION_MAX_BYTES_IN,
+  DEFAULT_SESSION_MAX_TRANSCRIPT_BYTES,
+  DEFAULT_SESSION_MAX_TURNS,
+  DEFAULT_SESSION_MAX_TURN_INPUT_BYTES,
   DEFAULT_WORKER_AGY_MODEL,
   isWatchMode,
   isWatchRunnerKind,
@@ -81,6 +86,11 @@ export interface WatchFlagState {
   storeHeartbeatIntervalMs?: number
   standbyGatePath?: string
   standbyTimeoutMs?: number
+  sessionAutoHandoffEnabled: boolean
+  sessionMaxTurns: number
+  sessionMaxBytesIn: number
+  sessionMaxTranscriptBytes: number
+  sessionMaxTurnInputBytes: number
   drain: boolean
   drainPid?: number | 'all'
   drainReason?: string
@@ -183,6 +193,42 @@ export function initWatchFlagState(env: Record<string, string | undefined>): Wat
     standbyTimeoutMs: env.AR_WATCH_STANDBY_TIMEOUT_MS
       ? parseIntArg(env.AR_WATCH_STANDBY_TIMEOUT_MS, 60_000, 'AR_WATCH_STANDBY_TIMEOUT_MS')
       : undefined,
+    sessionAutoHandoffEnabled: parseBoolEnv(
+      env.AR_WATCH_AUTO_HANDOFF,
+      DEFAULT_SESSION_AUTO_HANDOFF_ENABLED,
+    ),
+    sessionMaxTurns: Math.max(
+      0,
+      parseIntArg(
+        env.AR_WATCH_SESSION_MAX_TURNS,
+        DEFAULT_SESSION_MAX_TURNS,
+        'AR_WATCH_SESSION_MAX_TURNS',
+      ),
+    ),
+    sessionMaxBytesIn: Math.max(
+      0,
+      parseIntArg(
+        env.AR_WATCH_SESSION_MAX_BYTES_IN,
+        DEFAULT_SESSION_MAX_BYTES_IN,
+        'AR_WATCH_SESSION_MAX_BYTES_IN',
+      ),
+    ),
+    sessionMaxTranscriptBytes: Math.max(
+      0,
+      parseIntArg(
+        env.AR_WATCH_SESSION_MAX_TRANSCRIPT_BYTES,
+        DEFAULT_SESSION_MAX_TRANSCRIPT_BYTES,
+        'AR_WATCH_SESSION_MAX_TRANSCRIPT_BYTES',
+      ),
+    ),
+    sessionMaxTurnInputBytes: Math.max(
+      0,
+      parseIntArg(
+        env.AR_WATCH_SESSION_MAX_TURN_INPUT_BYTES,
+        DEFAULT_SESSION_MAX_TURN_INPUT_BYTES,
+        'AR_WATCH_SESSION_MAX_TURN_INPUT_BYTES',
+      ),
+    ),
     drain: false,
     drainWait: false,
     drainTimeoutMs: DEFAULT_DRAIN_MAX_WAIT_MS,
@@ -289,6 +335,11 @@ export function finalizeWatchArgs(
       storeHeartbeatIntervalMs: w.storeHeartbeatIntervalMs,
       ...(w.standbyGatePath ? { standbyGatePath: w.standbyGatePath } : {}),
       ...(w.standbyTimeoutMs !== undefined ? { standbyTimeoutMs: Math.max(50, w.standbyTimeoutMs) } : {}),
+      sessionAutoHandoffEnabled: w.sessionAutoHandoffEnabled,
+      sessionMaxTurns: w.sessionMaxTurns,
+      sessionMaxBytesIn: w.sessionMaxBytesIn,
+      sessionMaxTranscriptBytes: w.sessionMaxTranscriptBytes,
+      sessionMaxTurnInputBytes: w.sessionMaxTurnInputBytes,
     },
   }
 }

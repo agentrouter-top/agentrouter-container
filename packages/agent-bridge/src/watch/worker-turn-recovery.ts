@@ -14,6 +14,11 @@ import { detectRateLimit429InText } from './worker-quota-probe.ts'
 import { updateWatchStateAtomic } from './profile-lease-runtime.ts'
 import { recordRetryBackoff } from './runner-exec-runtime.ts'
 import {
+  classifyReactiveSessionFailure,
+  resolveSessionAutoHandoffConfig,
+  upsertArchivedSessionRecord,
+} from './session-handoff.ts'
+import {
   hasLegacyPendingDispatchFile,
   hasPendingDispatchFile,
   readStudioStatus,
@@ -79,18 +84,60 @@ export async function settleWorkerTurnFailure(
     await rename(inflightPath, requeuePath).catch(() => {})
   }
 
-  const updatedState = await updateWatchStateAtomic(ctx, project.id, (cur) => ({
-    ...cur,
-    workerConversationId:
-      roleKey === 'default' ? nextWorkerConversationId : cur.workerConversationId,
-    specialistConversations: {
-      ...cur.specialistConversations,
-      ...(nextWorkerConversationId ? { [roleKey]: nextWorkerConversationId } : {}),
+  const workerReactiveReason =
+    nextWorkerConversationId && resolveSessionAutoHandoffConfig(ctx.config).enabled
+      ? classifyReactiveSessionFailure(result)
+      : null
+  const persistedWorkerConvId = workerReactiveReason ? null : nextWorkerConversationId
+
+  const updatedState = await updateWatchStateAtomic(
+    ctx,
+    project.id,
+    (cur) => {
+      const nextSpecialists = { ...(cur.specialistConversations ?? {}) }
+      if (persistedWorkerConvId) {
+        nextSpecialists[roleKey] = persistedWorkerConvId
+      } else if (workerReactiveReason) {
+        delete nextSpecialists[roleKey]
+      }
+      return {
+        ...cur,
+        workerConversationId:
+          roleKey === 'default' ? persistedWorkerConvId : cur.workerConversationId,
+        specialistConversations: nextSpecialists,
+        ...(workerReactiveReason && nextWorkerConversationId
+          ? {
+              archivedSessions: upsertArchivedSessionRecord(cur.archivedSessions, {
+                conversationId: nextWorkerConversationId,
+                replacedByConversationId: null,
+                lane: 'worker',
+                trigger: 'reactive',
+                reason: workerReactiveReason,
+                rotatedAt: finishedAtIso,
+                sessionTurnCount: cur.workerTurnCount,
+                sessionBytesIn: 0,
+                transcriptBytes: 0,
+              }),
+            }
+          : {}),
+        lastWorkerRunAt: finishedAtIso,
+        lastWorkerStatus: 'error',
+        lastWorkerError: errorText.slice(0, 500),
+      }
     },
-    lastWorkerRunAt: finishedAtIso,
-    lastWorkerStatus: 'error',
-    lastWorkerError: errorText.slice(0, 500),
-  }))
+    undefined,
+    workerReactiveReason ? { resetWorkerRoles: [roleKey] } : undefined,
+  )
+  if (workerReactiveReason && nextWorkerConversationId) {
+    ctx.log('INFO', 'session_auto_handoff_triggered', {
+      projectId: project.id,
+      lane: 'worker',
+      specialistRole: roleKey,
+      trigger: 'reactive',
+      reason: workerReactiveReason,
+      previousConversationId: nextWorkerConversationId,
+    })
+  }
   recordRetryBackoff(ctx.baseRetryMs, ctx.workerRetryState, project.id)
 
   const otherJobsRunning = (ctx.workerActiveJobs.get(project.id)?.size ?? 0) > 1

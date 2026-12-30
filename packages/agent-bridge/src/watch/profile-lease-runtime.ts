@@ -24,6 +24,7 @@ import {
   readWatchState,
   renameWithRetry,
   writeWatchStateAtomic,
+  type WatchStateSaveOptions,
 } from './state.ts'
 import {
   DEFAULT_FRONTDESK_AGY_MODEL,
@@ -162,7 +163,7 @@ export async function updateWatchStateAtomic(
   projectId: string,
   updater: (current: ProjectWatchState) => ProjectWatchState,
   fallbackBase?: ProjectWatchState,
-  options?: { resetConversation?: boolean },
+  options?: WatchStateSaveOptions,
 ): Promise<ProjectWatchState> {
   const prev = ctx.stateMutexes.get(projectId) ?? Promise.resolve()
   let release!: () => void
