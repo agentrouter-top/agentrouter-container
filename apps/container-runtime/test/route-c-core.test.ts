@@ -28,7 +28,12 @@ const BRIDGE_TOKEN = 'ar_brg_route_c_test_token'
 async function createPgliteUrl(): Promise<{ databaseUrl: string; close: () => Promise<void> }> {
   const pglite = new PGlite()
   await pglite.waitReady
-  const socketServer = new PGLiteSocketServer({ db: pglite, host: '127.0.0.1', port: 0 })
+  const socketServer = new PGLiteSocketServer({
+    db: pglite,
+    host: '127.0.0.1',
+    port: 0,
+    maxConnections: 4,
+  })
   await socketServer.start()
   const rawConn = socketServer.getServerConn()
   const portMatch = rawConn.match(/:(\d+)$/)
@@ -154,14 +159,21 @@ describe('Route C Core Runtime (P0 Part 1)', () => {
     expect(bobMain.project.kind).toBe('main')
     expect(bobMain.project.id).not.toBe(aliceMainId)
 
-    // Direct DB unique index rejects inserting a second active `main` for the same subject
-    await expect(
-      rt.store.pool.query(
-        `INSERT INTO projects (id, container_id, subject, title, kind, status)
-         VALUES ('prj_dup_main', $1, 'usr_alice', 'Dup Main', 'main', 'open')`,
-        [rt.config.container.id],
-      ),
-    ).rejects.toThrow()
+    // Direct DB unique index rejects inserting a second active `main` for the same subject.
+    // Check out a pooled client and release it cleanly (without passing SQL errors to release)
+    // so pg-pool does not tear down and immediately race-reconnect against PGLiteSocketServer.
+    const dupCheckClient = await rt.store.pool.connect()
+    try {
+      await expect(
+        dupCheckClient.query(
+          `INSERT INTO projects (id, container_id, subject, title, kind, status)
+           VALUES ('prj_dup_main', $1, 'usr_alice', 'Dup Main', 'main', 'open')`,
+          [rt.config.container.id],
+        ),
+      ).rejects.toMatchObject({ code: '23505' })
+    } finally {
+      dupCheckClient.release()
+    }
 
     // 2. Main assistant is protected from archive, delete/purge, and promote (`400 main_assistant_protected`)
     const archiveRes = await fetch(`${rt.baseUrl}/api/container/v1/projects/${aliceMainId}/archive`, {
@@ -169,19 +181,17 @@ describe('Route C Core Runtime (P0 Part 1)', () => {
       headers: { Cookie: aliceCookie, 'Content-Type': 'application/json' },
       body: '{}',
     })
-    expect(archiveRes.status).toBe(400)
-    expect(((await archiveRes.json()) as { error: { code: string } }).error.code).toBe(
-      'main_assistant_protected',
-    )
+    const archiveBody = (await archiveRes.json()) as { error?: { code?: string } }
+    expect(archiveRes.status, JSON.stringify(archiveBody)).toBe(400)
+    expect(archiveBody.error?.code).toBe('main_assistant_protected')
 
     const purgeRes = await fetch(`${rt.baseUrl}/api/container/v1/projects/${aliceMainId}/purge`, {
       method: 'DELETE',
       headers: { Cookie: aliceCookie },
     })
-    expect(purgeRes.status).toBe(400)
-    expect(((await purgeRes.json()) as { error: { code: string } }).error.code).toBe(
-      'main_assistant_protected',
-    )
+    const purgeBody = (await purgeRes.json()) as { error?: { code?: string } }
+    expect(purgeRes.status, JSON.stringify(purgeBody)).toBe(400)
+    expect(purgeBody.error?.code).toBe('main_assistant_protected')
 
     const promoteMainRes = await fetch(
       `${rt.baseUrl}/api/container/v1/projects/${aliceMainId}/promote`,
@@ -191,10 +201,9 @@ describe('Route C Core Runtime (P0 Part 1)', () => {
         body: JSON.stringify({ title: 'Trying to promote main' }),
       },
     )
-    expect(promoteMainRes.status).toBe(400)
-    expect(((await promoteMainRes.json()) as { error: { code: string } }).error.code).toBe(
-      'main_assistant_protected',
-    )
+    const promoteMainBody = (await promoteMainRes.json()) as { error?: { code?: string } }
+    expect(promoteMainRes.status, JSON.stringify(promoteMainBody)).toBe(400)
+    expect(promoteMainBody.error?.code).toBe('main_assistant_protected')
 
     // POST /projects with kind='main' is rejected (400)
     const badCreateMain = await fetch(`${rt.baseUrl}/api/container/v1/projects`, {

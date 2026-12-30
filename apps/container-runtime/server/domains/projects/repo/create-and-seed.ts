@@ -16,37 +16,28 @@ import {
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../../db.ts'
 import { HttpError } from '../../../errors.ts'
-import {
-  FINANCE_STARTER_DATASET,
-  prepareFinanceStarterFiles,
-  seedFinanceStarterProjectFiles,
-  type PreparedFinanceStarterBundle,
-} from '../../../recipes/finance-copilot.ts'
-import {
-  buildMiniprogramStarterIntake, prepareMiniprogramStarterFiles,
-  seedMiniprogramStarterProjectFiles, shouldSeedMiniprogramStarter,
-  type PreparedMiniprogramStarterBundle,
-} from '../../../recipes/miniprogram-devops.ts'
 import { enqueueTelemetryEvent } from '../../../telemetry.ts'
 import type { EntitlementsService } from '../../billing/entitlements-service.ts'
 import {
   loadSubjectAutoReleaseOverride,
   resolveSubjectEffectiveReleaseModeWithOverride,
 } from '../../operator/operator-overrides-query.ts'
-import { mapSandboxFile } from '../../shared/mappers.ts'
 import {
   currentBillingPeriodKey,
-  sanitizeStarterTemplateSeed,
   type ProjectAccessContext,
   type ProjectBillingOverlay,
   type StoreDomainContext,
 } from '../../shared/types.ts'
-import { isDefaultChatPlaceholderTitle } from './chat-title.ts'
 import {
   computeAdvisoryLockKeys,
   computeSubjectProjectQuotaWithEntitlement,
   throwActiveProjectLimitError,
 } from './quota-and-locks.ts'
+import {
+  buildInitialProjectIntakeData,
+  prepareProjectStarterArtifacts,
+  seedProjectStarterArtifactsTx,
+} from './starter-seed.ts'
 
 export async function createProject(
   ctx: StoreDomainContext,
@@ -66,7 +57,6 @@ export async function createProject(
       : null
   const body = CreateProjectInputSchema.parse(rawBody)
   const projectKind: ProjectKind = body.kind
-  const isChatKind = projectKind === 'chat'
   if (body.mountedVaultProfileId) {
     const vpRes = await ctx.pool.query(`SELECT subject FROM vault_profiles WHERE id = $1`, [
       body.mountedVaultProfileId,
@@ -76,36 +66,8 @@ export async function createProject(
     }
   }
 
-  const tpl = !isChatKind ? (body.starterTemplate ?? null) : null
-  const sanitizedTpl = tpl ? sanitizeStarterTemplateSeed(tpl) : null
-  const isFinanceStarter =
-    !isChatKind &&
-    ctx.container.id === 'finance-copilot-v1' &&
-    body.intakeData?.entry === 'finance_starter' &&
-    !tpl
-  const isMiniprogramStarter =
-    !isChatKind && shouldSeedMiniprogramStarter(ctx.container.id, Boolean(tpl), body.intakeData)
   const id = `prj_${randomUUID().slice(0, 12)}`
-  const starterFileId = tpl ? `fil_${randomUUID().slice(0, 12)}` : null
-
-  let storedStarter: { storageRelPath: string; bytes: number; sha256: string } | null = null
-  let preparedFinanceStarter: PreparedFinanceStarterBundle | null = null
-  let preparedMiniprogramStarter: PreparedMiniprogramStarterBundle | null = null
-  if (tpl && sanitizedTpl && starterFileId) {
-    const contentBytes = Buffer.from(tpl.contentMarkdown, 'utf8')
-    storedStarter = await ctx.storage.writeProjectFile({
-      subject,
-      projectId: id,
-      area: 'deliverables',
-      fileId: starterFileId,
-      relativePath: sanitizedTpl.relativePath,
-      data: contentBytes,
-    })
-  } else if (isFinanceStarter) {
-    preparedFinanceStarter = await prepareFinanceStarterFiles(ctx.storage, subject, id)
-  } else if (isMiniprogramStarter) {
-    preparedMiniprogramStarter = await prepareMiniprogramStarterFiles(ctx.storage, subject, id)
-  }
+  const preparedStarter = await prepareProjectStarterArtifacts(ctx, subject, id, body)
 
   const policy = ctx.getUsageQuotaPolicy()
   const billingMode = ctx.getBillingMode()
@@ -194,46 +156,7 @@ export async function createProject(
         : 'normal'
       const initialStage =
         workflowMode === 'consult' ? 'consult' : (ctx.container.stages[0]?.id ?? null)
-
-      const rawTitleProvided = typeof rawObj?.title === 'string' ? rawObj.title.trim() : ''
-      const chatAutoTitlePending =
-        isChatKind && (!rawTitleProvided || isDefaultChatPlaceholderTitle(rawTitleProvided))
-      const chatIntakeData: Record<string, unknown> = isChatKind
-        ? {
-            ...body.intakeData,
-            entry:
-              typeof body.intakeData.entry === 'string' &&
-              body.intakeData.entry !== 'zero_file' &&
-              body.intakeData.entry.trim()
-                ? body.intakeData.entry
-                : 'blank_project',
-            ...(chatAutoTitlePending ? { autoTitlePending: true } : {}),
-          }
-        : body.intakeData
-
-      const mergedIntakeData: Record<string, unknown> =
-        tpl && sanitizedTpl && starterFileId
-          ? {
-              ...body.intakeData,
-              templateId: tpl.templateId,
-              templateTitle: tpl.templateTitle,
-              starterTemplateFileId: starterFileId,
-              starterTemplateFilename: sanitizedTpl.safeFilename,
-              starterTemplatePath: `deliverables/${sanitizedTpl.relativePath}`,
-              starterTemplateVersion: sanitizedTpl.safeVersion,
-            }
-          : preparedFinanceStarter
-            ? {
-                period_month: FINANCE_STARTER_DATASET.periodMonth,
-                entity_name: FINANCE_STARTER_DATASET.entityName,
-                ...body.intakeData,
-                starterFileId: preparedFinanceStarter.primaryFileId,
-                starterFilename: preparedFinanceStarter.primaryFilename,
-                starterFilePath: `deliverables/${preparedFinanceStarter.primaryFilename}`,
-              }
-            : preparedMiniprogramStarter
-              ? buildMiniprogramStarterIntake(body.intakeData, preparedMiniprogramStarter)
-              : chatIntakeData
+      const mergedIntakeData = buildInitialProjectIntakeData(body, rawObj, preparedStarter)
 
       const dbAutoRelease = await loadSubjectAutoReleaseOverride(client, subject)
       const defaultReleaseMode = resolveSubjectEffectiveReleaseModeWithOverride({
@@ -267,64 +190,14 @@ export async function createProject(
         ],
       )
 
-      let projectRow = rows[0]!
-      let starterFile: SandboxFile | null = null
-      let openingEvent: ProjectEvent | null = null
-
-      if (tpl && sanitizedTpl && starterFileId && storedStarter) {
-        const fileRes = await client.query(
-          `INSERT INTO sandbox_files (
-             id, project_id, subject, area, path, filename, mime_type,
-             bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-           ) VALUES ($1, $2, $3, 'deliverables', $4, $5, 'text/markdown; charset=utf-8', $6, $7, $8, 'agent', $9, NOW())
-           RETURNING *`,
-          [
-            starterFileId, id, subject, sanitizedTpl.relativePath, sanitizedTpl.safeFilename,
-            storedStarter.bytes, storedStarter.sha256, sanitizedTpl.safeVersion, storedStarter.storageRelPath,
-          ],
-        )
-        starterFile = mapSandboxFile(fileRes.rows[0]!)
-
-        const appended = await ctx.appendEventTx(
-          client,
-          id,
-          { role: 'agent', id: 'template_guide', name: '专属顾问' },
-          {
-            kind: 'text',
-            body: tpl.openingMessage,
-            format: 'markdown',
-            attachments: [],
-            lane: 'frontdesk',
-            meta: {
-              templateId: tpl.templateId,
-              starterFileId: starterFile.id,
-              starterFilename: sanitizedTpl.safeFilename,
-              versionLabel: sanitizedTpl.safeVersion,
-            },
-          },
-        )
-        openingEvent = appended.event
-        projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
-      } else if (preparedFinanceStarter) {
-        const seeded = await seedFinanceStarterProjectFiles({
-          client,
-          projectId: id,
-          subject,
-          prepared: preparedFinanceStarter,
-          appendEvent: (txClient, projId, actor, payload) =>
-            ctx.appendEventTx(txClient, projId, actor, payload),
-        })
-        starterFile = seeded.primaryFile
-        openingEvent = seeded.openingEvent
-        projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
-      } else if (preparedMiniprogramStarter) {
-        const seeded = await seedMiniprogramStarterProjectFiles({
-          client, projectId: id, subject, prepared: preparedMiniprogramStarter,
-          appendEvent: (txClient, projId, actor, payload) => ctx.appendEventTx(txClient, projId, actor, payload),
-        })
-        starterFile = seeded.primaryFile; openingEvent = seeded.openingEvent
-        projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
-      }
+      const { projectRow, starterFile, openingEvent } = await seedProjectStarterArtifactsTx(
+        ctx,
+        client,
+        subject,
+        id,
+        rows[0]!,
+        preparedStarter,
+      )
 
       const overlay: ProjectBillingOverlay = {
         billingMode,
@@ -365,12 +238,9 @@ export async function createProject(
       return { project, starterFile, openingEvent }
     })
   } catch (err) {
-    const rollbackPaths = [
-      ...(storedStarter ? [storedStarter.storageRelPath] : []),
-      ...(preparedFinanceStarter?.storageRelPaths ?? []),
-      ...(preparedMiniprogramStarter?.storageRelPaths ?? []),
-    ]
-    for (const rel of rollbackPaths) await ctx.storage.deleteStoredFile(rel).catch(() => {})
+    for (const rel of preparedStarter.rollbackPaths) {
+      await ctx.storage.deleteStoredFile(rel).catch(() => {})
+    }
     throw err
   }
 
