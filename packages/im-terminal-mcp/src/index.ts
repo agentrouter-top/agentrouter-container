@@ -16,5 +16,10 @@ export { ImTerminalRuntime } from './runtime.ts'
 export { redactSecret, sanitizeUntrustedContent, sanitizeUntrustedText, sanitizeUntrustedValue } from './sanitize.ts'
 export { SyncEngine, type SyncEngineConfig, type SyncWaitOptions, type SyncWaitResult } from './sync-engine.ts'
 export { createImTerminalTools } from './tools.ts'
-export { evaluateWakeupGate, type WakeupGateContext } from './wakeup-gate.ts'
+export {
+  evaluateWakeupGate,
+  extractDirectRoomIds,
+  extractDirectRoomIdsFromAccountData,
+  type WakeupGateContext,
+} from './wakeup-gate.ts'
 export type * from './types.ts'

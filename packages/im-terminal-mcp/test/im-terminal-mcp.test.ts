@@ -568,4 +568,187 @@ describe('im-terminal-mcp contract suite', () => {
     const deliveredIds = [...res1.events.map((e) => e.eventId), ...res2.events.map((e) => e.eventId)]
     expect(deliveredIds).toEqual([taskConcurrent.eventId])
   })
+
+  it('wakes im_wait(onlyActionable: true) on plain m.direct 1:1 messages without @mention, suppresses self-echo, and keeps group chatter silent', async () => {
+    const stateFile = path.join(tmpDir, 'dm-wakeup-state.json')
+    const opsA = makeRuntime(TOKENS.opsDevA, stateFile)
+    const opsB = makeRuntime(TOKENS.opsDevB)
+    const alpha = makeRuntime(TOKENS.alpha)
+    const beta = makeRuntime(TOKENS.beta)
+
+    // 1. Create a 1:1 DM room and bind m.direct account_data for @ops:test.local
+    const dmRes = await alpha.manageRoom({
+      action: 'create',
+      name: 'Founder Direct',
+      isDirect: true,
+      invite: ['@ops:test.local'],
+    })
+    const dmRoomId = String(dmRes.roomId)
+    await opsA.manageRoom({ action: 'join', roomIdOrAlias: dmRoomId })
+    mock.setAccountData('@ops:test.local', 'm.direct', {
+      '@alpha:test.local': [dmRoomId],
+    })
+
+    // 2. Create a 3-member normal group room (NOT in m.direct)
+    const groupRes = await alpha.manageRoom({
+      action: 'create',
+      name: 'Ops Group',
+      invite: ['@ops:test.local', '@beta:test.local'],
+    })
+    const groupRoomId = String(groupRes.roomId)
+    await opsA.manageRoom({ action: 'join', roomIdOrAlias: groupRoomId })
+    await beta.manageRoom({ action: 'join', roomIdOrAlias: groupRoomId })
+
+    // Verify im_rooms marks DM room as isDirect=true and group room as isDirect=false
+    const listed = await opsA.listRooms()
+    const listedDm = listed.rooms.find((r) => r.roomId === dmRoomId)
+    const listedGroup = listed.rooms.find((r) => r.roomId === groupRoomId)
+    expect(listedDm?.isDirect).toBe(true)
+    expect(listedGroup?.isDirect).toBe(false)
+
+    // Establish initial cursor for @ops (persisting directRoomIds from /sync account_data)
+    await opsA.waitEvents({ timeoutMs: 0, onlyActionable: false })
+
+    // Simulate real Matrix/Tuwunel /sync wire format where timeline events omit `room_id`
+    const prevOmit = mock.omitSyncTimelineRoomId
+    mock.omitSyncTimelineRoomId = true
+    try {
+      // 3. Plain message in 3-member group without @mention -> MUST NOT wake
+      await alpha.sendEvent({ roomId: groupRoomId, body: 'group chatter without mention' })
+      const groupPoll = (await opsA.waitEvents({
+        timeoutMs: 0,
+        onlyActionable: true,
+        roomIds: [groupRoomId],
+      })) as {
+        timedOut: boolean
+        events: unknown[]
+        stats: { totalReceived: number; actionableCount: number; suppressedCount: number }
+      }
+      expect(groupPoll.timedOut).toBe(true)
+      expect(groupPoll.events).toHaveLength(0)
+      expect(groupPoll.stats.totalReceived).toBe(1)
+      expect(groupPoll.stats.suppressedCount).toBe(1)
+
+      // 4. Self-sent message in m.direct room (even from another device of @ops) -> MUST stay self_sender (anti-loop!)
+      await opsB.sendEvent({ roomId: dmRoomId, body: 'my own reply from device B' })
+      const selfPoll = (await opsA.waitEvents({
+        timeoutMs: 0,
+        onlyActionable: true,
+        roomIds: [dmRoomId],
+      })) as {
+        timedOut: boolean
+        events: unknown[]
+        stats: { totalReceived: number; actionableCount: number; suppressedCount: number }
+      }
+      expect(selfPoll.timedOut).toBe(true)
+      expect(selfPoll.events).toHaveLength(0)
+      expect(selfPoll.stats.totalReceived).toBe(1)
+      expect(selfPoll.stats.suppressedCount).toBe(1)
+
+      // 5. Peer sends plain m.room.message in m.direct room WITHOUT @mention -> MUST wake immediately!
+      const peerDm = await alpha.sendEvent({
+        roomId: dmRoomId,
+        body: 'check production supply right now',
+      })
+      const dmWake = (await opsA.waitEvents({
+        timeoutMs: 0,
+        onlyActionable: true,
+        roomIds: [dmRoomId],
+        autoMarkHandled: true,
+      })) as {
+        timedOut: boolean
+        events: Array<{
+          eventId: string
+          roomId: string
+          wakeup: { actionable: boolean; reason: string; alreadyHandled: boolean }
+        }>
+      }
+      expect(dmWake.timedOut).toBe(false)
+      expect(dmWake.events).toHaveLength(1)
+      expect(dmWake.events[0]?.eventId).toBe(peerDm.eventId)
+      expect(dmWake.events[0]?.roomId).toBe(dmRoomId)
+      expect(dmWake.events[0]?.wakeup).toEqual({
+        actionable: true,
+        reason: 'direct_message',
+        alreadyHandled: false,
+      })
+
+      // 6. Non-message event (top.agentrouter.result) in m.direct room -> still suppressed as result_event
+      await alpha.sendEvent({
+        roomId: dmRoomId,
+        eventType: 'top.agentrouter.result',
+        content: { status: 'ok' },
+      })
+      const resultPoll = (await opsA.waitEvents({
+        timeoutMs: 0,
+        onlyActionable: true,
+        roomIds: [dmRoomId],
+      })) as { timedOut: boolean; events: unknown[]; stats: { suppressedCount: number } }
+      expect(resultPoll.timedOut).toBe(true)
+      expect(resultPoll.events).toHaveLength(0)
+      expect(resultPoll.stats.suppressedCount).toBe(1)
+
+      // 7. Legacy cursor file (without directRoomsByUser) + restarted runtime still hydrates m.direct via GET /account_data/m.direct
+      const rawState = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>
+      delete rawState.directRoomsByUser
+      writeFileSync(stateFile, `${JSON.stringify(rawState, null, 2)}\n`, 'utf8')
+
+      const opsRestarted = makeRuntime(TOKENS.opsDevA, stateFile)
+      const secondDm = await alpha.sendEvent({
+        roomId: dmRoomId,
+        body: 'follow-up after restart without @',
+      })
+      const restartedWake = (await opsRestarted.waitEvents({
+        timeoutMs: 0,
+        onlyActionable: true,
+        roomIds: [dmRoomId],
+      })) as {
+        timedOut: boolean
+        events: Array<{
+          eventId: string
+          wakeup: { actionable: boolean; reason: string; alreadyHandled: boolean }
+        }>
+      }
+      expect(restartedWake.timedOut).toBe(false)
+      expect(restartedWake.events).toHaveLength(1)
+      expect(restartedWake.events[0]?.eventId).toBe(secondDm.eventId)
+      expect(restartedWake.events[0]?.wakeup).toEqual({
+        actionable: true,
+        reason: 'direct_message',
+        alreadyHandled: false,
+      })
+
+      // 8. im_read annotates unread DM message as direct_message, handled DM message as already_handled, and own message as self_sender
+      const dmHistory = await opsRestarted.readRoom({ roomId: dmRoomId, limit: 10 })
+      const evHandled = dmHistory.events.find((e) => e.eventId === peerDm.eventId)
+      const evUnhandled = dmHistory.events.find((e) => e.eventId === secondDm.eventId)
+      const evSelf = dmHistory.events.find((e) => e.content.body === 'my own reply from device B')
+      expect(evHandled?.wakeup).toEqual({
+        actionable: false,
+        reason: 'already_handled',
+        alreadyHandled: true,
+      })
+      expect(evUnhandled?.wakeup).toEqual({
+        actionable: true,
+        reason: 'direct_message',
+        alreadyHandled: false,
+      })
+      expect(evSelf?.wakeup).toEqual({
+        actionable: false,
+        reason: 'self_sender',
+        alreadyHandled: false,
+      })
+
+      // Group history plain message remains non_actionable_event
+      const groupHistory = await opsRestarted.readRoom({ roomId: groupRoomId, limit: 10 })
+      const evGroup = groupHistory.events.find((e) => e.content.body === 'group chatter without mention')
+      expect(evGroup?.wakeup).toEqual({
+        actionable: false,
+        reason: 'non_actionable_event',
+        alreadyHandled: false,
+      })
+    } finally {
+      mock.omitSyncTimelineRoomId = prevOmit
+    }
+  })
 })

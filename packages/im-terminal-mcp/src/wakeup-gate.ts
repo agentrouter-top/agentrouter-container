@@ -6,10 +6,50 @@ import type { MatrixEvent, MatrixMentions, WakeupDecision } from './types.ts'
 export interface WakeupGateContext {
   selfUserId: string
   handledEventIds?: ReadonlySet<string>
+  directRoomIds?: ReadonlySet<string>
+  roomId?: string
   subscribedAlertTypes?: ReadonlySet<string>
   taskEventTypes?: ReadonlySet<string>
   resultEventTypes?: ReadonlySet<string>
   authorizedTaskSenders?: ReadonlySet<string>
+}
+
+/**
+ * Extract all room IDs listed in a Matrix `m.direct` account_data content object
+ * (`Record<userId, string[]>`).
+ */
+export function extractDirectRoomIds(content: unknown): Set<string> {
+  const ids = new Set<string>()
+  if (!content || typeof content !== 'object' || Array.isArray(content)) return ids
+  for (const roomList of Object.values(content as Record<string, unknown>)) {
+    if (!Array.isArray(roomList)) continue
+    for (const roomId of roomList) {
+      if (typeof roomId === 'string' && roomId.trim().length > 0) {
+        ids.add(roomId.trim())
+      }
+    }
+  }
+  return ids
+}
+
+/**
+ * Extract direct room IDs from `/sync` `account_data.events`.
+ * Returns `null` when no `m.direct` event is present so incremental syncs preserve
+ * previously cached `directRoomIds`.
+ */
+export function extractDirectRoomIdsFromAccountData(
+  events?: ReadonlyArray<{ type: string; content?: Record<string, unknown> }>,
+): Set<string> | null {
+  if (!Array.isArray(events) || events.length === 0) return null
+  let latestDirect: Record<string, unknown> | undefined
+  let found = false
+  for (const ev of events) {
+    if (ev && ev.type === 'm.direct') {
+      found = true
+      latestDirect = ev.content
+    }
+  }
+  return found ? extractDirectRoomIds(latestDirect) : null
 }
 
 function matchesTarget(target: unknown, selfUserId: string): boolean {
@@ -40,7 +80,8 @@ function hasExplicitMention(content: Record<string, unknown>, selfUserId: string
  * 5. Subscribed alert event types (e.g. top.agentrouter.alert) -> actionable: true
  *    (unless explicitly addressed to a different user_id via content.to)
  * 6. Explicit Matrix standard mention (content["m.mentions"].user_ids includes selfUserId) -> actionable: true
- * 7. All other events (normal group chat, ordinary replies, state events) -> actionable: false
+ * 7. Plain `m.room.message` in an `m.direct` 1:1 room (directRoomIds contains room_id) -> actionable: true
+ * 8. All other events (normal group chat, ordinary replies, state events) -> actionable: false
  */
 export function evaluateWakeupGate(event: MatrixEvent, ctx: WakeupGateContext): WakeupDecision {
   const content = event.content && typeof event.content === 'object' ? event.content : {}
@@ -87,6 +128,12 @@ export function evaluateWakeupGate(event: MatrixEvent, ctx: WakeupGateContext): 
     return { actionable: true, reason: 'explicit_mention', alreadyHandled: false }
   }
 
-  // 7. Plain group messages, normal replies, and other events do not wake execution.
+  // 7. 1:1 direct messages (`m.direct`) wake on peer `m.room.message` without requiring an explicit @mention.
+  const effectiveRoomId = event.room_id ?? ctx.roomId
+  if (event.type === 'm.room.message' && effectiveRoomId && ctx.directRoomIds?.has(effectiveRoomId)) {
+    return { actionable: true, reason: 'direct_message', alreadyHandled: false }
+  }
+
+  // 8. Plain group messages, normal replies, and other events do not wake execution.
   return { actionable: false, reason: 'non_actionable_event', alreadyHandled: false }
 }

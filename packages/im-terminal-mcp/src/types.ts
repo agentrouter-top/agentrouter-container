@@ -77,8 +77,16 @@ export interface MatrixInvitedRoomSync {
   invite_state?: { events?: MatrixEvent[] }
 }
 
+export interface MatrixAccountDataEvent {
+  type: string
+  content: Record<string, unknown>
+}
+
 export interface MatrixSyncResponse {
   next_batch: string
+  account_data?: {
+    events?: MatrixAccountDataEvent[]
+  }
   rooms?: {
     join?: Record<string, MatrixJoinedRoomSync>
     invite?: Record<string, MatrixInvitedRoomSync>
@@ -107,6 +115,7 @@ export type WakeupReason =
   | 'subscribed_alert'
   | 'alert_for_other'
   | 'explicit_mention'
+  | 'direct_message'
   | 'non_actionable_event'
 
 export interface WakeupDecision {
@@ -144,6 +153,7 @@ export interface RoomSummary {
   topic: string | null
   canonicalAlias: string | null
   isSpace: boolean
+  isDirect?: boolean
   childRoomIds: string[]
   memberCount: number | null
   members?: RoomMemberSummary[]

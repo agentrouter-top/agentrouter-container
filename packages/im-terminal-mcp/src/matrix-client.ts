@@ -144,6 +144,25 @@ export class MatrixClient {
     return this.request<MatrixWhoAmIResponse>('GET', '/_matrix/client/v3/account/whoami', { signal })
   }
 
+  async getAccountData(
+    userId: string,
+    eventType: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown> | null> {
+    try {
+      return await this.request<Record<string, unknown>>(
+        'GET',
+        `/_matrix/client/v3/user/${encodeURIComponent(userId)}/account_data/${encodeURIComponent(eventType)}`,
+        { signal },
+      )
+    } catch (err) {
+      if (err instanceof MatrixApiError && err.status === 404) {
+        return null
+      }
+      throw err
+    }
+  }
+
   async sync(options: MatrixSyncOptions = {}): Promise<MatrixSyncResponse> {
     const filterParam =
       options.filter === undefined

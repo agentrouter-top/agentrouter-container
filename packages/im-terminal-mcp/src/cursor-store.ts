@@ -15,6 +15,7 @@ interface CursorStoreDocument {
   version: 1
   devices: Record<string, StoredDeviceCursor>
   handledByUser: Record<string, string[]>
+  directRoomsByUser: Record<string, string[]>
 }
 
 function emptyDocument(): CursorStoreDocument {
@@ -22,6 +23,7 @@ function emptyDocument(): CursorStoreDocument {
     version: 1,
     devices: {},
     handledByUser: {},
+    directRoomsByUser: {},
   }
 }
 
@@ -56,6 +58,10 @@ export class CursorStore {
         handledByUser:
           parsed.handledByUser && typeof parsed.handledByUser === 'object'
             ? { ...parsed.handledByUser }
+            : {},
+        directRoomsByUser:
+          parsed.directRoomsByUser && typeof parsed.directRoomsByUser === 'object'
+            ? { ...parsed.directRoomsByUser }
             : {},
       }
     } catch (err) {
@@ -129,6 +135,19 @@ export class CursorStore {
       const existing = new Set(doc.handledByUser[userId] ?? [])
       for (const id of incoming) existing.add(id)
       doc.handledByUser[userId] = [...existing]
+    })
+  }
+
+  async getDirectRoomIds(userId: string): Promise<Set<string> | null> {
+    const doc = await this.readDocument()
+    if (!(userId in doc.directRoomsByUser)) return null
+    return new Set(doc.directRoomsByUser[userId] ?? [])
+  }
+
+  async setDirectRoomIds(userId: string, roomIds: Iterable<string>): Promise<void> {
+    const normalized = [...new Set([...roomIds].map((id) => id.trim()).filter(Boolean))].sort()
+    await this.mutate((doc) => {
+      doc.directRoomsByUser[userId] = normalized
     })
   }
 }
