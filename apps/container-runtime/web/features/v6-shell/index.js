@@ -2,6 +2,7 @@
 // Composes swappable UI regions (`sidebar`, `sidebar-footer`, `topbar`, `space-view`,
 // `preview-drawer`, `popovers`, `vault-view`) with clean public APIs.
 
+import { ensureMainAssistant } from '../../modules/api/projects-chat.js'
 import { setActiveSpace, state } from '../../modules/state.js'
 import { h, resolveDoc, resolveWin } from '../v5-shell/dom-utils.js'
 import { isV6SkinDocument } from './icons.js'
@@ -53,7 +54,9 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     activeView = 'chat'
     mainFocus = false
     if (!drawerCtrl?.isPinned?.()) drawerCtrl?.closePreviewDrawer?.()
-    await getShell()?.startZeroFileProject?.('新对话')
+    const sh = getShell()
+    if (typeof sh?.startChatProject === 'function') await sh.startChatProject('新对话')
+    else await sh?.startZeroFileProject?.('新对话')
     sync()
     focusInput()
   }
@@ -68,11 +71,26 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     sync()
   }
 
-  function selectMain() {
+  async function selectMain() {
     popoversCtrl?.close?.()
     mainFocus = true
     activeView = 'chat'
     if (!drawerCtrl?.isPinned?.()) drawerCtrl?.closePreviewDrawer?.()
+    const ensureFn = opts.ensureMainFn || (typeof ctx.openProject === 'function' ? ensureMainAssistant : null)
+    if (typeof ensureFn === 'function') {
+      try {
+        const res = await ensureFn()
+        const proj = res?.project
+        if (proj?.id) {
+          state.projects = [proj, ...(state.projects || []).filter((p) => p && p.id !== proj.id)]
+          if (ctx.openProject) await ctx.openProject(proj.id)
+          else await getShell()?.switchRepoPreview?.(proj.id)
+          mainFocus = true
+        }
+      } catch {
+        // graceful fallback to main focus state
+      }
+    }
     sync()
     focusInput()
   }

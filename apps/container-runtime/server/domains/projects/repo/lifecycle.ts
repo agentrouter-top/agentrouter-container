@@ -29,6 +29,9 @@ export async function archiveProject(
     }
     const existing = ctx.mapProjectRow(projRes.rows[0])
     ctx.requireProjectAccess(existing, expectedAccess)
+    if (existing.kind === 'main') {
+      throw new HttpError(400, 'main_assistant_protected', 'Main assistant cannot be archived')
+    }
     if (projRes.rows[0].purged_at) {
       throw new HttpError(409, 'project_purged', `Project ${existing.id} has been purged`)
     }
@@ -85,7 +88,11 @@ export async function unarchiveProject(
       throw new HttpError(409, 'project_purged', `Project ${existing.id} has been purged`)
     }
 
-    if (projRes.rows[0].archived_at !== null && projRes.rows[0].archived_at !== undefined) {
+    if (
+      existing.kind === 'space' &&
+      projRes.rows[0].archived_at !== null &&
+      projRes.rows[0].archived_at !== undefined
+    ) {
       const personalAcc = await ctx.ensurePersonalBillingAccountTx(
         client,
         existing.subject,

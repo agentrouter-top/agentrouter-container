@@ -331,10 +331,15 @@ export async function runWatchPollOnce(
     ctx.leaseManager.pruneStealCooldowns(seenProjectIds)
   }
 
-  // Tear down SSE subscriptions for projects no longer active
+  // Tear down SSE subscriptions for projects no longer active, while preserving subscriptions
+  // for projects currently executing locally (e.g. an older `main` project woken on-demand by ID).
   if (ctx.rt.sseEnabled) {
     for (const subscribedId of [...ctx.sseSubscriptions.keys()]) {
-      if (!activeWatchableIds.has(subscribedId)) {
+      if (
+        !activeWatchableIds.has(subscribedId) &&
+        !ctx.frontdeskActiveRuns.has(subscribedId) &&
+        ctx.getProjectActiveWorkerCount(subscribedId) === 0
+      ) {
         stopSseSubscription(ctx, subscribedId)
       }
     }

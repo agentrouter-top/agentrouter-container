@@ -15,6 +15,7 @@ import { claimProject } from './repo/claim-project.ts'
 import { createProject } from './repo/create-and-seed.ts'
 import { heartbeatProject, releaseProject } from './repo/heartbeat-release.ts'
 import { archiveProject, unarchiveProject } from './repo/lifecycle.ts'
+import { ensureMainAssistant, promoteProjectToSpace } from './repo/main-and-promote.ts'
 import {
   getProjectOrThrow,
   listProjectsBySubject,
@@ -22,6 +23,7 @@ import {
   listProjectsForBridge,
   updateProjectCollaborationMode,
   updateProjectTitle,
+  type ListProjectsForBridgeOptions,
 } from './repo/queries-and-mutations.ts'
 import { computeSubjectProjectQuota } from './repo/quota-and-locks.ts'
 
@@ -29,6 +31,7 @@ export class ProjectsDomain {
   private readonly ctx: StoreDomainContext
   private readonly entitlementsService: EntitlementsService
   private readonly claimMutexes = new Map<string, Promise<void>>()
+  private readonly mainAssistantMutexes = new Map<string, Promise<void>>()
 
   constructor(ctx: StoreDomainContext) {
     this.ctx = ctx
@@ -90,8 +93,27 @@ export class ProjectsDomain {
     return unarchiveProject(this.ctx, this.entitlementsService, projectId, expectedAccess)
   }
 
-  async listProjectsForBridge(statuses: ProjectStatus[] | null, limit = 50): Promise<Project[]> {
-    return listProjectsForBridge(this.ctx, statuses, limit)
+  async listProjectsForBridge(
+    statuses: ProjectStatus[] | null,
+    limit = 50,
+    options?: ListProjectsForBridgeOptions,
+  ): Promise<Project[]> {
+    return listProjectsForBridge(this.ctx, statuses, limit, options)
+  }
+
+  async ensureMainAssistant(
+    subjectOrAccess: string | ProjectAccessContext,
+    displayName?: string | null,
+  ): Promise<{ project: Project; created: boolean }> {
+    return ensureMainAssistant(this.ctx, this.mainAssistantMutexes, subjectOrAccess, displayName)
+  }
+
+  async promoteProjectToSpace(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+    rawBody?: unknown,
+  ): Promise<{ project: Project; promoted: boolean; projectQuota: ProjectQuotaSummary }> {
+    return promoteProjectToSpace(this.ctx, this.entitlementsService, projectId, expectedAccess, rawBody)
   }
 
   async getProjectOrThrow(

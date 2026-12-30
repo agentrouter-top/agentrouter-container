@@ -25,6 +25,7 @@ import {
   CreditAccountSchema,
   CreditHoldSchema,
   CreditLedgerEntrySchema,
+  ProjectKindSchema,
   ProjectQuotaStatusSchema,
   ProjectSchema,
   ProjectStatusSchema,
@@ -82,6 +83,8 @@ export type BridgeCatalogResponse = z.infer<typeof BridgeCatalogResponseSchema>
 
 export const ListProjectsQuerySchema = z.object({
   status: z.array(ProjectStatusSchema).optional(),
+  kind: z.array(ProjectKindSchema).optional(),
+  hasPendingWork: z.boolean().optional(),
   limit: z.number().int().min(1).max(100).default(50),
 })
 export type ListProjectsQuery = z.infer<typeof ListProjectsQuerySchema>
@@ -90,6 +93,11 @@ export const ListProjectsResponseSchema = z.object({
   projects: z.array(ProjectSchema),
 })
 export type ListProjectsResponse = z.infer<typeof ListProjectsResponseSchema>
+
+export const GetProjectResponseSchema = z.object({
+  project: ProjectSchema,
+})
+export type GetProjectResponse = z.infer<typeof GetProjectResponseSchema>
 
 export const ClaimProjectRequestSchema = z.object({
   agentId: z.string().min(1).max(128),

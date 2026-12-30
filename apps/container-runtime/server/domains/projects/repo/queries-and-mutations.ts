@@ -1,15 +1,29 @@
 // Project query & metadata mutation operations for ProjectsDomain.
 
 import {
+  CANONICAL_MESH_TOPICS,
   UpdateCollaborationModeInputSchema,
   UpdateProjectInputSchema,
   type Project,
   type ProjectCollaborationMode,
+  type ProjectKind,
   type ProjectStatus,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../../db.ts'
 import { HttpError } from '../../../errors.ts'
 import type { ProjectAccessContext, StoreDomainContext } from '../../shared/types.ts'
+
+const BRIDGE_PENDING_SIGNAL_TOPICS: readonly string[] = [
+  'platform.agent_reply',
+  ...CANONICAL_MESH_TOPICS,
+]
+
+const NON_SUBSTANTIVE_AGENT_EVENT_KINDS_SQL = `'coordinator_receipt', 'team_activity', 'agent_handoff', 'agent_challenge', 'canvas_activity', 'file_updated', 'subagent_tree'`
+
+export interface ListProjectsForBridgeOptions {
+  kinds?: ProjectKind[] | null
+  hasPendingWork?: boolean
+}
 
 export async function listProjectsBySubject(
   ctx: StoreDomainContext,
@@ -51,22 +65,78 @@ export async function listProjectsForBridge(
   ctx: StoreDomainContext,
   statuses: ProjectStatus[] | null,
   limit = 50,
+  options: ListProjectsForBridgeOptions = {},
 ): Promise<Project[]> {
   const boundedLimit = Math.max(1, Math.min(100, limit))
-  if (statuses && statuses.length > 0) {
-    const { rows } = await ctx.pool.query(
-      `SELECT * FROM projects
-       WHERE purged_at IS NULL AND archived_at IS NULL AND status <> 'purged' AND status = ANY($1::text[])
-       ORDER BY created_at DESC LIMIT $2`,
-      [statuses, boundedLimit],
+  const params: unknown[] = [BRIDGE_PENDING_SIGNAL_TOPICS]
+  const whereClauses: string[] = [
+    `p.purged_at IS NULL`,
+    `p.archived_at IS NULL`,
+    `p.status <> 'purged'`,
+  ]
+
+  // Prioritize projects with actionable unhandled customer/system events or pending reverse
+  // platform/mesh signals so long-lived `main` assistants and older spaces never starve behind
+  // >100 newer idle chats. Terminal, manual_release, and quota-blocked projects never crowd out
+  // actionable pending work.
+  const pendingWorkSql = `(
+    p.status NOT IN ('completed', 'cancelled', 'purged', 'draft')
+    AND COALESCE(p.delivery_release_mode, 'auto') <> 'manual_release'
+    AND COALESCE(p.quota_status, 'normal') NOT IN ('blocked_insufficient_credits', 'blocked_member_limit', 'blocked_hard_cap')
+    AND (
+      (
+        p.last_event_seq > 0
+        AND EXISTS (
+          SELECT 1
+          FROM project_events pe_in
+          WHERE pe_in.project_id = p.id
+            AND (
+              (pe_in.actor_role = 'customer' AND COALESCE(pe_in.payload->>'kind', '') <> 'annotation')
+              OR (pe_in.actor_role = 'system' AND pe_in.payload->>'kind' = 'signal_received')
+            )
+            AND pe_in.seq > COALESCE((
+              SELECT MAX(pe_ag.seq)
+              FROM project_events pe_ag
+              WHERE pe_ag.project_id = p.id
+                AND pe_ag.actor_role = 'agent'
+                AND COALESCE(pe_ag.payload->>'kind', '') NOT IN (${NON_SUBSTANTIVE_AGENT_EVENT_KINDS_SQL})
+            ), 0)
+        )
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM platform_signals ps
+        WHERE ps.project_id = p.id
+          AND ps.status = 'pending'
+          AND ps.topic = ANY($1::text[])
+      )
     )
-    return ctx.enrichProjectRows(rows)
+  )`
+
+  if (statuses && statuses.length > 0) {
+    params.push(statuses)
+    whereClauses.push(`p.status = ANY($${params.length}::text[])`)
   }
+  if (options.kinds && options.kinds.length > 0) {
+    params.push(options.kinds)
+    whereClauses.push(`p.kind = ANY($${params.length}::text[])`)
+  }
+  if (options.hasPendingWork) {
+    whereClauses.push(pendingWorkSql)
+  }
+
+  params.push(boundedLimit)
+  const limitParam = `$${params.length}`
+
   const { rows } = await ctx.pool.query(
-    `SELECT * FROM projects
-     WHERE purged_at IS NULL AND archived_at IS NULL AND status <> 'purged'
-     ORDER BY created_at DESC LIMIT $1`,
-    [boundedLimit],
+    `SELECT p.* FROM projects p
+     WHERE ${whereClauses.join(' AND ')}
+     ORDER BY
+       (CASE WHEN ${pendingWorkSql} THEN 0 ELSE 1 END) ASC,
+       p.updated_at DESC,
+       p.created_at DESC
+     LIMIT ${limitParam}`,
+    params,
   )
   return ctx.enrichProjectRows(rows)
 }
@@ -106,7 +176,12 @@ export async function updateProjectTitle(
       throw new HttpError(409, 'project_purged', `Project ${existing.id} has been purged`)
     }
     const res = await client.query(
-      `UPDATE projects SET title = $2, updated_at = NOW() WHERE id = $1 RETURNING *`,
+      `UPDATE projects
+       SET title = $2,
+           intake_data = COALESCE(intake_data, '{}'::jsonb) - 'autoTitlePending',
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
       [projectId, body.title],
     )
     return res.rows[0]!

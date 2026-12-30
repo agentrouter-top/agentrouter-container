@@ -7,11 +7,11 @@ import { createV6AssistantBadge, createV6BrandMarkSvg, createV6Icon, resolveV6Br
 import { createV6SidebarFooterController } from './sidebar-footer.js'
 
 export function partitionSidebarProjects(projects = [], activeProjectId = '') {
-  const active = getActiveEngineeringRepos(projects)
+  const active = getActiveEngineeringRepos(projects).filter((p) => p?.kind !== 'main')
   const spaces = []
   const branches = []
   for (const p of active) {
-    const isBranch = String(p?.intakeData?.threadKind || '') === 'branch' ||
+    const isBranch = p?.kind === 'chat' || String(p?.intakeData?.threadKind || '') === 'branch' ||
       (p?.intakeData?.entry === 'zero_file' && !Number(p?.fileCount || 0) && !p?.hasReadme && active.length > 1)
     ;(isBranch ? branches : spaces).push(p)
   }
@@ -51,8 +51,9 @@ export function createV6SidebarController({ mountEl = null, doc = null, onHome =
     if (!d || !ensureStructure()) return false
     const brand = resolveV6BrandTitle(state.definition)
     const cid = getChatProjectId() || getPreviewProjectId() || ''
+    const activeProj = (state.projects || []).find((p) => p?.id === cid) || state.activeProject || null
     const { spaces, branches } = partitionSidebarProjects(state.projects, cid)
-    const activeId = activeView === 'vault' ? '' : mainFocus ? '__main__' : cid
+    const activeId = activeView === 'vault' ? '' : (mainFocus || activeProj?.kind === 'main') ? '__main__' : cid
     const sig = `${brand}|${activeId}|${spaces.map((p) => `${p.id}:${p.title}:${isRunning(p, cid) ? 1 : 0}`)}|${branches.map((p) => `${p.id}:${p.title}:${isRunning(p, cid) ? 1 : 0}`)}`
 
     if (force || sig !== lastSig || !navEl.childNodes?.length) {

@@ -167,6 +167,27 @@ export async function tryRouteProjectLifecycleTail(
     return true
   }
 
+  if (method === 'POST' && rest === '/promote') {
+    try {
+      const rawBody = await readJsonBody(req).catch(() => ({}))
+      sendJson(res, 200, await store.promoteProjectToSpace(projectId, access, rawBody))
+    } catch (err) {
+      if (err instanceof HttpError && err.code === 'active_project_limit_reached') {
+        await accessGate.recordExternalGateBlock({
+          code: 'active_project_limit_reached', status: 403, subjectId: subject, projectId,
+          scope: 'active_projects',
+          current: Number(err.details?.activeCount ?? 0),
+          limit: Number(err.details?.maxActiveProjects ?? 0),
+          reason: 'promote_project_limit',
+        })
+        sendActiveProjectLimitError(res, err)
+        return true
+      }
+      throw err
+    }
+    return true
+  }
+
   if (method === 'POST' && rest === '/archive') {
     sendJson(res, 200, await store.archiveProject(projectId, access))
     return true

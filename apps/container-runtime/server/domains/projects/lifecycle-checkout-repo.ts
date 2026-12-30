@@ -399,6 +399,13 @@ export class ProjectLifecycleDomain {
       const project = this.ctx.mapProjectRow(projRes.rows[0])
       const newlyPurged = !projRes.rows[0].purged_at
       this.ctx.requireProjectAccess(project, expectedAccess)
+      if (project.kind === 'main') {
+        throw new HttpError(
+          400,
+          'main_assistant_protected',
+          'Main assistant cannot be deleted or purged',
+        )
+      }
 
       await client.query(
         `UPDATE signal_cases
@@ -492,7 +499,7 @@ export class ProjectLifecycleDomain {
       )
 
       const updatedProjRes = await client.query(`SELECT * FROM projects WHERE id = $1`, [project.id])
-      if (newlyPurged) {
+      if (newlyPurged && project.kind === 'space') {
         await enqueueTelemetryEvent(client, {
           idempotencyKey: `order:cancelled:${project.id}`,
           occurredAt: event.createdAt,

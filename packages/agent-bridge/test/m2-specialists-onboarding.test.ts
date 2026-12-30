@@ -37,6 +37,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     containerId: 'generic-workspace-v1',
     subject: 'sub_1',
     title: 'M2 Specialist Project',
+    kind: 'space',
     status: 'open',
     workflowMode: 'direct',
     paymentStatus: 'paid',

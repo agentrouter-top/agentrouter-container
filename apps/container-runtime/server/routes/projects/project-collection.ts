@@ -96,17 +96,19 @@ export async function tryRouteProjectCollection(
       intakeEntry === 'finance_starter' || intakeEntry === 'blank_project'
 
     const shouldInitReadme =
-      explicitInitReadme === false
+      created.project.kind !== 'space'
         ? false
-        : hasStarterTemplate || isLegacyBlankOrFinance
+        : explicitInitReadme === false
           ? false
-          : Boolean(
-              routeOptions.isV5AliasRoute ||
-                explicitInitReadme === true ||
-                zeroFile ||
-                description !== undefined ||
-                initialPrompt !== undefined,
-            )
+          : hasStarterTemplate || isLegacyBlankOrFinance
+            ? false
+            : Boolean(
+                routeOptions.isV5AliasRoute ||
+                  explicitInitReadme === true ||
+                  zeroFile ||
+                  description !== undefined ||
+                  initialPrompt !== undefined,
+              )
 
     let readmeMeta: { fileId: string; version: string; updatedAt: string } | null = null
     let ownerHasPreferences = false

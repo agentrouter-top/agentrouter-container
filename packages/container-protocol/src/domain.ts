@@ -65,6 +65,19 @@ export const PROJECT_STATUSES = [
 export const ProjectStatusSchema = z.enum(PROJECT_STATUSES)
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>
 
+export const PROJECT_KINDS = ['main', 'chat', 'space'] as const
+export const ProjectKindSchema = z.enum(PROJECT_KINDS)
+export type ProjectKind = z.infer<typeof ProjectKindSchema>
+
+export function resolveProjectKind(
+  project?: Pick<Project, 'kind'> | null,
+): ProjectKind {
+  if (project?.kind === 'main' || project?.kind === 'chat' || project?.kind === 'space') {
+    return project.kind
+  }
+  return 'space'
+}
+
 export const WORKFLOW_MODES = ['consult', 'direct'] as const
 export const WorkflowModeSchema = z.enum(WORKFLOW_MODES)
 export type WorkflowMode = z.infer<typeof WorkflowModeSchema>
@@ -710,6 +723,7 @@ export const ProjectSchema = z.object({
   subject: z.string().min(1),
   billingAccountId: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
+  kind: ProjectKindSchema.default('space'),
   status: ProjectStatusSchema,
   workflowMode: WorkflowModeSchema.default('direct'),
   collaborationMode: ProjectCollaborationModeSchema.optional(),
@@ -779,16 +793,37 @@ export const StarterTemplateSeedSchema = z.object({
 })
 export type StarterTemplateSeed = z.infer<typeof StarterTemplateSeedSchema>
 
-export const CreateProjectInputSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  workflowMode: WorkflowModeSchema.default('direct'),
-  collaborationMode: ProjectCollaborationModeSchema.optional(),
-  deliveryReleaseMode: DeliveryReleaseModeSchema.optional(),
-  intakeData: z.record(z.string(), z.unknown()).default({}),
-  mountedVaultProfileId: z.string().min(1).nullable().optional(),
-  starterTemplate: StarterTemplateSeedSchema.optional(),
-})
+export const CreateProjectInputSchema = z
+  .object({
+    title: z.string().trim().max(200).optional(),
+    kind: z.enum(['chat', 'space']).default('space'),
+    workflowMode: WorkflowModeSchema.default('direct'),
+    collaborationMode: ProjectCollaborationModeSchema.optional(),
+    deliveryReleaseMode: DeliveryReleaseModeSchema.optional(),
+    intakeData: z.record(z.string(), z.unknown()).default({}),
+    mountedVaultProfileId: z.string().min(1).nullable().optional(),
+    starterTemplate: StarterTemplateSeedSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.kind !== 'chat' && (!val.title || val.title.length === 0)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['title'],
+        message: 'Title is required for space projects',
+      })
+    }
+  })
+  .transform((val) => ({
+    ...val,
+    title: val.title && val.title.length > 0 ? val.title : '新对话',
+  }))
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>
+
+export const PromoteProjectInputSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  description: z.string().trim().max(4000).optional(),
+})
+export type PromoteProjectInput = z.infer<typeof PromoteProjectInputSchema>
 
 export const UpdateProjectInputSchema = z.object({
   title: z.string().trim().min(1).max(200),

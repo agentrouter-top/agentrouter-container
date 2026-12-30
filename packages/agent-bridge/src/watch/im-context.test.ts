@@ -61,6 +61,7 @@ function makeProject(): Project {
     containerId: 'bid-delivery-v1',
     subject: 'alice',
     title: 'Q1 Bid Delivery',
+    kind: 'space',
     status: 'in_progress',
     workflowMode: 'direct',
     deliveryReleaseMode: 'auto',

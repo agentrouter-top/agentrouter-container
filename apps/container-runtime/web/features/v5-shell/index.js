@@ -302,7 +302,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     if (!mounted) sync()
   }
 
-  async function startZeroFileProject(customTitle = '') {
+  async function startZeroFileProject(customTitle = '', createOpts = null) {
     if (zeroFileBusy) return null
     zeroFileBusy = true
     try {
@@ -315,11 +315,13 @@ export function createV5ShellController(ctx = {}, opts = {}) {
           await ctx.ensureGuestAuthenticated()
         }
       }
-      const cleanTitle = String(customTitle || '').trim() || '未命名项目'
+      const isChat = createOpts?.kind === 'chat'
+      const cleanTitle = String(customTitle || '').trim() || (isChat ? '新对话' : '未命名项目')
       const created = await shellApi.createZeroFileProject({
         title: cleanTitle,
+        ...(isChat ? { kind: 'chat', initReadme: false } : {}),
         workflowMode: 'direct',
-        intakeData: { entry: 'zero_file' },
+        intakeData: { entry: isChat ? 'blank_project' : 'zero_file' },
       })
       const project = created?.project
       if (!project?.id) {
@@ -724,6 +726,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     selectLeftTab,
     selectFilePreview,
     startZeroFileProject,
+    startChatProject: (customTitle = '新对话') => startZeroFileProject(customTitle, { kind: 'chat' }),
     toggleRail: (force) => {
       state.railCollapsed = force !== undefined ? Boolean(force) : !state.railCollapsed
       dispatchShellEvent('xuzhang:rail-toggle', { collapsed: state.railCollapsed })

@@ -21,6 +21,7 @@ function makeReserveOnlyProject(overrides: Partial<Project> = {}): Project {
     containerId: 'bid-delivery-v1',
     subject: 'usr_dp',
     title: '双池桥接验证工程',
+    kind: 'space',
     status: 'in_progress',
     workflowMode: 'direct',
     deliveryReleaseMode: 'auto',

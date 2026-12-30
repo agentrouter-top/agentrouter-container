@@ -1,5 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { ABP_PROTOCOL_VERSION, type ProjectStatus } from '@agentrouter-top/container-protocol'
+import {
+  ABP_PROTOCOL_VERSION,
+  ProjectKindSchema,
+  type ProjectKind,
+  type ProjectStatus,
+} from '@agentrouter-top/container-protocol'
 import {
   tryRouteBridgeProjectFeedback,
   tryRouteBridgeTopFeedback,
@@ -107,8 +112,25 @@ export async function routeBridge(
       const statuses = statusParam
         ? (statusParam.split(',').filter(Boolean) as ProjectStatus[])
         : null
+      const kindParam = url.searchParams.get('kind')
+      const kinds = kindParam
+        ? kindParam
+            .split(',')
+            .map((k) => k.trim())
+            .filter(Boolean)
+            .map((k) => ProjectKindSchema.parse(k) as ProjectKind)
+        : null
+      const hasPendingWorkRaw = url.searchParams.get('hasPendingWork')
+      const hasPendingWork = hasPendingWorkRaw === '1' || hasPendingWorkRaw === 'true'
       const limit = Number(url.searchParams.get('limit') ?? '50')
-      const projects = await store.listProjectsForBridge(statuses, Number.isFinite(limit) ? limit : 50)
+      const projects = await store.listProjectsForBridge(
+        statuses,
+        Number.isFinite(limit) ? limit : 50,
+        {
+          ...(kinds && kinds.length > 0 ? { kinds } : {}),
+          ...(hasPendingWork ? { hasPendingWork: true } : {}),
+        },
+      )
       sendJson(res, 200, { projects })
       return
     }
@@ -121,6 +143,12 @@ export async function routeBridge(
     }
     const projectId = decodePathParam(match[1]!)
     const rest = match[2] ?? ''
+
+    if (method === 'GET' && rest === '') {
+      const project = await store.getProjectOrThrow(projectId)
+      sendJson(res, 200, { project })
+      return
+    }
 
     if (await tryRouteBridgeDevopsTargets(ctx, projectId, rest, method, url, req, res)) {
       return

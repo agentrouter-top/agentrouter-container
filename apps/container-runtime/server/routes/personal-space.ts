@@ -5,6 +5,7 @@ import { isAuthorizedOperator } from '../auth.ts'
 import {
   MAX_PREFERENCES_BYTES,
   deletePersonalSpaceFile,
+  enrichProjectsForList,
   getOwnerPreferences,
   getPersonalSpaceFileContent,
   listPersonalSpaceFiles,
@@ -364,6 +365,16 @@ export async function tryRoutePersonalSpaceAndAliases(
       createdBy: 'agent',
     })
     sendJson(res, 200, result)
+    return true
+  }
+
+  // 2b. Top-level `/api/spaces/main` alias -> canonical idempotent Main Assistant ensure
+  if ((method === 'POST' || method === 'GET') && pathname === '/api/spaces/main') {
+    const customer = await resolveCustomerIdentityForRoute(ctx, req)
+    const result = await store.ensureMainAssistant(customer.access, customer.identity.name)
+    const enriched =
+      (await enrichProjectsForList(store, [result.project], customer.access))[0] ?? result.project
+    sendJson(res, 200, { project: enriched, created: result.created })
     return true
   }
 

@@ -494,6 +494,7 @@ describe('M3 multi-agent collaboration UX, <1s coordinator receipt, teamwork tri
         containerId: container.id,
         subject: 'sub_tpl',
         title: 'Template Teamwork Project',
+        kind: 'space',
         status: 'open',
         workflowMode: 'consult',
         paymentStatus: 'unpaid',

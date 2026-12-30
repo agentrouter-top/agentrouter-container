@@ -5,6 +5,7 @@ import {
   BridgeCatalogResponseSchema,
   BridgeExecutorHeartbeatResponseSchema,
   ClaimProjectResponseSchema,
+  GetProjectResponseSchema,
   HandoffContextResponseSchema,
   HeartbeatResponseSchema,
   ListProjectsResponseSchema,
@@ -19,6 +20,7 @@ import {
   type BridgeExecutorHeartbeatRequest,
   type BridgeExecutorHeartbeatResponse,
   type ClaimProjectResponse,
+  type GetProjectResponse,
   type HandoffContextResponse,
   type HeartbeatResponse,
   type ListProjectsQuery,
@@ -85,6 +87,12 @@ export async function listProjects(
   if (query.status && query.status.length > 0) {
     params.set('status', query.status.join(','))
   }
+  if (query.kind && query.kind.length > 0) {
+    params.set('kind', query.kind.join(','))
+  }
+  if (query.hasPendingWork !== undefined) {
+    params.set('hasPendingWork', query.hasPendingWork ? '1' : '0')
+  }
   if (query.limit !== undefined) {
     params.set('limit', String(query.limit))
   }
@@ -94,6 +102,24 @@ export async function listProjects(
     `/api/bridge/v1/projects${qs ? `?${qs}` : ''}`,
     ListProjectsResponseSchema,
   )
+}
+
+export async function getProject(
+  transport: BridgeClientTransport,
+  projectId: string,
+): Promise<GetProjectResponse | null> {
+  try {
+    return await transport.requestJson(
+      'GET',
+      `/api/bridge/v1/projects/${encodeURIComponent(projectId)}`,
+      GetProjectResponseSchema,
+    )
+  } catch (err) {
+    if (err instanceof BridgeHttpError && err.status === 404) {
+      return null
+    }
+    throw err
+  }
 }
 
 export async function claimProject(

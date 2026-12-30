@@ -9,33 +9,21 @@ import {
   type Project,
   type ProjectCollaborationMode,
   type ProjectEvent,
+  type ProjectKind,
   type ProjectQuotaStatus,
   type SandboxFile,
   type WorkflowMode,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../../db.ts'
 import { HttpError } from '../../../errors.ts'
-import {
-  FINANCE_STARTER_DATASET,
-  prepareFinanceStarterFiles,
-  seedFinanceStarterProjectFiles,
-  type PreparedFinanceStarterBundle,
-} from '../../../recipes/finance-copilot.ts'
-import {
-  buildMiniprogramStarterIntake, prepareMiniprogramStarterFiles,
-  seedMiniprogramStarterProjectFiles, shouldSeedMiniprogramStarter,
-  type PreparedMiniprogramStarterBundle,
-} from '../../../recipes/miniprogram-devops.ts'
 import { enqueueTelemetryEvent } from '../../../telemetry.ts'
 import type { EntitlementsService } from '../../billing/entitlements-service.ts'
 import {
   loadSubjectAutoReleaseOverride,
   resolveSubjectEffectiveReleaseModeWithOverride,
 } from '../../operator/operator-overrides-query.ts'
-import { mapSandboxFile } from '../../shared/mappers.ts'
 import {
   currentBillingPeriodKey,
-  sanitizeStarterTemplateSeed,
   type ProjectAccessContext,
   type ProjectBillingOverlay,
   type StoreDomainContext,
@@ -45,6 +33,11 @@ import {
   computeSubjectProjectQuotaWithEntitlement,
   throwActiveProjectLimitError,
 } from './quota-and-locks.ts'
+import {
+  buildInitialProjectIntakeData,
+  prepareProjectStarterArtifacts,
+  seedProjectStarterArtifactsTx,
+} from './starter-seed.ts'
 
 export async function createProject(
   ctx: StoreDomainContext,
@@ -58,7 +51,12 @@ export async function createProject(
   openingEvent: ProjectEvent | null
 }> {
   const subject = ctx.assertOperatorWorkspaceCreateAccess(subjectOrAccess)
+  const rawObj =
+    rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? (rawBody as Record<string, unknown>)
+      : null
   const body = CreateProjectInputSchema.parse(rawBody)
+  const projectKind: ProjectKind = body.kind
   if (body.mountedVaultProfileId) {
     const vpRes = await ctx.pool.query(`SELECT subject FROM vault_profiles WHERE id = $1`, [
       body.mountedVaultProfileId,
@@ -68,34 +66,8 @@ export async function createProject(
     }
   }
 
-  const tpl = body.starterTemplate ?? null
-  const sanitizedTpl = tpl ? sanitizeStarterTemplateSeed(tpl) : null
-  const isFinanceStarter =
-    ctx.container.id === 'finance-copilot-v1' &&
-    body.intakeData?.entry === 'finance_starter' &&
-    !tpl
-  const isMiniprogramStarter = shouldSeedMiniprogramStarter(ctx.container.id, Boolean(tpl), body.intakeData)
   const id = `prj_${randomUUID().slice(0, 12)}`
-  const starterFileId = tpl ? `fil_${randomUUID().slice(0, 12)}` : null
-
-  let storedStarter: { storageRelPath: string; bytes: number; sha256: string } | null = null
-  let preparedFinanceStarter: PreparedFinanceStarterBundle | null = null
-  let preparedMiniprogramStarter: PreparedMiniprogramStarterBundle | null = null
-  if (tpl && sanitizedTpl && starterFileId) {
-    const contentBytes = Buffer.from(tpl.contentMarkdown, 'utf8')
-    storedStarter = await ctx.storage.writeProjectFile({
-      subject,
-      projectId: id,
-      area: 'deliverables',
-      fileId: starterFileId,
-      relativePath: sanitizedTpl.relativePath,
-      data: contentBytes,
-    })
-  } else if (isFinanceStarter) {
-    preparedFinanceStarter = await prepareFinanceStarterFiles(ctx.storage, subject, id)
-  } else if (isMiniprogramStarter) {
-    preparedMiniprogramStarter = await prepareMiniprogramStarterFiles(ctx.storage, subject, id)
-  }
+  const preparedStarter = await prepareProjectStarterArtifacts(ctx, subject, id, body)
 
   const policy = ctx.getUsageQuotaPolicy()
   const billingMode = ctx.getBillingMode()
@@ -118,11 +90,13 @@ export async function createProject(
       await client.query(`SELECT id FROM billing_accounts WHERE id = $1 FOR UPDATE`, [
         billingAccount.id,
       ])
-      const quotaEval = await computeSubjectProjectQuotaWithEntitlement(
-        ctx, entitlementsService, client, subject, isExplicitOp, billingAccount.id,
-      )
-      if (!quotaEval.allowed) {
-        throwActiveProjectLimitError({ action: 'create', subject, quotaEval })
+      if (projectKind === 'space') {
+        const quotaEval = await computeSubjectProjectQuotaWithEntitlement(
+          ctx, entitlementsService, client, subject, isExplicitOp, billingAccount.id,
+        )
+        if (!quotaEval.allowed) {
+          throwActiveProjectLimitError({ action: 'create', subject, quotaEval })
+        }
       }
 
       const activeSub = await ctx.getActiveSubscriptionTx(client, billingAccount.id, false)
@@ -182,30 +156,7 @@ export async function createProject(
         : 'normal'
       const initialStage =
         workflowMode === 'consult' ? 'consult' : (ctx.container.stages[0]?.id ?? null)
-
-      const mergedIntakeData: Record<string, unknown> =
-        tpl && sanitizedTpl && starterFileId
-          ? {
-              ...body.intakeData,
-              templateId: tpl.templateId,
-              templateTitle: tpl.templateTitle,
-              starterTemplateFileId: starterFileId,
-              starterTemplateFilename: sanitizedTpl.safeFilename,
-              starterTemplatePath: `deliverables/${sanitizedTpl.relativePath}`,
-              starterTemplateVersion: sanitizedTpl.safeVersion,
-            }
-          : preparedFinanceStarter
-            ? {
-                period_month: FINANCE_STARTER_DATASET.periodMonth,
-                entity_name: FINANCE_STARTER_DATASET.entityName,
-                ...body.intakeData,
-                starterFileId: preparedFinanceStarter.primaryFileId,
-                starterFilename: preparedFinanceStarter.primaryFilename,
-                starterFilePath: `deliverables/${preparedFinanceStarter.primaryFilename}`,
-              }
-            : preparedMiniprogramStarter
-              ? buildMiniprogramStarterIntake(body.intakeData, preparedMiniprogramStarter)
-              : body.intakeData
+      const mergedIntakeData = buildInitialProjectIntakeData(body, rawObj, preparedStarter)
 
       const dbAutoRelease = await loadSubjectAutoReleaseOverride(client, subject)
       const defaultReleaseMode = resolveSubjectEffectiveReleaseModeWithOverride({
@@ -220,83 +171,33 @@ export async function createProject(
 
       const { rows } = await client.query(
         `INSERT INTO projects (
-           id, container_id, subject, billing_account_id, title, status, workflow_mode,
+           id, container_id, subject, billing_account_id, title, kind, status, workflow_mode,
            collaboration_mode, delivery_release_mode, payment_status, upload_unlocked, studio_status, quota_status,
            usage_monthly_pass_tokens, current_stage_id, intake_data,
            mounted_vault_profile_id, last_event_seq, created_at, updated_at
          ) VALUES (
-           $1, $2, $3, $4, $5, 'open', $6,
-           $7, $8, $9, $10, NULL, $11,
-           0, $12, $13::jsonb,
-           $14, 0, NOW(), NOW()
+           $1, $2, $3, $4, $5, $6, 'open', $7,
+           $8, $9, $10, $11, NULL, $12,
+           0, $13, $14::jsonb,
+           $15, 0, NOW(), NOW()
          )
          RETURNING *`,
         [
-          id, ctx.container.id, subject, billingAccount.id, body.title, workflowMode,
+          id, ctx.container.id, subject, billingAccount.id, body.title, projectKind, workflowMode,
           collaborationMode, deliveryReleaseMode, paymentStatus, uploadUnlocked,
           initialQuotaStatus, initialStage, JSON.stringify(mergedIntakeData),
           body.mountedVaultProfileId ?? null,
         ],
       )
 
-      let projectRow = rows[0]!
-      let starterFile: SandboxFile | null = null
-      let openingEvent: ProjectEvent | null = null
-
-      if (tpl && sanitizedTpl && starterFileId && storedStarter) {
-        const fileRes = await client.query(
-          `INSERT INTO sandbox_files (
-             id, project_id, subject, area, path, filename, mime_type,
-             bytes, sha256, version, uploaded_by, storage_rel_path, created_at
-           ) VALUES ($1, $2, $3, 'deliverables', $4, $5, 'text/markdown; charset=utf-8', $6, $7, $8, 'agent', $9, NOW())
-           RETURNING *`,
-          [
-            starterFileId, id, subject, sanitizedTpl.relativePath, sanitizedTpl.safeFilename,
-            storedStarter.bytes, storedStarter.sha256, sanitizedTpl.safeVersion, storedStarter.storageRelPath,
-          ],
-        )
-        starterFile = mapSandboxFile(fileRes.rows[0]!)
-
-        const appended = await ctx.appendEventTx(
-          client,
-          id,
-          { role: 'agent', id: 'template_guide', name: '专属顾问' },
-          {
-            kind: 'text',
-            body: tpl.openingMessage,
-            format: 'markdown',
-            attachments: [],
-            lane: 'frontdesk',
-            meta: {
-              templateId: tpl.templateId,
-              starterFileId: starterFile.id,
-              starterFilename: sanitizedTpl.safeFilename,
-              versionLabel: sanitizedTpl.safeVersion,
-            },
-          },
-        )
-        openingEvent = appended.event
-        projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
-      } else if (preparedFinanceStarter) {
-        const seeded = await seedFinanceStarterProjectFiles({
-          client,
-          projectId: id,
-          subject,
-          prepared: preparedFinanceStarter,
-          appendEvent: (txClient, projId, actor, payload) =>
-            ctx.appendEventTx(txClient, projId, actor, payload),
-        })
-        starterFile = seeded.primaryFile
-        openingEvent = seeded.openingEvent
-        projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
-      } else if (preparedMiniprogramStarter) {
-        const seeded = await seedMiniprogramStarterProjectFiles({
-          client, projectId: id, subject, prepared: preparedMiniprogramStarter,
-          appendEvent: (txClient, projId, actor, payload) => ctx.appendEventTx(txClient, projId, actor, payload),
-        })
-        starterFile = seeded.primaryFile; openingEvent = seeded.openingEvent
-        projectRow = { ...projectRow, last_event_seq: openingEvent.seq }
-      }
+      const { projectRow, starterFile, openingEvent } = await seedProjectStarterArtifactsTx(
+        ctx,
+        client,
+        subject,
+        id,
+        rows[0]!,
+        preparedStarter,
+      )
 
       const overlay: ProjectBillingOverlay = {
         billingMode,
@@ -317,29 +218,29 @@ export async function createProject(
           : {}),
       }
       const project = ctx.mapProjectRow(projectRow, undefined, overlay)
-      await enqueueTelemetryEvent(client, {
-        idempotencyKey: `order:created:${project.id}`,
-        occurredAt: project.createdAt,
-        eventType: 'order.created',
-        externalOrderId: project.id,
-        customerRef: subject,
-        revenueFen: 0,
-        creditsDelta: 0,
-        status: project.status,
-        dimensions: {
-          ...ctx.telemetryBaseDimensions(),
-          workflowMode,
-        },
-      })
+      if (projectKind === 'space') {
+        await enqueueTelemetryEvent(client, {
+          idempotencyKey: `order:created:${project.id}`,
+          occurredAt: project.createdAt,
+          eventType: 'order.created',
+          externalOrderId: project.id,
+          customerRef: subject,
+          revenueFen: 0,
+          creditsDelta: 0,
+          status: project.status,
+          dimensions: {
+            ...ctx.telemetryBaseDimensions(),
+            workflowMode,
+            projectKind,
+          },
+        })
+      }
       return { project, starterFile, openingEvent }
     })
   } catch (err) {
-    const rollbackPaths = [
-      ...(storedStarter ? [storedStarter.storageRelPath] : []),
-      ...(preparedFinanceStarter?.storageRelPaths ?? []),
-      ...(preparedMiniprogramStarter?.storageRelPaths ?? []),
-    ]
-    for (const rel of rollbackPaths) await ctx.storage.deleteStoredFile(rel).catch(() => {})
+    for (const rel of preparedStarter.rollbackPaths) {
+      await ctx.storage.deleteStoredFile(rel).catch(() => {})
+    }
     throw err
   }
 

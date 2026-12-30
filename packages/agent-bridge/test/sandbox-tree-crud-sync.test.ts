@@ -30,6 +30,7 @@ function makeProject(id: string, title = 'Tree CRUD Sync Test'): Project {
     containerId: 'bid-delivery-v1',
     subject: 'sub_tree_sync_1',
     title,
+    kind: 'space',
     status: 'in_progress',
     workflowMode: 'direct',
     paymentStatus: 'waived',

@@ -716,6 +716,12 @@ export class ContainerStore {
     const subj = typeof a[0] === 'string' ? a[0] : a[0].subject
     return this.billingAuthority.runWithPrefetchedSubjectSnapshot(subj, null, () => this.projectsDomain.createProject(...a))
   }
+  ensureMainAssistant: ProjectsDomain['ensureMainAssistant'] = (...a) => {
+    const subj = typeof a[0] === 'string' ? a[0] : a[0].subject
+    return this.billingAuthority.runWithPrefetchedSubjectSnapshot(subj, null, () => this.projectsDomain.ensureMainAssistant(...a))
+  }
+  promoteProjectToSpace: ProjectsDomain['promoteProjectToSpace'] = (...a) =>
+    this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.projectsDomain.promoteProjectToSpace(...a))
   updateProjectTitle: ProjectsDomain['updateProjectTitle'] = (...a) => this.projectsDomain.updateProjectTitle(...a)
   updateProjectCollaborationMode: ProjectsDomain['updateProjectCollaborationMode'] = (...a) => this.projectsDomain.updateProjectCollaborationMode(...a)
   updateProjectReleaseMode: OperatorReleaseDomain['updateProjectReleaseMode'] = (...a) => this.operatorReleaseDomain.updateProjectReleaseMode(...a)

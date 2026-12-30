@@ -750,8 +750,9 @@ export interface StarterTemplateContextInfo {
 }
 
 export function isBlankProjectEntry(
-  project: Pick<Project, 'intakeData'>,
+  project: Pick<Project, 'intakeData'> & Partial<Pick<Project, 'kind'>>,
 ): boolean {
+  if (project.kind === 'main' || project.kind === 'chat') return true
   const intake = project.intakeData
   return Boolean(intake && typeof intake === 'object' && intake.entry === 'blank_project')
 }
