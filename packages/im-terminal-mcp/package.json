@@ -1,0 +1,30 @@
+{
+  "name": "@agentrouter-top/im-terminal-mcp",
+  "version": "0.1.0",
+  "description": "Generic Matrix Client-Server API v3 terminal MCP server with device-scoped sync cursors, offline gap backfill, and anti-echo wake-up gating.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "im-terminal-mcp": "./src/cli.ts"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2"
+  }
+}
