@@ -4,12 +4,18 @@ import type { MatrixClient } from './matrix-client.ts'
 import { sanitizeUntrustedContent } from './sanitize.ts'
 import type {
   BackfilledRoomInfo,
+  MatrixAccountDataEvent,
   MatrixEvent,
   MatrixInvitedRoomSync,
   RoomInviteSummary,
   SanitizedRoomEvent,
 } from './types.ts'
-import { evaluateWakeupGate, type WakeupGateContext } from './wakeup-gate.ts'
+import {
+  evaluateWakeupGate,
+  extractDirectRoomIds,
+  extractDirectRoomIdsFromAccountData,
+  type WakeupGateContext,
+} from './wakeup-gate.ts'
 
 export interface SyncWaitOptions {
   userId: string
@@ -112,15 +118,46 @@ export class SyncEngine {
     return next
   }
 
-  buildGateContext(userId: string, handledEventIds: ReadonlySet<string>): WakeupGateContext {
+  buildGateContext(
+    userId: string,
+    handledEventIds: ReadonlySet<string>,
+    directRoomIds?: ReadonlySet<string>,
+  ): WakeupGateContext {
     return {
       selfUserId: userId,
       handledEventIds,
+      directRoomIds,
       subscribedAlertTypes: this.subscribedAlertTypes,
       taskEventTypes: this.taskEventTypes,
       resultEventTypes: this.resultEventTypes,
       authorizedTaskSenders: this.authorizedTaskSenders,
     }
+  }
+
+  /**
+   * Maintain per-user `m.direct` room IDs from `/sync` `account_data`, persisting across
+   * incremental sync rounds and hydrating from `/account_data/m.direct` if not yet cached.
+   */
+  async resolveDirectRoomIds(
+    userId: string,
+    accountDataEvents?: ReadonlyArray<MatrixAccountDataEvent>,
+    signal?: AbortSignal,
+  ): Promise<Set<string>> {
+    const fromSync = extractDirectRoomIdsFromAccountData(accountDataEvents)
+    if (fromSync !== null) {
+      await this.cursorStore.setDirectRoomIds(userId, fromSync)
+      return fromSync
+    }
+
+    const cached = await this.cursorStore.getDirectRoomIds(userId)
+    if (cached !== null) {
+      return cached
+    }
+
+    const directContent = await this.client.getAccountData(userId, 'm.direct', signal)
+    const hydrated = extractDirectRoomIds(directContent)
+    await this.cursorStore.setDirectRoomIds(userId, hydrated)
+    return hydrated
   }
 
   /**
@@ -208,7 +245,12 @@ export class SyncEngine {
     })
 
     const handledIds = await this.cursorStore.getHandledEventIds(options.userId)
-    const gateCtx = this.buildGateContext(options.userId, handledIds)
+    const directRoomIds = await this.resolveDirectRoomIds(
+      options.userId,
+      syncResp.account_data?.events,
+      options.signal,
+    )
+    const gateCtx = this.buildGateContext(options.userId, handledIds, directRoomIds)
 
     const allEvents: SanitizedRoomEvent[] = []
     const actionableEvents: SanitizedRoomEvent[] = []
@@ -239,7 +281,8 @@ export class SyncEngine {
 
       const ordered = dedupeChronological(mergedRawEvents)
       for (const raw of ordered) {
-        const decision = evaluateWakeupGate(raw, gateCtx)
+        const eventWithRoom = raw.room_id ? raw : { ...raw, room_id: roomId }
+        const decision = evaluateWakeupGate(eventWithRoom, gateCtx)
         const sanitized: SanitizedRoomEvent = {
           eventId: raw.event_id,
           roomId,

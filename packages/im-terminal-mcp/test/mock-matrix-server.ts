@@ -35,10 +35,13 @@ export class MockMatrixServer {
   private readonly tokens = new Map<string, MockUserToken>()
   private readonly rooms = new Map<string, MockRoom>()
   private readonly aliases = new Map<string, string>()
+  private readonly accountData = new Map<string, Map<string, { seq: number; content: Record<string, unknown> }>>()
   private readonly waiters = new Set<SyncWaiter>()
 
   /** Configurable max events returned inline by /sync before setting timeline.limited=true. */
   syncTimelineLimit = 10
+  /** When true, omit `room_id` on `/sync` timeline events (matching real Matrix/Tuwunel wire format). */
+  omitSyncTimelineRoomId = false
   /** Test fault-injection hook: fail next N /messages requests with 503. */
   failNextMessagesCount = 0
   /** Test hook: return an empty chunk with a valid advancing `end` token on next N /messages requests. */
@@ -46,6 +49,17 @@ export class MockMatrixServer {
 
   registerToken(entry: MockUserToken): void {
     this.tokens.set(entry.accessToken, entry)
+  }
+
+  setAccountData(userId: string, eventType: string, content: Record<string, unknown>): void {
+    let byType = this.accountData.get(userId)
+    if (!byType) {
+      byType = new Map()
+      this.accountData.set(userId, byType)
+    }
+    this.seq += 1
+    byType.set(eventType, { seq: this.seq, content })
+    this.notifyWaiters()
   }
 
   getUrl(): string {
@@ -132,6 +146,7 @@ export class MockMatrixServer {
     sinceSeq: number,
     timelineLimit: number,
     allowedRooms?: Set<string> | null,
+    allowedAccountDataTypes?: Set<string> | null,
   ) {
     const join: Record<string, unknown> = {}
     const invite: Record<string, unknown> = {}
@@ -150,7 +165,11 @@ export class MockMatrixServer {
         join[room.roomId] = {
           state: { events: room.state },
           timeline: {
-            events: slice.map((item) => item.event),
+            events: slice.map((item) => {
+              if (!this.omitSyncTimelineRoomId) return item.event
+              const { room_id: _omitted, ...rest } = item.event
+              return rest
+            }),
             limited,
             prev_batch: `s${prevBatchSeq}`,
           },
@@ -171,8 +190,20 @@ export class MockMatrixServer {
       }
     }
 
+    const accountDataEvents: Array<{ type: string; content: Record<string, unknown> }> = []
+    const userAccountData = this.accountData.get(user.userId)
+    if (userAccountData) {
+      for (const [type, entry] of userAccountData.entries()) {
+        if (allowedAccountDataTypes && !allowedAccountDataTypes.has(type)) continue
+        if (sinceSeq === 0 || entry.seq > sinceSeq) {
+          accountDataEvents.push({ type, content: entry.content })
+        }
+      }
+    }
+
     return {
       next_batch: `s${this.seq}`,
+      account_data: { events: accountDataEvents },
       rooms: { join, invite, leave: {} },
     }
   }
@@ -205,6 +236,32 @@ export class MockMatrixServer {
     if (method === 'GET' && pathname === '/_matrix/client/v3/account/whoami') {
       this.sendJson(res, 200, { user_id: user.userId, device_id: user.deviceId })
       return
+    }
+
+    // GET / PUT /_matrix/client/v3/user/:userId/account_data/:type
+    const accountDataMatch = pathname.match(/^\/_matrix\/client\/v3\/user\/([^/]+)\/account_data\/([^/]+)$/)
+    if (accountDataMatch) {
+      const targetUserId = decodeURIComponent(accountDataMatch[1]!)
+      const eventType = decodeURIComponent(accountDataMatch[2]!)
+      if (targetUserId !== user.userId) {
+        this.sendJson(res, 403, { errcode: 'M_FORBIDDEN', error: 'Cannot access another user account_data' })
+        return
+      }
+      if (method === 'GET') {
+        const entry = this.accountData.get(user.userId)?.get(eventType)
+        if (!entry) {
+          this.sendJson(res, 404, { errcode: 'M_NOT_FOUND', error: `Account data ${eventType} not found` })
+          return
+        }
+        this.sendJson(res, 200, entry.content)
+        return
+      }
+      if (method === 'PUT') {
+        const content = await this.readBody(req)
+        this.setAccountData(user.userId, eventType, content)
+        this.sendJson(res, 200, {})
+        return
+      }
     }
 
     // GET /_matrix/client/v3/joined_rooms
@@ -544,10 +601,12 @@ export class MockMatrixServer {
       const timeoutMs = Math.max(0, Number(url.searchParams.get('timeout') ?? 0))
       let timelineLimit = this.syncTimelineLimit
       let allowedRooms: Set<string> | null = null
+      let allowedAccountDataTypes: Set<string> | null = null
       const filterParam = url.searchParams.get('filter')
       if (filterParam) {
         try {
           const parsedFilter = JSON.parse(filterParam) as {
+            account_data?: { types?: string[] }
             room?: { timeline?: { limit?: number }; rooms?: string[] }
           }
           if (typeof parsedFilter.room?.timeline?.limit === 'number') {
@@ -555,6 +614,9 @@ export class MockMatrixServer {
           }
           if (Array.isArray(parsedFilter.room?.rooms) && parsedFilter.room.rooms.length > 0) {
             allowedRooms = new Set(parsedFilter.room.rooms)
+          }
+          if (Array.isArray(parsedFilter.account_data?.types)) {
+            allowedAccountDataTypes = new Set(parsedFilter.account_data.types)
           }
         } catch {
           // ignore malformed filter in mock
@@ -574,7 +636,11 @@ export class MockMatrixServer {
         })
       }
 
-      this.sendJson(res, 200, this.buildSyncPayload(user, sinceSeq, timelineLimit, allowedRooms))
+      this.sendJson(
+        res,
+        200,
+        this.buildSyncPayload(user, sinceSeq, timelineLimit, allowedRooms, allowedAccountDataTypes),
+      )
       return
     }
 

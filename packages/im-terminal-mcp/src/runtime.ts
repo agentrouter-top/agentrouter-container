@@ -15,11 +15,15 @@ import type {
   TerminalConfig,
   TerminalConfigResult,
 } from './types.ts'
-import { evaluateWakeupGate } from './wakeup-gate.ts'
+import {
+  evaluateWakeupGate,
+  extractDirectRoomIds,
+  extractDirectRoomIdsFromAccountData,
+} from './wakeup-gate.ts'
 
 const ROOMS_OVERVIEW_FILTER = {
   presence: { types: [] },
-  account_data: { types: [] },
+  account_data: { types: ['m.direct'] },
   room: {
     timeline: { limit: 0 },
     ephemeral: { types: [] },
@@ -159,15 +163,18 @@ export class ImTerminalRuntime {
     invites: RoomInviteSummary[]
     trustBoundary: 'untrusted-external-im'
   }> {
-    const { client } = await this.ensureIdentity()
+    const { client, identity, cursorStore } = await this.ensureIdentity()
     const includeMembers = options?.includeMembers !== false
 
-    // Non-advancing filtered sync retrieves joined rooms, spaces, and pending invites
-    // without modifying the device's saved next_batch cursor.
+    // Non-advancing filtered sync retrieves joined rooms, spaces, `m.direct` account data,
+    // and pending invites without modifying the device's saved next_batch cursor.
     const overview = await client.sync({
       timeoutMs: 0,
       filter: ROOMS_OVERVIEW_FILTER,
     })
+
+    const directRoomIds = extractDirectRoomIdsFromAccountData(overview.account_data?.events) ?? new Set<string>()
+    await cursorStore.setDirectRoomIds(identity.userId, directRoomIds)
 
     const spaces: RoomSummary[] = []
     const rooms: RoomSummary[] = []
@@ -231,6 +238,7 @@ export class ImTerminalRuntime {
         topic,
         canonicalAlias,
         isSpace,
+        isDirect: !isSpace && directRoomIds.has(roomId),
         childRoomIds,
         memberCount,
         ...(includeMembers ? { members } : {}),
@@ -315,11 +323,15 @@ export class ImTerminalRuntime {
     const chronological = dir === 'b' ? [...rawChunk].reverse() : rawChunk
     const typeFilter = params.eventTypes && params.eventTypes.length > 0 ? new Set(params.eventTypes) : null
     const handledIds = await cursorStore.getHandledEventIds(identity.userId)
-    const gateCtx = syncEngine.buildGateContext(identity.userId, handledIds)
+    const directContent = await client.getAccountData(identity.userId, 'm.direct')
+    const directRoomIds = extractDirectRoomIds(directContent)
+    await cursorStore.setDirectRoomIds(identity.userId, directRoomIds)
+    const gateCtx = syncEngine.buildGateContext(identity.userId, handledIds, directRoomIds)
 
     const events: SanitizedRoomEvent[] = []
     for (const raw of chronological) {
       if (typeFilter && !typeFilter.has(raw.type)) continue
+      const eventWithRoom = raw.room_id ? raw : { ...raw, room_id: roomId }
       events.push({
         eventId: raw.event_id,
         roomId,
@@ -328,7 +340,7 @@ export class ImTerminalRuntime {
         originServerTs: typeof raw.origin_server_ts === 'number' ? raw.origin_server_ts : null,
         content: sanitizeUntrustedContent(raw.content ?? {}),
         untrusted: true,
-        wakeup: evaluateWakeupGate(raw, gateCtx),
+        wakeup: evaluateWakeupGate(eventWithRoom, gateCtx),
       })
     }
 
