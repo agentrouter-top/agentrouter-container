@@ -41,6 +41,8 @@ export class MockMatrixServer {
   syncTimelineLimit = 10
   /** Test fault-injection hook: fail next N /messages requests with 503. */
   failNextMessagesCount = 0
+  /** Test hook: return an empty chunk with a valid advancing `end` token on next N /messages requests. */
+  injectEmptyMessagesPageCount = 0
 
   registerToken(entry: MockUserToken): void {
     this.tokens.set(entry.accessToken, entry)
@@ -125,11 +127,17 @@ export class MockMatrixServer {
     res.end(payload)
   }
 
-  private buildSyncPayload(user: MockUserToken, sinceSeq: number, timelineLimit: number) {
+  private buildSyncPayload(
+    user: MockUserToken,
+    sinceSeq: number,
+    timelineLimit: number,
+    allowedRooms?: Set<string> | null,
+  ) {
     const join: Record<string, unknown> = {}
     const invite: Record<string, unknown> = {}
 
     for (const room of this.rooms.values()) {
+      if (allowedRooms && !allowedRooms.has(room.roomId)) continue
       const membership = room.members.get(user.userId)
       if (membership === 'join') {
         const newer = room.timeline.filter((item) => item.seq > sinceSeq)
@@ -479,7 +487,9 @@ export class MockMatrixServer {
       const toParam = url.searchParams.get('to')
       const parseTok = (tok: string | null): number | null => {
         if (!tok) return null
-        const n = Number(tok.replace(/^s/, ''))
+        const m = tok.match(/(\d+)$/)
+        if (!m) return null
+        const n = Number(m[1])
         return Number.isFinite(n) ? n : null
       }
 
@@ -489,6 +499,16 @@ export class MockMatrixServer {
       if (dir === 'b') {
         const upper = fromSeq ?? this.seq
         const lower = toSeq ?? 0
+        if (this.injectEmptyMessagesPageCount > 0 && upper > lower) {
+          const step = this.injectEmptyMessagesPageCount
+          this.injectEmptyMessagesPageCount -= 1
+          this.sendJson(res, 200, {
+            start: fromParam ?? `s${upper}`,
+            end: `empty_${step}_s${upper}`,
+            chunk: [],
+          })
+          return
+        }
         const matching = room.timeline
           .filter((item) => item.seq <= upper && item.seq > lower)
           .reverse()
@@ -523,12 +543,18 @@ export class MockMatrixServer {
       const sinceSeq = sinceParam ? Number(sinceParam.replace(/^s/, '')) : 0
       const timeoutMs = Math.max(0, Number(url.searchParams.get('timeout') ?? 0))
       let timelineLimit = this.syncTimelineLimit
+      let allowedRooms: Set<string> | null = null
       const filterParam = url.searchParams.get('filter')
       if (filterParam) {
         try {
-          const parsedFilter = JSON.parse(filterParam) as { room?: { timeline?: { limit?: number } } }
+          const parsedFilter = JSON.parse(filterParam) as {
+            room?: { timeline?: { limit?: number }; rooms?: string[] }
+          }
           if (typeof parsedFilter.room?.timeline?.limit === 'number') {
             timelineLimit = parsedFilter.room.timeline.limit
+          }
+          if (Array.isArray(parsedFilter.room?.rooms) && parsedFilter.room.rooms.length > 0) {
+            allowedRooms = new Set(parsedFilter.room.rooms)
           }
         } catch {
           // ignore malformed filter in mock
@@ -548,7 +574,7 @@ export class MockMatrixServer {
         })
       }
 
-      this.sendJson(res, 200, this.buildSyncPayload(user, sinceSeq, timelineLimit))
+      this.sendJson(res, 200, this.buildSyncPayload(user, sinceSeq, timelineLimit, allowedRooms))
       return
     }
 

@@ -25,8 +25,9 @@ function emptyDocument(): CursorStoreDocument {
   }
 }
 
-function deviceKey(userId: string, deviceId: string): string {
-  return `${userId}::${deviceId}`
+function deviceKey(userId: string, deviceId: string, scope?: string): string {
+  const base = `${userId}::${deviceId}`
+  return scope ? `${base}::${scope}` : base
 }
 
 export class CursorStore {
@@ -95,14 +96,14 @@ export class CursorStore {
     return result
   }
 
-  async getNextBatch(userId: string, deviceId: string): Promise<string | null> {
+  async getNextBatch(userId: string, deviceId: string, scope?: string): Promise<string | null> {
     const doc = await this.readDocument()
-    return doc.devices[deviceKey(userId, deviceId)]?.nextBatch ?? null
+    return doc.devices[deviceKey(userId, deviceId, scope)]?.nextBatch ?? null
   }
 
-  async setNextBatch(userId: string, deviceId: string, nextBatch: string): Promise<void> {
+  async setNextBatch(userId: string, deviceId: string, nextBatch: string, scope?: string): Promise<void> {
     await this.mutate((doc) => {
-      doc.devices[deviceKey(userId, deviceId)] = {
+      doc.devices[deviceKey(userId, deviceId, scope)] = {
         userId,
         deviceId,
         nextBatch,

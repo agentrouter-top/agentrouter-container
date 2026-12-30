@@ -117,25 +117,29 @@ export function loadTerminalConfig(
   const envSources: Array<Record<string, string | undefined>> = [env]
   const fileSources: Array<Record<string, string | undefined>> = envFilePath ? [fileVars] : []
 
-  // Direct env vars only honor IM_* prefix; explicit env files also accept unprefixed / MATRIX_* keys.
-  const homeserverRaw =
-    overrides.homeserver?.trim() ||
-    pickFirst(envSources, ['IM_HOMESERVER']) ||
-    pickFirst(fileSources, ['IM_HOMESERVER', 'MATRIX_HOMESERVER', 'HOMESERVER', 'homeserver'])
+  // When IM_TERMINAL_ENV_FILE is explicitly provided, treat it as a complete, isolated
+  // identity bundle (only CLI overrides may override it; never mix with inherited process.env.IM_*).
+  const identitySources = envFilePath ? fileSources : envSources
+  const homeserverKeys = envFilePath
+    ? ['IM_HOMESERVER', 'MATRIX_HOMESERVER', 'HOMESERVER', 'homeserver']
+    : ['IM_HOMESERVER']
+  const tokenFileKeys = envFilePath
+    ? ['IM_ACCESS_TOKEN_FILE', 'MATRIX_ACCESS_TOKEN_FILE', 'ACCESS_TOKEN_FILE']
+    : ['IM_ACCESS_TOKEN_FILE']
+  const tokenKeys = envFilePath
+    ? ['IM_ACCESS_TOKEN', 'MATRIX_ACCESS_TOKEN', 'ACCESS_TOKEN', 'access_token']
+    : ['IM_ACCESS_TOKEN']
+  const userIdKeys = envFilePath ? ['IM_USER_ID', 'MATRIX_USER_ID', 'USER_ID', 'user_id'] : ['IM_USER_ID']
+  const deviceIdKeys = envFilePath ? ['IM_DEVICE_ID', 'MATRIX_DEVICE_ID', 'DEVICE_ID', 'device_id'] : ['IM_DEVICE_ID']
 
-  const tokenFileRaw =
-    overrides.accessTokenFile?.trim() ||
-    pickFirst(envSources, ['IM_ACCESS_TOKEN_FILE']) ||
-    pickFirst(fileSources, ['IM_ACCESS_TOKEN_FILE', 'MATRIX_ACCESS_TOKEN_FILE', 'ACCESS_TOKEN_FILE'])
-
-  let accessToken =
-    pickFirst(envSources, ['IM_ACCESS_TOKEN']) ||
-    pickFirst(fileSources, ['IM_ACCESS_TOKEN', 'MATRIX_ACCESS_TOKEN', 'ACCESS_TOKEN', 'access_token'])
+  const homeserverRaw = overrides.homeserver?.trim() || pickFirst(identitySources, homeserverKeys)
+  const tokenFileRaw = overrides.accessTokenFile?.trim() || pickFirst(identitySources, tokenFileKeys)
+  let accessToken = pickFirst(identitySources, tokenKeys)
 
   if (tokenFileRaw) {
     const resolvedTokenFile = resolveFilePath(
       tokenFileRaw,
-      pickFirst(envSources, ['IM_ACCESS_TOKEN_FILE']) || overrides.accessTokenFile ? undefined : envFileDir,
+      overrides.accessTokenFile ? undefined : envFileDir,
     )
     try {
       accessToken = readFileSync(resolvedTokenFile, 'utf8').trim()
@@ -171,15 +175,8 @@ export function loadTerminalConfig(
     }
   }
 
-  const userId =
-    overrides.userId?.trim() ||
-    pickFirst(envSources, ['IM_USER_ID']) ||
-    pickFirst(fileSources, ['IM_USER_ID', 'MATRIX_USER_ID', 'USER_ID', 'user_id'])
-
-  const deviceId =
-    overrides.deviceId?.trim() ||
-    pickFirst(envSources, ['IM_DEVICE_ID']) ||
-    pickFirst(fileSources, ['IM_DEVICE_ID', 'MATRIX_DEVICE_ID', 'DEVICE_ID', 'device_id'])
+  const userId = overrides.userId?.trim() || pickFirst(identitySources, userIdKeys)
+  const deviceId = overrides.deviceId?.trim() || pickFirst(identitySources, deviceIdKeys)
 
   const stateFileRaw =
     overrides.stateFile?.trim() ||

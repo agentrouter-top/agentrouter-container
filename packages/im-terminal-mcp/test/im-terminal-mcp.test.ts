@@ -226,9 +226,14 @@ describe('im-terminal-mcp contract suite', () => {
       const persistedAfterFail = JSON.parse(readFileSync(stateFile, 'utf8')) as {
         devices: Record<string, { nextBatch: string }>
       }
-      expect(persistedAfterFail.devices['@ops:test.local::DEV_A']?.nextBatch).toBe(savedBeforeOffline)
+      expect(persistedAfterFail.devices[`@ops:test.local::DEV_A::rooms:${roomId}`]?.nextBatch).toBe(
+        savedBeforeOffline,
+      )
 
-      // Now retry cleanly: must backfill gap and recover BOTH event #2 (gap) and event #7 (tail) in order
+      // Also inject an empty /messages page with a valid advancing `end` token (Matrix spec allows empty chunks)
+      mock.injectEmptyMessagesPageCount = 1
+
+      // Now retry cleanly: must continue past empty page, backfill gap, and recover BOTH event #2 and #7 in order
       const opsRestarted2 = makeRuntime(TOKENS.opsDevA, stateFile)
       const recovered = (await opsRestarted2.waitEvents({
         timeoutMs: 0,
@@ -455,5 +460,112 @@ describe('im-terminal-mcp contract suite', () => {
     expect(structured.userId).toBe('@ops:test.local')
     expect(structured.deviceId).toBe('DEV_A')
     expect(lines.join('\n')).not.toContain(TOKENS.opsDevA)
+  })
+
+  it('isolates IM_TERMINAL_ENV_FILE identity bundle from inherited process.env IM_* credentials', async () => {
+    const envFile = path.join(tmpDir, 'isolated-alpha.env')
+    const stateFile = path.join(tmpDir, 'isolated-alpha-state.json')
+    writeFileSync(
+      envFile,
+      [
+        `IM_HOMESERVER=${baseUrl}`,
+        `IM_USER_ID=@alpha:test.local`,
+        `IM_DEVICE_ID=ALPHA_1`,
+        `IM_ACCESS_TOKEN=${TOKENS.alpha}`,
+      ].join('\n'),
+      'utf8',
+    )
+
+    // Inherited process.env carries a DIFFERENT homeserver & token; IM_TERMINAL_ENV_FILE must win
+    // atomically for all identity fields while still allowing launcher-supplied IM_STATE_FILE.
+    const cfg = loadTerminalConfig({
+      IM_TERMINAL_ENV_FILE: envFile,
+      IM_HOMESERVER: 'https://wrong-inherited-host.invalid',
+      IM_ACCESS_TOKEN: TOKENS.beta,
+      IM_USER_ID: '@beta:test.local',
+      IM_DEVICE_ID: 'BETA_1',
+      IM_STATE_FILE: stateFile,
+    })
+
+    expect(cfg.configured).toBe(true)
+    if (!cfg.configured) return
+    expect(cfg.config.homeserver).toBe(baseUrl)
+    expect(cfg.config.accessToken).toBe(TOKENS.alpha)
+    expect(cfg.config.userId).toBe('@alpha:test.local')
+    expect(cfg.config.deviceId).toBe('ALPHA_1')
+    expect(cfg.config.stateFile).toBe(stateFile)
+
+    // If IM_TERMINAL_ENV_FILE omits IM_HOMESERVER, it must NOT silently borrow process.env.IM_HOMESERVER
+    const partialEnvFile = path.join(tmpDir, 'partial-no-homeserver.env')
+    writeFileSync(partialEnvFile, `IM_ACCESS_TOKEN=${TOKENS.alpha}\n`, 'utf8')
+    const partialCfg = loadTerminalConfig({
+      IM_TERMINAL_ENV_FILE: partialEnvFile,
+      IM_HOMESERVER: 'https://wrong-inherited-host.invalid',
+    })
+    expect(partialCfg.configured).toBe(false)
+  })
+
+  it('does not drop other rooms events when im_wait filters by roomIds, and serializes concurrent im_wait calls', async () => {
+    const stateFile = path.join(tmpDir, 'room-scope-and-concurrency.json')
+    const dispatcher = makeRuntime(TOKENS.dispatcher)
+    const opsA = makeRuntime(TOKENS.opsDevA, stateFile)
+
+    const r1 = await dispatcher.manageRoom({ action: 'create', name: 'Room A', invite: ['@ops:test.local'] })
+    const r2 = await dispatcher.manageRoom({ action: 'create', name: 'Room B', invite: ['@ops:test.local'] })
+    const roomA = String(r1.roomId)
+    const roomB = String(r2.roomId)
+    await opsA.manageRoom({ action: 'join', roomIdOrAlias: roomA })
+    await opsA.manageRoom({ action: 'join', roomIdOrAlias: roomB })
+
+    // Establish global cursor across all rooms
+    await opsA.waitEvents({ timeoutMs: 0, onlyActionable: false })
+
+    // Send one actionable task to Room A and one actionable task to Room B
+    const taskA = await dispatcher.sendEvent({
+      roomId: roomA,
+      eventType: 'top.agentrouter.task',
+      content: { to: '@ops:test.local', body: 'task in room A' },
+    })
+    const taskB = await dispatcher.sendEvent({
+      roomId: roomB,
+      eventType: 'top.agentrouter.task',
+      content: { to: '@ops:test.local', body: 'task in room B' },
+    })
+
+    // Filtered im_wait on Room A only returns taskA and must NOT advance global cursor past taskB
+    const filteredRes = (await opsA.waitEvents({
+      timeoutMs: 0,
+      onlyActionable: true,
+      roomIds: [roomA],
+      autoMarkHandled: true,
+    })) as { events: Array<{ eventId: string }> }
+    expect(filteredRes.events.map((e) => e.eventId)).toEqual([taskA.eventId])
+
+    // Subsequent unfiltered global im_wait MUST still receive taskB (0 lost events!),
+    // while taskA is already deduplicated via autoMarkHandled!
+    const globalRes = (await opsA.waitEvents({
+      timeoutMs: 0,
+      onlyActionable: true,
+      autoMarkHandled: true,
+    })) as { events: Array<{ eventId: string }> }
+    expect(globalRes.events.map((e) => e.eventId)).toEqual([taskB.eventId])
+
+    // Concurrent im_wait calls on the same runtime instance must be serialized (no duplicate delivery!)
+    const taskConcurrent = await dispatcher.sendEvent({
+      roomId: roomA,
+      eventType: 'top.agentrouter.task',
+      content: { to: '@ops:test.local', body: 'concurrent task' },
+    })
+
+    const [res1, res2] = (await Promise.all([
+      opsA.waitEvents({ timeoutMs: 0, onlyActionable: true, autoMarkHandled: true }),
+      opsA.waitEvents({ timeoutMs: 0, onlyActionable: true, autoMarkHandled: true }),
+    ])) as [
+      { events: Array<{ eventId: string }> },
+      { events: Array<{ eventId: string }> },
+    ]
+
+    const deliveredIds = [...res1.events.map((e) => e.eventId), ...res2.events.map((e) => e.eventId)]
+    expect(deliveredIds).toEqual([taskConcurrent.eventId])
   })
 })

@@ -73,6 +73,15 @@ function dedupeChronological(events: MatrixEvent[]): MatrixEvent[] {
   return result
 }
 
+function buildRoomScope(roomIds?: string[]): { scope?: string; normalizedRoomIds?: string[] } {
+  if (!roomIds || roomIds.length === 0) return {}
+  const sorted = [...new Set(roomIds)].sort()
+  return {
+    scope: `rooms:${sorted.join(',')}`,
+    normalizedRoomIds: sorted,
+  }
+}
+
 export class SyncEngine {
   private readonly client: MatrixClient
   private readonly cursorStore: CursorStore
@@ -80,6 +89,7 @@ export class SyncEngine {
   private readonly taskEventTypes: ReadonlySet<string>
   private readonly resultEventTypes: ReadonlySet<string>
   private readonly authorizedTaskSenders?: ReadonlySet<string>
+  private syncQueue: Promise<void> = Promise.resolve()
 
   constructor(client: MatrixClient, cursorStore: CursorStore, config: SyncEngineConfig) {
     this.client = client
@@ -91,6 +101,15 @@ export class SyncEngine {
       config.authorizedTaskSenders && config.authorizedTaskSenders.length > 0
         ? new Set(config.authorizedTaskSenders)
         : undefined
+  }
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.syncQueue.then(fn, fn)
+    this.syncQueue = next.then(
+      () => {},
+      () => {},
+    )
+    return next
   }
 
   buildGateContext(userId: string, handledEventIds: ReadonlySet<string>): WakeupGateContext {
@@ -108,6 +127,8 @@ export class SyncEngine {
    * Backfill all events missed between `previousNextBatch` and `prevBatch` when
    * `/sync` reports `timeline.limited === true`.
    * Returns events in chronological (oldest -> newest) order.
+   * Per Matrix Client-Server API v3, an empty `chunk` does not end pagination while
+   * `end` continues advancing toward `previousNextBatch`.
    */
   async backfillRoomGap(
     roomId: string,
@@ -129,13 +150,11 @@ export class SyncEngine {
         signal,
       })
 
-      if (!Array.isArray(page.chunk) || page.chunk.length === 0) {
-        break
+      if (Array.isArray(page.chunk) && page.chunk.length > 0) {
+        backwardChunks.push(page.chunk)
       }
 
-      backwardChunks.push(page.chunk)
-
-      if (!page.end || page.end === cursor || page.end === previousNextBatch) {
+      if (!page.end || page.end === cursor || page.end === previousNextBatch || seenCursors.has(page.end)) {
         break
       }
       cursor = page.end
@@ -146,24 +165,48 @@ export class SyncEngine {
   }
 
   /**
-   * Perform a single Matrix /sync round, backfilling any `timeline.limited` rooms
-   * before atomically advancing the saved `next_batch` cursor.
+   * Perform a single Matrix /sync round, serialized per SyncEngine instance to prevent
+   * concurrent cursor/handled-set races, backfilling any `timeline.limited` rooms
+   * before atomically advancing the scoped `next_batch` cursor.
+   *
+   * When `roomIds` is set, uses a room-scoped cursor (seeded from the device global
+   * cursor on first use) and never advances the device's global `next_batch`, so events
+   * in other rooms are never silently dropped.
    */
-  async syncOnce(options: SyncWaitOptions): Promise<{
+  syncOnce(options: SyncWaitOptions): Promise<{
     nextBatch: string
     allEvents: SanitizedRoomEvent[]
     actionableEvents: SanitizedRoomEvent[]
     invites: RoomInviteSummary[]
     backfilledRooms: BackfilledRoomInfo[]
   }> {
-    const previousNextBatch = await this.cursorStore.getNextBatch(options.userId, options.deviceId)
+    return this.runSerialized(() => this.executeSyncOnce(options))
+  }
+
+  private async executeSyncOnce(options: SyncWaitOptions): Promise<{
+    nextBatch: string
+    allEvents: SanitizedRoomEvent[]
+    actionableEvents: SanitizedRoomEvent[]
+    invites: RoomInviteSummary[]
+    backfilledRooms: BackfilledRoomInfo[]
+  }> {
+    const { scope, normalizedRoomIds } = buildRoomScope(options.roomIds)
+    const roomFilter = normalizedRoomIds ? new Set(normalizedRoomIds) : null
+
+    const previousNextBatch = scope
+      ? ((await this.cursorStore.getNextBatch(options.userId, options.deviceId, scope)) ??
+        (await this.cursorStore.getNextBatch(options.userId, options.deviceId)))
+      : await this.cursorStore.getNextBatch(options.userId, options.deviceId)
+
+    const syncFilter = normalizedRoomIds ? { room: { rooms: normalizedRoomIds } } : undefined
+
     const syncResp = await this.client.sync({
       since: previousNextBatch ?? undefined,
       timeoutMs: options.timeoutMs ?? 0,
+      filter: syncFilter,
       signal: options.signal,
     })
 
-    const roomFilter = options.roomIds && options.roomIds.length > 0 ? new Set(options.roomIds) : null
     const handledIds = await this.cursorStore.getHandledEventIds(options.userId)
     const gateCtx = this.buildGateContext(options.userId, handledIds)
 
@@ -225,7 +268,7 @@ export class SyncEngine {
 
     // Commit next_batch ONLY after all gap backfills succeeded (zero-loss guarantee).
     if (syncResp.next_batch) {
-      await this.cursorStore.setNextBatch(options.userId, options.deviceId, syncResp.next_batch)
+      await this.cursorStore.setNextBatch(options.userId, options.deviceId, syncResp.next_batch, scope)
     }
 
     if (options.autoMarkHandled && actionableEvents.length > 0) {
@@ -257,7 +300,11 @@ export class SyncEngine {
     let totalReceived = 0
     let actionableCount = 0
     let suppressedCount = 0
-    let latestNextBatch = (await this.cursorStore.getNextBatch(options.userId, options.deviceId)) ?? ''
+    const { scope } = buildRoomScope(options.roomIds)
+    let latestNextBatch =
+      (scope ? await this.cursorStore.getNextBatch(options.userId, options.deviceId, scope) : null) ??
+      (await this.cursorStore.getNextBatch(options.userId, options.deviceId)) ??
+      ''
     const allBackfilled: BackfilledRoomInfo[] = []
 
     while (true) {
