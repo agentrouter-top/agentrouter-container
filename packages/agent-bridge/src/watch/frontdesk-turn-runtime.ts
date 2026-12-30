@@ -30,6 +30,13 @@ import {
   analyzeCustomerBatchSlashIsolation,
   extractLowRatingFollowupSignal,
 } from './slash-isolation.ts'
+import {
+  classifyReactiveSessionFailure,
+  evaluateProactiveSessionRotation,
+  prepareAutoSessionRotation,
+  resolveSessionAutoHandoffConfig,
+  type ActiveSessionRotationContext,
+} from './session-handoff.ts'
 import { LiveTurnActivityRelay, type SwarmBoardRelay } from './swarm-board-relay.ts'
 import {
   createSwarmBoardSink,
@@ -243,14 +250,57 @@ export async function executeFrontdeskOrSingleTurn(
           injectedPlatformReplies.every((r) => r.deliveryPolicy.notifyCustomer === 'internal_only'))
     }
 
-    const promptPrep = await prepareFrontdeskPromptAndContext(ctx, {
+    let effectivePreloadedHandoff = preloadedHandoffContext
+    let autoHandoff: ActiveSessionRotationContext | null = null
+    const proactiveEval =
+      !compactSeedPromptText &&
+      slashBatch.controlCommand?.command !== 'clear' &&
+      currentConversationId
+        ? await evaluateProactiveSessionRotation({
+            config: ctx.config,
+            state,
+            project: claimed.project,
+            currentConversationId,
+            newCustomerEvents,
+            syncResult,
+          })
+        : {
+            shouldRotate: false,
+            reason: null,
+            metrics: {
+              sessionTurnCount: 0,
+              sessionBytesIn: 0,
+              transcriptBytes: 0,
+              turnInputBytes: 0,
+            },
+          }
+
+    if (proactiveEval.shouldRotate && proactiveEval.reason && currentConversationId) {
+      autoHandoff = await prepareAutoSessionRotation(ctx, {
+        project: claimed.project,
+        state,
+        lane,
+        previousConversationId: currentConversationId,
+        priorHandledSeq: state.lastHandledSeq,
+        targetSeq,
+        newCustomerEvents,
+        syncResult,
+        trigger: 'proactive',
+        reason: proactiveEval.reason,
+        metrics: proactiveEval.metrics,
+      })
+      currentConversationId = null
+      effectivePreloadedHandoff = autoHandoff.handoffContext
+    }
+
+    let promptPrep = await prepareFrontdeskPromptAndContext(ctx, {
       params,
       claimedProject: claimed.project,
       lane,
       syncResult,
       turnTempDir,
       currentConversationId,
-      preloadedHandoffContext,
+      preloadedHandoffContext: effectivePreloadedHandoff,
       compactSeedPromptText,
       slashBatch,
       collaborationMode,
@@ -263,28 +313,6 @@ export async function executeFrontdeskOrSingleTurn(
 
     const seqsSummary =
       newCustomerEvents.length > 0 ? newCustomerEvents.map((e) => e.seq).join(',') : 'initial'
-
-    ctx.log('INFO', 'run_start', {
-      projectId: project.id,
-      lane,
-      reason,
-      runner: ctx.config.runner,
-      model: effectiveModel ?? 'default',
-      effort: promptPrep.effectiveEffort ?? 'default',
-      resume: Boolean(currentConversationId),
-      conversationId: currentConversationId ?? 'new',
-      eventSeqs: seqsSummary,
-      targetSeq,
-      downloadedFiles: syncResult.downloaded.length,
-      workerActive: promptPrep.workerActiveNow,
-    })
-
-    // 3b. Snapshot baseline transcript cursor for pre-existing conversations before invoking runner
-    const baselineCursor = await snapshotBaselineTranscriptCursorIfNeeded(
-      ctx,
-      project.id,
-      currentConversationId,
-    )
 
     // 3c. Emit triaging receipt stage right before invoking Frontdesk runner
     if (!suppressInternalReplyStage) {
@@ -330,111 +358,158 @@ export async function executeFrontdeskOrSingleTurn(
 
     const knownFiles = buildKnownFileNameMap(syncResult)
     const activityTurnKey = `${state.turnCount + 1}:${targetSeq}:${startedAt}`
-    let activeConvIdForSwarm: string | null = currentConversationId
-    const attachTurnSwarmRelay = (convId: string | null | undefined, forceAttach = false) => {
-      if (!entitlementGate.allowSwarmBoardRelay) return
-      if ((collaborationMode !== 'swarm' && !forceAttach) || !convId) return
-      const relay = ensureSwarmBoardRelayAttached(ctx, {
-        projectId: project.id,
-        conversationId: convId,
-        collaborationMode,
-        streamProfile,
-        turnBudget,
-        forceAttach,
-        knownFileNames: knownFiles,
-        turnKey: activityTurnKey,
-        coordinatorModel: effectiveModel,
-      })
-      if (relay && !turnSwarmRelays.includes(relay)) {
-        turnSwarmRelays.push(relay)
-      }
-    }
-    attachTurnSwarmRelay(currentConversationId)
-
     const coordinatorLabel = resolveCoordinatorLabel(
       ctx.rt.containerCache,
       ctx.rt.agentProfileCache,
     )
-    const activityTurnId = `${lane}_${targetSeq}_${startedAt}`
-    const activityRelay = new LiveTurnActivityRelay({
-      projectId: project.id,
-      turnId: activityTurnId,
-      turnKey: activityTurnKey,
-      client: createSwarmBoardSink(ctx, project.id, turnBudget),
-      agentRole: 'coordinator',
-      agentLabel: coordinatorLabel,
-      model: effectiveModel,
-      lane: lane === 'single' ? 'frontdesk' : lane,
-      collaborationMode,
-      cliStreamProfile: streamProfile,
-      turnBudget,
-      secrets: ctx.secretsToRedact,
-      specialists: resolveTeamSpecialists(ctx.rt.containerCache, ctx.rt.agentProfileCache),
-      knownFileNames: knownFiles,
-      conversationId: currentConversationId,
-      resumeTranscriptFromEnd: Boolean(currentConversationId),
-      traceEmitMode: 'folded',
-      skipWakeupEmit: true,
-      onLog: (level, event, fields) => ctx.log(level, event, fields),
-    })
-    activityRelay.start()
 
-    let result: RunnerTurnResult
-    const trackedTurnConvIds = new Set<string>()
-    try {
-      result = await invokeRunnerWithTimeout(
+    const runFrontdeskAttempt = async (attemptArgs: {
+      convId: string | null
+      prep: typeof promptPrep
+      attemptTag?: string
+    }): Promise<{
+      result: RunnerTurnResult
+      nextConversationId: string | null
+      baselineCursor: number
+    }> => {
+      ctx.log('INFO', 'run_start', {
+        projectId: project.id,
+        lane,
+        reason,
+        runner: ctx.config.runner,
+        model: effectiveModel ?? 'default',
+        effort: attemptArgs.prep.effectiveEffort ?? 'default',
+        resume: Boolean(attemptArgs.convId),
+        conversationId: attemptArgs.convId ?? 'new',
+        eventSeqs: seqsSummary,
+        targetSeq,
+        downloadedFiles: syncResult.downloaded.length,
+        workerActive: attemptArgs.prep.workerActiveNow,
+        ...(attemptArgs.attemptTag ? { attempt: attemptArgs.attemptTag } : {}),
+      })
+
+      // Snapshot baseline transcript cursor for pre-existing conversations before invoking runner
+      const attemptBaselineCursor = await snapshotBaselineTranscriptCursorIfNeeded(
         ctx,
-        {
-          project: claimed.project,
-          sandboxDir: syncResult.sandboxDir,
-          turnTempDir: turnTempDir ?? undefined,
-          workspaceMode: ctx.workspaceMode,
-          promptFile: promptPrep.promptFile,
-          promptText: promptPrep.promptText,
-          conversationId: currentConversationId,
-          reason,
-          lane,
-          model: effectiveModel,
-          effort: promptPrep.effectiveEffort,
-          isolationProfileId: ctx.rt.effectiveIsolationProfileId,
-          strictIsolation: ctx.config.strictIsolation,
-          assetLockSha256: prepared.assetLockSha256,
-          cliStreamProfile: streamProfile,
-          collaborationMode,
-          leaseEpoch: claimed.leaseEpoch ?? ctx.leaseManager.getLeaseEpoch(project.id),
-          workerId: ctx.executorId,
-          newCustomerEvents,
-          lastEventSeq: targetSeq,
-        },
-        timeoutMs,
-        {
-          onConversationId: (convId) => {
-            activeConvIdForSwarm = convId
-            activityRelay.setConversationId(convId)
-            attachTurnSwarmRelay(convId)
-            if (!trackedTurnConvIds.has(convId)) {
-              trackedTurnConvIds.add(convId)
-              void ensureTrackedTranscriptCursor(ctx, project.id, convId).catch(() => {})
-            }
-          },
-          onStepActivity: (activity) => {
-            if (activity.toolName?.toLowerCase() === 'swarm' && activeConvIdForSwarm) {
-              attachTurnSwarmRelay(activeConvIdForSwarm, true)
-            }
-            activityRelay.recordStreamActivity(activity)
-          },
-        },
-        idleStallMs,
+        project.id,
+        attemptArgs.convId,
       )
-      if (result.conversationId) {
-        activityRelay.setConversationId(result.conversationId)
+
+      let activeConvIdForSwarm: string | null = attemptArgs.convId
+      const attachTurnSwarmRelay = (convId: string | null | undefined, forceAttach = false) => {
+        if (!entitlementGate.allowSwarmBoardRelay) return
+        if ((collaborationMode !== 'swarm' && !forceAttach) || !convId) return
+        const relay = ensureSwarmBoardRelayAttached(ctx, {
+          projectId: project.id,
+          conversationId: convId,
+          collaborationMode,
+          streamProfile,
+          turnBudget,
+          forceAttach,
+          knownFileNames: knownFiles,
+          turnKey: activityTurnKey,
+          coordinatorModel: effectiveModel,
+        })
+        if (relay && !turnSwarmRelays.includes(relay)) {
+          turnSwarmRelays.push(relay)
+        }
       }
-    } finally {
-      await activityRelay.finish().catch(() => {})
+      attachTurnSwarmRelay(attemptArgs.convId)
+
+      const activityTurnId = attemptArgs.attemptTag
+        ? `${lane}_${targetSeq}_${startedAt}_${attemptArgs.attemptTag}`
+        : `${lane}_${targetSeq}_${startedAt}`
+      const activityRelay = new LiveTurnActivityRelay({
+        projectId: project.id,
+        turnId: activityTurnId,
+        turnKey: activityTurnKey,
+        client: createSwarmBoardSink(ctx, project.id, turnBudget),
+        agentRole: 'coordinator',
+        agentLabel: coordinatorLabel,
+        model: effectiveModel,
+        lane: lane === 'single' ? 'frontdesk' : lane,
+        collaborationMode,
+        cliStreamProfile: streamProfile,
+        turnBudget,
+        secrets: ctx.secretsToRedact,
+        specialists: resolveTeamSpecialists(ctx.rt.containerCache, ctx.rt.agentProfileCache),
+        knownFileNames: knownFiles,
+        conversationId: attemptArgs.convId,
+        resumeTranscriptFromEnd: Boolean(attemptArgs.convId),
+        traceEmitMode: 'folded',
+        skipWakeupEmit: true,
+        onLog: (level, event, fields) => ctx.log(level, event, fields),
+      })
+      activityRelay.start()
+
+      let attemptResult: RunnerTurnResult
+      const trackedTurnConvIds = new Set<string>()
+      try {
+        attemptResult = await invokeRunnerWithTimeout(
+          ctx,
+          {
+            project: claimed.project,
+            sandboxDir: syncResult.sandboxDir,
+            turnTempDir: turnTempDir ?? undefined,
+            workspaceMode: ctx.workspaceMode,
+            promptFile: attemptArgs.prep.promptFile,
+            promptText: attemptArgs.prep.promptText,
+            conversationId: attemptArgs.convId,
+            reason,
+            lane,
+            model: effectiveModel,
+            effort: attemptArgs.prep.effectiveEffort,
+            isolationProfileId: ctx.rt.effectiveIsolationProfileId,
+            strictIsolation: ctx.config.strictIsolation,
+            assetLockSha256: prepared.assetLockSha256,
+            cliStreamProfile: streamProfile,
+            collaborationMode,
+            leaseEpoch: claimed.leaseEpoch ?? ctx.leaseManager.getLeaseEpoch(project.id),
+            workerId: ctx.executorId,
+            newCustomerEvents,
+            lastEventSeq: targetSeq,
+          },
+          timeoutMs,
+          {
+            onConversationId: (convId) => {
+              activeConvIdForSwarm = convId
+              activityRelay.setConversationId(convId)
+              attachTurnSwarmRelay(convId)
+              if (!trackedTurnConvIds.has(convId)) {
+                trackedTurnConvIds.add(convId)
+                void ensureTrackedTranscriptCursor(ctx, project.id, convId).catch(() => {})
+              }
+            },
+            onStepActivity: (activity) => {
+              if (activity.toolName?.toLowerCase() === 'swarm' && activeConvIdForSwarm) {
+                attachTurnSwarmRelay(activeConvIdForSwarm, true)
+              }
+              activityRelay.recordStreamActivity(activity)
+            },
+          },
+          idleStallMs,
+        )
+        if (attemptResult.conversationId) {
+          activityRelay.setConversationId(attemptResult.conversationId)
+        }
+      } finally {
+        await activityRelay.finish().catch(() => {})
+      }
+
+      const resolvedNextConvId = attemptResult.conversationId ?? attemptArgs.convId
+      attachTurnSwarmRelay(resolvedNextConvId)
+      return {
+        result: attemptResult,
+        nextConversationId: resolvedNextConvId,
+        baselineCursor: attemptBaselineCursor,
+      }
     }
 
-    const nextConversationId = result.conversationId ?? currentConversationId
-    attachTurnSwarmRelay(nextConversationId)
+    const wasResumingInitial = Boolean(currentConversationId)
+    let attempt = await runFrontdeskAttempt({
+      convId: currentConversationId,
+      prep: promptPrep,
+    })
 
     // If a 409 stale_lease_epoch fenced this worker out mid-turn, step down cleanly
     // with ZERO duplicate bridge writes and ZERO retry-backoff crash loops!
@@ -443,12 +518,14 @@ export async function executeFrontdeskOrSingleTurn(
         projectId: project.id,
         lane,
         workerId: ctx.executorId,
-        durationMs: result.durationMs,
+        durationMs: attempt.result.durationMs,
       })
       return
     }
 
-    const ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
+    let result = attempt.result
+    let nextConversationId = attempt.nextConversationId
+    let ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
 
     // Durably register new conversationId in transcriptCursors (-1 if absent) BEFORE reporting
     // so transient HTTP failures or Watch restarts can NEVER cause Turn 1 to be skipped as baseline!
@@ -456,12 +533,12 @@ export async function executeFrontdeskOrSingleTurn(
 
     // 4b. ALWAYS report usage idempotently (both success AND error/timeout!)
     const turnKey = `${state.turnCount + 1}:${targetSeq}:${startedAt}`
-    const projectAfterUsage =
+    let projectAfterUsage =
       (await reportTurnUsage(ctx, {
         projectId: project.id,
         lane,
         conversationId: nextConversationId,
-        baselineCursor,
+        baselineCursor: attempt.baselineCursor,
         result,
         turnKey,
         model: effectiveModel,
@@ -472,6 +549,108 @@ export async function executeFrontdeskOrSingleTurn(
       })) ??
       ctx.knownProjects.get(project.id) ??
       claimed.project
+
+    // 4c. Reactive L1 -> L2 Cold Handoff Fallback: if resuming an existing CLI session timed out,
+    // overflowed context, or crashed on resume, seamlessly rotate ONCE to a fresh L2-seeded session.
+    const autoHandoffCfg = resolveSessionAutoHandoffConfig(ctx.config)
+    const reactiveReason =
+      !ok &&
+      wasResumingInitial &&
+      !autoHandoff &&
+      currentConversationId &&
+      autoHandoffCfg.enabled &&
+      !ctx.rt.stopping &&
+      !ctx.rt.draining &&
+      !ctx.leaseManager.isLeaseFencedOut(project.id)
+        ? classifyReactiveSessionFailure(result)
+        : null
+
+    if (reactiveReason && currentConversationId) {
+      autoHandoff = await prepareAutoSessionRotation(ctx, {
+        project: projectAfterUsage,
+        state,
+        lane,
+        previousConversationId: currentConversationId,
+        priorHandledSeq: state.lastHandledSeq,
+        targetSeq,
+        newCustomerEvents,
+        syncResult,
+        trigger: 'reactive',
+        reason: reactiveReason,
+        metrics: proactiveEval.metrics,
+      })
+      currentConversationId = null
+      promptPrep = await prepareFrontdeskPromptAndContext(ctx, {
+        params,
+        claimedProject: projectAfterUsage,
+        lane,
+        syncResult,
+        turnTempDir,
+        currentConversationId: null,
+        preloadedHandoffContext: autoHandoff.handoffContext,
+        compactSeedPromptText: null,
+        slashBatch,
+        collaborationMode,
+        effectiveSlashDirective,
+        entitlementNotice: entitlementGate.noticeBlock,
+        injectedPlatformReplies,
+        injectedMeshItems,
+        effectiveModel,
+      })
+
+      attempt = await runFrontdeskAttempt({
+        convId: null,
+        prep: promptPrep,
+        attemptTag: 'handoff_retry',
+      })
+
+      if (ctx.leaseManager.isLeaseFencedOut(project.id)) {
+        ctx.log('WARN', 'frontdesk_turn_stepped_down_lease_fenced', {
+          projectId: project.id,
+          lane,
+          workerId: ctx.executorId,
+          durationMs: attempt.result.durationMs,
+        })
+        return
+      }
+
+      result = attempt.result
+      nextConversationId = attempt.nextConversationId
+      ok = result.exitCode === 0 && !result.timedOut && !result.errorMessage
+
+      await ensureTrackedTranscriptCursor(ctx, project.id, nextConversationId)
+      projectAfterUsage =
+        (await reportTurnUsage(ctx, {
+          projectId: project.id,
+          lane,
+          conversationId: nextConversationId,
+          baselineCursor: attempt.baselineCursor,
+          result,
+          turnKey: `${turnKey}:handoff_retry`,
+          model: effectiveModel,
+          streamProfile,
+          turnBudget,
+          role: lane === 'frontdesk' ? 'coordinator' : 'agent',
+          collaborationMode,
+        })) ??
+        ctx.knownProjects.get(project.id) ??
+        projectAfterUsage
+
+      if (!ok) {
+        ctx.log('WARN', 'session_auto_handoff_retry_failed', {
+          projectId: project.id,
+          lane,
+          reason: reactiveReason,
+          previousConversationId: autoHandoff.previousConversationId,
+          newConversationId: nextConversationId ?? 'none',
+          error: (result.errorMessage ?? result.stderrSummary ?? `exit=${result.exitCode}`).slice(0, 300),
+        })
+      }
+    }
+
+    const turnPromptAndResponseBytes =
+      Buffer.byteLength(promptPrep.promptText, 'utf8') +
+      Buffer.byteLength(result.responseText ?? result.stdoutSummary ?? '', 'utf8')
 
     if (ok) {
       const settled = await settleFrontdeskTurnSuccess(ctx, {
@@ -491,6 +670,8 @@ export async function executeFrontdeskOrSingleTurn(
         imContextEval: promptPrep.imContextEval,
         nextInjectedUserMemorySha256: promptPrep.nextInjectedUserMemorySha256,
         nextInjectedSpacesIndexVersion: promptPrep.nextInjectedSpacesIndexVersion,
+        autoHandoff,
+        turnPromptAndResponseBytes,
         injectedReplyKeys,
         injectedMeshItems,
         injectedMeshKeys,
@@ -506,6 +687,7 @@ export async function executeFrontdeskOrSingleTurn(
         result,
         nextConversationId,
         compactSeedPromptText,
+        autoHandoff,
         injectedReplyKeys,
         injectedMeshKeys,
       })

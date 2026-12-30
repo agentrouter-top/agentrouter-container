@@ -11,6 +11,11 @@ import { loadCustomInstructions, updateWatchStateAtomic } from './profile-lease-
 import { buildWorkerPrompt } from './prompt-builders.ts'
 import { resolveLaneModel } from './runner-command.ts'
 import { invokeRunnerWithTimeout } from './runner-exec-runtime.ts'
+import {
+  readAgyTranscriptBytesSafe,
+  resolveSessionAutoHandoffConfig,
+  upsertArchivedSessionRecord,
+} from './session-handoff.ts'
 import { readStudioNotes, readWatchState } from './state.ts'
 import { LiveTurnActivityRelay, type SwarmBoardRelay } from './swarm-board-relay.ts'
 import {
@@ -106,9 +111,57 @@ export async function executeWorkerTurn(
 
     // 3. Read specialist conversation state + snapshot any mid-flight customer notes
     const watchState = await readWatchState(ctx.config.workDir, project.id, sandboxOpts)
-    const specialistConversationId =
+    let specialistConversationId =
       watchState?.specialistConversations?.[roleKey] ??
       (roleKey === 'default' ? (watchState?.workerConversationId ?? null) : null)
+    const workerHandoffCfg = resolveSessionAutoHandoffConfig(ctx.config)
+    if (
+      workerHandoffCfg.enabled &&
+      workerHandoffCfg.maxTranscriptBytes > 0 &&
+      ctx.config.runner === 'agy' &&
+      specialistConversationId
+    ) {
+      const workerTranscriptBytes = await readAgyTranscriptBytesSafe(specialistConversationId)
+      if (workerTranscriptBytes >= workerHandoffCfg.maxTranscriptBytes) {
+        const prevWorkerConvId = specialistConversationId
+        specialistConversationId = null
+        await updateWatchStateAtomic(
+          ctx,
+          project.id,
+          (cur) => {
+            const nextSpecialists = { ...(cur.specialistConversations ?? {}) }
+            delete nextSpecialists[roleKey]
+            return {
+              ...cur,
+              workerConversationId: roleKey === 'default' ? null : cur.workerConversationId,
+              specialistConversations: nextSpecialists,
+              archivedSessions: upsertArchivedSessionRecord(cur.archivedSessions, {
+                conversationId: prevWorkerConvId,
+                replacedByConversationId: null,
+                lane: 'worker',
+                trigger: 'proactive',
+                reason: 'worker_transcript_bytes_threshold',
+                rotatedAt: new Date().toISOString(),
+                sessionTurnCount: cur.workerTurnCount,
+                sessionBytesIn: 0,
+                transcriptBytes: workerTranscriptBytes,
+              }),
+            }
+          },
+          undefined,
+          { resetWorkerRoles: [roleKey] },
+        )
+        ctx.log('INFO', 'session_auto_handoff_triggered', {
+          projectId: project.id,
+          lane: 'worker',
+          specialistRole: roleKey,
+          trigger: 'proactive',
+          reason: 'worker_transcript_bytes_threshold',
+          previousConversationId: prevWorkerConvId,
+          transcriptBytes: workerTranscriptBytes,
+        })
+      }
+    }
     const notesBefore = await readStudioNotes(syncResult.sandboxDir)
 
     const waveJobKind = classifyWaveJobKind(ctx, dispatch)

@@ -18,16 +18,162 @@ import {
   VALID_DISPATCH_TASK_TYPES,
   WATCH_STATE_FILENAME,
   isWatchRunnerKind,
+  type ActiveSessionMetrics,
+  type ArchivedSessionRecord,
   type ProjectWatchState,
   type StudioDispatchModelTier,
   type StudioDispatchRequest,
   type StudioDispatchTaskType,
   type StudioStatusFile,
   type UploadSoftHintState,
+  type WatchLane,
   type WatchRunnerKind,
 } from './types.ts'
 
 const MAX_PERSISTED_SEEN_INPUT_IDS = 500
+const MAX_PERSISTED_ARCHIVED_SESSIONS = 20
+
+function parseActiveSessionMetrics(raw: unknown): ActiveSessionMetrics | null | undefined {
+  if (raw === null) return null
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  const conversationId = typeof rec.conversationId === 'string' ? rec.conversationId.trim() : ''
+  if (!conversationId) return undefined
+  const startedAt =
+    typeof rec.startedAt === 'string' && rec.startedAt.trim()
+      ? rec.startedAt.trim()
+      : new Date(0).toISOString()
+  const turnCount =
+    typeof rec.turnCount === 'number' && Number.isFinite(rec.turnCount) && rec.turnCount >= 0
+      ? Math.floor(rec.turnCount)
+      : 0
+  const promptBytesIn =
+    typeof rec.promptBytesIn === 'number' &&
+    Number.isFinite(rec.promptBytesIn) &&
+    rec.promptBytesIn >= 0
+      ? Math.floor(rec.promptBytesIn)
+      : 0
+  const trafficBaselineBytesIn =
+    typeof rec.trafficBaselineBytesIn === 'number' &&
+    Number.isFinite(rec.trafficBaselineBytesIn) &&
+    rec.trafficBaselineBytesIn >= 0
+      ? Math.floor(rec.trafficBaselineBytesIn)
+      : 0
+  return {
+    conversationId,
+    startedAt,
+    turnCount,
+    promptBytesIn,
+    trafficBaselineBytesIn,
+  }
+}
+
+function parseArchivedSessionRecords(raw: unknown): ArchivedSessionRecord[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const parsed: ArchivedSessionRecord[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const conversationId = typeof rec.conversationId === 'string' ? rec.conversationId.trim() : ''
+    const rotatedAt = typeof rec.rotatedAt === 'string' ? rec.rotatedAt.trim() : ''
+    const reason = typeof rec.reason === 'string' ? rec.reason.trim() : ''
+    if (!conversationId || !rotatedAt || !reason) continue
+    const lane: WatchLane =
+      rec.lane === 'frontdesk' || rec.lane === 'worker' || rec.lane === 'single'
+        ? rec.lane
+        : 'frontdesk'
+    const trigger: 'proactive' | 'reactive' =
+      rec.trigger === 'reactive' ? 'reactive' : 'proactive'
+    const replacedByConversationId =
+      typeof rec.replacedByConversationId === 'string' && rec.replacedByConversationId.trim()
+        ? rec.replacedByConversationId.trim()
+        : null
+    parsed.push({
+      conversationId,
+      replacedByConversationId,
+      lane,
+      trigger,
+      reason,
+      rotatedAt,
+      sessionTurnCount:
+        typeof rec.sessionTurnCount === 'number' &&
+        Number.isFinite(rec.sessionTurnCount) &&
+        rec.sessionTurnCount >= 0
+          ? Math.floor(rec.sessionTurnCount)
+          : 0,
+      sessionBytesIn:
+        typeof rec.sessionBytesIn === 'number' &&
+        Number.isFinite(rec.sessionBytesIn) &&
+        rec.sessionBytesIn >= 0
+          ? Math.floor(rec.sessionBytesIn)
+          : 0,
+      transcriptBytes:
+        typeof rec.transcriptBytes === 'number' &&
+        Number.isFinite(rec.transcriptBytes) &&
+        rec.transcriptBytes >= 0
+          ? Math.floor(rec.transcriptBytes)
+          : 0,
+    })
+  }
+  if (parsed.length === 0) return undefined
+  return parsed.length > MAX_PERSISTED_ARCHIVED_SESSIONS
+    ? parsed.slice(parsed.length - MAX_PERSISTED_ARCHIVED_SESSIONS)
+    : parsed
+}
+
+function mergeArchivedSessions(
+  existing: readonly ArchivedSessionRecord[] | undefined,
+  incoming: readonly ArchivedSessionRecord[] | undefined,
+): ArchivedSessionRecord[] | undefined {
+  if ((!existing || existing.length === 0) && (!incoming || incoming.length === 0)) {
+    return undefined
+  }
+  const byKey = new Map<string, ArchivedSessionRecord>()
+  for (const item of [...(existing ?? []), ...(incoming ?? [])]) {
+    const key = `${item.conversationId}|${item.rotatedAt}`
+    const prev = byKey.get(key)
+    byKey.set(key, {
+      ...(prev ?? item),
+      ...item,
+      replacedByConversationId:
+        item.replacedByConversationId ?? prev?.replacedByConversationId ?? null,
+    })
+  }
+  const sorted = [...byKey.values()].sort((a, b) => a.rotatedAt.localeCompare(b.rotatedAt))
+  return sorted.length > MAX_PERSISTED_ARCHIVED_SESSIONS
+    ? sorted.slice(sorted.length - MAX_PERSISTED_ARCHIVED_SESSIONS)
+    : sorted
+}
+
+function mergeActiveSessions(
+  existing: ActiveSessionMetrics | null | undefined,
+  incoming: ActiveSessionMetrics | null | undefined,
+  options: { resetConv: boolean; keepExistingRun: boolean },
+): ActiveSessionMetrics | null | undefined {
+  if (options.resetConv) {
+    return incoming ?? null
+  }
+  if (!existing && !incoming) return undefined
+  if (!existing) return incoming ?? null
+  if (!incoming) return existing
+  if (existing.conversationId === incoming.conversationId) {
+    return {
+      conversationId: incoming.conversationId,
+      startedAt:
+        parseIsoTimestampMs(existing.startedAt) > 0 &&
+        parseIsoTimestampMs(existing.startedAt) <= parseIsoTimestampMs(incoming.startedAt)
+          ? existing.startedAt
+          : incoming.startedAt,
+      turnCount: Math.max(existing.turnCount, incoming.turnCount),
+      promptBytesIn: Math.max(existing.promptBytesIn, incoming.promptBytesIn),
+      trafficBaselineBytesIn: Math.min(
+        existing.trafficBaselineBytesIn,
+        incoming.trafficBaselineBytesIn,
+      ),
+    }
+  }
+  return options.keepExistingRun ? existing : incoming
+}
 
 function parseUploadHintState(raw: unknown): UploadSoftHintState | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
@@ -188,6 +334,8 @@ export async function readWatchState(
       typeof parsed.lastInjectedSpacesIndexVersion === 'string' && parsed.lastInjectedSpacesIndexVersion.trim()
         ? parsed.lastInjectedSpacesIndexVersion.trim()
         : null
+    const activeSession = parseActiveSessionMetrics(parsed.activeSession)
+    const archivedSessions = parseArchivedSessionRecords(parsed.archivedSessions)
 
     return {
       version: 1,
@@ -215,6 +363,8 @@ export async function readWatchState(
       ...(lastIndexedFilesSignature ? { lastIndexedFilesSignature } : {}),
       ...(lastInjectedUserMemorySha256 ? { lastInjectedUserMemorySha256 } : {}),
       ...(lastInjectedSpacesIndexVersion ? { lastInjectedSpacesIndexVersion } : {}),
+      ...(activeSession !== undefined ? { activeSession } : {}),
+      ...(archivedSessions ? { archivedSessions } : {}),
     }
   } catch {
     return null
@@ -271,10 +421,15 @@ function parseIsoTimestampMs(value: string | null | undefined): number {
  * daemons (old draining Watch + new Watch) never regress cursors, sequence numbers, or
  * specialist conversation IDs during brief overlap windows.
  */
+export interface WatchStateSaveOptions {
+  resetConversation?: boolean
+  resetWorkerRoles?: readonly string[]
+}
+
 export function mergeProjectWatchStates(
   existing: ProjectWatchState,
   incoming: ProjectWatchState,
-  options?: { resetConversation?: boolean },
+  options?: WatchStateSaveOptions,
 ): ProjectWatchState {
   const mergedCursors: Record<string, number> = { ...existing.transcriptCursors }
   for (const [convId, cursor] of Object.entries(incoming.transcriptCursors ?? {})) {
@@ -282,9 +437,15 @@ export function mergeProjectWatchStates(
     mergedCursors[convId] = prev === undefined ? cursor : Math.max(prev, cursor)
   }
 
+  const resetWorkerRoleSet = new Set(options?.resetWorkerRoles ?? [])
   const mergedSpecialists: Record<string, string> = {
     ...(existing.specialistConversations ?? {}),
     ...(incoming.specialistConversations ?? {}),
+  }
+  for (const role of resetWorkerRoleSet) {
+    if (!incoming.specialistConversations?.[role]) {
+      delete mergedSpecialists[role]
+    }
   }
 
   const existingRunMs = parseIsoTimestampMs(existing.lastRunAt)
@@ -312,16 +473,60 @@ export function mergeProjectWatchStates(
     : (keepExistingRun ? existing.lastInjectedSpacesIndexVersion : incoming.lastInjectedSpacesIndexVersion) ??
       (keepExistingRun ? incoming.lastInjectedSpacesIndexVersion : existing.lastInjectedSpacesIndexVersion) ??
       null
+  const mergedActiveSession = mergeActiveSessions(existing.activeSession, incoming.activeSession, {
+    resetConv,
+    keepExistingRun,
+  })
+  const mergedArchivedSessions = mergeArchivedSessions(
+    existing.archivedSessions,
+    incoming.archivedSessions,
+  )
+  // Tombstone guard: once a session ID is archived, stale concurrent writers can NEVER resurrect it!
+  const archivedFrontdeskIds = new Set<string>()
+  const archivedWorkerIds = new Set<string>()
+  for (const rec of mergedArchivedSessions ?? []) {
+    if (rec.lane === 'worker') {
+      archivedWorkerIds.add(rec.conversationId)
+    } else {
+      archivedFrontdeskIds.add(rec.conversationId)
+    }
+  }
+  const pickLiveFrontdeskId = (
+    primary: string | null,
+    fallback: string | null,
+  ): string | null => {
+    if (primary && !archivedFrontdeskIds.has(primary)) return primary
+    if (fallback && !archivedFrontdeskIds.has(fallback)) return fallback
+    return null
+  }
+  const mergedConversationId = resetConv
+    ? pickLiveFrontdeskId(incoming.conversationId, null)
+    : pickLiveFrontdeskId(incoming.conversationId, existing.conversationId)
+  const mergedFrontdeskConversationId = resetConv
+    ? pickLiveFrontdeskId(incoming.frontdeskConversationId, null)
+    : pickLiveFrontdeskId(incoming.frontdeskConversationId, existing.frontdeskConversationId)
+  const rawMergedWorkerId = resetWorkerRoleSet.has('default')
+    ? incoming.workerConversationId
+    : (incoming.workerConversationId ?? existing.workerConversationId)
+  const mergedWorkerConversationId =
+    rawMergedWorkerId && !archivedWorkerIds.has(rawMergedWorkerId) ? rawMergedWorkerId : null
+  for (const [role, convId] of Object.entries(mergedSpecialists)) {
+    if (archivedWorkerIds.has(convId)) {
+      delete mergedSpecialists[role]
+    }
+  }
+  const sanitizedActiveSession =
+    mergedActiveSession && archivedFrontdeskIds.has(mergedActiveSession.conversationId)
+      ? null
+      : mergedActiveSession
 
   return {
     version: 1,
     projectId: incoming.projectId,
     runner: incoming.runner,
-    conversationId: resetConv ? incoming.conversationId : (incoming.conversationId ?? existing.conversationId),
-    frontdeskConversationId: resetConv
-      ? incoming.frontdeskConversationId
-      : (incoming.frontdeskConversationId ?? existing.frontdeskConversationId),
-    workerConversationId: incoming.workerConversationId ?? existing.workerConversationId,
+    conversationId: mergedConversationId,
+    frontdeskConversationId: mergedFrontdeskConversationId,
+    workerConversationId: mergedWorkerConversationId,
     specialistConversations: mergedSpecialists,
     lastHandledSeq: Math.max(existing.lastHandledSeq, incoming.lastHandledSeq),
     initialized: existing.initialized || incoming.initialized,
@@ -338,6 +543,8 @@ export function mergeProjectWatchStates(
     ...(mergedIndexedSig ? { lastIndexedFilesSignature: mergedIndexedSig } : {}),
     ...(mergedUserMemorySha ? { lastInjectedUserMemorySha256: mergedUserMemorySha } : {}),
     ...(mergedSpacesIndexVer ? { lastInjectedSpacesIndexVersion: mergedSpacesIndexVer } : {}),
+    ...(sanitizedActiveSession !== undefined ? { activeSession: sanitizedActiveSession } : {}),
+    ...(mergedArchivedSessions ? { archivedSessions: mergedArchivedSessions } : {}),
   }
 }
 
@@ -345,7 +552,7 @@ export async function writeWatchStateAtomic(
   workDir: string,
   state: ProjectWatchState,
   sandboxOptions?: SandboxDirOptions,
-  options?: { resetConversation?: boolean },
+  options?: WatchStateSaveOptions,
 ): Promise<void> {
   await saveWatchState(workDir, state, sandboxOptions, options)
 }
@@ -359,7 +566,7 @@ export async function saveWatchState(
   workDir: string,
   state: ProjectWatchState,
   sandboxOptions?: SandboxDirOptions,
-  options?: { resetConversation?: boolean },
+  options?: WatchStateSaveOptions,
 ): Promise<ProjectWatchState> {
   const projectDir = getProjectSandboxDir(workDir, state.projectId, sandboxOptions)
   const statePath = path.join(projectDir, WATCH_STATE_FILENAME)
