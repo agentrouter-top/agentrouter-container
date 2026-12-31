@@ -1,7 +1,7 @@
-// Timeline event polling/waiting and customer messaging/card posting tools:
-// `container_get_events`, `container_wait_reply`, `container_post_message`, `container_post_card`.
+// Timeline event polling, customer replies, messages, UI components and cards.
 import { z } from 'zod'
 import {
+  EmitUiComponentRequestSchema,
   FileReceiptSchema,
   InteractiveCardSchema,
   MilestoneStatusSchema,
@@ -157,7 +157,7 @@ export function createEventsMessagingTools(rt: BridgeToolRuntime): BridgeToolDef
 
     defineTool(
       'container_wait_reply',
-      'Wait for the next customer message or card_response (clarification_form submissions, approval_gate decisions, and deliverable_bundle revision requests via request_changes including any revision creditHoldId) using SSE with automatic cursor catch-up fallback so local PC sleep/reconnects never lose replies.',
+      'Wait for the next customer message, ui_interaction or card_response (including request_changes and revision creditHoldId) using SSE with automatic cursor catch-up. Specify cardId to wait for a particular card or UI component response.',
       z.object({
         projectId: z.string().min(1),
         afterSeq: z.number().int().nonnegative().optional(),
@@ -177,12 +177,13 @@ export function createEventsMessagingTools(rt: BridgeToolRuntime): BridgeToolDef
           predicate: (evt) => {
             if (args.cardId) {
               return (
-                evt.payload.kind === 'card_response' && evt.payload.cardId === args.cardId
+                (evt.payload.kind === 'card_response' && evt.payload.cardId === args.cardId) ||
+                (evt.payload.kind === 'ui_interaction' && evt.payload.componentId === args.cardId)
               )
             }
             return (
               evt.actor.role === 'customer' &&
-              (evt.payload.kind === 'text' || evt.payload.kind === 'card_response')
+              (evt.payload.kind === 'text' || evt.payload.kind === 'card_response' || evt.payload.kind === 'ui_interaction')
             )
           },
         })
@@ -297,6 +298,13 @@ export function createEventsMessagingTools(rt: BridgeToolRuntime): BridgeToolDef
           ? { ...posted, downloadLinks: resolvedDownloads.links }
           : posted
       },
+    ),
+
+    defineTool(
+      'container_emit_ui',
+      'Post a UI component to the project timeline. Supply componentType and props. Reports, artifacts and space entries default to display only. Set requiresBell to false for interactions that need no reminder.',
+      EmitUiComponentRequestSchema.extend({ projectId: z.string().min(1) }),
+      async ({ projectId, ...component }) => ctx.client.emitUiComponent(projectId, component),
     ),
 
     defineTool(

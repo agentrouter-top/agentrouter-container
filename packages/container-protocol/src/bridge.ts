@@ -25,6 +25,7 @@ import {
   CreditAccountSchema,
   CreditHoldSchema,
   CreditLedgerEntrySchema,
+  ProjectCollaborationModeSchema,
   ProjectKindSchema,
   ProjectQuotaStatusSchema,
   ProjectSchema,
@@ -40,8 +41,16 @@ import {
   StudioStatusSummarySchema,
   VaultItemSchema,
   VaultProfileSchema,
+  WorkflowModeSchema,
 } from './domain.ts'
-import { CoordinatorReceiptStageSchema, EventLaneSchema, ProjectEventSchema } from './events.ts'
+import {
+  CoordinatorReceiptStageSchema,
+  EventLaneSchema,
+  ProjectEventSchema,
+  UiComponentEventBodySchema,
+  UiComponentStatusSchema,
+  UiInteractionEventBodySchema,
+} from './events.ts'
 import {
   LaneQuotaDecisionSchema,
   LaneQuotaSummarySchema,
@@ -93,6 +102,25 @@ export const ListProjectsResponseSchema = z.object({
   projects: z.array(ProjectSchema),
 })
 export type ListProjectsResponse = z.infer<typeof ListProjectsResponseSchema>
+
+export const BridgeCreateSpaceRequestSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  description: z.string().trim().max(4000).optional(),
+  initialPrompt: z.string().trim().max(4000).optional(),
+  copyFileIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+  workflowMode: WorkflowModeSchema.default('direct'),
+  collaborationMode: ProjectCollaborationModeSchema.optional(),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+})
+export type BridgeCreateSpaceRequest = z.input<typeof BridgeCreateSpaceRequestSchema>
+
+export const BridgeCreateSpaceResponseSchema = z.object({
+  space: ProjectSchema,
+  event: ProjectEventSchema,
+  copiedFilesCount: z.number().int().nonnegative(),
+  deduplicated: z.boolean(),
+})
+export type BridgeCreateSpaceResponse = z.infer<typeof BridgeCreateSpaceResponseSchema>
 
 export const GetProjectResponseSchema = z.object({
   project: ProjectSchema,
@@ -274,6 +302,31 @@ export const PostEventResponseSchema = z.object({
   deduplicated: z.boolean().default(false),
 })
 export type PostEventResponse = z.infer<typeof PostEventResponseSchema>
+
+export const UiComponentInteractRequestSchema = UiInteractionEventBodySchema
+  .omit({ kind: true, componentId: true, componentType: true })
+  .extend({
+    action: z.string().trim().min(1).max(64),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+export type UiComponentInteractRequest = z.input<typeof UiComponentInteractRequestSchema>
+
+export const UiComponentInteractResponseSchema = z.object({
+  event: ProjectEventSchema,
+  componentId: z.string().min(1),
+  status: UiComponentStatusSchema,
+  deduplicated: z.boolean(),
+})
+export type UiComponentInteractResponse = z.infer<typeof UiComponentInteractResponseSchema>
+
+export const EmitUiComponentRequestSchema = UiComponentEventBodySchema
+  .omit({ kind: true, status: true })
+  .extend({
+    componentId: UiComponentEventBodySchema.shape.componentId.optional(),
+    interactive: z.boolean().optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+export type EmitUiComponentRequest = z.input<typeof EmitUiComponentRequestSchema>
 
 // ---- 5. Atomic Deliverable Publish & Vault Proposal ------------------------------------------------------
 

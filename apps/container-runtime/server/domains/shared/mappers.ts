@@ -82,6 +82,43 @@ export function redactEventPayload(payload: EventPayload): EventPayload {
         status: 'expired',
         card: redactCard(payload.card),
       }
+    case 'ui_component':
+      return {
+        kind: 'ui_component',
+        componentId: payload.componentId,
+        componentType: payload.componentType,
+        title: '[REDACTED]',
+        interactive: false,
+        requiresBell: false,
+        status: 'dismissed',
+        props: {},
+      }
+    case 'ui_interaction':
+      return {
+        kind: 'ui_interaction',
+        componentId: payload.componentId,
+        componentType: payload.componentType,
+        action: payload.action === 'dismiss' ? 'dismiss' : '[REDACTED]',
+        comment: '[REDACTED]',
+      }
+    case 'materials_landed':
+      return {
+        kind: 'materials_landed',
+        batchId: payload.batchId,
+        destination: payload.destination,
+        destinationLabel: '[REDACTED]',
+        fileCount: 0,
+        files: [],
+      }
+    case 'system_notice':
+      return {
+        kind: 'system_notice',
+        noticeId: payload.noticeId,
+        noticeType: payload.noticeType,
+        tone: payload.tone,
+        title: '[REDACTED]',
+        resolved: true,
+      }
     case 'annotation':
       return {
         kind: 'annotation',

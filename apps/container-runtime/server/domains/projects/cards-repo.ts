@@ -102,7 +102,7 @@ export class CardsDomain {
 
         const cardEventRes = await client.query(
           `SELECT * FROM project_events
-           WHERE project_id = $1 AND card_id = $2
+           WHERE project_id = $1 AND card_id = $2 AND payload->>'kind' = 'card'
            ORDER BY seq DESC
            LIMIT 1
            FOR UPDATE`,

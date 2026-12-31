@@ -51,10 +51,10 @@ export const TOOL_GROUP_METADATA: readonly ToolGroupMetadata[] = [
   {
     id: 'lifecycle',
     title: 'Project Lifecycle',
-    description: 'Platform catalog inspection, project listing, lease claim/release, and event history.',
+    description: 'Platform catalog inspection, project listing, space creation, lease claim/release, and event history.',
     tools: [
       'container_catalog', 'container_list_projects', 'container_claim_project',
-      'container_release_project', 'container_get_events',
+      'container_release_project', 'container_get_events', 'container_create_space',
     ],
   },
   {
@@ -70,8 +70,8 @@ export const TOOL_GROUP_METADATA: readonly ToolGroupMetadata[] = [
   {
     id: 'messaging',
     title: 'Customer Messaging & Interactive Cards',
-    description: 'Chat-first customer replies, structured interactive cards, and reply waiting.',
-    tools: ['container_wait_reply', 'container_post_message', 'container_post_card'],
+    description: 'Customer messages, UI components, structured cards, and reply waiting.',
+    tools: ['container_wait_reply', 'container_post_message', 'container_post_card', 'container_emit_ui'],
   },
   {
     id: 'deliverables',
@@ -181,6 +181,7 @@ export const TOOL_PROFILE_ALLOWLISTS: Record<
 > = {
   frontdesk: new Set([
     'container_catalog', 'container_list_projects', 'container_claim_project',
+    'container_create_space', 'container_emit_ui',
     'container_release_project', 'container_get_events', 'container_wait_reply',
     'container_post_message', 'container_post_card', 'container_space_list',
     'container_space_read', 'container_canvas_focus', 'container_report_feedback',
@@ -189,6 +190,7 @@ export const TOOL_PROFILE_ALLOWLISTS: Record<
     'container_dispatch_specialist', 'container_post_team_event', 'container_tool_catalog',
   ]),
   doc_specialist: new Set([
+    'container_emit_ui',
     'container_space_list', 'container_space_read', 'container_space_write',
     'container_space_patch', 'container_space_organize', 'container_space_fetch_local',
     'container_sync_sandbox', 'container_get_spaces', 'container_doc_assemble',

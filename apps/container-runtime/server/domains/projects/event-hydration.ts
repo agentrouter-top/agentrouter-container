@@ -101,6 +101,10 @@ const SUBSTANTIVE_KINDS = new Set<string>([
   'text',
   'card',
   'card_response',
+  'ui_component',
+  'ui_interaction',
+  'materials_landed',
+  'system_notice',
   'milestone',
   'annotation',
   'annotation_batch',
@@ -123,7 +127,7 @@ function asNonEmptyString(value: unknown): string | null {
 function isSubstantiveAgentReplyEvent(evt: ProjectEvent): boolean {
   if (evt.actor.role !== 'agent') return false
   const kind = evt.payload.kind
-  return kind === 'text' || kind === 'card' || kind === 'annotation_resolution'
+  return kind === 'text' || kind === 'card' || kind === 'ui_component' || kind === 'annotation_resolution'
 }
 
 export interface HydrationCompactor {

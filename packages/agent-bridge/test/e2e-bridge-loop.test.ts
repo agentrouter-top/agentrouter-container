@@ -192,6 +192,7 @@ describe('agent-bridge full E2E Business Container loop', () => {
     expect(listedNames).toEqual([
       'container_catalog',
       'container_list_projects',
+      'container_create_space',
       'container_claim_project',
       'container_release_project',
       'container_sync_sandbox',
@@ -205,6 +206,7 @@ describe('agent-bridge full E2E Business Container loop', () => {
       'container_get_events',
       'container_wait_reply',
       'container_post_message',
+      'container_emit_ui',
       'container_post_card',
       'container_publish_deliverables',
       'container_propose_vault',

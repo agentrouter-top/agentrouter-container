@@ -34,7 +34,9 @@ export class ApprovalCallbacksDomain {
     approvalStatus: ApprovalStatus,
   ): Promise<void> {
     const cardRes = await client.query(
-      `SELECT seq, payload FROM project_events WHERE project_id = $1 AND card_id = $2 ORDER BY seq DESC LIMIT 1 FOR UPDATE`,
+      `SELECT seq, payload FROM project_events
+       WHERE project_id = $1 AND card_id = $2 AND payload->>'kind' = 'card'
+       ORDER BY seq DESC LIMIT 1 FOR UPDATE`,
       [projectId, cardId],
     )
     const row = cardRes.rows[0]
@@ -246,7 +248,7 @@ export class ApprovalCallbacksDomain {
         ? await client.query(
             `SELECT seq, card_id, payload
              FROM project_events
-             WHERE project_id = $1 AND card_id = $2
+             WHERE project_id = $1 AND card_id = $2 AND payload->>'kind' = 'card'
              ORDER BY seq DESC LIMIT 1 FOR UPDATE`,
             [projectId, body.cardId],
           )

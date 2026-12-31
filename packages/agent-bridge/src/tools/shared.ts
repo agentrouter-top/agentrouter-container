@@ -57,7 +57,7 @@ export interface BridgeToolRuntime {
 
 export function toToolJsonSchema(schema: z.ZodType): Record<string, unknown> {
   // Zod v4 native JSON Schema generator — zero external dependencies.
-  const json = z.toJSONSchema(schema, { target: 'draft-2020-12' }) as Record<string, unknown>
+  const json = z.toJSONSchema(schema, { target: 'draft-2020-12', io: 'input' }) as Record<string, unknown>
   return json
 }
 

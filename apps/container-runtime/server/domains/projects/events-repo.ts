@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import type { PoolClient } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import {
   PostAgentEventInputSchema,
   ProposeVaultRequestSchema,
   PublishDeliverablesRequestSchema,
+  UiComponentInteractRequestSchema,
   computeDmConversationId,
   formatEndpointUri,
   formatWebHumanUri,
@@ -17,6 +18,7 @@ import {
   type ProjectArtifactView,
   type ProjectEvent,
   type ProjectUsageSummary,
+  type UiComponentInteractResponse,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
@@ -36,6 +38,19 @@ import {
 import { resolveReplyToQuoteTx, verifyFileReceiptsTx } from './text-event-enricher.ts'
 import { deriveConciseChatTitle, isDefaultChatPlaceholderTitle } from './repo/chat-title.ts'
 import { isDraftVersionLabel, resolveReleaseVersionLabel } from '../spaces/deliverable-versioning.ts'
+
+export async function findProjectEventByKey(
+  db: Pool | PoolClient,
+  projectId: string,
+  key: string | undefined,
+): Promise<ProjectEvent | undefined> {
+  if (!key) return
+  const { rows } = await db.query(
+    `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
+    [projectId, key],
+  )
+  return rows[0] ? mapProjectEvent(rows[0]) : undefined
+}
 
 function deriveWebImActorMeta(
   projectId: string,
@@ -127,19 +142,23 @@ export class EventsDomain {
     idempotencyKey?: string,
     extraActorMeta?: { senderUri?: string; conversationId?: string },
   ): Promise<{ event: ProjectEvent; deduplicated: boolean }> {
-    if (idempotencyKey) {
-      const existing = await client.query(
-        `SELECT * FROM project_events WHERE project_id = $1 AND idempotency_key = $2`,
-        [projectId, idempotencyKey],
-      )
-      if (existing.rows[0]) {
-        return { event: mapProjectEvent(existing.rows[0]), deduplicated: true }
-      }
-    }
+    const existing = await findProjectEventByKey(client, projectId, idempotencyKey)
+    if (existing) return { event: existing, deduplicated: true }
+    const event = await this.insertEventTx(client, projectId, actor, payload, idempotencyKey, extraActorMeta)
+    return { event, deduplicated: false }
+  }
 
+  private async insertEventTx(
+    client: PoolClient,
+    projectId: string,
+    actor: ProjectEvent['actor'],
+    payload: EventPayload,
+    idempotencyKey?: string,
+    extraActorMeta?: { senderUri?: string; conversationId?: string },
+  ): Promise<ProjectEvent> {
     const eventId = `evt_${randomUUID().slice(0, 12)}`
-    const cardId = payload.kind === 'card' ? payload.cardId : null
-    const cardStatus = payload.kind === 'card' ? payload.status : null
+    const card = payload.kind === 'card' || payload.kind === 'ui_component' ? payload : null
+    const cardId = card?.kind === 'card' ? card.cardId : card?.componentId
     const actorMeta: Record<string, string> = {}
     if (actor.agentRole) actorMeta.agentRole = actor.agentRole
     if (actor.agentLabel) actorMeta.agentLabel = actor.agentLabel
@@ -162,8 +181,8 @@ export class EventsDomain {
         actor.name ?? null,
         JSON.stringify(actorMeta),
         JSON.stringify(payload),
-        cardId,
-        cardStatus,
+        cardId ?? null,
+        card?.status ?? null,
         idempotencyKey ?? null,
       ],
     )
@@ -173,7 +192,7 @@ export class EventsDomain {
       `UPDATE projects SET last_event_seq = $2, updated_at = NOW() WHERE id = $1`,
       [projectId, event.seq],
     )
-    return { event, deduplicated: false }
+    return event
   }
 
   async postCustomerMessage(
@@ -462,6 +481,12 @@ export class EventsDomain {
           nextStatus = 'awaiting_customer'
           shouldUpdateStageOrStatus = true
         }
+      } else if (body.payload.kind === 'ui_component') {
+        payload = body.payload
+        if (payload.interactive && payload.requiresBell !== false && payload.status === 'open') {
+          nextStatus = 'awaiting_customer'
+          shouldUpdateStageOrStatus = true
+        }
       } else if (body.payload.kind === 'text') {
         const resolvedQuote = await resolveReplyToQuoteTx(client, project, {
           replyToSeq: body.payload.replyToSeq,
@@ -520,13 +545,22 @@ export class EventsDomain {
         payload.kind === 'text' ? deriveWebImActorMeta(project.id, project.subject, 'agent', body.actor?.agentRole) : undefined,
       )
 
-      if (!appended.deduplicated && shouldUpdateStageOrStatus) {
+      if (appended.deduplicated) return appended
+      if (payload.kind === 'ui_component' && payload.supersedesComponentId) {
+        await client.query(
+          `UPDATE project_events
+           SET card_status = 'superseded', payload = jsonb_set(payload, '{status}', '"superseded"'::jsonb)
+           WHERE project_id = $1 AND card_id = $2 AND card_status = 'open' AND seq < $3`,
+          [project.id, payload.supersedesComponentId, appended.event.seq],
+        )
+      }
+      if (shouldUpdateStageOrStatus) {
         await client.query(
           `UPDATE projects SET status = $2, current_stage_id = $3, updated_at = NOW() WHERE id = $1`,
           [project.id, nextStatus, nextStageId],
         )
       }
-      if (!appended.deduplicated && (payload.kind === 'text' || payload.kind === 'card')) {
+      if (payload.kind === 'text' || payload.kind === 'card' || payload.kind === 'ui_component') {
         await this.ctx.refreshDeterministicHandoffSummaryTx(
           client,
           project.id,
@@ -540,6 +574,75 @@ export class EventsDomain {
     if (!result.deduplicated) {
       this.ctx.notifyProject(projectId, result.event)
     }
+    return result
+  }
+
+  async interactWithComponent(
+    projectId: string,
+    componentId: string,
+    expectedAccess: string | ProjectAccessContext,
+    actorName: string | null,
+    rawBody: unknown,
+  ): Promise<UiComponentInteractResponse> {
+    const { idempotencyKey, ...body } = UiComponentInteractRequestSchema.parse(rawBody)
+    const result = await withTransaction<UiComponentInteractResponse>(this.ctx.pool, async (client) => {
+      const { rows } = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [projectId])
+      if (!rows[0]) throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
+      const project = this.ctx.mapProjectRow(rows[0])
+      const actingSubject = this.ctx.requireProjectAccess(project, expectedAccess)
+      const existing = await findProjectEventByKey(client, projectId, idempotencyKey)
+      if (existing) {
+        if (existing.payload.kind !== 'ui_interaction' || existing.payload.componentId !== componentId) {
+          throw new HttpError(409, 'idempotency_key_conflict', 'Key already used for another event. Use a new key.')
+        }
+        return {
+          event: existing,
+          componentId,
+          status: existing.payload.action === 'dismiss' ? 'dismissed' : 'resolved',
+          deduplicated: true,
+        }
+      }
+      if (rows[0].purged_at) {
+        throw new HttpError(409, 'project_purged', `Project ${projectId} has been purged`)
+      }
+      if (project.status === 'cancelled') {
+        throw new HttpError(409, 'project_closed', `Project ${projectId} has been cancelled`)
+      }
+
+      const target = await client.query(
+        `SELECT * FROM project_events WHERE project_id = $1 AND card_id = $2
+         ORDER BY seq DESC LIMIT 1 FOR UPDATE`,
+        [projectId, componentId],
+      )
+      const row = target.rows[0]
+      if (!row) throw new HttpError(404, 'component_not_found', `Component not found: ${componentId}`)
+      const payload = row.payload as EventPayload
+      if (payload.kind !== 'ui_component') {
+        throw new HttpError(409, 'legacy_card', `Use /cards/${encodeURIComponent(componentId)}/respond for this card`)
+      }
+      if (row.card_status !== 'open') {
+        throw new HttpError(409, 'component_already_resolved', `Component ${componentId} is ${row.card_status}`)
+      }
+
+      const status = body.action === 'dismiss' ? 'dismissed' : 'resolved'
+      await client.query(
+        `UPDATE project_events SET card_status = $2, payload = jsonb_set(payload, '{status}', to_jsonb($2::text))
+         WHERE seq = $1`,
+        [row.seq, status],
+      )
+      const event = await this.insertEventTx(
+        client,
+        projectId,
+        { role: 'customer', id: actingSubject, name: actorName ?? undefined },
+        { kind: 'ui_interaction', componentId, componentType: payload.componentType, ...body },
+        idempotencyKey,
+      )
+      if (project.status === 'awaiting_customer' || project.status === 'completed') {
+        await client.query(`UPDATE projects SET status = 'in_progress' WHERE id = $1`, [projectId])
+      }
+      return { event, componentId, status, deduplicated: false }
+    })
+    if (!result.deduplicated) this.ctx.notifyProject(projectId, result.event)
     return result
   }
 

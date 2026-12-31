@@ -2,6 +2,9 @@
 // SSE event stream, and interactive card response routes.
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { UiComponentInteractRequestSchema } from '@agentrouter-top/container-protocol'
+import { normalizeProjectEventForStream, parseEventsFormatParam } from '../../domains/projects/event-normalizer.ts'
+import { findProjectEventByKey } from '../../domains/projects/events-repo.ts'
 import { shouldHideWorkingArea } from '../../domains/shared/types.ts'
 import { getProjectFreshnessSnapshot } from '../../domains/signals/turn-sla-watchdog.ts'
 import {
@@ -78,6 +81,7 @@ export async function tryRouteProjectMessagesAndEvents(
   }
 
   if (method === 'GET' && rest === '/events') {
+    const normalizeForV2 = parseEventsFormatParam(url) === 'v2'
     const afterSeq = parseCursor(url, req)
     const rawBeforeSeq = url.searchParams.get('beforeSeq')?.trim()
     const parsedBeforeSeq = rawBeforeSeq ? Number(rawBeforeSeq) : NaN
@@ -88,7 +92,7 @@ export async function tryRouteProjectMessagesAndEvents(
       })
       sendJson(res, 200, {
         projectId,
-        events: page.events,
+        events: normalizeForV2 ? page.events.map(normalizeProjectEventForStream) : page.events,
         lastSeq: page.events.length > 0 ? page.events[page.events.length - 1]!.seq : 0,
         lastEventSeq: page.lastEventSeq,
         hasMore: page.hasOlderEvents,
@@ -97,7 +101,8 @@ export async function tryRouteProjectMessagesAndEvents(
       })
       return true
     }
-    sendJson(res, 200, await store.getEvents(projectId, { afterSeq, limit, expectedSubject: access }))
+    const page = await store.getEvents(projectId, { afterSeq, limit, expectedSubject: access })
+    sendJson(res, 200, normalizeForV2 ? { ...page, events: page.events.map(normalizeProjectEventForStream) } : page)
     return true
   }
 
@@ -254,8 +259,35 @@ export async function tryRouteProjectMessagesAndEvents(
     openSseStream(
       ctx, projectId, afterSeq, req, res, access,
       existingProj.deliveryReleaseMode ?? 'auto', existingProj.subject, liveTeamBoardEntitled,
-      initialFreshness,
+      initialFreshness, { normalizeForV2: parseEventsFormatParam(url) === 'v2' },
     )
+    return true
+  }
+
+  const interactMatch = rest.match(/^\/components\/([^/]+)\/interact$/)
+  if (method === 'POST' && interactMatch) {
+    const componentId = decodePathParam(interactMatch[1]!)
+    const rawBody = await readJsonBody(req)
+    const { action, idempotencyKey } = UiComponentInteractRequestSchema.parse(rawBody)
+    let isManualRelease = false
+    if (action !== 'dismiss') {
+      const project = await store.getProjectOrThrow(projectId, access)
+      isManualRelease = project.deliveryReleaseMode === 'manual_release'
+      // A replay must still succeed while the original turn is in flight.
+      const replay = await findProjectEventByKey(store.pool, projectId, idempotencyKey)
+      if (!replay) {
+        await accessGate.assertAiTurnAllowed({
+          projectId, subject, clientIp: resolveClientIp(req), isGuest,
+          isOperator: isExplicitOperator, skipConcurrentTurnLock: isManualRelease,
+          studioStatus: project.studioStatus,
+        })
+      }
+    }
+    const result = await store.interactWithComponent(projectId, componentId, access, identity.name, rawBody)
+    if (!result.deduplicated && !isManualRelease && action !== 'dismiss') {
+      accessGate.markTurnInFlight(projectId)
+    }
+    sendJson(res, 200, result)
     return true
   }
 

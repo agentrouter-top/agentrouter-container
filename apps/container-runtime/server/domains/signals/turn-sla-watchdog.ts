@@ -169,7 +169,9 @@ export async function getProjectLastTurnProgressAt(
          FROM project_events
          WHERE project_id = $1
            AND actor_role <> 'customer'
-           AND COALESCE(payload->>'kind', '') IN ('text', 'card', 'milestone', 'annotation_resolution')
+           AND COALESCE(payload->>'kind', '') IN (
+             'text', 'card', 'ui_component', 'system_notice', 'milestone', 'annotation_resolution'
+           )
          ORDER BY seq DESC
          LIMIT 1`,
         [project.id],

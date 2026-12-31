@@ -4,10 +4,13 @@ import {
   CANONICAL_MESH_TOPICS,
   UpdateCollaborationModeInputSchema,
   UpdateProjectInputSchema,
+  type CardEventBody,
   type Project,
   type ProjectCollaborationMode,
   type ProjectKind,
   type ProjectStatus,
+  type UiComponentEventBody,
+  type UiComponentType,
 } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../../db.ts'
 import { HttpError } from '../../../errors.ts'
@@ -91,7 +94,9 @@ export async function listProjectsForBridge(
           FROM project_events pe_in
           WHERE pe_in.project_id = p.id
             AND (
-              (pe_in.actor_role = 'customer' AND COALESCE(pe_in.payload->>'kind', '') <> 'annotation')
+              (pe_in.actor_role = 'customer'
+                AND COALESCE(pe_in.payload->>'kind', '') <> 'annotation'
+                AND NOT (pe_in.payload @> '{"kind":"ui_interaction","action":"dismiss"}'::jsonb))
               OR (pe_in.actor_role = 'system' AND pe_in.payload->>'kind' = 'signal_received')
             )
             AND pe_in.seq > COALESCE((
@@ -192,9 +197,12 @@ export async function updateProjectTitle(
 
 export interface PendingDecisionItem {
   cardId: string
+  componentId: string
+  kind: 'card' | 'ui_component'
   projectId: string
   projectTitle: string
   cardType: string
+  componentType?: UiComponentType
   title: string
   summary: string
   seq: number
@@ -220,29 +228,35 @@ export async function listCustomerPendingDecisions(
        AND p.status NOT IN ('cancelled', 'completed')
        AND pe.card_id IS NOT NULL
        AND pe.card_status = 'open'
+       AND (
+         pe.payload->>'kind' = 'card' OR (
+           pe.payload->>'kind' = 'ui_component'
+           AND pe.payload->'interactive' = 'true'::jsonb
+           AND pe.payload->'requiresBell' IS DISTINCT FROM 'false'::jsonb
+         )
+       )
      ORDER BY pe.created_at DESC, pe.seq DESC
      LIMIT 50`,
     [subject],
   )
   const items: PendingDecisionItem[] = rows.map((row) => {
-    const payload =
-      row.payload && typeof row.payload === 'object'
-        ? (row.payload as Record<string, unknown>)
-        : {}
-    const card =
-      payload.card && typeof payload.card === 'object'
-        ? (payload.card as Record<string, unknown>)
-        : {}
-    const cardType = String(card.type ?? '').trim()
-    const title = String(card.title ?? '').trim() || '待确认事项'
-    const summary = String(card.summary ?? card.description ?? '').trim()
+    const payload = row.payload as CardEventBody | UiComponentEventBody
+    const cardId = String(row.card_id)
+    const card = payload.kind === 'card' ? payload.card : payload
+    const componentType = payload.kind === 'ui_component' ? payload.componentType : undefined
+    const cardType = 'type' in card ? card.type : card.componentType
+    const title = card.title?.trim() || '待确认事项'
+    const summary = ('type' in card && card.type === 'clarification_form' ? card.description : card.summary)?.trim() ?? ''
     const createdAt =
       row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at ?? '')
     return {
-      cardId: String(row.card_id),
+      cardId,
+      componentId: cardId,
+      kind: payload.kind,
       projectId: String(row.project_id),
       projectTitle: String(row.project_title ?? '').trim() || '未命名空间',
       cardType,
+      ...(componentType ? { componentType } : {}),
       title,
       summary,
       seq: Number(row.seq),

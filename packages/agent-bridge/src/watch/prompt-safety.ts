@@ -407,7 +407,7 @@ export function extractPreviewContextsFromEvent(event: ProjectEvent): Structured
     return results
   }
 
-  if (p.kind === 'card_response') {
+  if (p.kind === 'card_response' || p.kind === 'ui_interaction') {
     const valFields = readPreviewFieldsFromRecord(p.values)
     if (hasAnyPreviewField(valFields)) {
       results.push({ eventSeq: event.seq, ...valFields })
@@ -471,6 +471,16 @@ export function formatEventForPrompt(event: ProjectEvent): string {
         ? `\n  ReplyTo: #${p.replyToSeq}${p.replyToExcerpt ? ` (${JSON.stringify(p.replyToExcerpt)})` : ''}`
         : ''
     return `${header} [text]${replyQuoteNote}\n  ${safeBody.replace(/\r?\n/g, '\n  ')}${attachNote}${stagedNoteParts.join('')}`
+  }
+  if (p.kind === 'ui_interaction' || p.kind === 'materials_landed') {
+    const { kind, ...data } = p
+    return `${header} [${kind}] ${JSON.stringify(data)}`
+  }
+  if (p.kind === 'ui_component') {
+    return `${header} [ui_component] componentId=${p.componentId} type=${p.componentType} status=${p.status} ${p.title ?? ''} ${p.summary ?? ''}`.trimEnd()
+  }
+  if (p.kind === 'system_notice') {
+    return `${header} [system_notice] ${p.noticeType} (${p.tone}) ${p.title} ${p.detail ?? ''}`.trimEnd()
   }
   if (p.kind === 'card_response') {
     const parts: string[] = [

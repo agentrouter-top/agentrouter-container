@@ -259,12 +259,12 @@ describe('Phase 2 DevOps MCP Tools: Registration, Track 1 Targets Client & conta
     await new Promise<void>((resolve) => mockBridgeServer.close(() => resolve()))
   })
 
-  it('registers all 3 Phase 2 DevOps tools in BRIDGE_MCP_TOOL_COUNT=72, ops profile, and MCP JSON-RPC', async () => {
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(72)
+  it('registers all 3 Phase 2 DevOps tools in BRIDGE_MCP_TOOL_COUNT=74, ops profile, and MCP JSON-RPC', async () => {
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(74)
     const stubClient = { baseUrl: mockBridgeBaseUrl, token: 'ar_brg_test', agentId: 'ops_1' }
     const toolCtx = { client: stubClient, heartbeats: {}, workDir: '/tmp/ar-devops-test' } as unknown as BridgeToolContext
     const fullTools = createBridgeTools(toolCtx)
-    expect(fullTools).toHaveLength(72)
+    expect(fullTools).toHaveLength(74)
 
     const opsTools = createBridgeTools(toolCtx, { profile: 'ops' })
     const opsNames = new Set(opsTools.map((t) => t.name))

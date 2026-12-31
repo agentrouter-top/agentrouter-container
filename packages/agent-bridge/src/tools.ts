@@ -1,4 +1,4 @@
-// The 72 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
+// The 74 MCP tools exposed by `@agentrouter-top/agent-bridge` for any local AI Agent
 // (Antigravity, Claude Code, Codex, Cursor, OpenClaw).
 // Strictly generic Product 1 primitives — Cloud-First direct space access + works with ANY Business Container consumer app.
 //
@@ -79,7 +79,7 @@ export interface CreateBridgeToolsOptions {
   profile?: BridgeToolProfile | string | null
 }
 
-export const BRIDGE_MCP_TOOL_COUNT = 72
+export const BRIDGE_MCP_TOOL_COUNT = 74
 
 export function createBridgeTools(
   ctx: BridgeToolContext,
