@@ -2,6 +2,7 @@
 // Wires Whole-Chat-Area Drag & Drop Direct Intake and Right-Mid Personalization Drawer into `v6-shell`.
 
 import { createChatDropIntakeController } from './chat-drop-intake.js'
+import { createPendingBellController } from './pending-bell.js'
 import { createPersonalizationDrawerController } from './personalization-drawer.js'
 
 export function createV6StageAddons({
@@ -12,6 +13,8 @@ export function createV6StageAddons({
   ctx = {},
   opts = {},
   getActiveView = () => 'chat',
+  onSelectProject = null,
+  onSetChatView = null,
   onSync = null,
 } = {}) {
   const chatDropIntake = createChatDropIntakeController({
@@ -40,12 +43,28 @@ export function createV6StageAddons({
     },
   })
 
+  const isBrowserRuntime = !opts.doc && typeof window !== 'undefined' && typeof fetch === 'function'
+  const pendingBellCtrl = createPendingBellController({
+    doc,
+    win,
+    fetchPendingFn: opts.fetchPendingDecisionsFn || null,
+    autoFetch:
+      opts.autoFetchPendingDecisions !== undefined
+        ? Boolean(opts.autoFetchPendingDecisions)
+        : Boolean(opts.fetchPendingDecisionsFn || isBrowserRuntime),
+    onSelectProject,
+    onSetChatView,
+    onSync,
+  })
+
   function mount() {
     chatDropIntake.mount()
     personalizationCtrl.mount()
+    pendingBellCtrl.mount()
   }
 
   function destroy() {
+    pendingBellCtrl.destroy()
     chatDropIntake.destroy()
     personalizationCtrl.destroy()
   }
@@ -57,5 +76,7 @@ export function createV6StageAddons({
     closePersonalization: () => personalizationCtrl.closeDrawer(),
     getPersonalizationOpen: () => personalizationCtrl.isOpen(),
     getChatDropIntake: () => chatDropIntake,
+    refreshPendingDecisions: (o) => pendingBellCtrl.refresh(o),
+    jumpToPendingDecision: (item) => pendingBellCtrl.jumpToDecision(item),
   }
 }

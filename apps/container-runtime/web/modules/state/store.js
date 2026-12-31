@@ -118,6 +118,7 @@ export const state = {
   backgroundTasks: [], // Array<{ taskId, primitive: 'swarm'|'teamwork'|'agent'|'cron', name, model, actionVerb, state, startedAt, updatedAt, clickable, swarm? }>
   swarmBoardState: null,
   crossProjectNotifications: [],
+  pendingDecisions: null, // null before fetch (fallback-derived from open cards in state.events), or Array<{ cardId, projectId, projectTitle, cardType, title, summary, seq, createdAt }>
 }
 
 export const NON_CHAT_EVENT_KINDS = new Set([

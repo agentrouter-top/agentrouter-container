@@ -265,6 +265,20 @@ export async function fetchFileText(projectId, fileId, opts = {}) {
   return new TextDecoder('utf-8').decode(buf)
 }
 
+export async function fetchProjectFileLines(
+  projectId,
+  fileId,
+  { startLine, endLine, headerLine } = {},
+) {
+  const qs = new URLSearchParams()
+  if (startLine !== undefined && startLine !== null) qs.set('startLine', String(startLine))
+  if (endLine !== undefined && endLine !== null) qs.set('endLine', String(endLine))
+  if (headerLine !== undefined && headerLine !== null) qs.set('headerLine', String(headerLine))
+  return apiFetch(
+    `/api/container/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/lines?${qs.toString()}`,
+  )
+}
+
 // ---- Project Annotations & Working-Draft Persistence ----
 
 export async function listAnnotations(projectId, { targetId, status, batchId } = {}) {

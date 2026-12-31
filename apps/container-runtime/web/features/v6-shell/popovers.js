@@ -4,8 +4,12 @@ import { getChatProjectId, getPreviewFiles, getPreviewProjectId, state } from '.
 import { h, resolveDoc, resolveWin } from '../v5-shell/dom-utils.js'
 import { getActiveEngineeringRepos } from '../v5-shell/space-filter.js'
 import { createV6AssistantBadge, createV6Icon, listVisibleV6Files, v6Btn } from './icons.js'
+import { buildPendingPopoverNodes, resolvePendingDecisions } from './pending-bell.js'
 
-export function createV6PopoversController({ doc = null, win = null, onMain = null, onProj = null, onNew = null, onFile = null, onSwarm = null } = {}) {
+export function createV6PopoversController({
+  doc = null, win = null, storageOverride = undefined,
+  onMain = null, onProj = null, onNew = null, onFile = null, onSwarm = null, onPendingDecision = null,
+} = {}) {
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
   let openType = ''
@@ -78,6 +82,18 @@ export function createV6PopoversController({ doc = null, win = null, onMain = nu
       for (const n of (state.crossProjectNotifications || []).filter((x) => x && !x.read).slice(0, 5)) {
         nodes.push(row(d, [h('span', { class: 'v6-live-dot' }, [], d), h('span', { class: 'v6-nav-label', text: n.summary || n.projectTitle || '空间更新' }, [], d)], () => void onProj?.(n.projectId)))
       }
+    } else if (type === 'pending') {
+      nodes.push(
+        ...buildPendingPopoverNodes({
+          doc: d,
+          items: resolvePendingDecisions(state),
+          storageOverride,
+          onSelectDecision: (item) => {
+            close()
+            void onPendingDecision?.(item)
+          },
+        }),
+      )
     } else if (type === 'files') {
       const files = listVisibleV6Files(getPreviewFiles())
       const fid = state.activePreviewFile?.id || state.activeCanvasFileId || ''

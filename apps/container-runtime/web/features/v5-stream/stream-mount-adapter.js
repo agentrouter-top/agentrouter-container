@@ -10,6 +10,7 @@ import { createSseWhisperBar } from './sse-whisper-bar.js'
 import { MANUAL_RELEASE_WAIT_TEXT } from './stream-turn-state.js'
 
 export function createStreamCoreSurfaces({
+  root,
   sseMount,
   streamMount,
   layer2Mount,
@@ -17,6 +18,7 @@ export function createStreamCoreSurfaces({
   win,
   storageOverride,
   fetchImpl,
+  fetchFileLines,
   onShowToast,
   nowFn,
   onReloadForUpdate,
@@ -54,9 +56,12 @@ export function createStreamCoreSurfaces({
   const s2dStream = streamMount
     ? createS2dStream({
         mountEl: streamMount,
+        offscreenHostEl: root || null,
         doc,
         win,
         fetchImpl,
+        fetchFileLines,
+        storageOverride,
         onShowToast,
         nowFn,
         sanitizeAgentText: (raw) =>

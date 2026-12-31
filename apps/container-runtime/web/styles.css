@@ -106,4 +106,5 @@
 @import './styles/features/v5-shell/v6-personalization.css';
 @import './styles/features/v5-shell/v6-drop-intake.css';
 @import './styles/features/v6-mobile/personalization.css';
+@import './styles/features/v5-stream/d230-stream-tools.css';
 @import './styles/viewers/ops-canvas/miniprogram-ops.css';

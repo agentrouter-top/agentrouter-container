@@ -81,6 +81,8 @@ import {
   SPACE_SCOPES,
   SUPPLY_OPS_RECIPE_V1,
   SafeRelativePathSchema,
+  SourceCitationSchema,
+  TextEventBodySchema,
   SharedSpaceScopeSchema,
   SharedSpacesSnapshotSchema,
   SignalEnvelopeSchema,
@@ -2130,5 +2132,59 @@ describe('container-protocol Campaign C M1: cliStreamProfile, subagent_tree, ful
       versionMode: 'draft',
     })
     expect(uploadMeta.versionMode).toBe('draft')
+  })
+
+  it('validates SourceCitationSchema line bounds and TextEventBodySchema optional citations array', () => {
+    const validCite = SourceCitationSchema.parse({
+      id: 'cit_1',
+      fileId: 'fil_budget_csv',
+      filename: '报价明细.csv',
+      startLine: 12,
+      endLine: 15,
+      headerLine: 1,
+      excerpt: '机柜液冷模块,540000',
+      label: '报价明细 · 第 12–15 行',
+    })
+    expect(validCite).toMatchObject({
+      id: 'cit_1',
+      fileId: 'fil_budget_csv',
+      startLine: 12,
+      endLine: 15,
+      headerLine: 1,
+    })
+
+    // Single-line citation (startLine === endLine) is valid
+    expect(
+      SourceCitationSchema.safeParse({ fileId: 'fil_md_1', startLine: 8, endLine: 8 }).success,
+    ).toBe(true)
+
+    // Invalid ranges: endLine < startLine, non-positive lines, empty fileId
+    expect(
+      SourceCitationSchema.safeParse({ fileId: 'fil_1', startLine: 10, endLine: 9 }).success,
+    ).toBe(false)
+    expect(
+      SourceCitationSchema.safeParse({ fileId: 'fil_1', startLine: 0, endLine: 3 }).success,
+    ).toBe(false)
+    expect(
+      SourceCitationSchema.safeParse({ fileId: '   ', startLine: 1, endLine: 2 }).success,
+    ).toBe(false)
+
+    // TextEventBodySchema accepts citations cleanly and rejects > 32 items
+    const textWithCitations = TextEventBodySchema.parse({
+      kind: 'text',
+      body: '预算总额已按最新口径核对完毕。',
+      citations: [validCite],
+    })
+    expect(textWithCitations.citations).toHaveLength(1)
+    expect(textWithCitations.citations?.[0]?.fileId).toBe('fil_budget_csv')
+
+    const tooMany = Array.from({ length: 33 }, (_, i) => ({
+      fileId: `fil_${i}`,
+      startLine: 1,
+      endLine: 2,
+    }))
+    expect(
+      TextEventBodySchema.safeParse({ kind: 'text', body: 'too many', citations: tooMany }).success,
+    ).toBe(false)
   })
 })

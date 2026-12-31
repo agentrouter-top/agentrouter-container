@@ -83,6 +83,7 @@ export function createV5StreamDock({
   onReloadForUpdate = null,
   onShowToast = null,
   fetchImpl = null,
+  fetchFileLines = null,
   getIsSending = () => false,
   getFailedMessages = () => [],
   nowFn = () => Date.now(),
@@ -166,7 +167,7 @@ export function createV5StreamDock({
   })
 
   const { sseBar, s2dStream, heartbeat, manualReleaseWhisperEl } = createStreamCoreSurfaces({
-    sseMount, streamMount, layer2Mount, doc: d, win, storageOverride, fetchImpl,
+    root, sseMount, streamMount, layer2Mount, doc: d, win, storageOverride, fetchImpl, fetchFileLines,
     onShowToast, nowFn, onReloadForUpdate, recoveredCollapseMs, brailleTickMs, tipRotateMs,
     emitCanvasFocus: a3Sync.emitCanvasFocus,
     emitOpenFileDrawer: a3Sync.emitOpenFileDrawer,

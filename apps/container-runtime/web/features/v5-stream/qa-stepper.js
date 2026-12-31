@@ -139,14 +139,16 @@ export function extractQaStepperSpec(evt, sanitize = sanitizeActivityText, fallb
     title,
     desc,
     submitLabel: localizeQaSubmitLabel(card.submitLabel),
+    confirmBeforeSubmit: Boolean(card.confirmBeforeSubmit === true || card.requireConfirm === true),
     questions,
     items: [],
   }
 }
 
-export function createInitialQaState(spec) {
+export function createInitialQaState(spec, savedDraft = null) {
   const answers = new Map()
-  for (const q of spec.questions || []) {
+  const questions = spec.questions || []
+  for (const q of questions) {
     const selectedValues = []
     let customText = ''
     if (q.defaultValue !== undefined && q.defaultValue !== null) {
@@ -164,8 +166,39 @@ export function createInitialQaState(spec) {
     }
     answers.set(q.id, { selectedValues, customText })
   }
+
+  let currentIdx = 0
+  let layoutMode = 'step'
+  if (savedDraft && typeof savedDraft === 'object') {
+    const maxIdx = Math.max(0, questions.length - 1)
+    const rawIdx = Number(savedDraft.currentIdx)
+    if (Number.isFinite(rawIdx) && rawIdx >= 0) {
+      currentIdx = Math.min(maxIdx, Math.floor(rawIdx))
+    }
+    if (savedDraft.layoutMode === 'all' && questions.length > 1) {
+      layoutMode = 'all'
+    }
+    const rawSavedAnswers =
+      savedDraft.answers instanceof Map
+        ? Object.fromEntries(savedDraft.answers.entries())
+        : savedDraft.answers && typeof savedDraft.answers === 'object'
+          ? savedDraft.answers
+          : null
+    if (rawSavedAnswers) {
+      for (const q of questions) {
+        const restored = rawSavedAnswers[q.id]
+        if (!restored || typeof restored !== 'object') continue
+        answers.set(q.id, {
+          selectedValues: Array.isArray(restored.selectedValues) ? [...restored.selectedValues] : [],
+          customText: typeof restored.customText === 'string' ? restored.customText : '',
+        })
+      }
+    }
+  }
+
   return {
-    currentIdx: 0,
+    currentIdx,
+    layoutMode,
     answers,
     submitting: false,
     errorText: '',
@@ -295,112 +328,46 @@ export function resolveQaConfirmedLabel(spec, responsePayload, localChosenLabel)
   return spec.title || '已提交回答'
 }
 
-/**
- * Render or update an Antigravity-style `问题 1 / N` interactive Q&A stepper card.
- */
-export function renderQaStepperElement({
-  doc,
-  existingEl,
-  spec,
+function buildAllAnswersSig(spec, stepState) {
+  return (spec.questions || [])
+    .map((q) => {
+      const s = getAnswerSlot(stepState, q)
+      return `${q.id}=${JSON.stringify(s.selectedValues)}:${s.customText}`
+    })
+    .join('|')
+}
+
+function buildQuestionControls({
+  d,
+  q,
+  slot,
   stepState,
-  isResponded,
-  confirmedLabel,
-  onSubmitPayload,
+  total,
+  isLast,
+  safeIdx,
+  isAllMode,
+  confirmBeforeSubmit,
+  wrap,
+  computeRenderSig,
+  submitNow,
   onRerender,
+  onDraftChange,
 }) {
-  const d = getDocument(doc)
-  const wrap = existingEl || createEl(d, 'div', '')
-  const total = spec.questions.length
-
-  if (isResponded) {
-    const doneSig = `qa:confirmed:${confirmedLabel || ''}`
-    if (wrap.dataset.decisionSig === doneSig) return wrap
-    wrap.dataset.decisionSig = doneSig
-    wrap.dataset.decisionState = 'confirmed'
-    wrap.dataset.cardId = spec.cardId
-    wrap.className = 'v5-decision-confirmed'
-    const mark = createEl(d, 'span', 'v5-dec-ok-mark', '✓')
-    mark.setAttribute('aria-hidden', 'true')
-    const txt = createEl(d, 'span', 'v5-dec-ok-txt', `已确认：${confirmedLabel}`)
-    wrap.replaceChildren(mark, txt)
-    return wrap
-  }
-
-  const safeIdx = Math.max(0, Math.min(total - 1, stepState.currentIdx || 0))
-  stepState.currentIdx = safeIdx
-  const q = spec.questions[safeIdx]
-  const slot = getAnswerSlot(stepState, q)
   const isMulti = q.type === 'multiselect'
   const hasOptions = q.options.length > 0
-  const isLast = safeIdx === total - 1
+  const nodes = []
 
-  const renderSig = `qa:open:${spec.cardId}:${safeIdx}:${total}:${stepState.submitting ? '1' : '0'}:${stepState.errorText || ''}:${JSON.stringify(slot.selectedValues)}:${slot.customText}`
-  if (wrap.dataset.decisionSig === renderSig) {
-    return wrap
-  }
-
-  wrap.className = `v5-qa-stepper${stepState.submitting ? ' is-submitting' : ''}`
-  wrap.dataset.decisionSig = renderSig
-  wrap.dataset.decisionState = 'open'
-  wrap.dataset.cardId = spec.cardId
-  wrap.dataset.qaStep = String(safeIdx + 1)
-  wrap.dataset.qaTotal = String(total)
-
-  const submitNow = () => {
-    if (stepState.submitting) return
-    for (let i = 0; i < total; i += 1) {
-      const reqQ = spec.questions[i]
-      if (reqQ.required && !isQuestionAnswered(reqQ, stepState)) {
-        stepState.currentIdx = i
-        stepState.errorText = '请先完成本题后再提交'
-        onRerender?.()
-        return
-      }
-    }
-    stepState.errorText = ''
-    stepState.submitting = true
-    onRerender?.()
-    const { payload, confirmedLabel: nextConfirmed } = buildQaStepperSubmission(spec, stepState)
-    Promise.resolve(onSubmitPayload?.(spec.cardId, payload, nextConfirmed))
-      .then(() => {
-        stepState.submitting = false
-      })
-      .catch((err) => {
-        stepState.submitting = false
-        stepState.errorText = err?.message || '提交失败，请重试'
-        onRerender?.()
-      })
-  }
-
-  // 1. Header eyebrow: `问题 1 / N` mono badge + calm card title (NEVER `下一步建议`)
-  const head = createEl(d, 'div', 'v5-qa-head')
-  const badge = createEl(d, 'span', 'v5-qa-badge', `问题 ${safeIdx + 1} / ${total}`)
-  const titleEl = createEl(d, 'span', 'v5-qa-card-title', spec.title)
-  head.append(badge, titleEl)
-
-  const kids = [head]
-  if (spec.desc && safeIdx === 0) {
-    kids.push(createEl(d, 'div', 'v5-qa-card-desc', spec.desc))
-  }
-
-  // 2. Question prompt + mode label
   const qRow = createEl(d, 'div', 'v5-qa-question')
-  const qText = createEl(
-    d,
-    'div',
-    'v5-qa-q-text',
-    `${q.label}${q.required ? ' *' : ''}`,
-  )
+  const qText = createEl(d, 'div', 'v5-qa-q-text', `${q.label}${q.required ? ' *' : ''}`)
   const modeLabel = hasOptions ? (isMulti ? '多选' : '单选') : '填写'
   const qMode = createEl(d, 'span', 'v5-qa-q-mode', modeLabel)
   qRow.append(qText, qMode)
-  kids.push(qRow)
+  nodes.push(qRow)
 
   if (q.helpText) {
-    kids.push(createEl(d, 'div', 'v5-qa-hint', q.helpText))
+    nodes.push(createEl(d, 'div', 'v5-qa-hint', q.helpText))
   }
 
-  // 3. Option rows (single-select & multi-select)
   if (hasOptions) {
     const optList = createEl(d, 'div', 'v5-qa-options')
     q.options.forEach((opt, optIdx) => {
@@ -413,6 +380,7 @@ export function renderQaStepperElement({
       btn.type = 'button'
       btn.disabled = stepState.submitting
       btn.dataset.qaOptionValue = String(opt.value)
+      btn.dataset.qaFieldId = q.id
       btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false')
 
       const main = createEl(d, 'span', 'v5-qa-opt-main')
@@ -431,6 +399,7 @@ export function renderQaStepperElement({
         `v5-qa-opt-check${isMulti ? ' is-box' : ''}`,
         isSelected ? '✓' : '',
       )
+      indicator.dataset.choiceIndicator = isMulti ? 'box' : 'circle'
       indicator.setAttribute('aria-hidden', 'true')
 
       btn.append(main, indicator)
@@ -444,24 +413,25 @@ export function renderQaStepperElement({
           } else {
             slot.selectedValues.push(opt.value)
           }
+          onDraftChange?.(stepState)
           onRerender?.()
           return
         }
 
         slot.selectedValues = [opt.value]
-        // On a 1-question single-select card, clicking an option cleanly submits immediately!
-        if (total === 1) {
+        // Preserve existing 1-question single-select instant submit unless confirmBeforeSubmit is required
+        if (total === 1 && !confirmBeforeSubmit && !isAllMode) {
           submitNow()
           return
         }
+        onDraftChange?.(stepState)
         onRerender?.()
       })
       optList.appendChild(btn)
     })
-    kids.push(optList)
+    nodes.push(optList)
   }
 
-  // 4. Clean inline input: always available (`其他 / 补充说明` for option questions, or main input for text/number/date/textarea)
   const otherWrap = createEl(d, 'div', 'v5-qa-other')
   const useTextarea = !hasOptions && q.type === 'textarea'
   const inputEl = createEl(d, useTextarea ? 'textarea' : 'input', 'v5-qa-other-input')
@@ -485,16 +455,19 @@ export function renderQaStepperElement({
   inputEl.addEventListener('input', () => {
     slot.customText = String(inputEl.value || '')
     stepState.errorText = ''
-    wrap.dataset.decisionSig = `qa:open:${spec.cardId}:${safeIdx}:${total}:${stepState.submitting ? '1' : '0'}:${stepState.errorText || ''}:${JSON.stringify(slot.selectedValues)}:${slot.customText}`
+    wrap.dataset.decisionSig = computeRenderSig()
+    onDraftChange?.(stepState)
   })
   if (!useTextarea) {
     inputEl.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter') return
       e.preventDefault()
       slot.customText = String(inputEl.value || '')
-      if (!isLast) {
+      onDraftChange?.(stepState)
+      if (!isAllMode && !isLast) {
         stepState.currentIdx = Math.min(total - 1, safeIdx + 1)
         stepState.errorText = ''
+        onDraftChange?.(stepState)
         onRerender?.()
       } else {
         submitNow()
@@ -502,72 +475,206 @@ export function renderQaStepperElement({
     })
   }
   otherWrap.appendChild(inputEl)
-  kids.push(otherWrap)
+  nodes.push(otherWrap)
+  return nodes
+}
 
-  // 5. Validation error (inline, zero blocking modal)
+/**
+ * Render or update an Antigravity-style `问题 1 / N` interactive Q&A stepper card
+ * with optional `逐项回答` / `一页确认` shared-draft toggle and cross-space draft persistence.
+ */
+export function renderQaStepperElement({
+  doc,
+  existingEl,
+  spec,
+  stepState,
+  isResponded,
+  confirmedLabel,
+  onSubmitPayload,
+  onRerender,
+  onDraftChange = null,
+}) {
+  const d = getDocument(doc)
+  const wrap = existingEl || createEl(d, 'div', '')
+  const total = spec.questions.length
+
+  if (isResponded) {
+    const doneSig = `qa:confirmed:${confirmedLabel || ''}`
+    if (wrap.dataset.decisionSig === doneSig) return wrap
+    wrap.dataset.decisionSig = doneSig
+    wrap.dataset.decisionState = 'confirmed'
+    wrap.dataset.cardId = spec.cardId
+    wrap.className = 'v5-decision-confirmed'
+    const mark = createEl(d, 'span', 'v5-dec-ok-mark', '✓')
+    mark.setAttribute('aria-hidden', 'true')
+    const txt = createEl(d, 'span', 'v5-dec-ok-txt', `已确认：${confirmedLabel}`)
+    wrap.replaceChildren(mark, txt)
+    return wrap
+  }
+
+  const safeIdx = Math.max(0, Math.min(total - 1, stepState.currentIdx || 0))
+  stepState.currentIdx = safeIdx
+  const layoutMode = total > 1 && stepState.layoutMode === 'all' ? 'all' : 'step'
+  stepState.layoutMode = layoutMode
+  const isAllMode = layoutMode === 'all'
+  const q = spec.questions[safeIdx]
+  const slot = getAnswerSlot(stepState, q)
+  const isLast = safeIdx === total - 1
+
+  const computeRenderSig = () =>
+    `qa:open:${spec.cardId}:${layoutMode}:${safeIdx}:${total}:${stepState.submitting ? '1' : '0'}:${stepState.errorText || ''}:${buildAllAnswersSig(spec, stepState)}`
+  const renderSig = computeRenderSig()
+  if (wrap.dataset.decisionSig === renderSig) {
+    return wrap
+  }
+
+  wrap.className = `v5-qa-stepper${stepState.submitting ? ' is-submitting' : ''}${isAllMode ? ' is-all-mode' : ''}`
+  wrap.dataset.decisionSig = renderSig
+  wrap.dataset.decisionState = 'open'
+  wrap.dataset.cardId = spec.cardId
+  wrap.dataset.qaStep = String(safeIdx + 1)
+  wrap.dataset.qaTotal = String(total)
+  wrap.dataset.qaLayoutMode = layoutMode
+  wrap.dataset.choiceSemantics = 'confirm'
+
+  const submitNow = () => {
+    if (stepState.submitting) return
+    for (let i = 0; i < total; i += 1) {
+      const reqQ = spec.questions[i]
+      if (reqQ.required && !isQuestionAnswered(reqQ, stepState)) {
+        if (!isAllMode) stepState.currentIdx = i
+        stepState.errorText = isAllMode
+          ? `请先完成第 ${i + 1} 题「${reqQ.label}」后再提交`
+          : '请先完成本题后再提交'
+        onRerender?.()
+        return
+      }
+    }
+    stepState.errorText = ''
+    stepState.submitting = true
+    onRerender?.()
+    const { payload, confirmedLabel: nextConfirmed } = buildQaStepperSubmission(spec, stepState)
+    Promise.resolve(onSubmitPayload?.(spec.cardId, payload, nextConfirmed))
+      .then(() => {
+        stepState.submitting = false
+      })
+      .catch((err) => {
+        stepState.submitting = false
+        stepState.errorText = err?.message || '提交失败，请重试'
+        onRerender?.()
+      })
+  }
+
+  // 1. Header eyebrow: `问题 1 / N` (or `共 N 题`) + calm card title + segmented layout toggle (`逐项回答` / `一页确认`)
+  const head = createEl(d, 'div', 'v5-qa-head')
+  const headLeft = createEl(d, 'div', 'v5-qa-head-left')
+  const badge = createEl(
+    d,
+    'span',
+    'v5-qa-badge',
+    isAllMode ? `共 ${total} 题` : `问题 ${safeIdx + 1} / ${total}`,
+  )
+  const titleEl = createEl(d, 'span', 'v5-qa-card-title', spec.title)
+  headLeft.append(badge, titleEl)
+  head.appendChild(headLeft)
+
+  if (total > 1) {
+    const toggleWrap = createEl(d, 'div', 'v5-qa-layout-toggle')
+    toggleWrap.setAttribute('role', 'group')
+    toggleWrap.setAttribute('aria-label', '填写视图切换')
+    for (const [modeKey, modeTxt] of [
+      ['step', '逐项回答'],
+      ['all', '一页确认'],
+    ]) {
+      const isActive = layoutMode === modeKey
+      const modeBtn = createEl(
+        d,
+        'button',
+        `v5-qa-layout-btn${isActive ? ' is-active' : ''}`,
+        modeTxt,
+      )
+      modeBtn.type = 'button'
+      modeBtn.disabled = stepState.submitting
+      modeBtn.dataset.qaLayout = modeKey
+      modeBtn.setAttribute('aria-pressed', isActive ? 'true' : 'false')
+      modeBtn.addEventListener('click', () => {
+        if (stepState.submitting || stepState.layoutMode === modeKey) return
+        stepState.layoutMode = modeKey
+        stepState.errorText = ''
+        onDraftChange?.(stepState)
+        onRerender?.()
+      })
+      toggleWrap.appendChild(modeBtn)
+    }
+    head.appendChild(toggleWrap)
+  }
+
+  const kids = [head]
+  if (spec.desc && (isAllMode || safeIdx === 0)) {
+    kids.push(createEl(d, 'div', 'v5-qa-card-desc', spec.desc))
+  }
+
+  if (isAllMode) {
+    const allList = createEl(d, 'div', 'v5-qa-all-list')
+    spec.questions.forEach((itemQ, idx) => {
+      const itemWrap = createEl(d, 'div', 'v5-qa-all-item')
+      itemWrap.dataset.qaFieldIdx = String(idx)
+      itemWrap.appendChild(createEl(d, 'div', 'v5-qa-all-num', `问题 ${idx + 1} / ${total}`))
+      const controls = buildQuestionControls({
+        d,
+        q: itemQ,
+        slot: getAnswerSlot(stepState, itemQ),
+        stepState,
+        total,
+        isLast: idx === total - 1,
+        safeIdx: idx,
+        isAllMode: true,
+        confirmBeforeSubmit: Boolean(spec.confirmBeforeSubmit),
+        wrap,
+        computeRenderSig,
+        submitNow,
+        onRerender,
+        onDraftChange,
+      })
+      itemWrap.append(...controls)
+      allList.appendChild(itemWrap)
+    })
+    kids.push(allList)
+  } else {
+    const controls = buildQuestionControls({
+      d,
+      q,
+      slot,
+      stepState,
+      total,
+      isLast,
+      safeIdx,
+      isAllMode: false,
+      confirmBeforeSubmit: Boolean(spec.confirmBeforeSubmit),
+      wrap,
+      computeRenderSig,
+      submitNow,
+      onRerender,
+      onDraftChange,
+    })
+    kids.push(...controls)
+  }
+
+  // Validation error (inline, zero blocking modal)
   if (stepState.errorText) {
     kids.push(createEl(d, 'div', 'v5-qa-error', stepState.errorText))
   }
 
-  // 6. Stepper footer controls: `[← 上一题]` · step dots · `[下一题 →]` / `[提交回答]`
+  // Footer controls
   const footer = createEl(d, 'div', 'v5-qa-footer')
-
-  const footLeft = createEl(d, 'div', 'v5-qa-foot-left')
-  if (safeIdx > 0) {
-    const prevBtn = createEl(d, 'button', 'v5-qa-btn-prev', '← 上一题')
-    prevBtn.type = 'button'
-    prevBtn.disabled = stepState.submitting
-    prevBtn.dataset.qaAction = 'prev'
-    prevBtn.addEventListener('click', () => {
-      if (stepState.submitting) return
-      stepState.currentIdx = Math.max(0, safeIdx - 1)
-      stepState.errorText = ''
-      onRerender?.()
-    })
-    footLeft.appendChild(prevBtn)
-  }
-
-  const dotsWrap = createEl(d, 'div', 'v5-qa-dots')
-  if (total > 1) {
-    for (let i = 0; i < total; i += 1) {
-      const dotBtn = createEl(
-        d,
-        'button',
-        `v5-qa-dot${i === safeIdx ? ' is-active' : ''}${isQuestionAnswered(spec.questions[i], stepState) ? ' is-answered' : ''}`,
-      )
-      dotBtn.type = 'button'
-      dotBtn.disabled = stepState.submitting
-      dotBtn.dataset.qaDotIdx = String(i)
-      dotBtn.setAttribute('aria-label', `第 ${i + 1} 题`)
-      dotBtn.addEventListener('click', () => {
-        if (stepState.submitting) return
-        stepState.currentIdx = i
-        stepState.errorText = ''
-        onRerender?.()
-      })
-      dotsWrap.appendChild(dotBtn)
-    }
-  }
-
-  const footRight = createEl(d, 'div', 'v5-qa-foot-right')
-  if (!isLast) {
-    const nextBtn = createEl(d, 'button', 'v5-qa-btn-next', '下一题 →')
-    nextBtn.type = 'button'
-    nextBtn.disabled = stepState.submitting
-    nextBtn.dataset.qaAction = 'next'
-    nextBtn.addEventListener('click', () => {
-      if (stepState.submitting) return
-      if (q.required && !isQuestionAnswered(q, stepState)) {
-        stepState.errorText = '请先完成本题后再继续'
-        onRerender?.()
-        return
-      }
-      stepState.currentIdx = Math.min(total - 1, safeIdx + 1)
-      stepState.errorText = ''
-      onRerender?.()
-    })
-    footRight.appendChild(nextBtn)
-  } else {
+  if (isAllMode) {
+    const answeredCount = spec.questions.filter((itemQ) => isQuestionAnswered(itemQ, stepState)).length
+    const progressEl = createEl(
+      d,
+      'span',
+      'v5-qa-all-progress',
+      `已填写 ${answeredCount} / ${total} 题`,
+    )
     const submitBtn = createEl(
       d,
       'button',
@@ -577,15 +684,84 @@ export function renderQaStepperElement({
     submitBtn.type = 'button'
     submitBtn.disabled = stepState.submitting
     submitBtn.dataset.qaAction = 'submit'
-    submitBtn.addEventListener('click', () => {
-      submitNow()
-    })
-    footRight.appendChild(submitBtn)
+    submitBtn.addEventListener('click', () => submitNow())
+    footer.append(progressEl, submitBtn)
+  } else {
+    const footLeft = createEl(d, 'div', 'v5-qa-foot-left')
+    if (safeIdx > 0) {
+      const prevBtn = createEl(d, 'button', 'v5-qa-btn-prev', '← 上一题')
+      prevBtn.type = 'button'
+      prevBtn.disabled = stepState.submitting
+      prevBtn.dataset.qaAction = 'prev'
+      prevBtn.addEventListener('click', () => {
+        if (stepState.submitting) return
+        stepState.currentIdx = Math.max(0, safeIdx - 1)
+        stepState.errorText = ''
+        onDraftChange?.(stepState)
+        onRerender?.()
+      })
+      footLeft.appendChild(prevBtn)
+    }
+
+    const dotsWrap = createEl(d, 'div', 'v5-qa-dots')
+    if (total > 1) {
+      for (let i = 0; i < total; i += 1) {
+        const dotBtn = createEl(
+          d,
+          'button',
+          `v5-qa-dot${i === safeIdx ? ' is-active' : ''}${isQuestionAnswered(spec.questions[i], stepState) ? ' is-answered' : ''}`,
+        )
+        dotBtn.type = 'button'
+        dotBtn.disabled = stepState.submitting
+        dotBtn.dataset.qaDotIdx = String(i)
+        dotBtn.setAttribute('aria-label', `第 ${i + 1} 题`)
+        dotBtn.addEventListener('click', () => {
+          if (stepState.submitting) return
+          stepState.currentIdx = i
+          stepState.errorText = ''
+          onDraftChange?.(stepState)
+          onRerender?.()
+        })
+        dotsWrap.appendChild(dotBtn)
+      }
+    }
+
+    const footRight = createEl(d, 'div', 'v5-qa-foot-right')
+    if (!isLast) {
+      const nextBtn = createEl(d, 'button', 'v5-qa-btn-next', '下一题 →')
+      nextBtn.type = 'button'
+      nextBtn.disabled = stepState.submitting
+      nextBtn.dataset.qaAction = 'next'
+      nextBtn.addEventListener('click', () => {
+        if (stepState.submitting) return
+        if (q.required && !isQuestionAnswered(q, stepState)) {
+          stepState.errorText = '请先完成本题后再继续'
+          onRerender?.()
+          return
+        }
+        stepState.currentIdx = Math.min(total - 1, safeIdx + 1)
+        stepState.errorText = ''
+        onDraftChange?.(stepState)
+        onRerender?.()
+      })
+      footRight.appendChild(nextBtn)
+    } else {
+      const submitBtn = createEl(
+        d,
+        'button',
+        'v5-qa-btn-submit',
+        stepState.submitting ? '提交中…' : spec.submitLabel,
+      )
+      submitBtn.type = 'button'
+      submitBtn.disabled = stepState.submitting
+      submitBtn.dataset.qaAction = 'submit'
+      submitBtn.addEventListener('click', () => submitNow())
+      footRight.appendChild(submitBtn)
+    }
+    footer.append(footLeft, dotsWrap, footRight)
   }
 
-  footer.append(footLeft, dotsWrap, footRight)
   kids.push(footer)
-
   wrap.replaceChildren(...kids)
   return wrap
 }

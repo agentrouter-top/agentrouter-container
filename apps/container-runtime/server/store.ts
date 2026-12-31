@@ -134,6 +134,7 @@ export class ContainerStore {
   private readonly annotationsDomain: AnnotationsDomain
   private readonly sandboxFilesDomain: SandboxFilesDomain
   private readonly cloudTextDomain: CloudTextDomain
+  readonly cloudText: CloudTextDomain
   private readonly masterDocDomain: MasterDocCompilerDomain
   private readonly sharedSpacesDomain: SharedSpacesDomain
   readonly treeCrud: TreeCrudDomain
@@ -414,6 +415,7 @@ export class ContainerStore {
     this.annotationsDomain = new AnnotationsDomain(ctx)
     this.sandboxFilesDomain = new SandboxFilesDomain(ctx)
     this.cloudTextDomain = new CloudTextDomain(ctx)
+    this.cloudText = this.cloudTextDomain
     this.masterDocDomain = new MasterDocCompilerDomain(ctx)
     this.sharedSpacesDomain = new SharedSpacesDomain(ctx)
     this.treeCrud = new TreeCrudDomain(ctx)
@@ -705,6 +707,7 @@ export class ContainerStore {
 
   // ---- Projects, Events, Cards, Lifecycle & Annotations Facade ------------------------------------------
   listProjectsBySubject: ProjectsDomain['listProjectsBySubject'] = (...a) => this.projectsDomain.listProjectsBySubject(...a)
+  listCustomerPendingDecisions: ProjectsDomain['listCustomerPendingDecisions'] = (...a) => this.projectsDomain.listCustomerPendingDecisions(...a)
   listProjectsForAccess: ProjectsDomain['listProjectsForAccess'] = (...a) => this.projectsDomain.listProjectsForAccess(...a)
   getProjectQuotaForAccess: ProjectsDomain['getProjectQuotaForAccess'] = (...a) => this.projectsDomain.getProjectQuotaForAccess(...a)
   archiveProject: ProjectsDomain['archiveProject'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.projectsDomain.archiveProject(...a))
