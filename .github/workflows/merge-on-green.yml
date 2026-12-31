@@ -1,0 +1,128 @@
+# Merge when green: aligned with agentrouter-top/agentteam-workspace/.github/workflows/merge-on-green-shared.yml
+# (workflows/v1.1.0). Kept self-contained here because agentrouter-container is a public repository and GitHub Actions
+# does not allow public repositories to call reusable workflows stored in private repositories (agentteam-workspace).
+#
+# A PR into `main` labelled `merge-on-green` (non-draft, same-repo) is squashed once both `check` (ci.yml) and
+# `ownership` (ownership.yml) have succeeded on its current head commit; the bot then closes its linked issues and
+# deletes the branch. A PR that changes .github/workflows cannot be merged by either token: merge it by hand once green.
+#
+# Runs on GitHub-hosted `ubuntu-latest` (free for public repos; never exposes self-hosted runners to a public repo).
+# Never checks out PR code. Merge token: org secrets MERGE_BOT_APP_ID / MERGE_BOT_APP_PRIVATE_KEY when present (so the
+# merge push triggers `ci` and `image` on `main`), falling back to GITHUB_TOKEN + workflow_dispatch of `image.yml`.
+# Off switch: remove the `merge-on-green` label from a PR, or `gh workflow disable merge-on-green`.
+name: merge-on-green
+on:
+  workflow_run:
+    workflows: [ci, ownership]
+    types: [completed]
+  pull_request_target:
+    types: [labeled]
+    branches: [main]
+  # Backstop for a missed event.
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: write
+  # Closes the PR's linked issues after a merge (the App token does not auto-close on merge).
+  issues: write
+concurrency:
+  group: merge-on-green
+  cancel-in-progress: false
+jobs:
+  merge:
+    name: merge when green
+    if: >-
+      (github.event_name != 'pull_request_target' || github.event.label.name == 'merge-on-green') &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Merge bot App present?
+        id: has
+        env:
+          APP_ID: ${{ secrets.MERGE_BOT_APP_ID }}
+        run: |
+          if [ -n "$APP_ID" ]; then echo "app=true" >> "$GITHUB_OUTPUT"; else echo "no MERGE_BOT_APP_ID: merging with GITHUB_TOKEN"; fi
+      - name: Merge bot App token (contents and pull requests)
+        if: steps.has.outputs.app == 'true'
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.MERGE_BOT_APP_ID }}
+          private-key: ${{ secrets.MERGE_BOT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Merge labelled PRs whose required checks are green on their head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: main
+          REQUIRED: "check, ownership"
+          METHOD: squash
+          AFTER_MERGE: image.yml
+          BY_APP: ${{ steps.has.outputs.app }}
+        run: |
+          set -euo pipefail
+          case "$METHOD" in squash|merge|rebase) ;; *) echo "::error::method must be squash, merge or rebase"; exit 1;; esac
+          # Close the issues a merged PR links. Idempotent; never fails the merge.
+          close_linked() {
+            local n="$1" sha="$2" default pr issues num state
+            default=$(gh api "repos/$GH_REPO" --jq .default_branch) || return 1
+            pr=$(gh api graphql -F n="$n" -f o="${GH_REPO%%/*}" -f r="${GH_REPO##*/}" -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body closingIssuesReferences(first:20){nodes{number repository{nameWithOwner}}}}}}' \
+              --jq .data.repository.pullRequest) || return 1
+            issues=$(jq -r --arg repo "$GH_REPO" '.closingIssuesReferences.nodes[] | select(.repository.nameWithOwner == $repo) | .number' <<<"$pr")
+            if [ "$BASE" != "$default" ]; then
+              issues="$issues"$'\n'$(jq -r '(.body // "") | [scan("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s*:?\\s+#([0-9]+)\\b")[0]] | .[]' <<<"$pr")
+            fi
+            for num in $(printf '%s\n' $issues | sort -un); do
+              state=$(gh api "repos/$GH_REPO/issues/$num" --jq '[.state, ([.labels[].name] | join(","))] | join(" ")') || continue
+              case "$state" in open*) ;; *) continue;; esac
+              case ",${state#open }," in *,keep-open,*) echo "#$num has keep-open: left open"; continue;; esac
+              gh api -X POST "repos/$GH_REPO/issues/$num/comments" -f body="Closed by #$n (merged into $BASE as ${sha:0:12})." >/dev/null || return 1
+              gh api -X PATCH "repos/$GH_REPO/issues/$num" -f state=closed -f state_reason=completed >/dev/null || return 1
+              echo "#$n: issue #$num closed"
+              sleep 3
+            done
+          }
+          merged=0
+          prs=$(gh pr list --base "$BASE" --label merge-on-green --state open --json number,headRefOid,isDraft,isCrossRepository \
+            --jq '.[] | select((.isDraft | not) and (.isCrossRepository | not)) | "\(.number) \(.headRefOid)"')
+          while read -r n sha; do
+            [ -n "${n:-}" ] || continue
+            runs=$(gh api "repos/$GH_REPO/commits/$sha/check-runs?per_page=100" --jq '[.check_runs[] | {name, status, conclusion, started_at}]')
+            waits="" failed=""
+            while IFS= read -r job; do
+              [ -n "$job" ] || continue
+              state=$(jq -r --arg j "$job" '[.[] | select(.name == $j or (.name | endswith(" / " + $j)))] | sort_by(.started_at) | last
+                | if . == null then "absent" elif .status != "completed" then .status else .conclusion end' <<<"$runs")
+              case "$state" in success) ;; failure|timed_out|action_required) failed="$failed $job=$state";; *) waits="$waits $job=$state";; esac
+            done < <(printf '%s\n' "$REQUIRED" | tr ',' '\n' | sed 's/^ *//; s/ *$//')
+            if [ -n "$failed" ]; then
+              marker="merge-on-green: red at $sha"
+              if ! gh api "repos/$GH_REPO/issues/$n/comments?per_page=100" --jq '.[].body' | grep -qF "$marker"; then
+                printf '%s\n\nNot merged:%s. The label stays; push a fix and it merges when green.\n' "$marker" "$failed" | gh pr comment "$n" --body-file -
+              fi
+              echo "#$n ($sha) red:$failed"; continue
+            fi
+            if [ -n "$waits" ]; then echo "#$n ($sha) waits:$waits"; continue; fi
+            # The owner's stop button: the label is read again right before the merge.
+            if ! gh pr view "$n" --json labels --jq '.labels[].name' | grep -qx merge-on-green; then echo "#$n label removed: not merged"; continue; fi
+            if GH_TOKEN="$MERGE_TOKEN" gh pr merge "$n" "--$METHOD" --delete-branch --match-head-commit "$sha"; then
+              echo "#$n merged at $sha"; merged=1
+              close_linked "$n" "$sha" || echo "::warning::#$n merged, but closing its linked issues failed (does the caller grant issues: write?)"
+            else
+              marker="merge-on-green: refused at $sha"
+              if ! gh api "repos/$GH_REPO/issues/$n/comments?per_page=100" --jq '.[].body' | grep -qF "$marker"; then
+                printf '%s\n\nGreen, but the merge was refused (conflict with %s, the head moved, or a workflow file change: merge that one by hand). The label stays.\n' "$marker" "$BASE" | gh pr comment "$n" --body-file -
+              fi
+              echo "#$n ($sha) green but the merge was refused"
+            fi
+          done <<<"$prs"
+          if [ "$merged" = 1 ] && [ "$BY_APP" != true ]; then
+            for workflow in $AFTER_MERGE; do gh workflow run "$workflow" --ref "$BASE"; done
+          fi
