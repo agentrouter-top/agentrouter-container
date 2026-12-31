@@ -282,7 +282,7 @@
 }
 
 .v6-cite-peek-error {
-  color: var(--v6-fault-ink);
+  color: var(--ar-danger-ink, var(--v6-fault-ink, var(--v5-fault-ink)));
 }
 
 .v6-cite-quote {
@@ -394,8 +394,8 @@
   height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--v6-fault);
-  color: var(--ar-bg-canvas);
+  background: var(--ar-danger, var(--v6-fault, var(--v5-fault)));
+  color: var(--ar-bg-canvas, var(--v5-paper));
   font-family: var(--ar-font-mono);
   font-size: 10.5px;
   font-weight: 680;

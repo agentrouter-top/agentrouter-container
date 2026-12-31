@@ -8,7 +8,8 @@ import { buildPendingPopoverNodes, resolvePendingDecisions } from './pending-bel
 
 export function createV6PopoversController({
   doc = null, win = null, storageOverride = undefined,
-  onMain = null, onProj = null, onNew = null, onFile = null, onSwarm = null, onPendingDecision = null,
+  onMain = null, onProj = null, onNew = null, onFile = null, onSwarm = null,
+  onPendingDecision = null, isPendingLoading = () => false,
 } = {}) {
   const getDoc = () => resolveDoc(doc)
   const getWin = () => resolveWin(win)
@@ -41,12 +42,7 @@ export function createV6PopoversController({
     h('p', { class: 'v6-popover-sub', text: sub }, [], d),
   ], d)
 
-  function open(type, anchor) {
-    const d = getDoc()
-    if (!d?.body) return false
-    if (openType === type) { close(); return false }
-    close()
-    openType = type
+  function buildNodes(type, d) {
     const nodes = []
 
     if (type === 'projects') {
@@ -87,6 +83,7 @@ export function createV6PopoversController({
         ...buildPendingPopoverNodes({
           doc: d,
           items: resolvePendingDecisions(state),
+          loading: Boolean(isPendingLoading?.()),
           storageOverride,
           onSelectDecision: (item) => {
             close()
@@ -107,6 +104,17 @@ export function createV6PopoversController({
       }
     }
 
+    return nodes
+  }
+
+  function open(type, anchor) {
+    const d = getDoc()
+    if (!d?.body) return false
+    if (openType === type) { close(); return false }
+    close()
+    openType = type
+    const nodes = buildNodes(type, d)
+
     scrimEl = h('div', { class: 'v6-popover-scrim', on: { click: close } }, [], d)
     panelEl = h('section', { id: `v6-popover-${type}`, class: 'v6-popover', role: 'dialog', dataset: { popoverType: type } }, nodes, d)
     d.body.append(scrimEl, panelEl)
@@ -114,5 +122,14 @@ export function createV6PopoversController({
     return true
   }
 
-  return { open, close, isOpen: () => Boolean(openType), getOpenType: () => openType, destroy: close }
+  function refresh(onlyType = '') {
+    if (!openType || !panelEl || !panelEl.parentNode) return false
+    if (onlyType && openType !== onlyType) return false
+    const d = getDoc()
+    if (!d) return false
+    panelEl.replaceChildren(...buildNodes(openType, d))
+    return true
+  }
+
+  return { open, close, refresh, isOpen: () => Boolean(openType), getOpenType: () => openType, destroy: close }
 }

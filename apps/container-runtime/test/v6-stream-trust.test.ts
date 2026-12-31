@@ -659,7 +659,7 @@ describe('AgentRouter V6 — Chat Stream, Trust & Transparency (v6-stream-trust)
       fileId: 'fil_tech_v3',
       filename: '技术方案 v3.docx',
       section: '第三章',
-      mode: 'diff',
+      mode: 'read',
       source: 'artifact-card',
     })
     expect(env.dispatched.some((d) => d.type === 'ar:open-preview-drawer')).toBe(true)

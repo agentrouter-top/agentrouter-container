@@ -58,7 +58,7 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
     if (!canvas) return
     if (tab === 'history' && !file) { if (pid) void canvas.openVersions?.(pid); return }
     const target = pickFile(file)
-    if (mode === 'compare') {
+    if (mode === 'compare' && presentation !== 'light-modal') {
       if (target) void getWsCanvas?.()?.openDeliverableDiff?.(target, { projectId: pid })
       if (pid && canvas.openVersions) { void canvas.openVersions(pid); return }
     }
@@ -98,7 +98,14 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
     renderDrawerToolsInto(tools, d, {
       docLabel: activeDoc?.filename || (getPreviewProject() || state.activeProject)?.title || '选择文档',
       viewMode: mode, onOpenFilePicker: onPicker,
-      onSelectMode: (m) => { mode = m; tab = 'current'; sync(); loadCanvas(); onChange?.() },
+      onSelectMode: (m) => {
+        mode = m
+        tab = 'current'
+        if (m === 'compare' && presentation === 'light-modal') presentation = 'full'
+        sync()
+        loadCanvas()
+        onChange?.()
+      },
     })
 
     const showArch = tab === 'history' && arch.length > 0
@@ -129,7 +136,8 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
     }
     if (o.tab === 'history' || o.mode === 'history') tab = 'history'
     else if (o.tab === 'current' || o.fileId || o.file) tab = 'current'
-    if (o.mode === 'compare' || o.mode === 'diff') mode = 'compare'
+    if (presentation === 'light-modal') mode = 'read'
+    else if (o.mode === 'compare' || o.mode === 'diff') mode = 'compare'
     else if (o.mode === 'read') mode = 'read'
     const resolved = pickFile(o.file || o.fileId || o.filename || o.basename || o.path || null)
     if (resolved) curFile = resolved
