@@ -216,6 +216,8 @@ rl.on('line', (line) => {
         runner: 'agy',
         useServer: true,
         once: false,
+        // Disable token-threshold rotation so this historical 245k-505k replay keeps the same warm process across all 3 turns.
+        sessionMaxContextTokens: 0,
       }),
       client,
       baseRetryMs: 5,

@@ -6,6 +6,10 @@ import { sanitizeSegment } from '../path-safety.ts'
 import type { WatchDaemonContext, WorkerTurnParams } from './daemon-context.ts'
 import { updateWatchStateAtomic } from './profile-lease-runtime.ts'
 import { sanitizeWatchCustomerSummary } from './prompt-safety.ts'
+import {
+  upsertArchivedSessionRecord,
+  type WorkerSessionRotationContext,
+} from './session-handoff.ts'
 import { hasPendingDispatchFile, writeStudioStatusAtomic } from './state.ts'
 import {
   emitStructuredStudioStatus,
@@ -51,6 +55,7 @@ export async function settleWorkerTurnSuccess(
     preDeliverableFiles: readonly WorkerDeliverableFileRef[]
     streamProfile: CliStreamProfile
     turnBudget: TurnEdgeBudget
+    workerRotation?: WorkerSessionRotationContext | null
   },
 ): Promise<boolean> {
   const {
@@ -69,6 +74,7 @@ export async function settleWorkerTurnSuccess(
     preDeliverableFiles,
     streamProfile,
     turnBudget,
+    workerRotation,
   } = args
   const { project, dispatch, dispatchId, inflightPath } = params
 
@@ -83,19 +89,52 @@ export async function settleWorkerTurnSuccess(
     }
   }
 
-  const updatedState = await updateWatchStateAtomic(ctx, project.id, (cur) => ({
-    ...cur,
-    workerConversationId:
-      roleKey === 'default' ? nextWorkerConversationId : cur.workerConversationId,
-    specialistConversations: {
-      ...cur.specialistConversations,
-      ...(nextWorkerConversationId ? { [roleKey]: nextWorkerConversationId } : {}),
+  const updatedState = await updateWatchStateAtomic(
+    ctx,
+    project.id,
+    (cur) => {
+      const nextSpecialists = { ...(cur.specialistConversations ?? {}) }
+      if (nextWorkerConversationId) {
+        nextSpecialists[roleKey] = nextWorkerConversationId
+      } else if (workerRotation) {
+        delete nextSpecialists[roleKey]
+      }
+      return {
+        ...cur,
+        workerConversationId:
+          roleKey === 'default' ? nextWorkerConversationId : cur.workerConversationId,
+        specialistConversations: nextSpecialists,
+        ...(workerRotation
+          ? {
+              archivedSessions: upsertArchivedSessionRecord(cur.archivedSessions, {
+                ...workerRotation.archivedRecord,
+                replacedByConversationId: nextWorkerConversationId,
+              }),
+            }
+          : {}),
+        workerTurnCount: cur.workerTurnCount + 1,
+        lastWorkerRunAt: finishedAtIso,
+        lastWorkerStatus: 'ok',
+        lastWorkerError: null,
+      }
     },
-    workerTurnCount: cur.workerTurnCount + 1,
-    lastWorkerRunAt: finishedAtIso,
-    lastWorkerStatus: 'ok',
-    lastWorkerError: null,
-  }))
+    undefined,
+    workerRotation ? { resetWorkerRoles: [roleKey] } : undefined,
+  )
+  if (workerRotation) {
+    ctx.log('INFO', 'session_auto_handoff_completed', {
+      projectId: project.id,
+      lane: 'worker',
+      specialistRole: roleKey,
+      trigger: 'proactive',
+      reason: workerRotation.reason,
+      previousConversationId: workerRotation.previousConversationId,
+      newConversationId: nextWorkerConversationId ?? 'none',
+      transcriptBytes: workerRotation.metrics.transcriptBytes,
+      lastContextTokens: workerRotation.metrics.lastContextTokens,
+      idleMs: workerRotation.metrics.idleMs,
+    })
+  }
 
   const queued = await hasPendingDispatchFile(syncResult.sandboxDir)
   const otherJobsRunning = (ctx.workerActiveJobs.get(project.id)?.size ?? 0) > 1

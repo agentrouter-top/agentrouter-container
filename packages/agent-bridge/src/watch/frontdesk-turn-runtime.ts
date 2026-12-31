@@ -272,6 +272,9 @@ export async function executeFrontdeskOrSingleTurn(
               sessionBytesIn: 0,
               transcriptBytes: 0,
               turnInputBytes: 0,
+              lastContextTokens: 0,
+              lastModelStepMs: null,
+              idleMs: 0,
             },
           }
 

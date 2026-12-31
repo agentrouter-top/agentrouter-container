@@ -43,6 +43,8 @@ function parseActiveSessionMetrics(raw: unknown): ActiveSessionMetrics | null | 
     typeof rec.startedAt === 'string' && rec.startedAt.trim()
       ? rec.startedAt.trim()
       : new Date(0).toISOString()
+  const updatedAt =
+    typeof rec.updatedAt === 'string' && rec.updatedAt.trim() ? rec.updatedAt.trim() : undefined
   const turnCount =
     typeof rec.turnCount === 'number' && Number.isFinite(rec.turnCount) && rec.turnCount >= 0
       ? Math.floor(rec.turnCount)
@@ -62,6 +64,7 @@ function parseActiveSessionMetrics(raw: unknown): ActiveSessionMetrics | null | 
   return {
     conversationId,
     startedAt,
+    ...(updatedAt ? { updatedAt } : {}),
     turnCount,
     promptBytesIn,
     trafficBaselineBytesIn,
@@ -113,6 +116,14 @@ function parseArchivedSessionRecords(raw: unknown): ArchivedSessionRecord[] | un
         rec.transcriptBytes >= 0
           ? Math.floor(rec.transcriptBytes)
           : 0,
+      ...(typeof rec.lastContextTokens === 'number' &&
+      Number.isFinite(rec.lastContextTokens) &&
+      rec.lastContextTokens >= 0
+        ? { lastContextTokens: Math.floor(rec.lastContextTokens) }
+        : {}),
+      ...(typeof rec.idleMs === 'number' && Number.isFinite(rec.idleMs) && rec.idleMs >= 0
+        ? { idleMs: Math.floor(rec.idleMs) }
+        : {}),
     })
   }
   if (parsed.length === 0) return undefined
@@ -157,6 +168,12 @@ function mergeActiveSessions(
   if (!existing) return incoming ?? null
   if (!incoming) return existing
   if (existing.conversationId === incoming.conversationId) {
+    const existingUpdatedMs = parseIsoTimestampMs(existing.updatedAt)
+    const incomingUpdatedMs = parseIsoTimestampMs(incoming.updatedAt)
+    const mergedUpdatedAt =
+      existingUpdatedMs > incomingUpdatedMs
+        ? existing.updatedAt
+        : (incoming.updatedAt ?? existing.updatedAt)
     return {
       conversationId: incoming.conversationId,
       startedAt:
@@ -164,6 +181,7 @@ function mergeActiveSessions(
         parseIsoTimestampMs(existing.startedAt) <= parseIsoTimestampMs(incoming.startedAt)
           ? existing.startedAt
           : incoming.startedAt,
+      ...(mergedUpdatedAt ? { updatedAt: mergedUpdatedAt } : {}),
       turnCount: Math.max(existing.turnCount, incoming.turnCount),
       promptBytesIn: Math.max(existing.promptBytesIn, incoming.promptBytesIn),
       trafficBaselineBytesIn: Math.min(

@@ -719,6 +719,7 @@ export function buildWorkerPrompt(input: {
   dispatch: StudioDispatchRequest
   studioNotes: string
   conversationId: string | null
+  handoffContext?: HandoffContextResponse | null
   customInstructions: string | null
   collaborationMode?: CollaborationMode
   entitlementNotice?: string | null
@@ -781,6 +782,9 @@ export function buildWorkerPrompt(input: {
   if (!isResuming && input.container) appendContainerContextLines(lines, input.container)
   if (!isResuming && Object.keys(input.project.intakeData).length > 0) {
     lines.push('', '## Project Intake Data', '```json', JSON.stringify(input.project.intakeData, null, 2), '```')
+  }
+  if (!isResuming && input.handoffContext) {
+    lines.push(...formatCloudHandoffContextSection(input.handoffContext))
   }
   // Workers NEVER receive full USER_MEMORY by default; only explicitly task-scoped excerpts when supplied.
   lines.push(...formatWorkerScopedPreferencesSection(input.scopedUserPreferences))

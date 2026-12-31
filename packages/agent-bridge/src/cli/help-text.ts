@@ -106,6 +106,13 @@ Watch mode environment variables (or CLI flags):
   AR_FRONTDESK_IDLE_STALL_MS / --frontdesk-idle-stall-ms <ms>
                                        Activity-resettable frontdesk zero-output stall detector in ms (default: 300000; 0 disables)
   AR_WATCH_FRONTDESK_WARM_TTL_MS <ms>  Idle eviction TTL for warm frontdesk sessions (default: 900000)
+  AR_WATCH_AUTO_HANDOFF=true|false     Enable proactive/reactive L1->L2 session compaction (default: true)
+  AR_WATCH_SESSION_MAX_CONTEXT_TOKENS <n>
+                                       Rotate CLI session when real context tokens >= n (default: 120000; 0 disables)
+  AR_WATCH_SESSION_COLD_CACHE_IDLE_MS <ms>
+                                       Rotate idle sessions once prompt cache is cold (default: 1200000 = 20m; 0 disables)
+  AR_WATCH_SESSION_COLD_CACHE_MIN_TOKENS <n>
+                                       Min context tokens before Frontdesk cold-cache idle rotation fires (default: 60000)
   AR_WATCH_ONCE=1 / --once             Run a single poll pass and exit cleanly
   AR_WATCH_NO_SEED=1 / --no-seed       Disable smart startup seeding of pre-existing projects
   AR_WATCH_STANDBY_GATE / --standby-gate <path>

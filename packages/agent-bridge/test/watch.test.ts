@@ -3028,6 +3028,8 @@ describe('agent-bridge usage metering, transcript extraction, dirty retry & quot
         workDir,
         mode: 'dual',
         runner: 'agy',
+        // Disable token-threshold rotation so this test resumes pre-existing 999k-token legacyConvId to verify baseline snapshotting.
+        sessionMaxContextTokens: 0,
       }),
       client: bridgeClient,
       baseRetryMs: 5,

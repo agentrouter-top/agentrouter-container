@@ -1,7 +1,10 @@
 // Lane 2 (Background Studio Worker) turn orchestrator: claim, prompt, live relay, runner & settlement.
 import { rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import type { SpecialistActivityStatus } from '@agentrouter-top/container-protocol'
+import type {
+  HandoffContextResponse,
+  SpecialistActivityStatus,
+} from '@agentrouter-top/container-protocol'
 import { TurnEdgeBudget } from '../edge-filter.ts'
 import { sanitizeSegment } from '../path-safety.ts'
 import { writeCoordRoleMarker } from '../sidecar/coord-discipline.ts'
@@ -12,9 +15,10 @@ import { buildWorkerPrompt } from './prompt-builders.ts'
 import { resolveLaneModel } from './runner-command.ts'
 import { invokeRunnerWithTimeout } from './runner-exec-runtime.ts'
 import {
-  readAgyTranscriptBytesSafe,
-  resolveSessionAutoHandoffConfig,
+  buildFallbackSpaceManifest,
+  evaluateWorkerProactiveSessionRotation,
   upsertArchivedSessionRecord,
+  type WorkerSessionRotationContext,
 } from './session-handoff.ts'
 import { readStudioNotes, readWatchState } from './state.ts'
 import { LiveTurnActivityRelay, type SwarmBoardRelay } from './swarm-board-relay.ts'
@@ -114,16 +118,41 @@ export async function executeWorkerTurn(
     let specialistConversationId =
       watchState?.specialistConversations?.[roleKey] ??
       (roleKey === 'default' ? (watchState?.workerConversationId ?? null) : null)
-    const workerHandoffCfg = resolveSessionAutoHandoffConfig(ctx.config)
-    if (
-      workerHandoffCfg.enabled &&
-      workerHandoffCfg.maxTranscriptBytes > 0 &&
-      ctx.config.runner === 'agy' &&
-      specialistConversationId
-    ) {
-      const workerTranscriptBytes = await readAgyTranscriptBytesSafe(specialistConversationId)
-      if (workerTranscriptBytes >= workerHandoffCfg.maxTranscriptBytes) {
+    let workerRotation: WorkerSessionRotationContext | null = null
+    let workerHandoffContext: HandoffContextResponse | null = null
+
+    if (specialistConversationId) {
+      const workerEval = await evaluateWorkerProactiveSessionRotation({
+        config: ctx.config,
+        state: watchState,
+        currentConversationId: specialistConversationId,
+      })
+      if (workerEval.shouldRotate && workerEval.reason) {
         const prevWorkerConvId = specialistConversationId
+        const rotatedAt = new Date().toISOString()
+        const archivedRecord = {
+          conversationId: prevWorkerConvId,
+          replacedByConversationId: null,
+          lane: 'worker' as const,
+          trigger: 'proactive' as const,
+          reason: workerEval.reason,
+          rotatedAt,
+          sessionTurnCount: workerEval.metrics.sessionTurnCount,
+          sessionBytesIn: 0,
+          transcriptBytes: workerEval.metrics.transcriptBytes,
+          ...(workerEval.metrics.lastContextTokens > 0
+            ? { lastContextTokens: workerEval.metrics.lastContextTokens }
+            : {}),
+          ...(workerEval.metrics.idleMs > 0 ? { idleMs: workerEval.metrics.idleMs } : {}),
+        }
+        workerRotation = {
+          previousConversationId: prevWorkerConvId,
+          roleKey,
+          reason: workerEval.reason,
+          rotatedAt,
+          archivedRecord,
+          metrics: workerEval.metrics,
+        }
         specialistConversationId = null
         await updateWatchStateAtomic(
           ctx,
@@ -135,17 +164,7 @@ export async function executeWorkerTurn(
               ...cur,
               workerConversationId: roleKey === 'default' ? null : cur.workerConversationId,
               specialistConversations: nextSpecialists,
-              archivedSessions: upsertArchivedSessionRecord(cur.archivedSessions, {
-                conversationId: prevWorkerConvId,
-                replacedByConversationId: null,
-                lane: 'worker',
-                trigger: 'proactive',
-                reason: 'worker_transcript_bytes_threshold',
-                rotatedAt: new Date().toISOString(),
-                sessionTurnCount: cur.workerTurnCount,
-                sessionBytesIn: 0,
-                transcriptBytes: workerTranscriptBytes,
-              }),
+              archivedSessions: upsertArchivedSessionRecord(cur.archivedSessions, archivedRecord),
             }
           },
           undefined,
@@ -156,10 +175,38 @@ export async function executeWorkerTurn(
           lane: 'worker',
           specialistRole: roleKey,
           trigger: 'proactive',
-          reason: 'worker_transcript_bytes_threshold',
+          reason: workerEval.reason,
           previousConversationId: prevWorkerConvId,
-          transcriptBytes: workerTranscriptBytes,
+          transcriptBytes: workerEval.metrics.transcriptBytes,
+          lastContextTokens: workerEval.metrics.lastContextTokens,
+          idleMs: workerEval.metrics.idleMs,
         })
+      }
+    }
+
+    if (!specialistConversationId && (workerRotation || claimed.project.handoffSummary)) {
+      const serverHandoff =
+        typeof ctx.client.getHandoffContext === 'function'
+          ? await ctx.client.getHandoffContext(project.id).catch(() => null)
+          : null
+      const fallbackManifest = buildFallbackSpaceManifest(syncResult)
+      if (serverHandoff) {
+        workerHandoffContext = {
+          ...serverHandoff,
+          spaceManifest:
+            serverHandoff.spaceManifest.length > 0 ? serverHandoff.spaceManifest : fallbackManifest,
+        }
+      } else if (claimed.project.handoffSummary || fallbackManifest.length > 0) {
+        workerHandoffContext = {
+          projectId: project.id,
+          sessionEpoch: claimed.project.sessionEpoch ?? 1,
+          preferredExecutorId: claimed.project.preferredExecutorId ?? ctx.executorId,
+          handoffSummary: claimed.project.handoffSummary ?? null,
+          handoffSummarySeq: claimed.project.handoffSummarySeq ?? 0,
+          recentTurns: [],
+          spaceManifest: fallbackManifest,
+          unresolvedAnnotations: [],
+        }
       }
     }
     const notesBefore = await readStudioNotes(syncResult.sandboxDir)
@@ -234,6 +281,7 @@ export async function executeWorkerTurn(
       dispatch,
       studioNotes: notesBefore,
       conversationId: specialistConversationId,
+      handoffContext: workerHandoffContext,
       customInstructions,
       collaborationMode,
       entitlementNotice: workerEntitlementGate.noticeBlock,
@@ -452,6 +500,7 @@ export async function executeWorkerTurn(
         preDeliverableFiles,
         streamProfile,
         turnBudget,
+        workerRotation,
       })
     } else {
       return settleWorkerTurnFailure(ctx, {
@@ -466,6 +515,7 @@ export async function executeWorkerTurn(
         targetFileId,
         targetFilename,
         turnBudget,
+        workerRotation,
       })
     }
   } catch (err) {

@@ -906,6 +906,9 @@ describe('Watch Auto Session Cold Handoff (L1 -> L2 Proactive Rotation & Reactiv
         maxBytesIn: 1_048_576,
         maxTranscriptBytes: 8_388_608,
         maxTurnInputBytes: 0,
+        maxContextTokens: 120_000,
+        coldCacheIdleMs: 1_200_000,
+        coldCacheMinTokens: 60_000,
       })
     }
   })
@@ -1001,6 +1004,7 @@ describe('Watch Auto Session Cold Handoff (L1 -> L2 Proactive Rotation & Reactiv
     expect(inherited).toEqual({
       conversationId: 'conv-legacy-39',
       startedAt: '2026-12-30T10:10:00.000Z',
+      updatedAt: '2026-12-30T10:10:00.000Z',
       turnCount: 40,
       promptBytesIn: 4096,
       trafficBaselineBytesIn: 0,
