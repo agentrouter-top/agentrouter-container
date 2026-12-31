@@ -78,6 +78,31 @@ export {
 } from './preferences-service.ts'
 
 export {
+  PERSONALIZATION_SCOPES,
+  REPLY_STYLES,
+  REPLY_STYLE_LABELS,
+  ReplyStyleSchema,
+  UpdateGlobalPersonalizationSchema,
+  UpdateSpacePersonalizationSchema,
+  formatEffectivePersonalizationForPrompt,
+  getGlobalPersonalization,
+  getPersonalizationView,
+  normalizeSpacePersonalization,
+  parseGlobalPersonalizationFromMarkdown,
+  putGlobalPersonalization,
+  putProjectPersonalization,
+  resolveEffectivePersonalization,
+  serializeGlobalPersonalizationToMarkdown,
+  type EffectivePersonalization,
+  type GlobalPersonalization,
+  type PersonalizationFollower,
+  type PersonalizationScope,
+  type PersonalizationView,
+  type ReplyStyle,
+  type SpacePersonalization,
+} from './personalization-service.ts'
+
+export {
   CreateShareLinkBodySchema,
   UnlockShareBodySchema,
   createProjectShareLink,

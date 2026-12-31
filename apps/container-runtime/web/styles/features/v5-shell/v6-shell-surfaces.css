@@ -517,6 +517,30 @@
   box-shadow: none;
 }
 
+.v6-doc-drawer.is-light-modal {
+  position: absolute;
+  inset: 32px auto;
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  width: min(1040px, calc(100% - 64px));
+  max-width: min(1040px, calc(100% - 64px));
+  border: 1px solid var(--ar-border);
+  border-radius: 16px;
+  box-shadow: var(--ar-shadow-popover);
+  overflow: hidden;
+}
+
+.v6-doc-drawer.is-full-editor {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  max-width: 100%;
+  border-left: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .v6-drawer-head {
   flex: 0 0 58px;
   height: 58px;
@@ -567,7 +591,8 @@
   border-radius: 2px;
 }
 
-.v6-drawer-pin-btn {
+.v6-drawer-pin-btn,
+.v6-drawer-action-btn {
   appearance: none;
   border: 0;
   background: transparent;
@@ -580,10 +605,12 @@
   font-size: 13px;
   color: var(--ar-ink-secondary);
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .v6-drawer-pin-btn:hover,
-.v6-drawer-pin-btn.is-pinned {
+.v6-drawer-pin-btn.is-pinned,
+.v6-drawer-action-btn:hover {
   color: var(--ar-accent);
   background: var(--ar-accent-soft);
 }

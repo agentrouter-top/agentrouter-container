@@ -15,6 +15,7 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
   const getWin = () => resolveWin(win)
   let open = false
   let pinned = store(getWin())?.getItem?.(V6_DRAWER_PIN_STORAGE_KEY) === '1'
+  let presentation = 'drawer' // 'light-modal' | 'full' | 'drawer'
   let tab = 'current'
   let mode = 'read'
   let scrim = null
@@ -29,7 +30,7 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
     const d = getDoc()
     if (!d || !hostEl) return false
     if (drawer?.parentNode === hostEl) return true
-    scrim = h('div', { id: 'v6-drawer-scrim', class: 'v6-drawer-scrim hidden', on: { click: () => { if (!pinned) closePreviewDrawer() } } }, [], d)
+    scrim = h('div', { id: 'v6-drawer-scrim', class: 'v6-drawer-scrim hidden', on: { click: () => { if (!(pinned && presentation === 'drawer')) closePreviewDrawer() } } }, [], d)
     head = h('div', { class: 'v6-drawer-head' }, [], d)
     tools = h('div', { class: 'v6-drawer-tools' }, [], d)
     archPane = h('div', { id: 'v6-drawer-archive-pane', class: 'v6-drawer-archive-pane hidden' }, [], d)
@@ -72,19 +73,27 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
   function sync() {
     const d = getDoc()
     if (!d || !ensureStructure()) return
+    const isLightModal = presentation === 'light-modal'
+    const isFullEditor = presentation === 'full'
     hostEl.classList?.toggle?.('is-drawer-open', open)
-    hostEl.classList?.toggle?.('is-drawer-pinned', open && pinned)
+    hostEl.classList?.toggle?.('is-drawer-pinned', open && pinned && !isLightModal && !isFullEditor)
+    hostEl.classList?.toggle?.('is-drawer-light-modal', open && isLightModal)
+    hostEl.classList?.toggle?.('is-drawer-full-editor', open && isFullEditor)
     drawer.classList?.toggle?.('hidden', !open)
-    scrim.classList?.toggle?.('hidden', !open || pinned)
+    drawer.classList?.toggle?.('is-light-modal', open && isLightModal)
+    drawer.classList?.toggle?.('is-full-editor', open && isFullEditor)
+    scrim.classList?.toggle?.('hidden', !open || (pinned && !isLightModal && !isFullEditor))
     if (!open) return
 
     const files = listVisibleV6Files(getPreviewFiles() || state.activeFiles)
     const arch = files.filter((f) => computeLatestDeliverableState(files, state.previewArtifacts).supersededFileIds.has(f.id))
     const activeDoc = pickFile()
     renderDrawerHeadInto(head, d, {
-      activeTab: tab, archivedCount: arch.length, pinned,
+      activeTab: tab, archivedCount: arch.length, pinned, presentation,
       onSelectTab: (t) => { tab = t; sync(); if (t === 'current' || !arch.length) loadCanvas(); onChange?.() },
-      onTogglePin: () => togglePin(), onClose: closePreviewDrawer,
+      onTogglePin: () => togglePin(),
+      onExpandFull: () => { presentation = 'full'; sync(); onChange?.() },
+      onClose: closePreviewDrawer,
     })
     renderDrawerToolsInto(tools, d, {
       docLabel: activeDoc?.filename || (getPreviewProject() || state.activeProject)?.title || '选择文档',
@@ -108,6 +117,16 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
     ensureStructure()
     open = true
     if (typeof o.pin === 'boolean') { pinned = o.pin; store(getWin())?.setItem?.(V6_DRAWER_PIN_STORAGE_KEY, pinned ? '1' : '0') }
+    const src = String(o.source || '').trim()
+    if (o.presentation === 'light-modal' || o.presentation === 'full' || o.presentation === 'drawer') {
+      presentation = o.presentation
+    } else if ((src === 'artifact-card' || src === 'trust-receipt' || src === 'chat') && !pinned) {
+      presentation = 'light-modal'
+    } else if (src === 'space') {
+      presentation = 'full'
+    } else {
+      presentation = 'drawer'
+    }
     if (o.tab === 'history' || o.mode === 'history') tab = 'history'
     else if (o.tab === 'current' || o.fileId || o.file) tab = 'current'
     if (o.mode === 'compare' || o.mode === 'diff') mode = 'compare'
@@ -130,6 +149,7 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
 
   function togglePin(force = undefined) {
     pinned = force !== undefined ? Boolean(force) : !pinned
+    if (pinned && (presentation === 'light-modal' || presentation === 'full')) presentation = 'drawer'
     store(getWin())?.setItem?.(V6_DRAWER_PIN_STORAGE_KEY, pinned ? '1' : '0')
     sync()
     onChange?.()
@@ -139,8 +159,10 @@ export function createV6PreviewDrawerController({ hostEl = null, doc = null, win
   return {
     ensureStructure, openPreviewDrawer, closePreviewDrawer, togglePin, sync,
     getBodyEl: () => (ensureStructure(), body),
-    isOpen: () => open, isPinned: () => pinned,
-    getState: () => ({ open, pinned, activeTab: tab, viewMode: mode, file: curFile }),
+    isOpen: () => open, isPinned: () => pinned && presentation === 'drawer',
+    getPresentation: () => presentation,
+    setPresentation: (p) => { if (['light-modal', 'full', 'drawer'].includes(p)) { presentation = p; sync(); onChange?.() } },
+    getState: () => ({ open, pinned, presentation, activeTab: tab, viewMode: mode, file: curFile }),
     destroy: () => { open = false; scrim?.remove?.(); drawer?.remove?.(); scrim = drawer = head = tools = body = archPane = null },
   }
 }

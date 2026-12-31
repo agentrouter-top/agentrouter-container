@@ -1,0 +1,134 @@
+/* ==========================================================================
+   AgentRouter V6 Whole-Chat-Area Drag & Drop Veil & Quiet Landed Receipt Bar.
+   Strictly consumes semantic `--ar-*` skin tokens (ZERO raw hex/rgb colors, ZERO blur filters).
+   ========================================================================== */
+
+.v6-drop-veil {
+  position: absolute;
+  inset: 14px;
+  z-index: 36;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--ar-accent);
+  border-radius: 18px;
+  background: var(--ar-accent-soft);
+  pointer-events: none;
+}
+
+.v6-drop-veil.hidden {
+  display: none;
+}
+
+.v6-drop-veil-card {
+  max-width: min(460px, calc(100% - 40px));
+  padding: 24px 28px;
+  border-radius: 16px;
+  border: 1px solid var(--ar-accent-line);
+  background: var(--ar-bg-canvas);
+  box-shadow: var(--ar-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.v6-drop-veil-ico {
+  color: var(--ar-accent);
+}
+
+.v6-drop-veil-title {
+  font-size: 16px;
+  font-weight: 620;
+  color: var(--ar-ink-primary);
+}
+
+.v6-drop-veil-sub {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ar-ink-secondary);
+}
+
+/* ---- Quiet Materials-Landed Receipt Bar in Desktop Stream ---- */
+.v6-landed-receipt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 4px 0;
+}
+
+.v6-landed-receipt-head {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--ar-border);
+  background: var(--ar-bg-surface);
+  font-size: 12.5px;
+  color: var(--ar-ink-secondary);
+}
+
+.v6-landed-receipt-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--ar-live-soft);
+  color: var(--ar-live);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.v6-landed-receipt-summary {
+  color: var(--ar-ink-primary);
+  font-weight: 520;
+}
+
+.v6-landed-receipt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: min(560px, 100%);
+}
+
+.v6-landed-chip {
+  appearance: none;
+  border: 1px solid var(--ar-border);
+  background: var(--ar-bg-canvas);
+  color: var(--ar-ink-body);
+  border-radius: 10px;
+  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+  max-width: 240px;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.v6-landed-chip:hover {
+  border-color: var(--ar-accent-line);
+  background: var(--ar-accent-soft);
+  color: var(--ar-accent);
+}
+
+.v6-landed-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v6-landed-chip-size,
+.v6-landed-more {
+  font-size: 11.5px;
+  color: var(--ar-ink-muted);
+  white-space: nowrap;
+}

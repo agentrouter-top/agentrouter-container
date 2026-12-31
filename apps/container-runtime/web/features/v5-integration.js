@@ -470,6 +470,8 @@ export function createV5Integration(ctx = {}, opts = {}) {
       space: overrides.space ?? detail.space ?? 'repo',
       mode: overrides.mode ?? detail.mode ?? 'read',
       tab: overrides.tab ?? detail.tab ?? 'current',
+      ...(overrides.source ?? detail.source ? { source: overrides.source ?? detail.source } : {}),
+      ...(overrides.presentation ?? detail.presentation ? { presentation: overrides.presentation ?? detail.presentation } : {}),
       projectId: overrides.projectId ?? detail.projectId ?? null,
       section: detail.section || null,
       page: detail.page || null,
@@ -498,7 +500,12 @@ export function createV5Integration(ctx = {}, opts = {}) {
         lastCanvasLoadKey = `${pid}:${normalizedTab}:${normalizedTab === 'doc' ? detail.fileId || state.activePreviewFile?.id || '' : ''}`
       }
       if (view === 'doc' || view === 'file' || view === 'swarm') {
-        openV6DrawerFromDetail(detail, { projectId: pid || null, mode: 'read', tab: 'current', skipCanvasLoad: true })
+        openV6DrawerFromDetail(detail, {
+          projectId: pid || null,
+          mode: detail.mode || 'read',
+          tab: 'current',
+          skipCanvasLoad: true,
+        })
       }
     }
     syncSurfaceVisibility({ skipCanvasLoad: true, skipStreamSync: true })
@@ -780,6 +787,7 @@ export function createV5Integration(ctx = {}, opts = {}) {
         const mobileCtx = Object.assign(Object.create(ctx), {
           startBlankProject: () => v6Shell?.startNewChat?.() ?? getShell()?.startZeroFileProject?.('新对话'),
           openAccount: () => getShell()?.openAccountPopover?.(),
+          directIntakeFiles: (files) => v6Shell?.getChatDropIntake?.()?.landFileList?.(files),
           onOpenFileDrawer: (detail) => {
             if (detail?.mode !== 'mobile-sheet') v6Shell?.openPreviewDrawer?.(detail || {})
           },

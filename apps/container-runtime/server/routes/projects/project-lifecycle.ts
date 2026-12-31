@@ -4,9 +4,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { streamZipPackToHttpResponse } from '../../domains/artifacts/zip-pack.ts'
 import {
+  createUserMemoryReadOnlyError,
   diffProjectRepoVersion,
+  getPersonalizationView,
   getProjectReadme,
   listProjectRepoVersions,
+  putProjectPersonalization,
   restoreProjectRepoVersion,
   withPreviewKind,
   writeProjectReadme,
@@ -164,6 +167,20 @@ export async function tryRouteProjectLifecycleTail(
 
   if (method === 'PATCH' && rest === '/collaboration-mode') {
     sendJson(res, 200, await store.updateProjectCollaborationMode(projectId, access, await readJsonBody(req)))
+    return true
+  }
+
+  if (method === 'GET' && rest === '/personalization') {
+    sendJson(res, 200, await getPersonalizationView(store, customer.subject, { projectId, expectedAccess: access }))
+    return true
+  }
+
+  if (method === 'PUT' && rest === '/personalization') {
+    if (ctx.auth.isBridgeRequest(req)) {
+      throw createUserMemoryReadOnlyError()
+    }
+    const rawBody = await readJsonBody(req, 128 * 1024)
+    sendJson(res, 200, await putProjectPersonalization(store, projectId, access, rawBody))
     return true
   }
 
