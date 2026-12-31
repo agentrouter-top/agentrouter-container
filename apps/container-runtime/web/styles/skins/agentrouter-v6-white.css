@@ -194,6 +194,8 @@ html[data-skin="v6-white"] .v5-acct-popover.is-v6-sidebar-anchored {
   right: auto;
   bottom: 72px;
   left: 16px;
+  max-height: calc(100vh - 88px);
+  overflow-y: auto;
 }
 
 html[data-skin="v6-white"] .v5-notify-popover.is-v6-header-anchored {

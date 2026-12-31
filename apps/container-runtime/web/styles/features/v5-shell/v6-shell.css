@@ -110,6 +110,22 @@
   transform: scale(0.97);
 }
 
+.v6-icon-btn.is-busy,
+.v6-nav-row.is-busy {
+  opacity: 0.65;
+  pointer-events: none;
+}
+
+.v6-icon-btn.is-busy .v6-ico,
+.v6-nav-row.is-busy .v6-ico {
+  animation: v6-busy-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes v6-busy-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
 .v6-new-chat-btn {
   width: auto;
   padding: 0 10px;
