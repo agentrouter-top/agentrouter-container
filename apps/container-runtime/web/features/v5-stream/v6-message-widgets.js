@@ -262,7 +262,7 @@ export function buildArtifactCardElement({ doc, artifact, projectId = null, onOp
       filename: artifact.filename,
       path: artifact.path || artifact.filename,
       section: artifact.section || null,
-      mode: 'diff',
+      mode: 'read',
       source: 'artifact-card',
     })
   })
@@ -309,7 +309,7 @@ export function buildTrustReceiptElement({
       path: primary?.path || primary?.filename || null,
       section: primary?.section || null,
       receipts,
-      mode: writes.length > 0 ? 'diff' : 'read',
+      mode: 'read',
       source: 'trust-receipt',
     })
   })

@@ -5,6 +5,11 @@
    business modules or base tokens.css. ZERO blur filters, ZERO purple-gray.
    ========================================================================== */
 
+:root {
+  --v6-fault: #C93B4B;
+  --v6-fault-ink: #8D323E;
+}
+
 html[data-skin="v6-white"] {
   /* Core V6 Semantic Surface & Ink Palette */
   --ar-bg-canvas: #FFFFFF;
@@ -37,6 +42,10 @@ html[data-skin="v6-white"] {
   --ar-accent-line: rgba(37, 99, 235, 0.26);
   --ar-live: #07C160;
   --ar-live-soft: #ECFDF3;
+  --ar-danger: #C93B4B;
+  --ar-danger-ink: #8D323E;
+  --v6-fault: var(--ar-danger);
+  --v6-fault-ink: var(--ar-danger-ink);
 
   /* Elevation & Spatial Geometry */
   --ar-shadow-sm: 0 1px 2px rgba(24, 25, 28, 0.03), 0 3px 10px rgba(24, 25, 28, 0.03);

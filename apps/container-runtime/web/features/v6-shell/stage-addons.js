@@ -43,14 +43,24 @@ export function createV6StageAddons({
     },
   })
 
-  const isBrowserRuntime = !opts.doc && typeof window !== 'undefined' && typeof fetch === 'function'
+  const hasRealDoc = !opts.doc || (typeof document !== 'undefined' && opts.doc === document)
+  const hasRealWin = !opts.win || (typeof window !== 'undefined' && opts.win === window)
+  const isBrowserRuntime =
+    hasRealDoc && hasRealWin && typeof window !== 'undefined' && typeof fetch === 'function'
+  const explicitAutoFetch =
+    opts.autoFetchPendingDecisions !== undefined
+      ? Boolean(opts.autoFetchPendingDecisions)
+      : opts.autoFetchPending !== undefined
+        ? Boolean(opts.autoFetchPending)
+        : undefined
   const pendingBellCtrl = createPendingBellController({
     doc,
     win,
     fetchPendingFn: opts.fetchPendingDecisionsFn || null,
+    allowDefaultFetch: isBrowserRuntime,
     autoFetch:
-      opts.autoFetchPendingDecisions !== undefined
-        ? Boolean(opts.autoFetchPendingDecisions)
+      explicitAutoFetch !== undefined
+        ? explicitAutoFetch
         : Boolean(opts.fetchPendingDecisionsFn || isBrowserRuntime),
     onSelectProject,
     onSetChatView,
@@ -77,6 +87,7 @@ export function createV6StageAddons({
     getPersonalizationOpen: () => personalizationCtrl.isOpen(),
     getChatDropIntake: () => chatDropIntake,
     refreshPendingDecisions: (o) => pendingBellCtrl.refresh(o),
+    isPendingDecisionsLoading: () => pendingBellCtrl.isLoading(),
     jumpToPendingDecision: (item) => pendingBellCtrl.jumpToDecision(item),
   }
 }

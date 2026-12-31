@@ -142,6 +142,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
       onMain: selectMain, onProj: selectProject, onNew: startNewChat,
       onFile: (file) => drawerCtrl?.openPreviewDrawer?.({ file, mode: 'read' }),
       onPendingDecision: (item) => addonsCtrl?.jumpToPendingDecision?.(item),
+      isPendingLoading: () => Boolean(addonsCtrl?.isPendingDecisionsLoading?.()),
       onSwarm: () => {
         drawerCtrl?.openPreviewDrawer?.({ tab: 'current', mode: 'read', skipCanvasLoad: true })
         const w = getWin()
@@ -164,7 +165,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
       onSwitchProj: (a) => popoversCtrl?.open?.('projects', a),
       onView: setActiveView,
       onTasks: (a) => popoversCtrl?.open?.('tasks', a),
-      onPending: (a) => { void addonsCtrl?.refreshPendingDecisions?.(); popoversCtrl?.open?.('pending', a) },
+      onPending: (a) => { if (popoversCtrl?.getOpenType?.() === 'pending') { popoversCtrl.close(); return } void addonsCtrl?.refreshPendingDecisions?.(); popoversCtrl?.open?.('pending', a) },
       onDrawer: () => (drawerCtrl?.isOpen?.() ? drawerCtrl.closePreviewDrawer() : drawerCtrl?.openPreviewDrawer?.({ mode: 'read' })),
       onReload: () => ctx.reloadPreservingWorkspaceState?.(),
     })
@@ -251,6 +252,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
 
     sidebarCtrl?.render?.({ activeView, mainFocus })
     topbarCtrl?.render?.({ activeView, sidebarCollapsed, drawerOpen: Boolean(drawerCtrl?.isOpen?.()) })
+    popoversCtrl?.refresh?.('pending')
     if (activeView === 'space') spaceViewCtrl?.render?.()
     if (activeView === 'vault') {
       vaultPrefsHostEl = renderV6VaultViewInto(vaultMountEl, d, {

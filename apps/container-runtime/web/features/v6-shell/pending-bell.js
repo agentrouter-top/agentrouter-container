@@ -117,25 +117,37 @@ export function focusDecisionCardInStream(doc, cardId) {
 export function buildPendingPopoverNodes({
   doc,
   items = [],
+  loading = false,
   storageOverride = undefined,
   onSelectDecision = null,
 }) {
   const d = resolveDoc(doc)
   if (!d) return []
   const list = Array.isArray(items) ? items : []
+  const isInitialLoading = Boolean(loading) && list.length === 0
   const nodes = [
     h('div', { class: 'v6-popover-head' }, [
       h('h3', { class: 'v6-popover-title', text: '待你确认' }, [], d),
       h('p', {
         class: 'v6-popover-sub',
-        text: list.length ? `共 ${list.length} 项待确认决策` : '当前没有待你拍板的事项',
+        text: isInitialLoading
+          ? '正在获取待确认事项…'
+          : list.length
+            ? `共 ${list.length} 项待确认决策`
+            : '当前没有待你拍板的事项',
       }, [], d),
     ], d),
   ]
 
   if (list.length === 0) {
     nodes.push(
-      h('div', { class: 'v6-pending-empty', text: '一切已就绪，需要你确认时会在这里提醒。' }, [], d),
+      h('div', {
+        class: 'v6-pending-empty',
+        ...(isInitialLoading ? { dataset: { pendingLoading: 'true' } } : {}),
+        text: isInitialLoading
+          ? '正在同步跨空间待确认决策…'
+          : '一切已就绪，需要你确认时会在这里提醒。',
+      }, [], d),
     )
     return nodes
   }
@@ -172,6 +184,7 @@ export function createPendingBellController({
   doc = null,
   win = null,
   fetchPendingFn = null,
+  allowDefaultFetch = typeof window !== 'undefined' && typeof fetch === 'function',
   onSelectProject = null,
   onSetChatView = null,
   onSync = null,
@@ -183,26 +196,27 @@ export function createPendingBellController({
   let inflight = null
 
   async function refresh({ force = false } = {}) {
-    const fn = fetchPendingFn || (typeof fetch === 'function' ? listPendingDecisions : null)
+    const fn = fetchPendingFn || (allowDefaultFetch && typeof fetch === 'function' ? listPendingDecisions : null)
     if (typeof fn !== 'function') return null
     const now = Date.now()
     if (!force && inflight) return inflight
-    if (!force && now - lastFetchedAt < REFRESH_THROTTLE_MS) return null
+    if (!force && state.pendingDecisions !== null && now - lastFetchedAt < REFRESH_THROTTLE_MS) return null
     lastFetchedAt = now
-    inflight = Promise.resolve()
-      .then(() => fn())
+    let req = null
+    req = new Promise((resolve) => resolve(fn()))
       .then((res) => {
         if (res && Array.isArray(res.items)) {
           state.pendingDecisions = res.items
-          onSync?.()
         }
         return res
       })
       .catch(() => null)
       .finally(() => {
-        inflight = null
+        if (inflight === req) inflight = null
+        onSync?.()
       })
-    return inflight
+    inflight = req
+    return req
   }
 
   async function jumpToDecision(item) {
@@ -228,5 +242,5 @@ export function createPendingBellController({
     getWin()?.removeEventListener?.('ar:qa-draft-change', onDraftChange)
   }
 
-  return { mount, destroy, refresh, jumpToDecision }
+  return { mount, destroy, refresh, jumpToDecision, isLoading: () => Boolean(inflight) }
 }
