@@ -28,6 +28,7 @@ import {
   createLiveAnchorController,
 } from './s2d-live-anchor.js'
 import { compactS2dProcessRows } from './s2d-process-compaction.js'
+import { buildStreamQuotaNotice } from './s2d-quota-notice.js'
 import { createRailRenderer } from './s2d-rail-renderer.js'
 import {
   createDecodeCaches,
@@ -41,6 +42,7 @@ import {
   prepareRailDisplayRows,
 } from './s2d-timeline-builder.js'
 import { createTurnReconciler } from './s2d-turn-reconciler.js'
+import { createAssistantBadge } from './v6-stream-icons.js'
 
 export {
   formatSettledTurnCompactSummary,
@@ -55,9 +57,6 @@ export {
   renderEditorialMarkdown,
   compactS2dProcessRows,
 }
-
-const COLD_WELCOME_COPY =
-  '你好，可以直接告诉我你想启动什么项目——不需要先传资料；手头有现成文件也可以随时拖进左侧「个人空间」。'
 
 export function createS2dStream({
   mountEl,
@@ -74,6 +73,7 @@ export function createS2dStream({
   onCopyMessage = null,
   onRespondCard = null,
   onQuickOptionSelect = null,
+  onSyncFromState = null,
   sanitizeAgentText = (raw) => sanitizeActivityText(raw),
   nowFn = () => Date.now(),
 } = {}) {
@@ -225,7 +225,7 @@ export function createS2dStream({
       return activeRailEl
     }
     const rail = createEl(d, 'div', 'v5-s2d-rail-wrap')
-    streamEl.appendChild(rail)
+    streamEl.insertBefore(rail, streamEl.querySelector?.('.v6-stream-quota-notice') || null)
     activeRailEl = rail
     return rail
   }
@@ -238,9 +238,25 @@ export function createS2dStream({
     }
   }
 
-  function renderColdState() {
+  function withQuotaNotice(nodes, quotaStatus) {
+    if (quotaStatus?.state === 'exhausted') {
+      nodes.push(buildStreamQuotaNotice({
+        doc: d, win, storageOverride, quotaStatus, onShowToast,
+        onSyncFromState: onSyncFromState || (() => win?.__v5Stream?.syncFromState?.({ skipDrain: true })),
+      }))
+    }
+    return nodes
+  }
+
+  function renderColdState(projectTitle, quotaStatus) {
+    const name = projectTitle || '主助理'
+    const cold = createEl(d, 'div', 'v5-s2d-cold')
+    const byline = createEl(d, 'div', 'v6-byline')
+    byline.append(createAssistantBadge(d), createEl(d, 'span', 'v6-byline-name', name))
+    const welcome = name === '主助理' ? '今天想让我帮你做点什么？' : '直接发消息开始，或把资料拖到这里。'
+    cold.append(byline, createEl(d, 'div', 'v5-s2d-cold-copy', welcome))
     streamEl.classList.add('is-cold')
-    streamEl.replaceChildren(createEl(d, 'div', 'v5-s2d-cold', COLD_WELCOME_COPY))
+    streamEl.replaceChildren(...withQuotaNotice([cold], quotaStatus))
     activeRailEl = null
   }
 
@@ -311,6 +327,7 @@ export function createS2dStream({
   function sync({
     projectId = null,
     projectTitle = '',
+    quotaStatus = null,
     events = [],
     processRowsById = {},
     processRowOrder = [],
@@ -339,6 +356,7 @@ export function createS2dStream({
       processRowsById,
       processRowOrder,
       turnHealth,
+      quotaStatus,
       projectTitle,
       localMutationVersion,
     })
@@ -385,7 +403,7 @@ export function createS2dStream({
       processNodesById.clear()
       processRowSigById.clear()
       railRenderer.clearSettledCompact()
-      renderColdState()
+      renderColdState(projectTitle, quotaStatus)
       liveAnchorCtrl.stopTimer()
       deltaTracker.commit(snapshot)
       return
@@ -443,7 +461,7 @@ export function createS2dStream({
       reconcileTracked,
     })
 
-    reconcileTracked(streamEl, desiredTurnEls)
+    reconcileTracked(streamEl, withQuotaNotice(desiredTurnEls, quotaStatus))
     activeRailEl = lastRailEl
     deltaTracker.commit(snapshot)
 

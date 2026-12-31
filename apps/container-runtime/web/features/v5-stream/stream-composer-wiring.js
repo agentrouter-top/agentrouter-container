@@ -1,6 +1,6 @@
 // C3 Composer, Chat-First Mode Control, Slash Palette & Draft Restore Wiring (`v5-stream`).
 
-import { getChatProjectId } from '../../modules/state.js'
+import { getChatProject, getChatProjectId } from '../../modules/state.js'
 import { createC3Composer } from './c3-composer.js'
 import { COLLABORATION_MODE_AUTONOMOUS, createChatModeControl } from './chat-mode-control.js'
 import { createSlashPalette } from './slash-palette.js'
@@ -101,15 +101,18 @@ export function createStreamComposerCluster({
     : null
   lastComposerTone = c3Composer?.getTone?.() || 'project'
 
+  const pid = getChatProjectId(state)
+  const activeProj = getChatProject(state)
+  const isMainAssistant = !pid || activeProj?.kind === 'main'
   chatModeControl = c3Composer
     ? createChatModeControl({
         bannerMountEl: c3Composer.chatModeBannerSlotEl,
         toggleMountEl: c3Composer.chatModeBarSlotEl,
         doc,
         mode: submitCtrl.getActiveCollaborationMode(),
-        disabled: isComposerDisabled() || !getChatProjectId(state),
+        disabled: isComposerDisabled() || !pid,
         saving: submitCtrl.isSavingCollaborationMode(),
-        visible: Boolean(getChatProjectId(state)) && c3Composer.getTone() === 'project',
+        visible: Boolean(pid) && !isMainAssistant && (!c3Composer || c3Composer.getTone() === 'project'),
         onSelectMode: (nextMode) => submitCtrl.handleCollaborationModeChange(nextMode),
         onConfirmAlign: () =>
           submitCtrl.handleCollaborationModeChange(COLLABORATION_MODE_AUTONOMOUS, { sendConfirmCue: true }),

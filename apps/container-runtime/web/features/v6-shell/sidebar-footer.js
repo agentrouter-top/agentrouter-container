@@ -1,23 +1,24 @@
 // Independent Bottom-Left Sidebar Footer Module (`v6-shell/sidebar-footer.js`).
-// Owns ONLY bottom-left `记忆与资产库` trigger & User Profile row (`account-popover` bridge).
 
 import { state } from '../../modules/state.js'
+import { resolveAccountQuotaSnapshot } from '../v5-shell/account-quota-model.js'
 import { clearEl, deriveUserMonogram, h, resolveDoc } from '../v5-shell/dom-utils.js'
 import { createV6Icon, v6Btn } from './icons.js'
 
-export function createV6SidebarFooterController({ mountEl = null, doc = null, onOpenVault = null, onOpenProfile = null } = {}) {
+export function createV6SidebarFooterController({ mountEl = null, doc = null, onOpenProfile = null } = {}) {
   const getDoc = () => resolveDoc(doc)
   let lastSig = ''
 
-  function render({ activeView = 'chat', force = false } = {}) {
+  function render({ force = false } = {}) {
     const d = getDoc()
     if (!d || !mountEl) return false
     const me = state.me || {}
     const auth = Boolean(me.authenticated)
     const mono = deriveUserMonogram(me)
     const name = auth ? me.name || me.username || (me.isGuest ? '体验访客' : '工作台用户') : '登录账户'
-    const vaultActive = activeView === 'vault'
-    const sig = `${vaultActive ? 1 : 0}|${auth ? 1 : 0}|${mono}|${name}`
+    const snap = resolveAccountQuotaSnapshot()
+    const planBadge = ['weekly', 'monthly', 'project_pack'].includes(snap.mode) ? 'Plus' : 'Free'
+    const sig = `${mono}|${name}|${planBadge}`
     if (!force && sig === lastSig && mountEl.childNodes?.length > 0) return false
     lastSig = sig
     clearEl(mountEl)
@@ -27,17 +28,14 @@ export function createV6SidebarFooterController({ mountEl = null, doc = null, on
       on: { click: (e) => { e?.stopPropagation?.(); onOpenProfile?.(profileBtn) } },
     }, [
       h('span', { class: 'v6-avatar', text: mono }, [], d),
-      h('span', { class: 'v6-profile-name', text: name }, [], d),
-      createV6Icon('more', 18, 'v6-profile-more', d),
+      h('span', { class: 'v6-profile-meta' }, [
+        h('span', { class: 'v6-profile-name', text: name }, [], d),
+        h('span', { id: 'v6-profile-plan-badge', class: 'v6-profile-plan-badge', text: planBadge }, [], d),
+      ], d),
+      createV6Icon('down', 15, 'v6-profile-more', d),
     ], d)
 
-    mountEl.appendChild(h('div', { id: 'v6-sidebar-footer', class: 'v6-sidebar-footer' }, [
-      v6Btn({ id: 'v6-btn-vault', class: `v6-nav-row v6-vault-link${vaultActive ? ' is-active' : ''}`, on: { click: onOpenVault } }, [
-        createV6Icon('layers', 19, '', d),
-        h('span', { class: 'v6-nav-label', text: '记忆与资产库' }, [], d),
-      ], d),
-      profileBtn,
-    ], d))
+    mountEl.appendChild(h('div', { id: 'v6-sidebar-footer', class: 'v6-sidebar-footer' }, [profileBtn], d))
     return true
   }
 

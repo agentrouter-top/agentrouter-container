@@ -1,6 +1,6 @@
 // Slimmed 288px Pure Solid-Porcelain Account Popover (Plan A).
 // Displays real identity + concise 1-line subtitle, live weekly-rolling / pass-only quota strip,
-// and slim 3-item menu (`助手与设置` / `平台联络与反馈` / `更新日志`) + Sign Out.
+// and a compact menu for settings, the V6 library, feedback, updates and sign-out.
 // Pure solid porcelain surface, safe DOM builders only, zero hardcoded prices, zero jargon.
 
 import { isBillingEnabled, state } from '../../modules/state.js'
@@ -28,6 +28,11 @@ function createMenuIconSvg(kind, d) {
     return svgEl('svg', base, [
       svgEl('circle', { cx: '8', cy: '8', r: '2.3' }, [], d),
       svgEl('path', { d: 'M8 1.9v1.5M8 12.6v1.5M2.6 5l1.3.8M12.1 10.2l1.3.8M2.6 11l1.3-.8M12.1 5.8l1.3-.8' }, [], d),
+    ], d)
+  }
+  if (kind === 'vault') {
+    return svgEl('svg', base, [
+      svgEl('path', { d: 'm1.5 5 6.5-3.5L14.5 5 8 8.5zM1.5 8 8 11.5 14.5 8M1.5 11 8 14.5l6.5-3.5' }, [], d),
     ], d)
   }
   if (kind === 'comms') {
@@ -83,6 +88,7 @@ export function renderAccountPopoverInto(
     onOpenIdentityDialog = null,
     onOpenBillingModal = null,
     onOpenSettingsCenter = null,
+    onOpenVault = null,
     onOpenCommsModal = null,
     onOpenChangelogModal = null,
     onSignOut = null,
@@ -159,7 +165,7 @@ export function renderAccountPopoverInto(
     h('div', { class: 'v5-acct-quota-foot' }, quotaFoot, d),
   ], d)
 
-  // 3. Slim Menu (3 Core Items + Sign Out / Login)
+  // 3. Account menu
   const menuItems = []
 
   // Primary Highlighted Row: `助手与设置`
@@ -200,7 +206,21 @@ export function renderAccountPopoverInto(
     ], d),
   )
 
-  // Row 2: `平台联络与反馈`
+  const shell = typeof window !== 'undefined' ? window.__v6Shell : null
+  if (typeof onOpenVault === 'function' || shell?.openVault) {
+    menuItems.push(h('button', {
+      id: 'v5-acct-btn-vault', type: 'button', class: 'v5-acct-menu-btn',
+      on: { click: () => { onClose?.(); if (typeof onOpenVault === 'function') onOpenVault(); else shell?.openVault?.('files') } },
+    }, [
+      h('span', { class: 'v5-acct-menu-left' }, [
+        createMenuIconSvg('vault', d),
+        h('span', { text: '记忆与资产库' }, [], d),
+      ], d),
+      h('span', { class: 'v5-acct-arrow', text: '→' }, [], d),
+    ], d))
+  }
+
+  // 平台联络与反馈
   const commsRightEl = commsUnread > 0
     ? h('span', { id: 'v5-acct-comms-status', class: 'v5-acct-pill is-indigo', text: `${commsUnread > 99 ? '99+' : commsUnread} 条新回复` }, [], d)
     : h('span', { id: 'v5-acct-comms-status', class: 'v5-acct-arrow', text: '→' }, [], d)
@@ -225,7 +245,7 @@ export function renderAccountPopoverInto(
     ], d),
   )
 
-  // Row 3: `更新日志`
+  // 更新日志
   menuItems.push(
     typeof onOpenChangelogModal === 'function'
       ? h('button', {

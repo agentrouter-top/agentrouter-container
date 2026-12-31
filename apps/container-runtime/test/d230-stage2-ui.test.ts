@@ -613,8 +613,9 @@ describe('D2.30 Stage 2 UI Contracts: Decision Forms, Line Citations, Pending Be
     expect(bellZero).not.toBeNull()
     expect(bellZero.dataset.pendingCount).toBe('0')
     expect(env.doc.getElementById('v6-pending-bell-badge')).toBeNull()
-    // Meanwhile #v6-btn-tasks still owns background task status separately
-    expect(env.doc.getElementById('v6-btn-tasks')?.textContent).toContain('1 项运行中')
+    // D2.30 topbar keeps ONLY pending bell in topbar right (zero #v6-btn-tasks / #v6-btn-files-drawer)
+    expect(env.doc.getElementById('v6-btn-tasks')).toBeNull()
+    expect(env.doc.getElementById('v6-btn-files-drawer')).toBeNull()
 
     // Populate 2 real pending decisions across spaces
     state.pendingDecisions = [

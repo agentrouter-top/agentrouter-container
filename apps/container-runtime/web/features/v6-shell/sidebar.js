@@ -26,7 +26,7 @@ const isRunning = (p, cid) => Boolean(p?.id && (
   (p.id === cid && (state.studioStatus?.state === 'running' || state.awaitingFrontdesk || (state.backgroundTasks || []).some((t) => t?.state === 'running')))
 ))
 
-export function createV6SidebarController({ mountEl = null, doc = null, onHome = null, onNew = null, onMain = null, onProj = null, onVault = null, onProfile = null } = {}) {
+export function createV6SidebarController({ mountEl = null, doc = null, onHome = null, onNew = null, onMain = null, onProj = null, onProfile = null } = {}) {
   const getDoc = () => resolveDoc(doc)
   let footerCtrl = null
   let navEl = null
@@ -41,7 +41,7 @@ export function createV6SidebarController({ mountEl = null, doc = null, onHome =
     brandEl = h('div', { class: 'v6-brand-row' }, [], d)
     navEl = h('nav', { id: 'v6-sidebar-nav', class: 'v6-side-scroll' }, [], d)
     const fMount = h('div', { id: 'v6-sidebar-footer-mount' }, [], d)
-    footerCtrl = createV6SidebarFooterController({ mountEl: fMount, doc, onOpenVault: onVault, onOpenProfile: onProfile })
+    footerCtrl = createV6SidebarFooterController({ mountEl: fMount, doc, onOpenProfile: onProfile })
     mountEl.appendChild(h('aside', { id: 'v6-sidebar', class: 'v6-sidebar' }, [brandEl, navEl, fMount], d))
     return true
   }
@@ -64,7 +64,8 @@ export function createV6SidebarController({ mountEl = null, doc = null, onHome =
           createV6BrandMarkSvg('v6-brand-mark', d), h('span', { class: 'v6-brand-name', text: brand }, [], d),
         ], d),
         v6Btn({ id: 'v6-btn-new-chat', class: 'v6-icon-btn v6-new-chat-btn', 'aria-label': '新对话', title: '新对话', on: { click: () => void onNew?.() } }, [
-          createV6Icon('plus', 19, '', d),
+          createV6Icon('plus', 17, '', d),
+          h('span', { class: 'v6-new-chat-label', text: '新对话' }, [], d),
         ], d),
       )
 
@@ -78,17 +79,22 @@ export function createV6SidebarController({ mountEl = null, doc = null, onHome =
         ], d)
       }
       navEl.append(
-        sec('主对话'),
         v6Btn({ id: 'v6-nav-main-assistant', class: `v6-nav-row${activeId === '__main__' || (!cid && activeView !== 'vault') ? ' is-active' : ''}`, on: { click: onMain } }, [
           createV6AssistantBadge(d), h('span', { class: 'v6-nav-label', text: '主助理' }, [], d),
         ], d),
-        sec('空间'),
-        ...(spaces.length ? spaces.map((p) => row(p, 'folder', 'spaceProjectId', '未命名空间')) : [v6Btn({ class: 'v6-nav-row', on: { click: () => void onNew?.() } }, [createV6Icon('plus', 17, '', d), h('span', { class: 'v6-nav-label', text: '新建空间' }, [], d)], d)]),
+        h('div', { class: 'v6-nav-section-head' }, [
+          sec('空间'),
+          v6Btn({
+            id: 'v6-btn-new-space', class: 'v6-icon-btn v6-nav-section-add', 'aria-label': '新建空间', title: '新建空间',
+            on: { click: () => void onNew?.() },
+          }, [createV6Icon('plus', 17, '', d)], d),
+        ], d),
+        ...spaces.map((p) => row(p, 'folder', 'spaceProjectId', '未命名空间')),
         ...(branches.length ? [sec('支线对话'), ...branches.map((p) => row(p, 'chat', 'branchProjectId', '新对话'))] : []),
       )
     }
 
-    footerCtrl?.render({ activeView, force })
+    footerCtrl?.render({ force })
     return true
   }
 

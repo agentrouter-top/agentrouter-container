@@ -5,7 +5,9 @@ import { hydrateEntitlementConfigFromApi } from '../web/features/v5-extras/plans
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { createPlansViewController } from '../web/features/v5-extras/plans-view.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { createQuotaGuardController, deriveQuotaGuardStatus } from '../web/features/v5-extras/quota-guard.js'
+import { deriveQuotaGuardStatus } from '../web/features/v5-extras/quota-status.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { buildStreamQuotaNotice } from '../web/features/v5-stream/s2d-quota-notice.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { resolveAccountQuotaSnapshot } from '../web/features/v5-shell/account-popover.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
@@ -168,7 +170,7 @@ describe('#1633 / #1636 Monthly-Pass + Free-Trial Only UI (allowWalletDraw: fals
     plans.destroy()
   })
 
-  it('2. quota-guard blocks wallet draw even with positive sharedBalanceCny and renders pass-only CTAs across all 3 hosts', () => {
+  it('2. stream quota notice blocks wallet draw even with positive sharedBalanceCny and renders pass-only CTAs', () => {
     const doc = makeDoc()
     const win = { addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn() }
     const derived = deriveQuotaGuardStatus(
@@ -187,18 +189,11 @@ describe('#1633 / #1636 Monthly-Pass + Free-Trial Only UI (allowWalletDraw: fals
     expect(derived.storeTopUpUrl).toBe('')
     expect(derived.state).toBe('exhausted')
 
-    const wHost = new MiniNode('DIV')
-    const pHost = new MiniNode('DIV')
-    const rHost = new MiniNode('DIV')
-    const guard = createQuotaGuardController({ whisperHostEl: wHost, pauseRowHostEl: pHost, resumeSlotHostEl: rHost, doc, win })
-    guard.setStatus(derived)
-
-    for (const hEl of [wHost, pHost, rHost]) {
-      expect(hEl.textContent).toContain('绝不扣除按量钱包')
-      expect(hEl.textContent).toContain('开通或升级月卡')
-      expect(hEl.textContent).not.toContain('余额续接')
-      expect(hEl.textContent).not.toContain('前往充值')
-    }
+    const notice = buildStreamQuotaNotice({ doc, win, quotaStatus: derived })
+    expect(notice.textContent).toContain('绝不扣除按量钱包')
+    expect(notice.textContent).toContain('开通或升级月卡')
+    expect(notice.textContent).not.toContain('余额续接')
+    expect(notice.textContent).not.toContain('前往充值')
   })
 
   it('3. rail U1, account popover, and settings center display 免费体验额度 / 月卡日池 cleanly without wallet balance or 充值 buttons', () => {

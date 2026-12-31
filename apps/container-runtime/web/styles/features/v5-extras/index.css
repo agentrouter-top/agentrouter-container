@@ -3,7 +3,6 @@
    Covers:
      1. Modular Plans & Quotas (`套餐与额度`, supp-08)
      2. Calm Non-Modal Swarm Entitlement Gate (supp-09)
-     3. Graceful Quota Low (8%) Whisper Strip & Exhausted Pause (supp-10, supp-11)
      4. #3 Personal Long-Term Preferences Doc (`偏好与规范.md`, memshare-01)
      5. #4A 312px Pure Porcelain Read-Only Share Popover (memshare-02)
      6. #4B Standalone Guest Rigid 794x1123 A4 Viewer & #4C Passcode Card (memshare-03/04)
@@ -18,9 +17,6 @@
 }
 
 .v5x-overlay-viewport.is-hidden,
-.v5x-quota-whisper-host.is-hidden,
-.v5x-quota-pause-host.is-hidden,
-.v5x-quota-resume-host.is-hidden,
 .v5x-share-anchor.is-hidden,
 .v5x-sp-check-row.is-hidden,
 .v5x-md-preview-render.is-hidden,
@@ -298,48 +294,6 @@
   background: var(--v5-ink); color: #F7F6FC; font-size: 12.2px; font-weight: 600; cursor: pointer; white-space: nowrap;
 }
 .v5x-gate-btn-upgrade:hover { background: var(--v5-indigo-deep); border-color: var(--v5-indigo-deep); }
-
-/* ---- 3. Graceful Quota Low (8%) Whisper Strip & Exhausted Pause (Right 40%) ---- */
-.v5x-quota-whisper-bar {
-  height: 32px; padding: 0 18px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  font-size: 11.2px; background: var(--v5-amber-whisper); border-bottom: 1px solid rgba(180, 113, 32, 0.26); color: var(--v5-amber-deep);
-}
-.v5x-quota-whisper-bar.is-exhausted { background: var(--v5-fault-whisper); border-bottom-color: rgba(159, 45, 66, 0.24); color: #9F2D42; }
-.v5x-qwb-l { display: inline-flex; align-items: center; gap: 7px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.v5x-qwb-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--v5-amber); flex-shrink: 0; }
-.v5x-quota-whisper-bar.is-exhausted .v5x-qwb-dot { background: #9F2D42; }
-.v5x-qwb-r { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.v5x-qwb-act { appearance: none; border: 0; background: transparent; padding: 1px 4px; border-radius: 4px; font-size: 11px; font-weight: 620; color: var(--v5-indigo-deep); cursor: pointer; white-space: nowrap; }
-.v5x-qwb-act:hover { background: rgba(91, 77, 150, 0.10); }
-.v5x-qwb-sep { color: rgba(43, 37, 66, 0.22); }
-.v5x-qwb-close { appearance: none; border: 0; background: transparent; padding: 0 3px; font-size: 12px; color: var(--v5-ink-faint); cursor: pointer; }
-.v5x-qwb-close:hover { color: var(--v5-ink); }
-
-.v5x-s2d-rail-pause-wrap { margin-left: 5px; padding: 4px 0 4px 13px; border-left: 1px solid var(--v5-hairline); }
-.v5x-p-row.is-quota-pause { display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: start; gap: 6px; }
-.v5x-p-glyph { width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; }
-.v5x-p-half-moon { font-size: 12px; line-height: 1.45; color: var(--v5-amber); font-weight: 700; }
-.v5x-p-pause-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.v5x-p-pause-line { font-size: 12px; line-height: 1.5; color: var(--v5-ink-body); }
-.v5x-p-pause-verb { color: var(--v5-amber-deep); font-weight: 650; margin-right: 4px; }
-.v5x-p-pause-actions { display: inline-flex; align-items: center; gap: 10px; }
-.v5x-p-pause-link { appearance: none; border: 0; background: transparent; padding: 0; font-size: 11.6px; font-weight: 600; color: var(--v5-indigo); cursor: pointer; }
-.v5x-p-pause-link:hover { text-decoration: underline; text-underline-offset: 3px; }
-.v5x-p-pause-link.is-sec { color: var(--v5-ink-muted); font-weight: 520; }
-
-.v5x-quota-resume-slot {
-  padding: 8px 2px 9px; border-top: 1px solid var(--v5-line-whisper); margin-bottom: 5px;
-  background: var(--v5-paper); display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.9px;
-}
-.v5x-qrs-l { display: inline-flex; align-items: center; gap: 6px; color: var(--v5-ink-body); min-width: 0; }
-.v5x-qrs-moon { color: var(--v5-amber); font-weight: 700; flex-shrink: 0; }
-.v5x-qrs-r { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.v5x-qrs-btn {
-  appearance: none; border: 1px solid var(--v5-indigo-line); background: var(--v5-indigo-soft); color: var(--v5-indigo-deep);
-  height: 24px; padding: 0 10px; border-radius: 999px; font-size: 11.1px; font-weight: 620; cursor: pointer; white-space: nowrap;
-}
-.v5x-qrs-btn:hover { background: var(--v5-indigo); color: #FFFFFF; border-color: var(--v5-indigo); }
-.v5x-qrs-link { appearance: none; border: 0; background: transparent; padding: 0 2px; font-size: 11.2px; color: var(--v5-ink-muted); cursor: pointer; white-space: nowrap; }
 
 /* ---- 4. #3 Personal Preferences Doc (`偏好与规范.md`, 616px Porcelain Sheet) ---- */
 .v5x-rail-pinned-prefs {
@@ -623,7 +577,6 @@
   .v5x-bm-ribbon { grid-template-columns: 1fr; gap: 10px; }
   .v5x-qr-vsep { display: none; }
   .v5x-tier-grid { gap: 10px; }
-  .v5x-quota-whisper-bar { padding: 0 14px; }
 }
 
 /* ---- 7. Dual-Pool Frontdesk Reserve Meter & Per-Project Lane Split (Pure Porcelain, 0 blur) ---- */
@@ -674,10 +627,6 @@
 .v5x-lane-pill.is-extra .v5x-lane-dot { background: var(--v5-amber); }
 .v5x-lane-name { font-weight: 600; color: var(--v5-ink); }
 .v5x-lane-val { font-size: 10.2px; color: var(--v5-ink-muted); }
-.v5x-quota-whisper-bar.is-reserve-only {
-  background: var(--v5-indigo-soft); border-bottom-color: var(--v5-indigo-line); color: var(--v5-indigo-deep);
-}
-
 /* ---- 8. Normalized BillingSnapshot Pools & 7-Capability Entitlements Matrix (Cool Porcelain, 0 blur) ---- */
 .v5x-snapshot-pools-card {
   background: var(--v5-surface); border: 1px solid var(--v5-line-cli); border-radius: 10px;

@@ -1,14 +1,13 @@
 // Anchored Pure-DOM Popovers for V6 Shell (`v6-shell/popovers.js`).
 
-import { getChatProjectId, getPreviewFiles, getPreviewProjectId, state } from '../../modules/state.js'
+import { getPreviewFiles, state } from '../../modules/state.js'
 import { h, resolveDoc, resolveWin } from '../v5-shell/dom-utils.js'
-import { getActiveEngineeringRepos } from '../v5-shell/space-filter.js'
-import { createV6AssistantBadge, createV6Icon, listVisibleV6Files, v6Btn } from './icons.js'
+import { createV6Icon, listVisibleV6Files, v6Btn } from './icons.js'
 import { buildPendingPopoverNodes, resolvePendingDecisions } from './pending-bell.js'
 
 export function createV6PopoversController({
   doc = null, win = null, storageOverride = undefined,
-  onMain = null, onProj = null, onNew = null, onFile = null, onSwarm = null,
+  onFile = null,
   onPendingDecision = null, isPendingLoading = () => false,
 } = {}) {
   const getDoc = () => resolveDoc(doc)
@@ -45,40 +44,7 @@ export function createV6PopoversController({
   function buildNodes(type, d) {
     const nodes = []
 
-    if (type === 'projects') {
-      const pid = getChatProjectId() || getPreviewProjectId() || ''
-      nodes.push(row(d, [createV6AssistantBadge(d), h('span', { text: '主助理' }, [], d)], onMain))
-      for (const p of getActiveEngineeringRepos(state.projects)) {
-        nodes.push(row(d, [
-          createV6Icon('folder', 17, '', d),
-          h('span', { class: 'v6-nav-label', text: p.title || '未命名空间' }, [], d),
-          p.id === pid ? createV6Icon('check', 15, 'v6-popover-item-check', d) : null,
-        ], () => void onProj?.(p.id)))
-      }
-      nodes.push(row(d, [createV6Icon('plus', 17, '', d), h('span', { text: '新建对话' }, [], d)], () => void onNew?.()))
-    } else if (type === 'tasks') {
-      const bg = state.backgroundTasks || []
-      const list = bg.length ? bg : (state.studioStatus?.specialists || []).map((s) => ({
-        name: s.label || s.role || '后台任务',
-        state: s.state === 'working' ? 'running' : s.state === 'queued' ? 'waiting' : s.state,
-        summary: s.summary || '',
-        clickable: String(s.taskType || '').startsWith('swarm'),
-      }))
-      nodes.push(head(d, '后台任务', list.length ? `共 ${list.length} 项` : '当前空闲'))
-      for (const t of list) {
-        const card = h('div', { class: 'v6-task-card' }, [
-          h('div', { class: 'v6-task-top' }, [
-            h('span', { text: t.name || '后台任务' }, [], d),
-            h('span', { class: 'v6-task-state', text: t.state === 'running' ? '运行中' : t.state === 'waiting' ? '等待中' : '已完成' }, [], d),
-          ], d),
-          t.summary ? h('div', { class: 'v6-task-summary', text: t.summary }, [], d) : null,
-        ], d)
-        nodes.push(t.clickable && onSwarm ? row(d, [card], onSwarm) : card)
-      }
-      for (const n of (state.crossProjectNotifications || []).filter((x) => x && !x.read).slice(0, 5)) {
-        nodes.push(row(d, [h('span', { class: 'v6-live-dot' }, [], d), h('span', { class: 'v6-nav-label', text: n.summary || n.projectTitle || '空间更新' }, [], d)], () => void onProj?.(n.projectId)))
-      }
-    } else if (type === 'pending') {
+    if (type === 'pending') {
       nodes.push(
         ...buildPendingPopoverNodes({
           doc: d,

@@ -606,12 +606,14 @@ describe('D2.30 EU-Dev Live Defects Regression Suite (5 Fixes)', () => {
     expect(openDeliverableDiff).not.toHaveBeenCalled()
     expect(env.body.querySelector('.v5-dd-overlay')).toBeNull()
 
-    // Clicking `变更对比` from inside light-modal upgrades out of light-modal into full mode FIRST (never stacks overlay on light-modal)
+    // Clicking `变更对比` from inside light-modal upgrades out of light-modal into full mode FIRST and renders inline pure-white compare pane (ZERO .v5-dd-overlay!)
     env.doc.getElementById('v6-drawer-mode-compare')!.click()
     await Promise.resolve()
     expect(v6Shell.getDrawerState().presentation).toBe('full')
     expect(drawer.classList.contains('is-light-modal')).toBe(false)
-    expect(openDeliverableDiff).toHaveBeenCalledTimes(1)
+    expect(openDeliverableDiff).not.toHaveBeenCalled()
+    expect(env.body.querySelector('.v5-dd-overlay')).toBeNull()
+    expect(env.doc.getElementById('v6-drawer-compare-pane')?.classList.contains('hidden')).toBe(false)
 
     diffDrawer.destroy()
     stream.destroy()

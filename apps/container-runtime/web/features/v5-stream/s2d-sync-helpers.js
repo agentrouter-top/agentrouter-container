@@ -342,6 +342,7 @@ export function createSyncDeltaTracker() {
   let lastSyncTracesSig = ''
   let lastSyncProcessRowsSig = ''
   let lastSyncTurnHealthSig = ''
+  let lastSyncQuotaSig = ''
   let lastSyncProjectTitle = ''
   let lastSyncMutationVersion = -1
 
@@ -363,6 +364,7 @@ export function createSyncDeltaTracker() {
     processRowsById,
     processRowOrder,
     turnHealth,
+    quotaStatus,
     projectTitle,
     localMutationVersion,
   }) {
@@ -379,6 +381,10 @@ export function createSyncDeltaTracker() {
       tracesSig: computeFrontdeskTracesSig(turnTracesById),
       processRowsSig: computeFrontdeskProcessRowsSig(processRowsById, processRowOrder),
       turnHealthSig,
+      quotaSig: quotaStatus ? [
+        quotaStatus.state, quotaStatus.monthlyPassOnly, quotaStatus.hasSharedBalance,
+        quotaStatus.sharedBalanceCny, quotaStatus.storeTopUpUrl, quotaStatus.storeCheckoutUrl,
+      ].join('\u0000') : '',
       projectTitle: String(projectTitle || ''),
       localMutationVersion,
     }
@@ -401,6 +407,7 @@ export function createSyncDeltaTracker() {
       snap.tracesSig !== lastSyncTracesSig ||
       snap.processRowsSig !== lastSyncProcessRowsSig ||
       snap.turnHealthSig !== lastSyncTurnHealthSig ||
+      snap.quotaSig !== lastSyncQuotaSig ||
       snap.projectTitle !== lastSyncProjectTitle ||
       snap.localMutationVersion !== lastSyncMutationVersion
     ) {
@@ -427,6 +434,7 @@ export function createSyncDeltaTracker() {
     lastSyncTracesSig = snap.tracesSig
     lastSyncProcessRowsSig = snap.processRowsSig
     lastSyncTurnHealthSig = snap.turnHealthSig
+    lastSyncQuotaSig = snap.quotaSig
     lastSyncProjectTitle = snap.projectTitle
     lastSyncMutationVersion = snap.localMutationVersion
   }

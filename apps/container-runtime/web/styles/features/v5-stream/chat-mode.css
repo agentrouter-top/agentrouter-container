@@ -83,14 +83,14 @@
 }
 
 .v5-c3-chat-mode-bar-slot {
-  display: block;
+  display: inline-flex;
+  max-width: 100%;
 }
 
 .v5-chat-mode-bar {
-  margin-top: 6px;
-  display: flex;
+  margin-top: 0;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   min-width: 0;
 }

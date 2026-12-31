@@ -4,7 +4,7 @@
 //   window.__v5Extras = bootstrapV5Extras(ctx)
 //
 // Owns:
-//   1. Modular Plans, Monthly Tiers & Entitlements (`plans-view.js`, `swarm-gate.js`, `quota-guard.js`)
+//   1. Modular Plans, Monthly Tiers & Entitlements (`plans-view.js`, `swarm-gate.js`, `quota-status.js`)
 //   2. #3 Personal Long-Term Preferences Doc (`preferences-editor.js`)
 //   3. #4 Read-Only Share Popover (`share-popover.js`) & Standalone `/share/:token` Viewer (`share-guest-view.js`)
 // Zero blur filters, zero native dialogs, pure DOM builders only.
@@ -43,7 +43,7 @@ import {
   createPreferencesEditorController,
   renderPinnedPreferencesEntry,
 } from './preferences-editor.js'
-import { createQuotaGuardController, deriveQuotaGuardStatus } from './quota-guard.js'
+import { deriveQuotaGuardStatus } from './quota-status.js'
 import {
   createShareGuestViewController,
   extractShareTokenFromLocation,
@@ -65,7 +65,6 @@ export {
   createCommsModalController,
   createPlansViewController,
   createPreferencesEditorController,
-  createQuotaGuardController,
   createShareGuestViewController,
   createSharePopoverController,
   createSwarmGateController,
@@ -117,9 +116,6 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
   let shareAnchorEl = null
   let pinnedPrefsHostEl = null
   let overlayViewportEl = null
-  let quotaWhisperHostEl = null
-  let quotaPauseHostEl = null
-  let quotaResumeHostEl = null
 
   function emitToast(msg, tone = 'info') {
     if (typeof opts.onShowToast === 'function') {
@@ -188,7 +184,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
       closeLeftOverlay({ restoreRail: true })
     },
     onConfigChange: (cfg) => {
-      quotaGuard.setStatus(deriveQuotaGuardStatus(cfg, state.usageSummary || state.activeProject?.usageSummary))
+      setQuotaStatus(deriveQuotaGuardStatus(cfg, state.usageSummary || state.activeProject?.usageSummary))
       syncDomAnchors()
     },
     onOpenBillingPortal: (detail) => {
@@ -221,24 +217,16 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     },
   })
 
-  // ---- 3. Graceful Quota Low & Exhausted Guard ----
-  const quotaGuard = createQuotaGuardController({
-    whisperHostEl: opts.quotaWhisperHostEl || null,
-    pauseRowHostEl: opts.quotaPauseHostEl || null,
-    resumeSlotHostEl: opts.quotaResumeHostEl || null,
-    doc: docOverride,
-    win: winOverride,
-    storage,
-    fetchImpl,
-    onOpenPlans: () => openPlans(),
-    onResumeWithBalance: (qStatus) => {
-      plansView.setConfig({ autoBalanceFallback: true })
-      if (typeof opts.onResumeWithBalance === 'function') {
-        opts.onResumeWithBalance(qStatus)
-      }
-    },
-    onShowToast: emitToast,
-  })
+  function setQuotaStatus(next) {
+    if (!next || typeof next !== 'object') return state.v5QuotaStatus
+    if (next.hasSharedBalance === undefined) {
+      const derived = deriveQuotaGuardStatus({ ...next, usage: next }, next)
+      next = { ...derived, ...next, monthlyPassOnly: derived.monthlyPassOnly }
+    }
+    state.v5QuotaStatus = next
+    getWin()?.__v5Stream?.syncFromState?.({ skipDrain: true })
+    return next
+  }
 
   // ---- 4. #3 Personal Long-Term Preferences Doc Editor ----
   const preferencesEditor = createPreferencesEditorController({
@@ -418,7 +406,7 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     return container
   }
 
-  // ---- Non-Invasive Anchor Injection into V5 Shell / Stream Mounts ----
+  // ---- Shell anchors ----
   function syncTopbarShareAnchor() {
     const d = getDoc()
     if (!d) return
@@ -503,65 +491,11 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     }
   }
 
-  function syncQuotaGuardHosts() {
-    const d = getDoc()
-    if (!d) return
-
-    // 1. Top-of-Right-Column Whisper Strip host
-    const sseMount = opts.quotaWhisperHostEl || d.getElementById?.('v5-sse-whisper-mount')
-    if (sseMount && !opts.quotaWhisperHostEl) {
-      if (!quotaWhisperHostEl || !quotaWhisperHostEl.parentNode) {
-        quotaWhisperHostEl = d.getElementById?.('v5x-quota-whisper-host')
-        if (!quotaWhisperHostEl) {
-          quotaWhisperHostEl = h('div', { id: 'v5x-quota-whisper-host', class: 'v5x-quota-whisper-host is-hidden' }, [], d)
-        }
-        sseMount.parentNode?.insertBefore?.(quotaWhisperHostEl, sseMount.nextSibling)
-      }
-    } else if (opts.quotaWhisperHostEl) {
-      quotaWhisperHostEl = opts.quotaWhisperHostEl
-    }
-
-    // 2. S2-D Rail Pause Row host
-    const s2dMount = opts.quotaPauseHostEl || d.getElementById?.('v5-s2d-stream-mount')
-    if (s2dMount && !opts.quotaPauseHostEl) {
-      if (!quotaPauseHostEl || quotaPauseHostEl.parentNode !== s2dMount) {
-        quotaPauseHostEl = d.getElementById?.('v5x-quota-pause-host')
-        if (!quotaPauseHostEl) {
-          quotaPauseHostEl = h('div', { id: 'v5x-quota-pause-host', class: 'v5x-quota-pause-host is-hidden' }, [], d)
-        }
-        s2dMount.appendChild(quotaPauseHostEl)
-      }
-    } else if (opts.quotaPauseHostEl) {
-      quotaPauseHostEl = opts.quotaPauseHostEl
-    }
-
-    // 3. Above-C3 Resume Slot host
-    const layer2Mount = opts.quotaResumeHostEl || d.getElementById?.('v5-dock-layer2-mount')
-    if (layer2Mount && !opts.quotaResumeHostEl) {
-      if (!quotaResumeHostEl || quotaResumeHostEl.parentNode !== layer2Mount) {
-        quotaResumeHostEl = d.getElementById?.('v5x-quota-resume-host')
-        if (!quotaResumeHostEl) {
-          quotaResumeHostEl = h('div', { id: 'v5x-quota-resume-host', class: 'v5x-quota-resume-host is-hidden' }, [], d)
-        }
-        layer2Mount.appendChild(quotaResumeHostEl)
-      }
-    } else if (opts.quotaResumeHostEl) {
-      quotaResumeHostEl = opts.quotaResumeHostEl
-    }
-
-    quotaGuard.setHosts({
-      whisperHost: quotaWhisperHostEl,
-      pauseRowHost: quotaPauseHostEl,
-      resumeSlotHost: quotaResumeHostEl,
-    })
-  }
-
   function syncDomAnchors() {
     syncTopbarShareAnchor()
     syncPinnedPrefsEntry()
     syncAccountPopoverPlansMenuItem()
     syncSwarmGateAndTabLock()
-    syncQuotaGuardHosts()
   }
 
   // ---- Window Event Bus Handlers ----
@@ -571,9 +505,11 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
   const onOpenCommsModalEvt = (e) => void openCommsModal(e?.detail || {})
   const onCloseCommsModalEvt = () => closeCommsModal()
   const onQuotaStatusEvt = (e) => {
-    if (e?.detail && typeof e.detail === 'object') {
-      quotaGuard.setStatus(e.detail)
-    }
+    const detail = e?.detail
+    if (!detail || typeof detail !== 'object') return
+    // V5 integration also stores the original event detail. Keep the derived balance and checkout fields.
+    const status = setQuotaStatus(detail)
+    if (status !== detail) Object.assign(detail, status)
   }
   const onStateSyncEvt = (evt) => {
     if (activeLeftOverlay === 'preferences' && state.activeSpace !== 'personal') {
@@ -664,13 +600,12 @@ export function createV5ExtrasController(ctx = {}, opts = {}) {
     closeCommsModal,
     refreshCommsUnread,
     hydrateFromSession,
-    setQuotaStatus: (next) => quotaGuard.setStatus(next),
+    setQuotaStatus,
     getEntitlementConfig: () => plansView.getConfig(),
     setEntitlementConfig: (patch) => plansView.setConfig(patch),
     // Sub-controllers exposed cleanly for integration & verification
     plansView,
     swarmGate,
-    quotaGuard,
     preferencesEditor,
     sharePopover,
     commsModal,

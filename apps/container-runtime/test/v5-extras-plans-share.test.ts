@@ -19,7 +19,6 @@ import {
   bootstrapV5Extras,
   createPlansViewController,
   createPreferencesEditorController,
-  createQuotaGuardController,
   createShareGuestViewController,
   createSharePopoverController,
   createSwarmGateController,
@@ -31,6 +30,8 @@ import {
   renderPinnedPreferencesEntry,
 // @ts-expect-error Untyped browser ESM module tested in Node
 } from '../web/features/v5-extras/index.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { buildStreamQuotaNotice } from '../web/features/v5-stream/s2d-quota-notice.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const EXTRAS_JS_DIR = path.join(WEB_DIR, 'features', 'v5-extras')
@@ -625,31 +626,11 @@ describe('XuZhang V5 FE-5 (Plans, Swarm Gate, Quota Guard, #3 Preferences, #4 Sh
     expect(swarmTab.dataset.swarmLocked).toBe('0')
   })
 
-  // ---- 3. Graceful Quota Low (8%) & Quota Exhausted Pause ----
-  it('renders non-blocking 32px Quota Low (8%) whisper strip and Exhausted in-place S2-D pause + above-C3 resume bar', async () => {
+  // ---- 3. Single Centered Stream-Aligned Quota Notice (Zero Out-of-Band Duplicate Bars) ----
+  it('derives Quota Low (8%) and Exhausted status cleanly and projects ONE stream-aligned notice with balance resume', async () => {
     const env = createMiniEnv('/')
-    const whisperHost = env.doc.createElement('div')
-    const pauseHost = env.doc.createElement('div')
-    const resumeHost = env.doc.createElement('div')
-    env.body.appendChild(whisperHost)
-    env.body.appendChild(pauseHost)
-    env.body.appendChild(resumeHost)
 
-    let resumed = false
-    const guard = createQuotaGuardController({
-      whisperHostEl: whisperHost,
-      pauseRowHostEl: pauseHost,
-      resumeSlotHostEl: resumeHost,
-      doc: env.doc,
-      win: env.win,
-      storage: env.storage,
-      fetchImpl: vi.fn(async () => makeJsonResponse(404, {})),
-      onResumeWithBalance: () => {
-        resumed = true
-      },
-    })
-
-    // 8% remaining -> low whisper strip only (NO pause row, NO resume slot)
+    // 8% remaining -> derived low without exhausting stream
     const lowDerived = deriveQuotaGuardStatus(
       { autoBalanceFallback: false, usage: { used: 23000, limit: 25000, sharedBalanceCny: '248.60' } },
       null,
@@ -657,37 +638,34 @@ describe('XuZhang V5 FE-5 (Plans, Swarm Gate, Quota Guard, #3 Preferences, #4 Sh
     expect(lowDerived.state).toBe('low')
     expect(lowDerived.remainingPct).toBe(8)
 
-    guard.setStatus(lowDerived)
-    const lowBar = whisperHost.querySelector('#v5x-quota-whisper-bar')
-    expect(lowBar).not.toBeNull()
-    expect(lowBar?.classList.contains('is-exhausted')).toBe(false)
-    expect(lowBar?.textContent).toContain('8%')
-    expect(pauseHost.querySelector('#v5x-s2d-quota-pause-wrap')).toBeNull()
-    expect(resumeHost.querySelector('#v5x-quota-resume-slot')).toBeNull()
-
-    // Dismiss low strip cleanly
-    whisperHost.querySelector('#v5x-qwb-dismiss')?.click()
-    expect(whisperHost.querySelector('#v5x-quota-whisper-bar')).toBeNull()
-
-    // Exhausted -> top crimson-whisper strip + borderless S2-D ◐ pause row + pure-white above-C3 resume slot
+    // Exhausted -> single stream-aligned notice with `额度已用尽 · 上下文已完整保留` + `使用余额续接` + `查看套餐`
     const exhDerived = deriveQuotaGuardStatus(
       { autoBalanceFallback: false, usage: { used: 25000, limit: 25000, sharedBalanceCny: '248.60' } },
       { blocked: true, quotaStatus: 'blocked_insufficient_credits' },
     )
     expect(exhDerived.state).toBe('exhausted')
 
-    guard.setStatus(exhDerived)
-    expect(whisperHost.querySelector('#v5x-quota-whisper-bar')?.classList.contains('is-exhausted')).toBe(true)
-    expect(pauseHost.querySelector('#v5x-s2d-quota-pause-wrap')?.textContent).toContain('◐')
-    expect(pauseHost.querySelector('#v5x-s2d-quota-pause-wrap')?.textContent).toContain('额度已用尽')
-    expect(resumeHost.querySelector('#v5x-quota-resume-slot')?.textContent).toContain('余额续接并继续')
+    let synced = false
+    const notice = buildStreamQuotaNotice({
+      doc: env.doc,
+      win: env.win,
+      storageOverride: env.storage,
+      quotaStatus: exhDerived,
+      onSyncFromState: () => {
+        synced = true
+      },
+    })
+    expect(notice.classList.contains('v6-stream-quota-notice')).toBe(true)
+    expect(notice.textContent).toContain('额度已用尽 · 上下文已完整保留')
+    expect(notice.textContent).toContain('使用余额续接')
+    expect(notice.textContent).toContain('查看套餐')
 
-    // Clicking above-C3 resume button enables fallback, clears pause & emits xuzhang:quota-resume
-    resumeHost.querySelector('#v5x-dock-resume-btn')?.click()
+    // Clicking `使用余额续接` enables fallback, notifies state sync & emits xuzhang:quota-resume
+    const resumeBtn = notice.querySelectorAll('button').find((b: MiniElement) => b.textContent === '使用余额续接')!
+    resumeBtn.click()
     await new Promise((r) => setTimeout(r, 15))
-    expect(resumed).toBe(true)
+    expect(synced).toBe(true)
     expect(env.storage.getItem('xuzhang.v5.autoBalanceFallback')).toBe('1')
-    expect(pauseHost.querySelector('#v5x-s2d-quota-pause-wrap')).toBeNull()
     expect(env.dispatchedEvents.some((e) => e.type === 'xuzhang:quota-resume')).toBe(true)
   })
 

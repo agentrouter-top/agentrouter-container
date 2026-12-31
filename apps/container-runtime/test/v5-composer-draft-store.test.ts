@@ -359,7 +359,7 @@ describe('V5 C3 Zero-Loss Composer Draft Store & v5-stream Decomposition', () =>
       'features/v5-stream/index.js',
       'features/v5-stream/c3-draft-store.js',
       'features/v5-stream/stream-turn-state.js',
-      'features/v5-stream/stream-island-header.js',
+      'features/v5-stream/s2d-quota-notice.js',
       'features/v5-stream/stream-rating-controller.js',
       'features/v5-stream/stream-queue-controller.js',
       'features/v5-stream/stream-submit-controller.js',

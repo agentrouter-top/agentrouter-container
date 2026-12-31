@@ -2,12 +2,11 @@
 
 import {
   getChatProjectId,
-  getQueuedMessagesForProject,
   setActiveLeftTab,
   setActiveSpace,
 } from '../../modules/state.js'
 import { createA3Console } from './a3-console.js'
-import { dispatchXuZhangEvent, isManualReleaseWaiting } from './stream-turn-state.js'
+import { dispatchXuZhangEvent } from './stream-turn-state.js'
 
 export function createStreamA3AndSync({
   win,
@@ -20,8 +19,6 @@ export function createStreamA3AndSync({
   isUserStopped,
   clearStoppedLatch,
   isFrontdeskActiveRaw,
-  isEngineRunning,
-  syncIslandHeader,
   onCanvasFocus,
   onOpenFileDrawer = null,
   onQuoteMessage = null,
@@ -223,22 +220,11 @@ export function createStreamA3AndSync({
     applyQuotedMessageToComposer(evt?.detail, { emitEvent: false })
   }
 
-  const handleSseStatusForHeader = () => {
-    const pid = getChatProjectId(state)
-    const queued = getQueuedMessagesForProject(pid, state.queuedMessages)
-    syncIslandHeader({
-      running: isEngineRunning(),
-      queuedCount: queued.length,
-      manualReleaseWaiting: isManualReleaseWaiting(state),
-    })
-  }
-
   win?.addEventListener?.('xuzhang:v5-state-sync', handleStateSync)
   win?.addEventListener?.('xuzhang:canvas-focus', handleCanvasOrSpaceChange)
   win?.addEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)
   win?.addEventListener?.('xuzhang:quote-to-chat', handleQuoteToChat)
   win?.addEventListener?.('ar:quote-message', handleExternalQuoteMessage)
-  win?.addEventListener?.('xuzhang:sse-status', handleSseStatusForHeader)
 
   function syncA3Console() {
     if (!state.sseCatchingUp) {
@@ -256,7 +242,6 @@ export function createStreamA3AndSync({
     win?.removeEventListener?.('xuzhang:preview-space-change', handleCanvasOrSpaceChange)
     win?.removeEventListener?.('xuzhang:quote-to-chat', handleQuoteToChat)
     win?.removeEventListener?.('ar:quote-message', handleExternalQuoteMessage)
-    win?.removeEventListener?.('xuzhang:sse-status', handleSseStatusForHeader)
     a3Console?.destroy()
   }
 
