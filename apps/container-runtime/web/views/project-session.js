@@ -150,7 +150,7 @@ export function createProjectSession(ctx) {
 
   function captureCurrentProjectSnapshot(nextProjectId = null) {
     const pid = loadedProjectId
-    if (!pid || pid === nextProjectId || state.projectSwitchingId === pid) return
+    if (!pid || pid === nextProjectId || state.projectSwitchingId) return
     const proj =
       (loadedProjectObj && loadedProjectObj.id === pid ? loadedProjectObj : null) ||
       (state.activeProject && state.activeProject.id === pid ? state.activeProject : null) ||
@@ -1610,6 +1610,8 @@ export function createProjectSession(ctx) {
 
     // Uncached project: paint instant inline loading placeholder inside centered stream before awaiting detail!
     const knownProj = (state.projects || []).find((p) => p?.id === projectId) || { id: projectId, title: '' }
+    loadedProjectId = null
+    loadedProjectObj = null
     state.projectSwitchingId = projectId
     syncChatAndPreviewProject({ project: knownProj, files: [], annotations: [], masterDoc: null })
     setActiveSpace('repo')
