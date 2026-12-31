@@ -7,6 +7,7 @@ import {
   ArtifactKindSchema,
   CardContributorSchema,
   DeliverableMatrixSchema,
+  DeliverableVersionModeSchema,
   SafeRelativePathSchema,
   VaultProposalItemSchema,
 } from '@agentrouter-top/container-protocol'
@@ -33,6 +34,7 @@ export function createDeliverablesVaultTools(rt: BridgeToolRuntime): BridgeToolD
       z.object({
         projectId: z.string().min(1),
         version: z.string().min(1),
+        versionMode: DeliverableVersionModeSchema.default('release'),
         title: z.string().min(1),
         summary: z.string().min(1),
         files: z
@@ -175,6 +177,7 @@ export function createDeliverablesVaultTools(rt: BridgeToolRuntime): BridgeToolD
             filename,
             mimeType: item.mimeType ?? inferMimeType(filename),
             version: args.version,
+            versionMode: args.versionMode ?? 'release',
             data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
           })
           uploadedRefs.push({

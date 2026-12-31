@@ -28,8 +28,12 @@ import {
   findActiveFileAtExactPathTx,
   inferCloudTextMimeType,
   isCloudTextReadableFile,
+  isDraftVersionLabel,
   isSha256Equal,
   lockOpenProjectForWriteTx,
+  resolveDraftVersionLabel,
+  safelyDeleteUnreferencedBlob,
+  shouldEmitFileUpdatedEvent,
 } from './deliverable-versioning.ts'
 import { createProjectStorageQuotaError } from './sandbox-files-repo.ts'
 import { normalizeSafeUploadRelativePath, validateSafeNodeName } from './tree-crud-schemas.ts'
@@ -231,18 +235,27 @@ export class CloudTextDomain {
 
         const actor = buildAgentFileEventActor(agentIdHeader, project.claimedBy, body)
         const previousFileId: string | null = existingRow ? String(existingRow.id) : null
+        const isDeliverableTarget =
+          body.area === 'deliverables' && !isPinnedReadmeFile({ filename, path: safePath })
+        const effectiveVersionMode = body.versionMode ?? 'release'
+        const existingIsDraft = Boolean(
+          existingRow && isDraftVersionLabel(existingRow.version ? String(existingRow.version) : null),
+        )
+        const bytesAndNameIdentical = Boolean(
+          existingRow &&
+            isSha256Equal(incomingSha256, String(existingRow.sha256)) &&
+            filename === String(existingRow.filename),
+        )
+        const isDraftPromotion = isDeliverableTarget && existingIsDraft && effectiveVersionMode === 'release'
 
         // Same-sha256 no-op guard: identical bytes & unchanged filename -> zero blob write,
         // zero version bump/snapshot, zero spurious file_updated event!
-        if (
-          existingRow &&
-          isSha256Equal(incomingSha256, String(existingRow.sha256)) &&
-          filename === String(existingRow.filename)
-        ) {
+        // (Bypassed ONLY when promoting an existing draft deliverable to official release.)
+        if (existingRow && bytesAndNameIdentical && !isDraftPromotion) {
           let finalRow = existingRow
           const requestedVer = body.version?.trim() || undefined
           const curVer = existingRow.version ? String(existingRow.version) : undefined
-          if (requestedVer && requestedVer !== curVer) {
+          if (effectiveVersionMode === 'release' && requestedVer && requestedVer !== curVer) {
             const lblRes = await client.query(
               `UPDATE sandbox_files SET version = $3 WHERE id = $1 AND project_id = $2 RETURNING *`,
               [String(existingRow.id), project.id, requestedVer],
@@ -260,33 +273,42 @@ export class CloudTextDomain {
           }
         }
 
-        // Git-like in-place deliverable versioning (snapshots prior revision into sandbox_file_versions).
-        if (
-          existingRow &&
-          body.area === 'deliverables' &&
-          !isPinnedReadmeFile({ filename, path: safePath })
-        ) {
+        // Git-like in-place deliverable versioning (supports draft vs official release state machine).
+        if (existingRow && isDeliverableTarget) {
           const existingId = String(existingRow.id)
-          const nextVerHint = Number(existingRow.version_num ?? 1) + 1
-          const stored = await this.ctx.storage.writeProjectFile({
-            subject: project.subject,
-            projectId: project.id,
-            area: 'deliverables',
-            fileId: `${existingId}_v${nextVerHint}_${randomUUID().slice(0, 8)}`,
-            relativePath: safePath,
-            data,
-          })
-          writtenPaths.push(stored.storageRelPath)
+          let stored: { bytes: number; sha256: string; storageRelPath: string }
+          if (bytesAndNameIdentical) {
+            // Identical-bytes draft -> release promotion: reuse existing blob without extra write.
+            stored = {
+              bytes: Number(existingRow.bytes ?? data.byteLength),
+              sha256: String(existingRow.sha256),
+              storageRelPath: String(existingRow.storage_rel_path),
+            }
+          } else {
+            const nextVerHint = existingIsDraft
+              ? Number(existingRow.version_num ?? 1)
+              : Number(existingRow.version_num ?? 1) + 1
+            stored = await this.ctx.storage.writeProjectFile({
+              subject: project.subject,
+              projectId: project.id,
+              area: 'deliverables',
+              fileId: `${existingId}_v${nextVerHint}_${randomUUID().slice(0, 8)}`,
+              relativePath: safePath,
+              data,
+            })
+            writtenPaths.push(stored.storageRelPath)
+          }
           const upgraded = await applyDeliverableInPlaceVersionTx(this.ctx, client, {
             projectId: project.id,
             existingRow,
             filename,
             mimeType,
             version: body.version,
+            versionMode: effectiveVersionMode,
             stored,
             maxProjectStorageBytes,
             createQuotaError: createProjectStorageQuotaError,
-            emitFileUpdatedEvent: body.emitFileUpdatedEvent !== false,
+            emitFileUpdatedEvent: body.emitFileUpdatedEvent,
             actor,
             eventMeta: {
               agentRole: body.agentRole,
@@ -300,7 +322,7 @@ export class CloudTextDomain {
             created: false,
             unchanged: upgraded.unchanged,
             previousFileId,
-            oldStorageRelPath: null, // Prior blob preserved for sandbox_file_versions rollback!
+            oldStorageRelPath: upgraded.cleanupOldBlobPath,
             newStorageRelPath: stored.storageRelPath,
             event: upgraded.event,
             artifactTouched: upgraded.artifactTouched,
@@ -383,23 +405,30 @@ export class CloudTextDomain {
           writtenPaths.push(stored.storageRelPath)
           newStorageRelPath = stored.storageRelPath
 
+          const isNewDeliverableDraft = isDeliverableTarget && body.versionMode === 'draft'
+          const initialVersion = isNewDeliverableDraft
+            ? resolveDraftVersionLabel(body.version, 1)
+            : (body.version ?? null)
+          const initialBucket = isNewDeliverableDraft ? 'process' : null
+
           const insertedRes = await client.query(
             `INSERT INTO sandbox_files (
-               id, project_id, subject, area, path, filename, mime_type,
-               bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'agent', $11, NOW(), NOW())
+               id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
+               bytes, sha256, version, version_num, uploaded_by, storage_rel_path, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, 'agent', $12, NOW(), NOW())
              RETURNING *`,
             [
               newId,
               project.id,
               project.subject,
               body.area,
+              initialBucket,
               safePath,
               filename,
               mimeType,
               stored.bytes,
               stored.sha256,
-              body.version ?? null,
+              initialVersion,
               stored.storageRelPath,
             ],
           )
@@ -408,7 +437,7 @@ export class CloudTextDomain {
         }
 
         let event: ProjectEvent | null = null
-        if (body.emitFileUpdatedEvent !== false) {
+        if (shouldEmitFileUpdatedEvent(body.versionMode, body.emitFileUpdatedEvent)) {
           const appended = await this.ctx.appendEventTx(client, project.id, actor, {
             kind: 'file_updated',
             fileId: file.id,
@@ -442,7 +471,7 @@ export class CloudTextDomain {
     }
 
     if (result.oldStorageRelPath && result.oldStorageRelPath !== result.newStorageRelPath) {
-      await this.ctx.storage.deleteStoredFile(result.oldStorageRelPath).catch(() => {})
+      await safelyDeleteUnreferencedBlob(this.ctx, result.oldStorageRelPath, result.newStorageRelPath)
     }
     if (result.event) {
       this.ctx.notifyProject(projectId, result.event)
@@ -549,14 +578,92 @@ export class CloudTextDomain {
         const nextSha256 = createHash('sha256').update(nextData).digest('hex')
 
         const sourceArea = String(sourceRow.area) as SandboxArea
+        const isDeliverableVersionedPatch =
+          sourceArea === 'deliverables' &&
+          body.versionMode !== undefined &&
+          !isPinnedReadmeFile({ filename: sourceFilename, path: String(sourceRow.path) })
         const validatedTargetPath = body.targetPath
           ? normalizeSafeUploadRelativePath(body.targetPath)
           : undefined
-        const effectiveTargetPath =
-          sourceArea === 'deliverables' || sourceArea === 'inputs'
+        const effectiveTargetPath = isDeliverableVersionedPatch
+          ? String(sourceRow.path)
+          : sourceArea === 'deliverables' || sourceArea === 'inputs'
             ? (validatedTargetPath ?? `working-drafts/${sourceFilename}`)
             : String(sourceRow.path)
         await assertReserveBulkWriteAllowedTx(this.ctx, client, projectRow, effectiveTargetPath, nextData.byteLength, agentLane)
+
+        if (isDeliverableVersionedPatch) {
+          const existingIsDraft = isDraftVersionLabel(
+            sourceRow.version ? String(sourceRow.version) : null,
+          )
+          const bytesIdentical = isSha256Equal(nextSha256, currentSha)
+          const isDraftPromotion = existingIsDraft && body.versionMode === 'release'
+          if (bytesIdentical && !isDraftPromotion) {
+            return {
+              file: mapSandboxFile(sourceRow),
+              forkedFromArea: null,
+              previousFileId: fileId,
+              appliedEdits,
+              unchanged: true,
+              oldStorageRelPath: null,
+              newStorageRelPath: '',
+              event: null,
+            }
+          }
+          const existingId = String(sourceRow.id)
+          let stored: { bytes: number; sha256: string; storageRelPath: string }
+          if (bytesIdentical) {
+            stored = {
+              bytes: Number(sourceRow.bytes ?? nextData.byteLength),
+              sha256: currentSha,
+              storageRelPath: String(sourceRow.storage_rel_path),
+            }
+          } else {
+            const nextVerHint = existingIsDraft
+              ? Number(sourceRow.version_num ?? 1)
+              : Number(sourceRow.version_num ?? 1) + 1
+            stored = await this.ctx.storage.writeProjectFile({
+              subject: project.subject,
+              projectId: project.id,
+              area: 'deliverables',
+              fileId: `${existingId}_v${nextVerHint}_${randomUUID().slice(0, 8)}`,
+              relativePath: String(sourceRow.path),
+              data: nextData,
+            })
+            writtenPaths.push(stored.storageRelPath)
+          }
+          const upgraded = await applyDeliverableInPlaceVersionTx(this.ctx, client, {
+            projectId: project.id,
+            existingRow: sourceRow,
+            filename: sourceFilename,
+            mimeType: sourceMime,
+            version: body.version,
+            versionMode: body.versionMode,
+            stored,
+            maxProjectStorageBytes,
+            createQuotaError: createProjectStorageQuotaError,
+            emitFileUpdatedEvent: body.emitFileUpdatedEvent,
+            actor: buildAgentFileEventActor(agentIdHeader, project.claimedBy, body),
+            eventMeta: {
+              agentRole: body.agentRole,
+              agentLabel: body.agentLabel,
+              summary: body.summary,
+              waveId: body.waveId,
+            },
+          })
+          return {
+            file: upgraded.file,
+            forkedFromArea: null,
+            previousFileId: fileId,
+            appliedEdits,
+            unchanged: upgraded.unchanged,
+            oldStorageRelPath: upgraded.cleanupOldBlobPath,
+            newStorageRelPath: stored.storageRelPath,
+            event: upgraded.event,
+            artifactTouched: upgraded.artifactTouched,
+          }
+        }
+
         let file: SandboxFile
         let forkedFromArea: SandboxArea | null = null
         let oldStorageRelPath: string | null = null
@@ -740,7 +847,7 @@ export class CloudTextDomain {
         }
 
         let event: ProjectEvent | null = null
-        if (body.emitFileUpdatedEvent !== false) {
+        if (shouldEmitFileUpdatedEvent(body.versionMode, body.emitFileUpdatedEvent)) {
           const appended = await this.ctx.appendEventTx(
             client,
             project.id,
@@ -796,10 +903,13 @@ export class CloudTextDomain {
     }
 
     if (result.oldStorageRelPath && result.oldStorageRelPath !== result.newStorageRelPath) {
-      await this.ctx.storage.deleteStoredFile(result.oldStorageRelPath).catch(() => {})
+      await safelyDeleteUnreferencedBlob(this.ctx, result.oldStorageRelPath, result.newStorageRelPath)
     }
     if (result.event) {
       this.ctx.notifyProject(projectId, result.event)
+    }
+    if (result.artifactTouched) {
+      await this.ctx.notifyArtifactsForFiles?.(projectId, [result.file.id], 'version_bumped')
     }
 
     return {

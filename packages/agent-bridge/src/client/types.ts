@@ -1,6 +1,7 @@
 // Shared types and error class for the Agent Bridge Protocol (ABP v1) client.
 import type {
   BridgeExecutorStatus,
+  DeliverableVersionMode,
   PlatformSignal as ProtocolPlatformSignal,
   ProjectEvent,
   SandboxArea,
@@ -52,6 +53,7 @@ export interface UploadFileInput {
   filename: string
   mimeType?: string
   version?: string
+  versionMode?: DeliverableVersionMode
   data: Uint8Array
 }
 

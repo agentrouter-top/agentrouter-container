@@ -161,31 +161,8 @@ export function buildStylesXml(preset: DocBuildPreset): string {
   )
 }
 
-export function buildNumberingXml(preset: DocBuildPreset, orderedListCount = 1): string {
-  const t = getPresetStyleTokens(preset)
-  const bulletLvls = ['\u2022', '\u25E6', '\u25AA']
-    .map(
-      (glyph, ilvl) =>
-        `    <w:lvl w:ilvl="${ilvl}"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="${glyph}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="${420 * (ilvl + 1)}" w:hanging="240"/></w:pPr><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}</w:rPr></w:lvl>`,
-    )
-    .join('\n')
-  const decimalLvls = ['%1.', '%1.%2.', '%1.%2.%3.']
-    .map(
-      (fmt, ilvl) =>
-        `    <w:lvl w:ilvl="${ilvl}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="${fmt}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="${420 * (ilvl + 1)}" w:hanging="280"/></w:pPr><w:rPr>${rFontsXml(t.bodyAscii, t.bodyEastAsia)}</w:rPr></w:lvl>`,
-    )
-    .join('\n')
-
-  return (
-    `${XML_HEADER}<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
-    `  <w:abstractNum w:abstractNumId="0">\n${bulletLvls}\n  </w:abstractNum>\n` +
-    `  <w:abstractNum w:abstractNumId="1">\n${decimalLvls}\n  </w:abstractNum>\n` +
-    `  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>\n` +
-    Array.from({ length: Math.max(1, orderedListCount) }, (_, idx) =>
-      `  <w:num w:numId="${idx + 2}"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride><w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride><w:lvlOverride w:ilvl="2"><w:startOverride w:val="1"/></w:lvlOverride></w:num>`,
-    ).join('\n') + '\n' +
-    `</w:numbering>\n`
-  )
+export function buildNumberingXml(_preset?: DocBuildPreset, _orderedListCount = 0): string {
+  return `${XML_HEADER}<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>\n`
 }
 
 export function buildSettingsXml(opts: { hasToc: boolean }): string {

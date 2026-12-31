@@ -22,7 +22,8 @@ const HR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{1,}:?\s*\|\s*$/
 const HTML_COMMENT_OPEN_RE = /^\s*<!--/
 const BULLET_RE = /^([ \t]*)[-*+]\s+(.*)$/
-const ORDERED_RE = /^([ \t]*)\d+[.)]\s+(.*)$/
+const ORDERED_RE = /^([ \t]*)(\d+)[.)]\s+(.*)$/
+const TASK_PREFIX_RE = /^\[([ xX])\]\s+(.*)$/
 const QUOTE_RE = /^\s*>\s?(.*)$/
 const CALLOUT_MARKER_RE = /^\[!(NOTE|IMPORTANT|SUMMARY|TIP|WARNING|CAUTION)\](?:[ \t]+(.*))?$/i
 const QUOTE_BULLET_LINE_RE = /^[-*+]\s+(.*)$/
@@ -260,15 +261,45 @@ export function parseMarkdownToAst(
     const bulletStart = BULLET_RE.exec(line)
     const orderedStart = !bulletStart ? ORDERED_RE.exec(line) : null
     if (bulletStart || orderedStart) {
-      const ordered = Boolean(orderedStart)
+      const rootOrdered = Boolean(orderedStart)
+      const rootLevel = computeIndentLevel((bulletStart ?? orderedStart)![1]!)
+      const start =
+        orderedStart && rootLevel === 0
+          ? Math.max(1, parseInt(orderedStart[2]!, 10) || 1)
+          : undefined
       const items: MarkdownListItem[] = []
       while (i < lines.length) {
-        const match = ordered ? ORDERED_RE.exec(lines[i]!) : BULLET_RE.exec(lines[i]!)
-        if (!match) break
-        items.push({ level: computeIndentLevel(match[1]!), runs: parseInlineRuns(match[2]!.trim()) })
+        const curLine = lines[i]!
+        const bMatch = BULLET_RE.exec(curLine)
+        const oMatch = !bMatch ? ORDERED_RE.exec(curLine) : null
+        if (!bMatch && !oMatch) break
+        const itemOrdered = Boolean(oMatch)
+        const level = computeIndentLevel((bMatch ?? oMatch)![1]!)
+        if (items.length > 0 && level === 0 && itemOrdered !== rootOrdered) break
+        const rawItemText = (bMatch ? bMatch[2]! : oMatch![3]!).trim()
+        let task: { checked: boolean } | undefined
+        let bodyText = rawItemText
+        if (!itemOrdered) {
+          const taskMatch = TASK_PREFIX_RE.exec(rawItemText)
+          if (taskMatch) {
+            task = { checked: taskMatch[1]!.toLowerCase() === 'x' }
+            bodyText = taskMatch[2]!.trim()
+          }
+        }
+        items.push({
+          level,
+          ordered: itemOrdered,
+          ...(task ? { task } : {}),
+          runs: parseInlineRuns(bodyText),
+        })
         i += 1
       }
-      blocks.push({ kind: 'list', ordered, items })
+      blocks.push({
+        kind: 'list',
+        ordered: rootOrdered,
+        ...(start !== undefined ? { start } : {}),
+        items,
+      })
       continue
     }
 

@@ -1,5 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { SandboxAreaSchema } from '@agentrouter-top/container-protocol'
+import {
+  DeliverableVersionModeSchema,
+  SandboxAreaSchema,
+} from '@agentrouter-top/container-protocol'
 import { refreshAdvisoryDocCiOnDeliverableWrite } from '../domains/projects/doc-governance-publish-hook.ts'
 import { buildSpacesIndexForProject } from '../domains/spaces/spaces-index.ts'
 import {
@@ -230,6 +233,10 @@ export async function tryRouteBridgeProjectFiles(
       validatedFilenameHeader ?? validateSafeNodeName(relPath.split('/').pop() || 'file', 256)
     const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
     const versionHeader = headerStr(req, 'x-sandbox-version')
+    const rawVersionModeHeader = headerStr(req, 'x-sandbox-version-mode')?.trim()
+    const versionMode = rawVersionModeHeader
+      ? DeliverableVersionModeSchema.parse(rawVersionModeHeader.toLowerCase())
+      : undefined
     const expectedSha256 = headerStr(req, 'x-sandbox-sha256')
 
     const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
@@ -240,6 +247,7 @@ export async function tryRouteBridgeProjectFiles(
       filename,
       mimeType,
       version: versionHeader ? decodeHeaderValue(versionHeader) : undefined,
+      versionMode,
       uploadedBy: 'agent',
       agentId,
       data: bytes,

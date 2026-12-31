@@ -6,6 +6,7 @@ import { z } from 'zod'
 import {
   ArtifactKindSchema,
   ArtifactPinModeSchema,
+  DeliverableVersionModeSchema,
   SafeRelativePathSchema,
 } from '@agentrouter-top/container-protocol'
 import type { AgentBridgeClient } from './client.ts'
@@ -24,6 +25,7 @@ export const ContainerArtifactUpsertInputSchema = z
     filename: z.string().trim().min(1).max(200).optional(),
     mimeType: z.string().trim().min(1).max(160).optional(),
     version: z.string().trim().min(1).max(64).optional(),
+    versionMode: DeliverableVersionModeSchema.optional(),
     kind: ArtifactKindSchema.optional(),
     title: z.string().trim().min(1).max(200).optional(),
     summary: z.string().trim().max(500).optional(),
@@ -174,6 +176,7 @@ export function createArtifactTools(ctx: ArtifactToolContext): ArtifactToolDefin
             filename,
             mimeType: args.mimeType ?? inferArtifactMimeType(filename),
             version: args.version,
+            ...(args.versionMode !== undefined ? { versionMode: args.versionMode } : {}),
             data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
           })
           resolvedFileId = uploaded.file.id

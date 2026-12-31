@@ -171,6 +171,11 @@ export interface QuoteParagraphBox {
   readonly borderColor: string
 }
 
+const EXPLICIT_LIST_MARKER_RE =
+  /^(?:[一二三四五六七八九十百千]+[、.．]|（[一二三四五六七八九十百千0-9]+）|\([一二三四五六七八九十百千0-9]+\)|\d+[、])/
+
+const BULLET_MARKERS = ['•  ', '◦  ', '▪  '] as const
+
 export interface ListRenderOptions {
   inTocSection?: boolean
   consumePageBreak?: () => boolean
@@ -179,6 +184,7 @@ export interface ListRenderOptions {
   markerColor?: string
   compact?: boolean
   quoteBox?: QuoteParagraphBox
+  orderedAncestors?: readonly number[]
 }
 
 export function buildListParagraphs(
@@ -191,6 +197,7 @@ export function buildListParagraphs(
   const startNum = listToken.ordered ? Math.max(1, Number(listToken.start) || 1) : 1
   const indentOffset = options.indentOffset ?? (options.quoteBox?.indentLeft ?? 0)
   const baseSize = options.textStyle?.size ?? 21
+  const parentOrderedNums = options.orderedAncestors ?? []
 
   listToken.items.forEach((item, itemIdx) => {
     const childTokens = Array.isArray(item.tokens) ? item.tokens : []
@@ -209,54 +216,89 @@ export function buildListParagraphs(
 
     const joined = textParts.join(' ').trim() || String(item.text || '').split('\n')[0]?.trim() || ''
     const resolved = resolveListItemTask(item, joined)
+    const itemOrderedPath = listToken.ordered
+      ? [...parentOrderedNums, startNum + itemIdx]
+      : parentOrderedNums
 
     if (resolved.text) {
       const pb = options.consumePageBreak ? options.consumePageBreak() : false
       if (options.inTocSection) {
         out.push(buildTocEntryParagraph(resolved.text, pb))
       } else {
+        const plainItemText = stripInlineMarkdown(resolved.text).trim()
+        const suppressDuplicateMarker =
+          Boolean(listToken.ordered && !resolved.isTask && EXPLICIT_LIST_MARKER_RE.test(plainItemText))
+
+        const orderedMarker =
+          itemOrderedPath.length <= 1
+            ? `${itemOrderedPath[0] ?? startNum + itemIdx}. `
+            : `${itemOrderedPath.slice(0, 3).join('.')} `
+
         const marker = resolved.isTask
           ? resolved.checked
             ? '☑  '
             : '☐  '
           : listToken.ordered
-            ? `${startNum + itemIdx}. `
-            : '•  '
+            ? suppressDuplicateMarker
+              ? ''
+              : orderedMarker
+            : BULLET_MARKERS[level] ?? BULLET_MARKERS[0]
+
         const markerColor = resolved.isTask
           ? resolved.checked
             ? (options.markerColor ?? COLORS.indigo)
             : COLORS.muted
           : (options.markerColor ?? COLORS.indigo)
 
+        const orderedLeft = level === 0 ? 400 : level === 1 ? 740 : 1120
+        const orderedHanging = level === 0 ? 260 : level === 1 ? 360 : 460
+        const leftIndent = indentOffset + (listToken.ordered ? orderedLeft : 360 + level * 280)
+        const hangingIndent = listToken.ordered ? orderedHanging : 220
+
         const qBox = options.quoteBox
+        const childrenRuns: TextRun[] = []
+        if (marker) {
+          childrenRuns.push(
+            new TextRun({ text: marker, font: FONT_BODY, size: baseSize, color: markerColor, bold: true }),
+          )
+        }
+        childrenRuns.push(...parseInlineRuns(resolved.text, options.textStyle))
+
         out.push(
           new Paragraph({
             ...(pb ? { pageBreakBefore: true } : {}),
             spacing: options.compact
               ? { before: 30, after: 45, line: 300 }
               : { before: 40, after: 70, line: 340 },
-            indent: {
-              left: indentOffset + (listToken.ordered ? 400 : 360) + level * 280,
-              hanging: listToken.ordered ? 260 : 220,
-              ...(qBox ? { right: qBox.indentRight } : {}),
-            },
+            indent: suppressDuplicateMarker
+              ? {
+                  left: Math.max(0, leftIndent - hangingIndent),
+                  ...(qBox ? { right: qBox.indentRight } : {}),
+                }
+              : {
+                  left: leftIndent,
+                  hanging: hangingIndent,
+                  ...(qBox ? { right: qBox.indentRight } : {}),
+                },
             ...(qBox
               ? {
                   shading: { type: ShadingType.CLEAR, fill: qBox.fill },
                   border: { left: { style: BorderStyle.SINGLE, size: 18, color: qBox.borderColor, space: 10 } },
                 }
               : {}),
-            children: [
-              new TextRun({ text: marker, font: FONT_BODY, size: baseSize, color: markerColor, bold: true }),
-              ...parseInlineRuns(resolved.text, options.textStyle),
-            ],
+            children: childrenRuns,
           }),
         )
       }
     }
 
     for (const sub of subLists) {
-      out.push(...buildListParagraphs(sub, depth + 1, options))
+      out.push(
+        ...buildListParagraphs(sub, depth + 1, {
+          ...options,
+          orderedAncestors: itemOrderedPath,
+        }),
+      )
     }
   })
 

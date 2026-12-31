@@ -22,6 +22,7 @@ import {
   CreateAnnotationRequestSchema,
   CreateProjectInputSchema,
   CreateVaultProfileInputSchema,
+  DeliverableVersionModeSchema,
   DEFAULT_FALLBACK_ANNOTATION_PRESETS,
   GrantProjectQuotaRequestSchema,
   HeartbeatRequestSchema,
@@ -1546,12 +1547,27 @@ export class InMemoryContainerServer {
       const filename = rawFilenameHeader || relPath.split('/').pop() || 'file'
       const mimeType = headerStr(req, 'x-sandbox-mime-type') ?? 'application/octet-stream'
       const versionHeader = headerStr(req, 'x-sandbox-version')
+      const rawVersionMode = headerStr(req, 'x-sandbox-version-mode')?.trim()
+      const versionMode = rawVersionMode
+        ? DeliverableVersionModeSchema.parse(rawVersionMode.toLowerCase())
+        : undefined
       const expectedSha = headerStr(req, 'x-sandbox-sha256')
       const sha256 = createHash('sha256').update(bytes).digest('hex')
       if (expectedSha && expectedSha !== sha256) {
         throw new HttpFailure(400, 'sha256_mismatch', 'Uploaded payload SHA-256 does not match header')
       }
       const nextVersion = versionHeader ? decodeURIComponent(versionHeader) : undefined
+      const isDraftLabel = (v?: string | null): boolean => Boolean(v && /-draft$/i.test(v.trim()))
+      const formatDraftVer = (v: string | undefined, n: number): string => {
+        const t = v?.trim()
+        if (!t) return `v${n}-draft`
+        return isDraftLabel(t) ? t : `${t}-draft`
+      }
+      const formatReleaseVer = (v: string | undefined, n: number): string => {
+        const t = v?.trim()
+        if (!t) return `v${n}`
+        return isDraftLabel(t) ? t.replace(/-draft$/i, '').trim() || `v${n}` : t
+      }
       const lowerRelPath = relPath.toLowerCase()
       const isPinnedReadme =
         area === 'deliverables' &&
@@ -1584,8 +1600,49 @@ export class InMemoryContainerServer {
           (f) => f.meta.projectId === project.id && f.meta.area === 'deliverables' && f.meta.path === relPath,
         )
         if (existing) {
-          if (existing.meta.sha256 === sha256 && existing.meta.filename === filename) {
-            if (nextVersion && nextVersion !== existing.meta.version) {
+          const effectiveMode = versionMode ?? 'release'
+          const existingIsDraft = isDraftLabel(existing.meta.version)
+          const sameBytesAndName = existing.meta.sha256 === sha256 && existing.meta.filename === filename
+          const curVerNum = existing.meta.versionNum ?? 1
+          const agentId = headerStr(req, 'x-agent-id')?.trim() || project.claimedBy || 'agent'
+
+          if (existingIsDraft && effectiveMode === 'release') {
+            const promotedLabel = formatReleaseVer(nextVersion, curVerNum)
+            existing.meta = {
+              ...existing.meta,
+              filename,
+              mimeType,
+              bytes: bytes.byteLength,
+              sha256,
+              version: promotedLabel,
+              versionNum: curVerNum,
+              lifecycleBucket: 'output',
+              updatedAt: monotonicIso(existing.meta.updatedAt ?? existing.meta.createdAt),
+            }
+            existing.bytes = bytes
+            this.appendEvent(project, { role: 'agent', id: agentId }, {
+              kind: 'file_updated',
+              fileId: existing.meta.id,
+              filename,
+              area: 'deliverables',
+              version: promotedLabel,
+              versionNum: curVerNum,
+              operation: 'replaced',
+              lifecycleBucket: 'output',
+              summary: `已更新交付物 ${filename} 至 ${promotedLabel}`,
+              affectedFileIds: [existing.meta.id],
+            })
+            sendJson(res, 200, {
+              file: {
+                ...existing.meta,
+                downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(existing.meta.id)}/content`,
+              },
+            })
+            return
+          }
+
+          if (sameBytesAndName) {
+            if (effectiveMode === 'release' && nextVersion && nextVersion !== existing.meta.version) {
               existing.meta = { ...existing.meta, version: nextVersion }
             }
             sendJson(res, 200, {
@@ -1597,9 +1654,34 @@ export class InMemoryContainerServer {
             })
             return
           }
-          const curVerNum = existing.meta.versionNum ?? 1
+
+          if (existingIsDraft && effectiveMode === 'draft') {
+            existing.meta = {
+              ...existing.meta,
+              filename,
+              mimeType,
+              bytes: bytes.byteLength,
+              sha256,
+              version: existing.meta.version ?? `v${curVerNum}-draft`,
+              versionNum: curVerNum,
+              lifecycleBucket: 'process',
+              updatedAt: monotonicIso(existing.meta.updatedAt ?? existing.meta.createdAt),
+            }
+            existing.bytes = bytes
+            sendJson(res, 200, {
+              file: {
+                ...existing.meta,
+                downloadPath: `/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files/${encodeURIComponent(existing.meta.id)}/content`,
+              },
+            })
+            return
+          }
+
           const nextVerNum = curVerNum + 1
-          const nextVerLabel = nextVersion ?? `v${nextVerNum}`
+          const nextVerLabel =
+            effectiveMode === 'draft'
+              ? formatDraftVer(nextVersion, nextVerNum)
+              : formatReleaseVer(nextVersion, nextVerNum)
           const prevVerLabel = existing.meta.version ?? `v${curVerNum}`
           existing.meta = {
             ...existing.meta,
@@ -1609,22 +1691,24 @@ export class InMemoryContainerServer {
             sha256,
             version: nextVerLabel,
             versionNum: nextVerNum,
+            ...(effectiveMode === 'draft' ? { lifecycleBucket: 'process' as const } : {}),
             updatedAt: monotonicIso(existing.meta.updatedAt ?? existing.meta.createdAt),
           }
           existing.bytes = bytes
-          const agentId = headerStr(req, 'x-agent-id')?.trim() || project.claimedBy || 'agent'
-          this.appendEvent(project, { role: 'agent', id: agentId }, {
-            kind: 'file_updated',
-            fileId: existing.meta.id,
-            filename,
-            area: 'deliverables',
-            previousVersion: prevVerLabel,
-            version: nextVerLabel,
-            versionNum: nextVerNum,
-            operation: 'replaced',
-            summary: `已更新交付物 ${filename} 至 ${nextVerLabel}`,
-            affectedFileIds: [existing.meta.id],
-          })
+          if (effectiveMode !== 'draft') {
+            this.appendEvent(project, { role: 'agent', id: agentId }, {
+              kind: 'file_updated',
+              fileId: existing.meta.id,
+              filename,
+              area: 'deliverables',
+              previousVersion: prevVerLabel,
+              version: nextVerLabel,
+              versionNum: nextVerNum,
+              operation: 'replaced',
+              summary: `已更新交付物 ${filename} 至 ${nextVerLabel}`,
+              affectedFileIds: [existing.meta.id],
+            })
+          }
           sendJson(res, 200, {
             file: {
               ...existing.meta,
@@ -1635,6 +1719,7 @@ export class InMemoryContainerServer {
         }
       }
       const createdTs = nowIso()
+      const isNewDraft = area === 'deliverables' && !isPinnedReadme && versionMode === 'draft'
       const meta: SandboxFile = {
         id: `fil_${randomUUID().slice(0, 12)}`,
         projectId: project.id,
@@ -1645,8 +1730,9 @@ export class InMemoryContainerServer {
         mimeType,
         bytes: bytes.byteLength,
         sha256,
-        version: nextVersion,
+        version: isNewDraft ? formatDraftVer(nextVersion, 1) : nextVersion,
         versionNum: 1,
+        ...(isNewDraft ? { lifecycleBucket: 'process' as const } : {}),
         uploadedBy: 'agent',
         createdAt: createdTs,
         updatedAt: createdTs,

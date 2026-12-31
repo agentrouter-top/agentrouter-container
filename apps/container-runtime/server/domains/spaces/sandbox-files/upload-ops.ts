@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { SandboxArea } from '@agentrouter-top/container-protocol'
+import type { DeliverableVersionMode, SandboxArea } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../../db.ts'
 import { HttpError } from '../../../errors.ts'
 import {
@@ -13,6 +13,7 @@ import { isPinnedReadmeFile } from '../tree-taxonomy.ts'
 import {
   commitUploadedProjectFileTx,
   isDeliverableInPlaceCandidate,
+  safelyDeleteUnreferencedBlob,
   type UploadedSandboxFileResult,
 } from '../deliverable-versioning.ts'
 import { createProjectStorageQuotaError, runUploadPreCheck } from './quota-and-precheck.ts'
@@ -25,6 +26,8 @@ export interface UploadProjectFileInput {
   filename: string
   mimeType: string
   version?: string
+  versionMode?: DeliverableVersionMode
+  emitFileUpdatedEvent?: boolean
   lifecycleBucket?: LifecycleBucket | null
   uploadedBy: 'customer' | 'agent'
   agentId?: string
@@ -42,6 +45,8 @@ export interface UploadProjectFileStreamInput {
   filename: string
   mimeType: string
   version?: string
+  versionMode?: DeliverableVersionMode
+  emitFileUpdatedEvent?: boolean
   lifecycleBucket?: LifecycleBucket | null
   uploadedBy: 'customer' | 'agent'
   agentId?: string
@@ -115,6 +120,8 @@ export async function uploadProjectFile(
           filename: input.filename,
           mimeType: input.mimeType,
           version: input.version,
+          versionMode: input.versionMode,
+          emitFileUpdatedEvent: input.emitFileUpdatedEvent,
           lifecycleBucket: input.lifecycleBucket,
           uploadedBy: input.uploadedBy,
           agentId: input.agentId,
@@ -128,6 +135,9 @@ export async function uploadProjectFile(
 
       if (txOutcome.cleanupNewBlob) {
         await ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
+      }
+      if (txOutcome.cleanupOldBlobPath) {
+        await safelyDeleteUnreferencedBlob(ctx, txOutcome.cleanupOldBlobPath, stored.storageRelPath)
       }
       if (txOutcome.event) {
         ctx.notifyProject(project.id, txOutcome.event)
@@ -248,6 +258,8 @@ export async function uploadProjectFileStream(
           filename: input.filename,
           mimeType: input.mimeType,
           version: input.version,
+          versionMode: input.versionMode,
+          emitFileUpdatedEvent: input.emitFileUpdatedEvent,
           lifecycleBucket: input.lifecycleBucket,
           uploadedBy: input.uploadedBy,
           agentId: input.agentId,
@@ -261,6 +273,9 @@ export async function uploadProjectFileStream(
 
       if (txOutcome.cleanupNewBlob) {
         await ctx.storage.deleteStoredFile(stored.storageRelPath).catch(() => {})
+      }
+      if (txOutcome.cleanupOldBlobPath) {
+        await safelyDeleteUnreferencedBlob(ctx, txOutcome.cleanupOldBlobPath, stored.storageRelPath)
       }
       if (txOutcome.event) {
         ctx.notifyProject(project.id, txOutcome.event)

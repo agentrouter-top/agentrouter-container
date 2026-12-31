@@ -36,6 +36,7 @@ import {
 import {
   extractTemplateAssets,
   fileExistsInsideSandbox,
+  mergeTemplateWithPresetStyles,
   readSafeBuffer,
   resolveSafeFile,
   writeAtomicBuffer,
@@ -342,12 +343,16 @@ export async function runSandboxDocBuild(
   })
 
   const createdIso = new Date().toISOString()
+  const presetStylesXml = buildStylesXml(opts.preset)
+  const finalStylesXml = templateAssets?.stylesXml
+    ? mergeTemplateWithPresetStyles(templateAssets.stylesXml, presetStylesXml)
+    : presetStylesXml
   const docxBuf = writeZipEntries([
     { name: '[Content_Types].xml', data: Buffer.from(buildContentTypesXml({ overrides }), 'utf8') },
     { name: '_rels/.rels', data: Buffer.from(buildRootRelsXml(), 'utf8') },
     { name: 'word/document.xml', data: Buffer.from(documentXml, 'utf8') },
     { name: 'word/_rels/document.xml.rels', data: Buffer.from(buildDocumentRelsXml(docRels), 'utf8') },
-    { name: 'word/styles.xml', data: Buffer.from(buildStylesXml(opts.preset), 'utf8') },
+    { name: 'word/styles.xml', data: Buffer.from(finalStylesXml, 'utf8') },
     { name: 'word/numbering.xml', data: Buffer.from(buildNumberingXml(opts.preset, orderedListCount), 'utf8') },
     { name: 'word/settings.xml', data: Buffer.from(buildSettingsXml({ hasToc: opts.includeToc }), 'utf8') },
     {
