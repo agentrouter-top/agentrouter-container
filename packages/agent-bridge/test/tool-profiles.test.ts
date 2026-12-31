@@ -64,7 +64,7 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     expect(resolveToolProfile()).toBe('full')
 
     const tools = createBridgeTools(createStubContext())
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(72)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(74)
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
 
     // Verify every tool name is unique and covered by exactly one group in TOOL_GROUP_METADATA
@@ -119,11 +119,11 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
       }
     }
 
-    expect(counts.full).toBe(72)
+    expect(counts.full).toBe(74)
     expect(counts.frontdesk).toBeGreaterThanOrEqual(18)
-    expect(counts.frontdesk).toBeLessThanOrEqual(22)
+    expect(counts.frontdesk).toBeLessThanOrEqual(24)
     expect(counts.doc_specialist).toBeGreaterThanOrEqual(22)
-    expect(counts.doc_specialist).toBeLessThanOrEqual(32)
+    expect(counts.doc_specialist).toBeLessThanOrEqual(34)
     expect(counts.reviewer).toBeGreaterThanOrEqual(18)
     expect(counts.reviewer).toBeLessThanOrEqual(22)
     expect(counts.ops).toBeGreaterThanOrEqual(18)
@@ -226,7 +226,7 @@ describe('Role-Scoped Tool Profiles & container_tool_catalog', () => {
     const structured = (callResp.result as { structuredContent: Record<string, unknown> })
       .structuredContent
     expect(structured.activeProfile).toBe('reviewer')
-    expect(structured.totalToolCount).toBe(72)
+    expect(structured.totalToolCount).toBe(74)
     expect(structured.exposedToolCount).toBe(tools.length)
 
     const savings = structured.schemaSavings as {

@@ -1,6 +1,7 @@
 // Project catalog, listing, lease lifecycle, sandbox sync, and dual-layer space overview tools.
 import { z } from 'zod'
 import {
+  BridgeCreateSpaceRequestSchema,
   ProjectStatusSchema,
   estimateContainerPricing,
   validateContainerManifest,
@@ -38,6 +39,13 @@ export function createProjectLifecycleTools(rt: BridgeToolRuntime): BridgeToolDe
       async (args) => {
         return ctx.client.listProjects({ status: args.status, limit: args.limit })
       },
+    ),
+
+    defineTool(
+      'container_create_space',
+      'Create a space for the owner of the source project, optionally copying project or personal files into its inputs. Post a link to the new space on the source timeline.',
+      BridgeCreateSpaceRequestSchema.extend({ projectId: z.string().min(1) }),
+      async ({ projectId, ...input }) => ctx.client.createSpaceFromProject(projectId, input),
     ),
 
     defineTool(

@@ -123,6 +123,101 @@ export const CardResponseEventBodySchema = z.object({
 })
 export type CardResponseEventBody = z.infer<typeof CardResponseEventBodySchema>
 
+export const UI_COMPONENT_TYPES = [
+  'choice',
+  'form',
+  'comparison',
+  'material_request',
+  'artifact',
+  'vault_proposal',
+  'report',
+  'space_entry',
+] as const
+export const UiComponentTypeSchema = z.enum(UI_COMPONENT_TYPES)
+export type UiComponentType = z.infer<typeof UiComponentTypeSchema>
+
+export const UI_COMPONENT_STATUSES = ['open', 'resolved', 'dismissed', 'superseded'] as const
+export const UiComponentStatusSchema = z.enum(UI_COMPONENT_STATUSES)
+export type UiComponentStatus = z.infer<typeof UiComponentStatusSchema>
+
+export const UiComponentEventBodySchema = z.object({
+  kind: z.literal('ui_component'),
+  componentId: z.string().min(1).max(128),
+  componentType: UiComponentTypeSchema,
+  title: z.string().max(300).optional(),
+  summary: z.string().max(4000).optional(),
+  interactive: z.boolean(),
+  requiresBell: z.boolean().optional(),
+  status: UiComponentStatusSchema.default('open'),
+  supersedesComponentId: z.string().min(1).max(128).optional(),
+  props: z.record(z.string(), z.unknown()).default({}),
+  lane: EventLaneSchema.optional(),
+})
+export type UiComponentEventBody = z.infer<typeof UiComponentEventBodySchema>
+
+export const UiInteractionEventBodySchema = z.object({
+  kind: z.literal('ui_interaction'),
+  componentId: z.string().min(1).max(128),
+  componentType: UiComponentTypeSchema,
+  action: z.string().min(1).max(64),
+  values: z.record(z.string(), z.unknown()).optional(),
+  selectedIds: z.array(z.string().min(1).max(128)).max(200).optional(),
+  comment: z.string().max(4000).optional(),
+})
+export type UiInteractionEventBody = z.infer<typeof UiInteractionEventBodySchema>
+
+export const MaterialsLandedFileSchema = z.object({
+  fileId: z.string().min(1).max(128).optional(),
+  filename: z.string().min(1).max(260),
+  relativePath: z.string().max(512).optional(),
+  bytes: z.number().int().nonnegative().optional(),
+  mimeType: z.string().max(160).optional(),
+  area: z.enum(['inputs', 'working', 'deliverables', 'personal']).optional(),
+})
+export type MaterialsLandedFile = z.infer<typeof MaterialsLandedFileSchema>
+
+export const MaterialsLandedEventBodySchema = z.object({
+  kind: z.literal('materials_landed'),
+  batchId: z.string().min(1).max(128),
+  destination: z.enum(['project', 'personal_space']),
+  destinationLabel: z.string().min(1).max(120),
+  fileCount: z.number().int().nonnegative(),
+  folderNames: z.array(z.string().min(1).max(120)).max(32).optional(),
+  files: z.array(MaterialsLandedFileSchema).max(200),
+})
+export type MaterialsLandedEventBody = z.infer<typeof MaterialsLandedEventBodySchema>
+
+export const SystemNoticeActionSchema = z.object({
+  id: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  action: z.string().min(1).max(64),
+  variant: z.enum(['primary', 'secondary', 'danger']).optional(),
+  url: z.string().max(2048).optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+})
+export type SystemNoticeAction = z.infer<typeof SystemNoticeActionSchema>
+
+export const SystemNoticeEventBodySchema = z.object({
+  kind: z.literal('system_notice'),
+  noticeId: z.string().min(1).max(128),
+  noticeType: z.enum([
+    'quota_paused',
+    'turn_stalled',
+    'manual_release_hold',
+    'external_signal',
+    'delivery_error',
+    'info',
+  ]),
+  tone: z.enum(['info', 'warn', 'error']),
+  title: z.string().min(1).max(300),
+  detail: z.string().max(4000).optional(),
+  actions: z.array(SystemNoticeActionSchema).max(8).optional(),
+  supersedesNoticeId: z.string().min(1).max(128).optional(),
+  resolved: z.boolean().optional(),
+  lane: EventLaneSchema.optional(),
+})
+export type SystemNoticeEventBody = z.infer<typeof SystemNoticeEventBodySchema>
+
 export const AnnotationEventBodySchema = z.object({
   kind: z.literal('annotation'),
   annotationId: z.string().min(1),
@@ -380,6 +475,10 @@ export const EventPayloadSchema = z.discriminatedUnion('kind', [
   MilestoneEventBodySchema,
   CardEventBodySchema,
   CardResponseEventBodySchema,
+  UiComponentEventBodySchema,
+  UiInteractionEventBodySchema,
+  MaterialsLandedEventBodySchema,
+  SystemNoticeEventBodySchema,
   AnnotationEventBodySchema,
   AnnotationBatchEventBodySchema,
   AnnotationResolutionEventBodySchema,
@@ -425,6 +524,10 @@ export const PostAgentEventInputSchema = z.object({
       cardId: z.string().min(1).optional(),
       card: InteractiveCardSchema,
     }),
+    UiComponentEventBodySchema.extend({
+      componentId: UiComponentEventBodySchema.shape.componentId.default(() => `uic_${crypto.randomUUID().slice(0, 12)}`),
+    }),
+    SystemNoticeEventBodySchema,
     CoordinatorReceiptEventBodySchema,
     TeamActivityEventBodySchema,
     AgentHandoffEventBodySchema,

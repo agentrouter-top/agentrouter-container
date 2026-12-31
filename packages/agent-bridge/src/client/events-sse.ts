@@ -1,9 +1,13 @@
 // Project event polling, posting, shared SSE framing parser, real-time streaming, and waitForEvent loop.
 import {
+  BridgeCreateSpaceResponseSchema,
   GetEventsResponseSchema,
   PostEventResponseSchema,
   ProjectEventSchema,
   StudioStatusSummarySchema,
+  type BridgeCreateSpaceRequest,
+  type BridgeCreateSpaceResponse,
+  type EmitUiComponentRequest,
   type GetEventsResponse,
   type PostAgentEventInput,
   type PostEventResponse,
@@ -91,6 +95,32 @@ export async function postEvent(
     'POST',
     `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/events`,
     PostEventResponseSchema,
+    input,
+  )
+}
+
+export async function emitUiComponent(
+  transport: BridgeClientTransport,
+  projectId: string,
+  input: EmitUiComponentRequest,
+): Promise<PostEventResponse> {
+  return transport.requestJson(
+    'POST',
+    `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/ui-components`,
+    PostEventResponseSchema,
+    input,
+  )
+}
+
+export async function createSpaceFromProject(
+  transport: BridgeClientTransport,
+  projectId: string,
+  input: BridgeCreateSpaceRequest,
+): Promise<BridgeCreateSpaceResponse> {
+  return transport.requestJson(
+    'POST',
+    `/api/bridge/v1/projects/${encodeURIComponent(projectId)}/spaces`,
+    BridgeCreateSpaceResponseSchema,
     input,
   )
 }

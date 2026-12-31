@@ -747,6 +747,7 @@ export class ContainerStore {
     return this.billingAuthority.runWithPrefetchedProjectSnapshot(projectId, run)
   }
   postAgentEvent: EventsDomain['postAgentEvent'] = (...a) => this.eventsDomain.postAgentEvent(...a)
+  interactWithComponent: EventsDomain['interactWithComponent'] = (...a) => this.eventsDomain.interactWithComponent(...a)
   publishDeliverables: EventsDomain['publishDeliverables'] = (...a) => this.eventsDomain.publishDeliverables(...a)
   proposeVault: EventsDomain['proposeVault'] = (...a) => this.eventsDomain.proposeVault(...a)
   respondToCard: CardsDomain['respondToCard'] = (...a) => this.billingAuthority.runWithPrefetchedProjectSnapshot(a[0], () => this.cardsDomain.respondToCard(...a))

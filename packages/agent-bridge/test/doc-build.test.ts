@@ -430,7 +430,7 @@ describe('Zero-Python Deterministic Markdown + SVG -> Enterprise .docx Compiler 
       heartbeats: {} as unknown as HeartbeatManager,
       workDir,
     })
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(72)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(74)
     expect(tools).toHaveLength(BRIDGE_MCP_TOOL_COUNT)
     expect(tools.some((t) => t.name === 'container_doc_build')).toBe(true)
 

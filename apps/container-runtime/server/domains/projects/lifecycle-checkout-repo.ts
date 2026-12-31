@@ -116,7 +116,7 @@ export class ProjectLifecycleDomain {
 
         const cardEventRes = await client.query(
           `SELECT * FROM project_events
-           WHERE project_id = $1 AND card_id = $2
+           WHERE project_id = $1 AND card_id = $2 AND payload->>'kind' = 'card'
            ORDER BY seq DESC
            LIMIT 1
            FOR UPDATE`,
@@ -437,10 +437,10 @@ export class ProjectLifecycleDomain {
       )
       for (const row of evtsRes.rows) {
         const redacted = redactEventPayload(row.payload as EventPayload)
-        if (redacted.kind === 'card') {
+        if (redacted.kind === 'card' || redacted.kind === 'ui_component') {
           await client.query(
-            `UPDATE project_events SET card_status = 'expired', payload = $2::jsonb WHERE seq = $1`,
-            [row.seq, JSON.stringify(redacted)],
+            `UPDATE project_events SET card_status = $3, payload = $2::jsonb WHERE seq = $1`,
+            [row.seq, JSON.stringify(redacted), redacted.status],
           )
         } else {
           await client.query(

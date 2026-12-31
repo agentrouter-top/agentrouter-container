@@ -4,12 +4,14 @@ import type {
   AckMeshDeliveryRequest,
   AcquireWorkerLeaseRequest,
   ArchiveProjectArtifactInput,
+  BridgeCreateSpaceRequest,
   BridgeExecutorHeartbeatRequest,
   BridgePromoteSpaceFileRequest,
   BridgeSpaceOrganizeRequest,
   BridgeSpacePatchTextRequest,
   BridgeSpaceWriteTextRequest,
   CreateOfficeVerifyJobRequest,
+  EmitUiComponentRequest,
   ExternalChannelReplyRequest,
   ListAnnotationsQuery,
   ListProjectArtifactsQuery,
@@ -272,6 +274,12 @@ export class AgentBridgeClient {
   }
   postEvent(projectId: string, input: PostAgentEventInput) {
     return eventsOps.postEvent(this.transport, projectId, input)
+  }
+  emitUiComponent(projectId: string, input: EmitUiComponentRequest) {
+    return eventsOps.emitUiComponent(this.transport, projectId, input)
+  }
+  createSpaceFromProject(projectId: string, input: BridgeCreateSpaceRequest) {
+    return eventsOps.createSpaceFromProject(this.transport, projectId, input)
   }
   streamEvents(projectId: string, options: StreamEventsOptions) {
     return eventsOps.streamEvents(this.transport, projectId, options)

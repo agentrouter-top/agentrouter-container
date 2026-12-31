@@ -383,7 +383,7 @@ describe('Track B: Shared Vault Compounding Assets & Co-Located Module SKILL.md'
       workDir,
       heartbeats: {} as HeartbeatManager,
     })
-    expect(tools).toHaveLength(72)
+    expect(tools).toHaveLength(74)
 
     const searchTool = tools.find((t) => t.name === 'container_vault_search')!
     const allAssets = (await searchTool.execute({

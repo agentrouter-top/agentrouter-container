@@ -135,7 +135,7 @@ export async function tryRouteProjectIntakeAndPersonalization(
         destinationLabel,
         fileCount: parsed.files.length,
         folderNames: parsed.folderNames,
-        files: parsed.files.slice(0, 50),
+        files: parsed.files,
       },
       idempotencyKey: `intake:${parsed.batchId}`,
     })

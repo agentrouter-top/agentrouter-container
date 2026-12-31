@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   ABP_PROTOCOL_VERSION,
+  EmitUiComponentRequestSchema,
   ProjectKindSchema,
   type ProjectKind,
   type ProjectStatus,
@@ -10,6 +11,7 @@ import {
   tryRouteBridgeTopFeedback,
 } from './bridge-feedback.ts'
 import { evaluateAndRefreshDocCiForPublish } from '../domains/projects/doc-governance-publish-hook.ts'
+import { createSpaceFromBridge } from '../domains/projects/repo/bridge-create-space.ts'
 import { HttpError } from '../errors.ts'
 import { getTelemetrySummary } from '../telemetry.ts'
 import { tryRouteBridgeArtifacts } from './artifacts.ts'
@@ -271,13 +273,30 @@ export async function routeBridge(
 
     if (await tryRouteBridgeProjectFeedback(ctx, projectId, method, rest, req, res)) return
 
-    if (method === 'POST' && rest === '/events') {
+    if (method === 'POST' && rest === '/spaces') {
+      const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
+      const result = await createSpaceFromBridge(store, accessGate, projectId, agentId, await readJsonBody(req))
+      sendJson(res, result.deduplicated ? 200 : 201, result)
+      return
+    }
+
+    if (method === 'POST' && (rest === '/events' || rest === '/ui-components')) {
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
-      const result = await store.postAgentEvent(projectId, agentId, rawBody)
+      let input = rawBody
+      if (rest === '/ui-components') {
+        const { idempotencyKey, ...component } = EmitUiComponentRequestSchema.parse(rawBody)
+        const interactive = component.interactive ??
+          !['report', 'artifact', 'space_entry'].includes(component.componentType)
+        input = { idempotencyKey, payload: { kind: 'ui_component', ...component, interactive } }
+      }
+      const result = await store.postAgentEvent(projectId, agentId, input)
       await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
       const k = result.event.payload.kind
-      if (k === 'text' || k === 'card' || k === 'annotation_resolution') {
+      if (
+        !result.deduplicated &&
+        (k === 'text' || k === 'card' || k === 'annotation_resolution' || k === 'ui_component')
+      ) {
         accessGate.clearTurnInFlight(projectId)
       }
       sendJson(res, result.deduplicated ? 200 : 201, result)

@@ -203,9 +203,9 @@ describe('Progressive Modular Alignment & Selective Dispatch', () => {
       workDir: os.tmpdir(),
       toolProfile: 'full',
     })
-    expect(BRIDGE_MCP_TOOL_COUNT).toBe(72)
-    expect(tools).toHaveLength(72)
-    expect(TOOL_GROUP_METADATA.reduce((sum, g) => sum + g.tools.length, 0)).toBe(72)
+    expect(BRIDGE_MCP_TOOL_COUNT).toBe(74)
+    expect(tools).toHaveLength(74)
+    expect(TOOL_GROUP_METADATA.reduce((sum, g) => sum + g.tools.length, 0)).toBe(74)
     for (const tool of tools) {
       expect(rawAgentsMd, `missing tool ${tool.name}`).toContain(`\`${tool.name}\``)
     }

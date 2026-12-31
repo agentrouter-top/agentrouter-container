@@ -113,13 +113,14 @@ function summarizeCleanEvent(payload: EventPayload, actorRole: string): {
       if (!body) return null
       return { role: 'customer', kind: 'text', summary: body }
     }
-    if (payload.kind === 'card_response') {
+    if (payload.kind === 'card_response' || payload.kind === 'ui_interaction') {
+      const target = payload.kind === 'card_response' ? `Card ${payload.cardType}` : `UI ${payload.componentType}`
       const detail = payload.comment ? `: ${payload.comment}` : ''
       const summary = sanitizeHandoffText(
-        `Card ${payload.cardType} -> ${payload.action}${detail}`,
+        `${target} -> ${payload.action}${detail}`,
         MAX_TURN_SUMMARY_CHARS,
       )
-      return { role: 'customer', kind: 'card_response', summary }
+      return { role: 'customer', kind: payload.kind, summary }
     }
     if (payload.kind === 'annotation_batch') {
       const summary = sanitizeHandoffText(
@@ -143,6 +144,13 @@ function summarizeCleanEvent(payload: EventPayload, actorRole: string): {
       const body = sanitizeHandoffText(payload.body, MAX_TURN_SUMMARY_CHARS)
       if (!body) return null
       return { role: 'assistant', kind: 'text', summary: body }
+    }
+    if (payload.kind === 'ui_component') {
+      const summary = sanitizeHandoffText(
+        [`[${payload.componentType}]`, payload.title, payload.summary].filter(Boolean).join(' '),
+        MAX_TURN_SUMMARY_CHARS,
+      )
+      return { role: 'assistant', kind: payload.kind, summary }
     }
     if (payload.kind === 'card') {
       const title = payload.card.title

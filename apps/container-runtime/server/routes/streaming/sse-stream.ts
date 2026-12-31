@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import { mergeAutoReleaseSubjectsFromOverrides } from '../../domains/operator/operator-overrides-query.ts'
+import { normalizeProjectEventForStream } from '../../domains/projects/event-normalizer.ts'
 import { getSseProjectHub, type SseProjectSubscriber } from '../../domains/projects/sse-project-hub.ts'
 import type { ProjectAccessContext } from '../../domains/shared/types.ts'
 import {
@@ -39,6 +40,7 @@ export function openSseStream(
   projectOwnerSubject?: string,
   liveTeamBoardEntitled = true,
   initialFreshness?: ProjectFreshnessSnapshot,
+  options: { normalizeForV2?: boolean } = {},
 ): void {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -131,7 +133,8 @@ export function openSseStream(
     deliverEvent: (evt) => {
       if (evt.actor.role !== 'customer') bumpTurnProgressAt(evt.createdAt)
       try {
-        writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
+        const event = options.normalizeForV2 ? normalizeProjectEventForStream(evt) : evt
+        writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(event)}\n\n`)
       } catch { cleanup(false) }
     },
     deliverSynced: (lastSeq) => {

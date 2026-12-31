@@ -632,8 +632,9 @@ export function isSubstantiveAgentEvent(evt: ProjectEvent): boolean {
 export function isActionableIntakeEvent(evt: ProjectEvent): boolean {
   if (evt.actor.role === 'customer') {
     // Decoupled "精装修 CLI" paradigm: raw inline annotations are STAGED silently (0 turns, 0 tokens).
-    // Only explicit turn submissions (text, card_response, annotation_batch) wake the agent!
+    // Dismissing a component also records a decision without starting another AI turn.
     if (evt.payload.kind === 'annotation') return false
+    if (evt.payload.kind === 'ui_interaction' && evt.payload.action === 'dismiss') return false
     return true
   }
   if (evt.actor.role === 'system' && evt.payload.kind === 'signal_received') return true

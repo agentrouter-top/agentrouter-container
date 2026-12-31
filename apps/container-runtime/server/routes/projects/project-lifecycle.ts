@@ -11,6 +11,7 @@ import {
   withPreviewKind,
   writeProjectReadme,
 } from '../../domains/personal-space/index.ts'
+import { normalizeProjectEventForStream, parseEventsFormatParam } from '../../domains/projects/event-normalizer.ts'
 import { getProjectEvidenceLedger } from '../../domains/projects/evidence-ledger-service.ts'
 import { resolveLatestDeliverablesBundleForCustomer } from '../../domains/projects/latest-deliverables-bundle.ts'
 import { shouldHideWorkingArea } from '../../domains/shared/types.ts'
@@ -35,6 +36,7 @@ export async function tryRouteProjectEarlyEndpoints(
   projectId: string,
   rest: string,
   method: string,
+  url: URL,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
@@ -69,7 +71,9 @@ export async function tryRouteProjectEarlyEndpoints(
       artifacts: artifactListing.artifacts,
       artifactCounts: artifactListing.counts,
       artifactConfig: artifactListing.config,
-      events: hydration.events,
+      events: parseEventsFormatParam(url) === 'v2'
+        ? hydration.events.map(normalizeProjectEventForStream)
+        : hydration.events,
       annotations,
       lastEventSeq: hydration.lastEventSeq,
       hasOlderEvents: hydration.hasOlderEvents,

@@ -66,7 +66,7 @@ export async function tryRouteCustomerProjects(
   const projectId = decodePathParam(projectMatch[1]!)
   const rest = projectMatch[2] ?? ''
 
-  if (await tryRouteProjectEarlyEndpoints(ctx, customer, projectId, rest, method, req, res)) {
+  if (await tryRouteProjectEarlyEndpoints(ctx, customer, projectId, rest, method, url, req, res)) {
     return true
   }
 
