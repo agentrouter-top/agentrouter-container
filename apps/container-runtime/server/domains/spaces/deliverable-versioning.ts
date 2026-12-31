@@ -5,12 +5,65 @@
 // `sandbox_file_versions` (compatible with PR #91 version history, diff & rollback).
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
-import type { ProjectEvent, SandboxArea, SandboxFile } from '@agentrouter-top/container-protocol'
+import type {
+  DeliverableVersionMode,
+  ProjectEvent,
+  SandboxArea,
+  SandboxFile,
+} from '@agentrouter-top/container-protocol'
 import { HttpError } from '../../errors.ts'
 import { mapSandboxFile, toIso } from '../shared/mappers.ts'
 import type { StoreDomainContext } from '../shared/types.ts'
 import type { LifecycleBucket, SandboxFileWithTreeMeta } from './tree-crud-schemas.ts'
 import { isPinnedReadmeFile, resolveEffectiveBucket } from './tree-taxonomy.ts'
+
+export function isDraftVersionLabel(version?: string | null): boolean {
+  if (!version) return false
+  return /-draft$/i.test(String(version).trim())
+}
+
+export function resolveDraftVersionLabel(requestedVer: string | undefined, versionNum: number): string {
+  const trimmed = requestedVer?.trim()
+  if (!trimmed) return `v${versionNum}-draft`
+  return isDraftVersionLabel(trimmed) ? trimmed : `${trimmed}-draft`
+}
+
+export function resolveReleaseVersionLabel(requestedVer: string | undefined, versionNum: number): string {
+  const trimmed = requestedVer?.trim()
+  if (!trimmed) return `v${versionNum}`
+  if (isDraftVersionLabel(trimmed)) {
+    const stripped = trimmed.replace(/-draft$/i, '').trim()
+    return stripped || `v${versionNum}`
+  }
+  return trimmed
+}
+
+export function shouldEmitFileUpdatedEvent(
+  versionMode: DeliverableVersionMode | undefined,
+  explicitEmit: boolean | undefined,
+): boolean {
+  if (explicitEmit !== undefined) return explicitEmit
+  return versionMode !== 'draft'
+}
+
+export async function safelyDeleteUnreferencedBlob(
+  ctx: StoreDomainContext,
+  blobRelPath: string | null | undefined,
+  keepBlobRelPath?: string | null,
+): Promise<boolean> {
+  const target = blobRelPath?.trim()
+  if (!target || target === keepBlobRelPath) return false
+  const refRes = await ctx.pool.query(
+    `SELECT 1 FROM sandbox_file_versions WHERE storage_rel_path = $1
+     UNION ALL
+     SELECT 1 FROM sandbox_files WHERE storage_rel_path = $1 AND purged_at IS NULL
+     LIMIT 1`,
+    [target],
+  )
+  if (refRes.rows.length > 0) return false
+  await ctx.storage.deleteStoredFile(target).catch(() => {})
+  return true
+}
 
 export function isSha256Equal(
   a: string | null | undefined,
@@ -89,6 +142,7 @@ export interface DeliverableInPlaceUpgradeResult {
   created: false
   event: ProjectEvent | null
   cleanupNewBlob: boolean
+  cleanupOldBlobPath: string | null
   artifactTouched?: boolean
 }
 
@@ -101,6 +155,7 @@ export async function applyDeliverableInPlaceVersionTx(
     filename: string
     mimeType: string
     version?: string
+    versionMode?: DeliverableVersionMode
     lifecycleBucket?: LifecycleBucket | null
     stored: { bytes: number; sha256: string; storageRelPath: string }
     maxProjectStorageBytes?: number
@@ -119,15 +174,146 @@ export async function applyDeliverableInPlaceVersionTx(
   const existingId = String(existing.id)
   const requestedVer = input.version?.trim() || undefined
   const currentVer = existing.version ? String(existing.version) : undefined
-
-  // Case 1: Identical bytes (same sha256) & unchanged filename -> idempotent no-op!
-  // Zero duplicate sandbox_file_versions rows, zero version_num bump, zero spurious file_updated events.
-  if (
+  const curVerNum = Number(existing.version_num ?? 1)
+  const existingIsDraft = isDraftVersionLabel(currentVer)
+  const effectiveMode: DeliverableVersionMode = input.versionMode ?? 'release'
+  const emitEvent = shouldEmitFileUpdatedEvent(effectiveMode, input.emitFileUpdatedEvent)
+  const bytesAndNameIdentical =
     isSha256Equal(input.stored.sha256, String(existing.sha256)) &&
     input.filename === String(existing.filename)
-  ) {
+
+  // Case (c): Existing draft deliverable promoted with versionMode: 'release' (or omitted).
+  // Promotes IN PLACE without snapshotting the intermediate draft or incrementing version_num again,
+  // cleanly handling BOTH changed bytes and identical bytes.
+  if (existingIsDraft && effectiveMode === 'release') {
+    const promotedVerLabel = resolveReleaseVersionLabel(requestedVer, curVerNum)
+    const promotedBucket: LifecycleBucket = input.lifecycleBucket ?? 'output'
+    let updatedRow: Record<string, unknown>
+    let cleanupNewBlob = false
+    let cleanupOldBlobPath: string | null = null
+
+    if (bytesAndNameIdentical) {
+      cleanupNewBlob = input.stored.storageRelPath !== String(existing.storage_rel_path)
+      const updRes = await client.query(
+        `UPDATE sandbox_files
+         SET version = $3,
+             lifecycle_bucket = $4,
+             updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
+         WHERE id = $1 AND project_id = $2
+         RETURNING *`,
+        [existingId, input.projectId, promotedVerLabel, promotedBucket],
+      )
+      updatedRow = updRes.rows[0]!
+    } else {
+      await assertProjectStorageDeltaTx(
+        client,
+        input.projectId,
+        input.stored.bytes,
+        Number(existing.bytes ?? 0),
+        input.maxProjectStorageBytes,
+        input.createQuotaError,
+      )
+      cleanupOldBlobPath = String(existing.storage_rel_path)
+      const updRes = await client.query(
+        `UPDATE sandbox_files
+         SET filename = $3,
+             mime_type = $4,
+             bytes = $5,
+             sha256 = $6,
+             storage_rel_path = $7,
+             version = $8,
+             lifecycle_bucket = $9,
+             updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
+         WHERE id = $1 AND project_id = $2
+         RETURNING *`,
+        [
+          existingId,
+          input.projectId,
+          input.filename,
+          input.mimeType,
+          input.stored.bytes,
+          input.stored.sha256,
+          input.stored.storageRelPath,
+          promotedVerLabel,
+          promotedBucket,
+        ],
+      )
+      updatedRow = updRes.rows[0]!
+    }
+
+    await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [input.projectId])
+    const artifactTouched =
+      (await ctx.touchArtifactsForFileVersionTx?.(client, input.projectId, existingId)) ?? false
+
+    const prevVerRes = await client.query(
+      `SELECT version_label FROM sandbox_file_versions
+       WHERE file_id = $1
+       ORDER BY version_num DESC
+       LIMIT 1`,
+      [existingId],
+    )
+    const latestOfficialPrevVer = prevVerRes.rows[0]?.version_label
+      ? String(prevVerRes.rows[0].version_label)
+      : undefined
+
+    const cntRes = await client.query(
+      `SELECT COUNT(*)::int AS cnt FROM sandbox_file_versions WHERE file_id = $1`,
+      [existingId],
+    )
+    const versionCount = 1 + Number(cntRes.rows[0]?.cnt ?? 0)
+    const effBucket = resolveEffectiveBucket({
+      area: String(updatedRow.area),
+      path: String(updatedRow.path),
+      filename: String(updatedRow.filename),
+      mimeType: String(updatedRow.mime_type),
+      lifecycleBucket: updatedRow.lifecycle_bucket ? String(updatedRow.lifecycle_bucket) : null,
+    })
+
+    let event: ProjectEvent | null = null
+    if (emitEvent) {
+      const appended = await ctx.appendEventTx(client, input.projectId, input.actor, {
+        kind: 'file_updated',
+        fileId: existingId,
+        filename: String(updatedRow.filename),
+        area: 'deliverables',
+        ...(latestOfficialPrevVer ? { previousVersion: latestOfficialPrevVer } : {}),
+        version: promotedVerLabel,
+        versionNum: curVerNum,
+        operation: 'replaced',
+        ...(effBucket ? { lifecycleBucket: effBucket } : {}),
+        ...(input.eventMeta?.agentRole ? { agentRole: input.eventMeta.agentRole } : {}),
+        ...(input.eventMeta?.agentLabel ? { agentLabel: input.eventMeta.agentLabel } : {}),
+        ...(input.eventMeta?.waveId ? { waveId: input.eventMeta.waveId } : {}),
+        summary:
+          input.eventMeta?.summary?.trim() ||
+          `已更新交付物 ${String(updatedRow.filename)} 至 ${promotedVerLabel}`,
+        affectedFileIds: [existingId],
+      } as unknown as ProjectEvent['payload'])
+      event = appended.event
+    }
+
+    return {
+      file: {
+        ...(mapSandboxFile(updatedRow) as SandboxFileWithTreeMeta),
+        lifecycleBucket: effBucket,
+        versionNum: curVerNum,
+        versionCount,
+        updatedAt: toIso(updatedRow.updated_at ?? updatedRow.created_at),
+      },
+      unchanged: false,
+      created: false,
+      event,
+      cleanupNewBlob,
+      cleanupOldBlobPath,
+      artifactTouched,
+    }
+  }
+
+  // Idempotent no-op guard for identical bytes & unchanged filename (outside draft -> release promotion).
+  // Zero duplicate sandbox_file_versions rows, zero version_num bump, zero spurious file_updated events.
+  if (bytesAndNameIdentical) {
     let finalRow = existing
-    if (requestedVer && requestedVer !== currentVer) {
+    if (effectiveMode === 'release' && requestedVer && requestedVer !== currentVer) {
       const lblRes = await client.query(
         `UPDATE sandbox_files
          SET version = $3
@@ -155,27 +341,115 @@ export async function applyDeliverableInPlaceVersionTx(
       unchanged: true,
       created: false,
       event: null,
-      cleanupNewBlob: true,
+      cleanupNewBlob: input.stored.storageRelPath !== String(existing.storage_rel_path),
+      cleanupOldBlobPath: null,
     }
   }
 
-  // Case 2: Real new revision -> enforce active storage quota delta BEFORE mutating.
-  const maxStorage = Number(input.maxProjectStorageBytes ?? 0)
-  if (Number.isFinite(maxStorage) && maxStorage > 0) {
-    const activeUsedBytes = await getActiveStorageUsedBytesTx(client, input.projectId)
-    const curBytes = Number(existing.bytes ?? 0)
-    const projectedBytes = Math.max(0, activeUsedBytes - curBytes) + input.stored.bytes
-    if (projectedBytes > maxStorage) {
-      throw input.createQuotaError(activeUsedBytes, maxStorage)
+  // Enforce active storage quota delta BEFORE mutating.
+  await assertProjectStorageDeltaTx(
+    client,
+    input.projectId,
+    input.stored.bytes,
+    Number(existing.bytes ?? 0),
+    input.maxProjectStorageBytes,
+    input.createQuotaError,
+  )
+
+  // Case (b.1): Existing deliverable is ALREADY a draft, updated with versionMode: 'draft'.
+  // Update sandbox_files IN PLACE without inserting into sandbox_file_versions or bumping version_num.
+  if (existingIsDraft && effectiveMode === 'draft') {
+    const keptDraftLabel = currentVer || `v${curVerNum}-draft`
+    const oldStorageRelPath = String(existing.storage_rel_path)
+    const updRes = await client.query(
+      `UPDATE sandbox_files
+       SET filename = $3,
+           mime_type = $4,
+           bytes = $5,
+           sha256 = $6,
+           storage_rel_path = $7,
+           version = $8,
+           lifecycle_bucket = 'process',
+           updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
+       WHERE id = $1 AND project_id = $2
+       RETURNING *`,
+      [
+        existingId,
+        input.projectId,
+        input.filename,
+        input.mimeType,
+        input.stored.bytes,
+        input.stored.sha256,
+        input.stored.storageRelPath,
+        keptDraftLabel,
+      ],
+    )
+    await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [input.projectId])
+
+    const updatedRow = updRes.rows[0]!
+    const cntRes = await client.query(
+      `SELECT COUNT(*)::int AS cnt FROM sandbox_file_versions WHERE file_id = $1`,
+      [existingId],
+    )
+    const versionCount = 1 + Number(cntRes.rows[0]?.cnt ?? 0)
+    const effBucket = resolveEffectiveBucket({
+      area: String(updatedRow.area),
+      path: String(updatedRow.path),
+      filename: String(updatedRow.filename),
+      mimeType: String(updatedRow.mime_type),
+      lifecycleBucket: updatedRow.lifecycle_bucket ? String(updatedRow.lifecycle_bucket) : null,
+    })
+
+    let event: ProjectEvent | null = null
+    if (emitEvent) {
+      const appended = await ctx.appendEventTx(client, input.projectId, input.actor, {
+        kind: 'file_updated',
+        fileId: existingId,
+        filename: String(updatedRow.filename),
+        area: 'deliverables',
+        version: keptDraftLabel,
+        versionNum: curVerNum,
+        operation: 'replaced',
+        ...(effBucket ? { lifecycleBucket: effBucket } : {}),
+        ...(input.eventMeta?.agentRole ? { agentRole: input.eventMeta.agentRole } : {}),
+        ...(input.eventMeta?.agentLabel ? { agentLabel: input.eventMeta.agentLabel } : {}),
+        ...(input.eventMeta?.waveId ? { waveId: input.eventMeta.waveId } : {}),
+        summary:
+          input.eventMeta?.summary?.trim() ||
+          `已更新草稿 ${String(updatedRow.filename)} (${keptDraftLabel})`,
+        affectedFileIds: [existingId],
+      } as unknown as ProjectEvent['payload'])
+      event = appended.event
+    }
+
+    return {
+      file: {
+        ...(mapSandboxFile(updatedRow) as SandboxFileWithTreeMeta),
+        lifecycleBucket: effBucket,
+        versionNum: curVerNum,
+        versionCount,
+        updatedAt: toIso(updatedRow.updated_at ?? updatedRow.created_at),
+      },
+      unchanged: false,
+      created: false,
+      event,
+      cleanupNewBlob: false,
+      cleanupOldBlobPath: oldStorageRelPath,
+      artifactTouched: false,
     }
   }
 
-  const curVerNum = Number(existing.version_num ?? 1)
+  // Case (b.2) Official -> Draft AND Case (d) Official -> Official:
+  // Snapshot the prior official revision into sandbox_file_versions ONCE (NEVER delete its blob!).
   const curVerLabel = currentVer ?? `v${curVerNum}`
   const nextVerNum = curVerNum + 1
-  const nextVerLabel = requestedVer ?? `v${nextVerNum}`
+  const nextVerLabel =
+    effectiveMode === 'draft'
+      ? resolveDraftVersionLabel(requestedVer, nextVerNum)
+      : resolveReleaseVersionLabel(requestedVer, nextVerNum)
+  const nextBucket: LifecycleBucket | null =
+    effectiveMode === 'draft' ? 'process' : (input.lifecycleBucket ?? null)
 
-  // Snapshot the prior active revision into sandbox_file_versions (preserving its storage_rel_path).
   await client.query(
     `INSERT INTO sandbox_file_versions (
        id, file_id, project_id, version_num, version_label,
@@ -224,12 +498,14 @@ export async function applyDeliverableInPlaceVersionTx(
       input.stored.storageRelPath,
       nextVerLabel,
       nextVerNum,
-      input.lifecycleBucket ?? null,
+      nextBucket,
     ],
   )
   await client.query(`UPDATE projects SET updated_at = NOW() WHERE id = $1`, [input.projectId])
   const artifactTouched =
-    (await ctx.touchArtifactsForFileVersionTx?.(client, input.projectId, existingId)) ?? false
+    effectiveMode === 'release'
+      ? ((await ctx.touchArtifactsForFileVersionTx?.(client, input.projectId, existingId)) ?? false)
+      : false
 
   const updatedRow = updRes.rows[0]!
   const cntRes = await client.query(
@@ -246,7 +522,7 @@ export async function applyDeliverableInPlaceVersionTx(
   })
 
   let event: ProjectEvent | null = null
-  if (input.emitFileUpdatedEvent !== false) {
+  if (emitEvent) {
     const appended = await ctx.appendEventTx(client, input.projectId, input.actor, {
       kind: 'file_updated',
       fileId: existingId,
@@ -280,6 +556,7 @@ export async function applyDeliverableInPlaceVersionTx(
     created: false,
     event,
     cleanupNewBlob: false,
+    cleanupOldBlobPath: null,
     artifactTouched,
   }
 }
@@ -317,6 +594,8 @@ export async function commitUploadedProjectFileTx(
     filename: string
     mimeType: string
     version?: string
+    versionMode?: DeliverableVersionMode
+    emitFileUpdatedEvent?: boolean
     lifecycleBucket?: LifecycleBucket | null
     uploadedBy: 'customer' | 'agent'
     agentId?: string
@@ -332,6 +611,7 @@ export async function commitUploadedProjectFileTx(
   created: boolean
   event: ProjectEvent | null
   cleanupNewBlob: boolean
+  cleanupOldBlobPath: string | null
   artifactTouched?: boolean
 }> {
   const projLock = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
@@ -384,11 +664,12 @@ export async function commitUploadedProjectFileTx(
         filename: input.filename,
         mimeType: input.mimeType,
         version: input.version,
+        versionMode: input.versionMode,
         lifecycleBucket: input.lifecycleBucket,
         stored: input.stored,
         maxProjectStorageBytes: input.maxProjectStorageBytes,
         createQuotaError: input.createQuotaError,
-        emitFileUpdatedEvent: true,
+        emitFileUpdatedEvent: input.emitFileUpdatedEvent,
         actor: {
           role: 'agent',
           id: input.agentId ?? lockedProject.claimedBy ?? 'agent',
@@ -406,24 +687,32 @@ export async function commitUploadedProjectFileTx(
     input.createQuotaError,
   )
 
+  const isNewDeliverableDraft = input.canInPlaceDeliverable && input.versionMode === 'draft'
+  const initialVersion = isNewDeliverableDraft
+    ? resolveDraftVersionLabel(input.version, 1)
+    : (input.version ?? null)
+  const initialBucket: LifecycleBucket | null = isNewDeliverableDraft
+    ? 'process'
+    : (input.lifecycleBucket ?? null)
+
   const { rows } = await client.query(
     `INSERT INTO sandbox_files (
        id, project_id, subject, area, lifecycle_bucket, path, filename, mime_type,
-       bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
+       bytes, sha256, version, version_num, uploaded_by, storage_rel_path, created_at, updated_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, NOW(), NOW())
      RETURNING *`,
     [
       input.fileId,
       input.project.id,
       input.project.subject,
       input.area,
-      input.lifecycleBucket ?? null,
+      initialBucket,
       input.relativePath,
       input.filename,
       input.mimeType,
       input.stored.bytes,
       input.stored.sha256,
-      input.version ?? null,
+      initialVersion,
       input.uploadedBy,
       input.stored.storageRelPath,
     ],
@@ -434,6 +723,7 @@ export async function commitUploadedProjectFileTx(
     created: true,
     event: null,
     cleanupNewBlob: false,
+    cleanupOldBlobPath: null,
   }
 }
 

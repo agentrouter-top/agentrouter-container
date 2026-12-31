@@ -35,6 +35,7 @@ import {
 } from './event-hydration.ts'
 import { resolveReplyToQuoteTx, verifyFileReceiptsTx } from './text-event-enricher.ts'
 import { deriveConciseChatTitle, isDefaultChatPlaceholderTitle } from './repo/chat-title.ts'
+import { isDraftVersionLabel, resolveReleaseVersionLabel } from '../spaces/deliverable-versioning.ts'
 
 function deriveWebImActorMeta(
   projectId: string,
@@ -601,13 +602,31 @@ export class EventsDomain {
       const deliverables: DeliverableFileRef[] = []
       for (const ref of body.files) {
         const fileRes = await client.query(
-          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL`,
+          `SELECT * FROM sandbox_files WHERE id = $1 AND project_id = $2 AND purged_at IS NULL AND deleted_at IS NULL FOR UPDATE`,
           [ref.fileId, project.id],
         )
         if (!fileRes.rows[0]) {
           throw new HttpError(404, 'file_not_found', `Deliverable file not found: ${ref.fileId}`)
         }
-        const meta = mapSandboxFile(fileRes.rows[0])
+        let fileRow = fileRes.rows[0]
+        if (
+          String(fileRow.area) === 'deliverables' &&
+          isDraftVersionLabel(fileRow.version ? String(fileRow.version) : null)
+        ) {
+          const curVerNum = Number(fileRow.version_num ?? 1)
+          const promotedLabel = resolveReleaseVersionLabel(body.version, curVerNum)
+          const promRes = await client.query(
+            `UPDATE sandbox_files
+             SET version = $3,
+                 lifecycle_bucket = 'output',
+                 updated_at = GREATEST(clock_timestamp(), COALESCE(updated_at, created_at) + INTERVAL '1 millisecond')
+             WHERE id = $1 AND project_id = $2
+             RETURNING *`,
+            [ref.fileId, project.id, promotedLabel],
+          )
+          if (promRes.rows[0]) fileRow = promRes.rows[0]
+        }
+        const meta = mapSandboxFile(fileRow)
         deliverables.push({
           fileId: meta.id,
           filename: meta.filename,

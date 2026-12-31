@@ -4,6 +4,7 @@ import { z } from 'zod'
 import {
   BridgeSpaceOrganizeOperationSchema,
   BridgeSpacePatchEditSchema,
+  DeliverableVersionModeSchema,
   SafeRelativePathSchema,
 } from '@agentrouter-top/container-protocol'
 import { BridgeHttpError } from '../client.ts'
@@ -137,7 +138,7 @@ export function createSpaceIoTools(rt: BridgeToolRuntime): BridgeToolDefinition[
 
     defineTool(
       'container_space_write',
-      'Create or overwrite a working or deliverable text/Markdown/JSON/CSV file directly in Cloud Space with optional optimistic SHA-256 concurrency safety (expectedSha256), automatically emitting a live file_updated SSE event to the customer workspace.',
+      'Create or overwrite a working or deliverable text/Markdown/JSON/CSV file directly in Cloud Space with optional optimistic SHA-256 concurrency safety (expectedSha256). For deliverables, pass versionMode: "draft" during iterative multi-chapter drafting (updates in place as vN-draft in process bucket without bumping versions or emitting noisy file_updated events) and versionMode: "release" (or omit) when finalizing a milestone/delivery to promote cleanly to an official version.',
       z.object({
         projectId: z.string().min(1),
         area: z.enum(['working', 'deliverables']).default('working'),
@@ -146,12 +147,13 @@ export function createSpaceIoTools(rt: BridgeToolRuntime): BridgeToolDefinition[
         content: z.string().max(5_000_000),
         mimeType: z.string().trim().min(1).max(160).optional(),
         version: z.string().trim().min(1).max(64).optional(),
+        versionMode: DeliverableVersionModeSchema.optional(),
         expectedSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
         summary: z.string().trim().max(1000).optional(),
         agentRole: z.string().trim().min(1).max(64).optional(),
         agentLabel: z.string().trim().min(1).max(120).optional(),
         waveId: z.string().trim().min(1).max(128).optional(),
-        emitFileUpdatedEvent: z.boolean().default(true),
+        emitFileUpdatedEvent: z.boolean().optional(),
       }),
       async (args) => {
         const { budget } = await getProfileAndBudget()
@@ -164,12 +166,15 @@ export function createSpaceIoTools(rt: BridgeToolRuntime): BridgeToolDefinition[
             content: args.content,
             mimeType: args.mimeType,
             version: args.version,
+            ...(args.versionMode !== undefined ? { versionMode: args.versionMode } : {}),
             expectedSha256: args.expectedSha256,
             summary: cleanSummary,
             agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
             agentLabel: args.agentLabel,
             waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
-            emitFileUpdatedEvent: args.emitFileUpdatedEvent,
+            ...(args.emitFileUpdatedEvent !== undefined
+              ? { emitFileUpdatedEvent: args.emitFileUpdatedEvent }
+              : {}),
           })
         } catch (err) {
           return handleSpaceWriteError(err)
@@ -179,7 +184,7 @@ export function createSpaceIoTools(rt: BridgeToolRuntime): BridgeToolDefinition[
 
     defineTool(
       'container_space_patch',
-      'Apply targeted exact text replacements (edits: [{target, replacement}]) to a Cloud Space file by fileId with optimistic SHA-256 safety (expectedSha256), automatically copy-on-write forking immutable files into working/ and emitting a live file_updated SSE event.',
+      'Apply targeted exact text replacements (edits: [{target, replacement}]) to a Cloud Space file by fileId with optimistic SHA-256 safety (expectedSha256). On deliverables, pass versionMode: "draft" for iterative in-place drafting without version spam, or versionMode: "release" to promote/finalize an official version; omit versionMode to keep legacy copy-on-write forking into working/.',
       z.object({
         projectId: z.string().min(1),
         fileId: z.string().min(1),
@@ -188,11 +193,12 @@ export function createSpaceIoTools(rt: BridgeToolRuntime): BridgeToolDefinition[
         createWorkingCopy: z.boolean().default(true),
         targetPath: SafeRelativePathSchema.optional(),
         version: z.string().trim().min(1).max(64).optional(),
+        versionMode: DeliverableVersionModeSchema.optional(),
         summary: z.string().trim().max(1000).optional(),
         agentRole: z.string().trim().min(1).max(64).optional(),
         agentLabel: z.string().trim().min(1).max(120).optional(),
         waveId: z.string().trim().min(1).max(128).optional(),
-        emitFileUpdatedEvent: z.boolean().default(true),
+        emitFileUpdatedEvent: z.boolean().optional(),
       }),
       async (args) => {
         const { budget } = await getProfileAndBudget()
@@ -204,11 +210,14 @@ export function createSpaceIoTools(rt: BridgeToolRuntime): BridgeToolDefinition[
             createWorkingCopy: args.createWorkingCopy,
             targetPath: args.targetPath,
             version: args.version,
+            ...(args.versionMode !== undefined ? { versionMode: args.versionMode } : {}),
             summary: cleanSummary,
             agentRole: args.agentRole ?? (process.env.AR_SPECIALIST_ROLE?.trim() || undefined),
             agentLabel: args.agentLabel,
             waveId: args.waveId ?? (process.env.AR_WAVE_ID?.trim() || undefined),
-            emitFileUpdatedEvent: args.emitFileUpdatedEvent,
+            ...(args.emitFileUpdatedEvent !== undefined
+              ? { emitFileUpdatedEvent: args.emitFileUpdatedEvent }
+              : {}),
           })
         } catch (err) {
           return handleSpaceWriteError(err)

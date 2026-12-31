@@ -259,6 +259,9 @@ export async function uploadFile(
   if (input.version) {
     headers['X-Sandbox-Version'] = encodeURIComponent(input.version)
   }
+  if (input.versionMode) {
+    headers['X-Sandbox-Version-Mode'] = input.versionMode
+  }
 
   const bodyBytes = Buffer.from(input.data)
   const response = await transport.fetchImpl(url, {

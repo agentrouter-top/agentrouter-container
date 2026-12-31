@@ -211,12 +211,16 @@ export const SandboxManifestResponseSchema = z.object({
 })
 export type SandboxManifestResponse = z.infer<typeof SandboxManifestResponseSchema>
 
+export const DeliverableVersionModeSchema = z.enum(['draft', 'release'])
+export type DeliverableVersionMode = z.infer<typeof DeliverableVersionModeSchema>
+
 export const UploadSandboxFileMetadataSchema = z.object({
   area: SandboxAreaSchema.default('deliverables'),
   path: SafeRelativePathSchema,
   filename: z.string().min(1),
   mimeType: z.string().min(1).default('application/octet-stream'),
   version: z.string().min(1).optional(),
+  versionMode: DeliverableVersionModeSchema.optional(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 })
 export type UploadSandboxFileMetadata = z.infer<typeof UploadSandboxFileMetadataSchema>
@@ -650,12 +654,13 @@ export const BridgeSpaceWriteTextRequestSchema = z.object({
   content: z.string().max(5_000_000),
   mimeType: z.string().trim().min(1).max(160).optional(),
   version: z.string().trim().min(1).max(64).optional(),
+  versionMode: DeliverableVersionModeSchema.optional(),
   expectedSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
   summary: z.string().trim().max(1000).optional(),
   agentRole: z.string().trim().min(1).max(64).optional(),
   agentLabel: z.string().trim().min(1).max(120).optional(),
   waveId: z.string().trim().min(1).max(128).optional(),
-  emitFileUpdatedEvent: z.boolean().default(true),
+  emitFileUpdatedEvent: z.boolean().optional(),
 })
 export type BridgeSpaceWriteTextRequest = z.input<typeof BridgeSpaceWriteTextRequestSchema>
 
@@ -681,11 +686,12 @@ export const BridgeSpacePatchTextRequestSchema = z.object({
   createWorkingCopy: z.boolean().default(true),
   targetPath: SafeRelativePathSchema.optional(),
   version: z.string().trim().min(1).max(64).optional(),
+  versionMode: DeliverableVersionModeSchema.optional(),
   summary: z.string().trim().max(1000).optional(),
   agentRole: z.string().trim().min(1).max(64).optional(),
   agentLabel: z.string().trim().min(1).max(120).optional(),
   waveId: z.string().trim().min(1).max(128).optional(),
-  emitFileUpdatedEvent: z.boolean().default(true),
+  emitFileUpdatedEvent: z.boolean().optional(),
 })
 export type BridgeSpacePatchTextRequest = z.input<typeof BridgeSpacePatchTextRequestSchema>
 

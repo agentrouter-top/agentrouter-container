@@ -13,7 +13,12 @@ import {
 } from './ooxml-blocks.ts'
 import { renderCalloutXml, renderDividerXml } from './ooxml-callout.ts'
 import { renderCoverPageXml } from './ooxml-cover.ts'
-import { XML_HEADER, escapeXml, escapeXmlAttr, getPresetStyleTokens } from './presets.ts'
+import { XML_HEADER, escapeXml, escapeXmlAttr, getPresetStyleTokens, rFontsXml } from './presets.ts'
+
+const EXPLICIT_LIST_MARKER_RE =
+  /^(?:[一二三四五六七八九十百千]+[、.．]|（[一二三四五六七八九十百千0-9]+）|\([一二三四五六七八九十百千0-9]+\)|\d+[、])/
+
+const BULLET_MARKERS = ['\u2022  ', '\u25E6  ', '\u25AA  '] as const
 import type {
   DocBuildCover,
   DocBuildPreset,
@@ -134,15 +139,87 @@ export async function renderDocumentXml(opts: RenderDocumentOptions): Promise<Re
       }
       case 'list': {
         stats.lists += 1
-        const numId = block.ordered ? String(++orderedListCount + 1) : '1'
+        if (block.ordered) orderedListCount += 1
+        const start = block.ordered ? Math.max(1, block.start ?? 1) : 1
+        const counters = [0, 0, 0]
+        let hasInitializedLevel0 = false
+
         for (let idx = 0; idx < block.items.length; idx += 1) {
           const item = block.items[idx]!
           const nextItem = block.items[idx + 1]
+          const itemOrdered = item.ordered ?? block.ordered
+          const plainText = runsToPlainText(item.runs).trim()
           const keepNext = nextItem && nextItem.level > item.level ? '<w:keepNext/>' : ''
-          const keepLines = runsToPlainText(item.runs).length <= 120 ? '<w:keepLines/>' : ''
+          const keepLines = plainText.length <= 120 ? '<w:keepLines/>' : ''
+
+          let marker = ''
+          let markerColor = tokens.headingColor
+          let suppressedDuplicateMarker = false
+
+          if (item.task) {
+            marker = item.task.checked ? '\u2611  ' : '\u2610  '
+            markerColor = item.task.checked ? tokens.accentColor : tokens.mutedColor
+            for (let k = item.level + 1; k < counters.length; k += 1) counters[k] = 0
+          } else if (itemOrdered) {
+            if (item.level === 0) {
+              counters[0] = hasInitializedLevel0 ? counters[0]! + 1 : start
+              hasInitializedLevel0 = true
+              counters[1] = 0
+              counters[2] = 0
+            } else if (item.level === 1) {
+              if (counters[0] === 0) {
+                counters[0] = 1
+                hasInitializedLevel0 = true
+              }
+              counters[1] = counters[1]! + 1
+              counters[2] = 0
+            } else {
+              if (counters[0] === 0) {
+                counters[0] = 1
+                hasInitializedLevel0 = true
+              }
+              if (counters[1] === 0) counters[1] = 1
+              counters[2] = counters[2]! + 1
+            }
+
+            if (EXPLICIT_LIST_MARKER_RE.test(plainText)) {
+              suppressedDuplicateMarker = true
+            } else if (item.level === 0) {
+              marker = `${counters[0]}. `
+            } else if (item.level === 1) {
+              marker = `${counters[0]}.${counters[1]} `
+            } else {
+              marker = `${counters[0]}.${counters[1]}.${counters[2]} `
+            }
+          } else {
+            marker = BULLET_MARKERS[item.level] ?? BULLET_MARKERS[0]
+            for (let k = item.level + 1; k < counters.length; k += 1) counters[k] = 0
+          }
+
+          const leftTwips = itemOrdered
+            ? item.level === 0
+              ? 420
+              : item.level === 1
+                ? 780
+                : 1200
+            : 420 + item.level * 360
+          const hangingTwips = itemOrdered
+            ? item.level === 0
+              ? 280
+              : item.level === 1
+                ? 380
+                : 480
+            : 240
+          const indXml = suppressedDuplicateMarker
+            ? `<w:ind w:left="${Math.max(0, leftTwips - hangingTwips)}"/>`
+            : `<w:ind w:left="${leftTwips}" w:hanging="${hangingTwips}"/>`
+
+          const markerRunXml = marker
+            ? `<w:r><w:rPr>${rFontsXml(tokens.bodyAscii, tokens.bodyEastAsia)}<w:b/><w:bCs/><w:color w:val="${markerColor}"/></w:rPr>${textTagXml(marker)}</w:r>`
+            : ''
           const runsXml = renderInlineRunsXml(item.runs, tokens, opts.registerHyperlink)
           bodyParts.push(
-            `<w:p><w:pPr>${keepNext}${keepLines}<w:widowControl/><w:numPr><w:ilvl w:val="${item.level}"/><w:numId w:val="${numId}"/></w:numPr><w:spacing w:after="60"/></w:pPr>${runsXml}</w:p>`,
+            `<w:p><w:pPr>${keepNext}${keepLines}<w:widowControl/><w:spacing w:after="60"/>${indXml}</w:pPr>${markerRunXml}${runsXml}</w:p>`,
           )
         }
         break

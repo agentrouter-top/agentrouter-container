@@ -101,12 +101,15 @@ export interface MarkdownTableBlock {
 
 export interface MarkdownListItem {
   level: 0 | 1 | 2
+  ordered?: boolean
+  task?: { checked: boolean }
   runs: InlineRun[]
 }
 
 export interface MarkdownListBlock {
   kind: 'list'
   ordered: boolean
+  start?: number
   items: MarkdownListItem[]
 }
 

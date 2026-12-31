@@ -309,12 +309,18 @@ describe('Executive Consulting Craft Upgrades (container_doc_build)', () => {
       expect(keepLinePs.length).toBeGreaterThanOrEqual(7)
       for (const el of keepLinePs) expect(firstChildElement(firstChildElement(el, 'pPr')!, 'keepLines')).toBeDefined()
 
+      // Zero <w:numPr> in word/document.xml; list items use deterministic hanging <w:ind> + explicit markers
+      expect(docXml).not.toContain('<w:numPr')
       const listPs = bodyEls.filter((el) => {
+        if (xmlLocalName(el.name) !== 'p') return false
         const pPr = firstChildElement(el, 'pPr')
-        return pPr !== undefined && firstChildElement(pPr, 'numPr') !== undefined
+        const ind = pPr ? firstChildElement(pPr, 'ind') : undefined
+        return ind !== undefined && getAttr(ind, 'hanging') !== undefined
       })
       expect(listPs).toHaveLength(2)
       for (const el of listPs) expect(firstChildElement(firstChildElement(el, 'pPr')!, 'widowControl')).toBeDefined()
+      expect(extractParagraphXmlText(listPs[0]!)).toBe('•  设立跨部门联合推进工作组')
+      expect(extractParagraphXmlText(listPs[1]!)).toBe('◦  架构委员会负责技术方案评审')
 
       // Round-trip proof via container_office_extract
       const extracted = await runSandboxOfficeExtract({ sandboxDir, filePath: outputPath, maxChars: 40_000 })
@@ -384,10 +390,22 @@ describe('Executive Consulting Craft Upgrades (container_doc_build)', () => {
 
     expect(docXml).not.toContain('cover:start')
     expect(docXml).toContain('正文包含非法控制字符测试。')
-    expect(docXml).toContain('<w:numId w:val="2"/>')
-    expect(docXml).toContain('<w:numId w:val="3"/>')
-    expect(numXml).toContain('<w:num w:numId="3">')
-    expect(numXml).toContain('<w:startOverride w:val="1"/>')
+    // Deterministic cross-engine explicit list numbering: ZERO <w:numPr>, clean per-section restart at 1.
+    expect(docXml).not.toContain('<w:numPr')
+    expect(numXml).toContain('<w:numbering')
+    const listTexts = getBodyChildren(docXml)
+      .filter((el) => {
+        const pPr = firstChildElement(el, 'pPr')
+        const ind = pPr ? firstChildElement(pPr, 'ind') : undefined
+        return ind !== undefined && getAttr(ind, 'hanging') !== undefined
+      })
+      .map((el) => extractParagraphXmlText(el))
+    expect(listTexts).toEqual([
+      '1. 第一章项一',
+      '2. 第一章项二',
+      '1. 第二章重新从一开始',
+      '2. 第二章项二',
+    ])
     expect(stylesXml).toContain('<w:sz w:val="32"/>')
     expect(stylesXml).toContain('w:line="560" w:lineRule="exact"')
     expect(docXml).toContain('<w:ind w:firstLineChars="200"/>')

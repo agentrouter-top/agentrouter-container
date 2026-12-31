@@ -236,6 +236,58 @@ describe('DOCX Print Craft: HTML breaks/formatting, comment stripping, GFM callo
     expect(xml).toContain('<w:br/>')
   })
 
+  it('renders hierarchical 3-level ordered lists, mixed nested lists, and guards against duplicate Chinese/numeric markers with ZERO <w:numPr>', async () => {
+    const md = [
+      '# 实施路线与清单',
+      '',
+      '1. 总体规划阶段',
+      '   1. 现状调研分析',
+      '      1. 机房资源盘点',
+      '      2. 网络拓扑核查',
+      '   2. 架构方案冻结',
+      '2. 试点部署阶段',
+      '   - 灰度集群搭建',
+      '   - 压测基线校验',
+      '',
+      '## 章节二独立有序列表',
+      '',
+      '1. 第二章重新从一开始',
+      '2. 1、显式数字顿号防重复',
+      '3. （1）显式中文括号防重复',
+      '4. (2) 显式英文括号防重复',
+      '5. 一、显式中文序号防重复',
+    ].join('\n')
+
+    const xml = await renderToDocumentXml(md)
+    expect(xml).not.toContain('<w:numPr')
+
+    const paragraphs = (xml.match(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g) ?? []).map((p) =>
+      extractPlainTextFromXml(p),
+    )
+
+    expect(paragraphs).toContain('1. 总体规划阶段')
+    expect(paragraphs).toContain('1.1 现状调研分析')
+    expect(paragraphs).toContain('1.1.1 机房资源盘点')
+    expect(paragraphs).toContain('1.1.2 网络拓扑核查')
+    expect(paragraphs).toContain('1.2 架构方案冻结')
+    expect(paragraphs).toContain('2. 试点部署阶段')
+    expect(paragraphs).toContain('◦  灰度集群搭建')
+    expect(paragraphs).toContain('◦  压测基线校验')
+    expect(paragraphs).toContain('1. 第二章重新从一开始')
+
+    // Duplicate-number guard: none of these should be double-prefixed!
+    expect(paragraphs).toContain('1、显式数字顿号防重复')
+    expect(paragraphs).toContain('（1）显式中文括号防重复')
+    expect(paragraphs).toContain('(2) 显式英文括号防重复')
+    expect(paragraphs).toContain('一、显式中文序号防重复')
+    const joined = paragraphs.join('\n')
+    expect(joined).not.toContain('0.1')
+    expect(joined).not.toContain('2. 1、')
+    expect(joined).not.toContain('3. （1）')
+    expect(joined).not.toContain('4. (2)')
+    expect(joined).not.toContain('5. 一、')
+  })
+
   it('preserves 100% of facade utility exports cleanly', () => {
     expect(CONTENT_WIDTH_TWIPS).toBe(9026)
     expect(isDocxFile('方案.docx')).toBe(true)

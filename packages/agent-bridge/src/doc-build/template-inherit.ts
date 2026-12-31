@@ -73,6 +73,80 @@ export interface InheritedTemplateAssets {
   headerTarget: string | null
   footerTarget: string | null
   themeTargets: string[]
+  stylesXml: string | null
+}
+
+const HEADING_STYLE_ID_RE = /^Heading([1-4])$/i
+const HEADING_STYLE_NAME_RE = /^(?:heading|标题)\s*([1-4])$/i
+
+/**
+ * Strips any `<w:numPr>` auto-numbering from `Heading1..4` style definitions in an inherited
+ * `word/styles.xml` so reference templates never inject broken or duplicate auto-numbers onto
+ * explicit heading text, while preserving (or ensuring) `<w:outlineLvl w:val="0..3"/>`.
+ */
+export function sanitizeTemplateStylesXml(stylesXml: string): string {
+  return stylesXml.replace(/<w:style\b[^>]*>[\s\S]*?<\/w:style>/g, (styleBlock) => {
+    const idMatch = styleBlock.match(/\bw:styleId="([^"]+)"/)
+    const nameMatch = styleBlock.match(/<w:name\b[^>]*\bw:val="([^"]+)"/)
+    const levelFromId = idMatch ? HEADING_STYLE_ID_RE.exec(idMatch[1]!)?.[1] : undefined
+    const levelFromName = nameMatch ? HEADING_STYLE_NAME_RE.exec(nameMatch[1]!)?.[1] : undefined
+    const headingLevelStr = levelFromId ?? levelFromName
+    if (!headingLevelStr) return styleBlock
+
+    const outlineLvl = Math.max(0, Math.min(3, parseInt(headingLevelStr, 10) - 1))
+    let cleaned = styleBlock
+      .replace(/<w:numPr\b[^>]*>[\s\S]*?<\/w:numPr>/g, '')
+      .replace(/<w:numPr\b[^>]*\/>/g, '')
+
+    if (!/<w:outlineLvl\b[^>]*\/>/.test(cleaned)) {
+      if (/<\/w:pPr>/.test(cleaned)) {
+        cleaned = cleaned.replace(/<\/w:pPr>/, `<w:outlineLvl w:val="${outlineLvl}"/></w:pPr>`)
+      } else if (/<w:pPr\s*\/>/.test(cleaned)) {
+        cleaned = cleaned.replace(
+          /<w:pPr\s*\/>/,
+          `<w:pPr><w:outlineLvl w:val="${outlineLvl}"/></w:pPr>`,
+        )
+      } else if (/<w:rPr\b/.test(cleaned)) {
+        cleaned = cleaned.replace(
+          /<w:rPr\b/,
+          `<w:pPr><w:outlineLvl w:val="${outlineLvl}"/></w:pPr><w:rPr`,
+        )
+      } else {
+        cleaned = cleaned.replace(
+          /<\/w:style>/,
+          `<w:pPr><w:outlineLvl w:val="${outlineLvl}"/></w:pPr></w:style>`,
+        )
+      }
+    }
+    return cleaned
+  })
+}
+
+/**
+ * Merges a sanitized template `word/styles.xml` with fallback `doc-build` preset styles so any
+ * styleId referenced by `ooxml-renderer.ts` (e.g. `Heading1..4`, `Quote`, `CodeBlock`, `Caption`,
+ * `TOC1..3`, `Hyperlink`) is always defined even for minimal templates.
+ */
+export function mergeTemplateWithPresetStyles(
+  templateStylesXml: string,
+  presetStylesXml: string,
+): string {
+  const sanitized = sanitizeTemplateStylesXml(templateStylesXml)
+  const existingIds = new Set<string>()
+  for (const m of sanitized.matchAll(/<w:style\b[^>]*\bw:styleId="([^"]+)"/g)) {
+    existingIds.add(m[1]!.toLowerCase())
+  }
+  const missingBlocks: string[] = []
+  for (const m of presetStylesXml.matchAll(/<w:style\b[^>]*>[\s\S]*?<\/w:style>/g)) {
+    const idMatch = m[0].match(/\bw:styleId="([^"]+)"/)
+    if (idMatch && !existingIds.has(idMatch[1]!.toLowerCase())) {
+      missingBlocks.push(`  ${m[0]}`)
+    }
+  }
+  if (missingBlocks.length === 0) return sanitized
+  const closeIdx = sanitized.lastIndexOf('</w:styles>')
+  if (closeIdx === -1) return sanitized
+  return `${sanitized.slice(0, closeIdx)}${missingBlocks.join('\n')}\n${sanitized.slice(closeIdx)}`
 }
 
 function parseIntAttr(val: string | undefined): number | undefined {
@@ -142,5 +216,17 @@ export function extractTemplateAssets(templateBuf: Buffer): InheritedTemplateAss
     }
   }
 
-  return { layoutOverride, preservedEntries, headerTarget, footerTarget, themeTargets }
+  let stylesXml: string | null = null
+  const rawStylesBuf = entryMap.get('word/styles.xml')
+  if (rawStylesBuf) {
+    try {
+      const sanitized = sanitizeTemplateStylesXml(rawStylesBuf.toString('utf8'))
+      parseXmlDocument(sanitized)
+      stylesXml = sanitized
+    } catch {
+      stylesXml = null
+    }
+  }
+
+  return { layoutOverride, preservedEntries, headerTarget, footerTarget, themeTargets, stylesXml }
 }

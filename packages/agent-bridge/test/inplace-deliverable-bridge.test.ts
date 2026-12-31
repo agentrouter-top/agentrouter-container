@@ -343,6 +343,92 @@ describe('PR #96 Bridge: Clean Versionless Deliverable Paths, Hostile Path Rejec
     expect(readmePrefixed.status).toBe(400)
   })
 
+  it('plumbs versionMode (draft | release) across uploadFile, container_space_write, container_space_patch, and container_publish_deliverables', async () => {
+    const server = new InMemoryContainerServer({ bridgeToken: 'brg_ver_mode_mock' })
+    const baseUrl = await server.start()
+    cleanups.push(() => server.stop())
+
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'ar-ver-mode-bridge-'))
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }))
+
+    const { project } = (await (
+      await fetch(`${baseUrl}/api/container/v1/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'sub_ver_mode' },
+        body: JSON.stringify({ title: 'Draft vs Release Bridge Plumbing' }),
+      })
+    ).json()) as { project: { id: string } }
+
+    const client = new AgentBridgeClient({
+      baseUrl,
+      token: 'brg_ver_mode_mock',
+      agentId: 'agent-ver-mode',
+    })
+    const tools = createBridgeTools({
+      client,
+      heartbeats: new HeartbeatManager(client),
+      workDir,
+    })
+    const writeTool = tools.find((t) => t.name === 'container_space_write')!
+    const patchTool = tools.find((t) => t.name === 'container_space_patch')!
+    const publishTool = tools.find((t) => t.name === 'container_publish_deliverables')!
+
+    // MCP tool descriptions and JSON schemas expose versionMode clearly
+    expect(writeTool.description).toContain('versionMode')
+    expect(patchTool.description).toContain('versionMode')
+    const writeProps = (writeTool.jsonSchema as { properties?: Record<string, unknown> }).properties ?? {}
+    const patchProps = (patchTool.jsonSchema as { properties?: Record<string, unknown> }).properties ?? {}
+    const publishProps = (publishTool.jsonSchema as { properties?: Record<string, unknown> }).properties ?? {}
+    expect(writeProps.versionMode).toBeDefined()
+    expect(patchProps.versionMode).toBeDefined()
+    expect(publishProps.versionMode).toBeDefined()
+
+    // Draft upload #1 -> v1-draft (process), draft upload #2 -> stays v1-draft (versionNum=1, 0 file_updated)
+    const d1 = await client.uploadFile(project.id, {
+      area: 'deliverables',
+      path: '方案.docx',
+      filename: '方案.docx',
+      versionMode: 'draft',
+      data: Buffer.from('DRAFT-1', 'utf8'),
+    })
+    expect(d1.file.version).toBe('v1-draft')
+    expect(d1.file.versionNum).toBe(1)
+    expect(d1.file.lifecycleBucket).toBe('process')
+
+    const d2 = await client.uploadFile(project.id, {
+      area: 'deliverables',
+      path: '方案.docx',
+      filename: '方案.docx',
+      versionMode: 'draft',
+      data: Buffer.from('DRAFT-2', 'utf8'),
+    })
+    expect(d2.file.id).toBe(d1.file.id)
+    expect(d2.file.version).toBe('v1-draft')
+    expect(d2.file.versionNum).toBe(1)
+
+    const evtsBefore = await client.getEvents(project.id, { afterSeq: 0, limit: 50 })
+    expect(evtsBefore.events.filter((e) => e.payload.kind === 'file_updated')).toHaveLength(0)
+
+    // container_publish_deliverables defaults to versionMode: 'release' and promotes draft cleanly to v1.0
+    const localDocx = path.join(workDir, '方案.docx')
+    await writeFile(localDocx, 'OFFICIAL-V1', 'utf8')
+    const pub = (await publishTool.execute({
+      projectId: project.id,
+      version: 'v1.0',
+      title: '正式发布 v1.0',
+      summary: '定稿交付',
+      files: [{ localPath: localDocx }],
+    })) as { deliverables: Array<{ fileId: string; versionNum?: number }> }
+    expect(pub.deliverables[0]!.fileId).toBe(d1.file.id)
+    expect(pub.deliverables[0]!.versionNum).toBe(1)
+
+    const sb = await client.getSandbox(project.id)
+    const released = sb.files.find((f) => f.id === d1.file.id)!
+    expect(released.version).toBe('v1.0')
+    expect(released.versionNum).toBe(1)
+    expect(released.lifecycleBucket).toBe('output')
+  })
+
   it('embeds concise in-place deliverable & formal-vs-prep separation mindset in AGENTS.md and design-before-drafting SKILL.md', async () => {
     const agentsMd = renderCloudWorkspaceAgentsMd({
       projectId: 'prj_pr96_mindset',

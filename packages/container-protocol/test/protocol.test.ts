@@ -20,6 +20,8 @@ import {
   BridgeAgentProfileResponseSchema,
   BridgePromoteSpaceFileRequestSchema,
   BridgeProjectSpacesResponseSchema,
+  BridgeSpacePatchTextRequestSchema,
+  BridgeSpaceWriteTextRequestSchema,
   CALLBACK_PROTOCOLS,
   CARD_TYPES,
   CLI_STREAM_TIERS,
@@ -42,6 +44,7 @@ import {
   DELEGATION_LEVELS,
   DelegationLevelSchema,
   DeliverableBundleCardSchema,
+  DeliverableVersionModeSchema,
   EventActorSchema,
   EventCatalogPolicySchema,
   EventPayloadSchema,
@@ -103,6 +106,7 @@ import {
   UnlockUploadResponseSchema,
   UpdateStudioStatusRequestSchema,
   UpdateStudioStatusResponseSchema,
+  UploadSandboxFileMetadataSchema,
   UsageQuotaPolicySchema,
   UsageReportStepSchema,
   WORKSPACE_ACCESS_MODES,
@@ -2096,5 +2100,35 @@ describe('container-protocol Campaign C M1: cliStreamProfile, subagent_tree, ful
     expect(withPolicyState.subagentRunsCount).toBe(7)
     expect(withPolicyState.trafficBytesIn).toBe(65_536)
     expect(withPolicyState.trafficBytesOut).toBe(131_072)
+  })
+
+  it('validates DeliverableVersionModeSchema and optional versionMode across space write, patch, and sandbox upload metadata schemas', () => {
+    expect(DeliverableVersionModeSchema.parse('draft')).toBe('draft')
+    expect(DeliverableVersionModeSchema.parse('release')).toBe('release')
+    expect(() => DeliverableVersionModeSchema.parse('preview')).toThrow()
+
+    const writeDraft = BridgeSpaceWriteTextRequestSchema.parse({
+      area: 'deliverables',
+      path: 'proposal.md',
+      content: '# Draft',
+      versionMode: 'draft',
+    })
+    expect(writeDraft.versionMode).toBe('draft')
+    expect(writeDraft.emitFileUpdatedEvent).toBeUndefined()
+
+    const patchRelease = BridgeSpacePatchTextRequestSchema.parse({
+      edits: [{ target: 'a', replacement: 'b' }],
+      versionMode: 'release',
+      emitFileUpdatedEvent: true,
+    })
+    expect(patchRelease.versionMode).toBe('release')
+    expect(patchRelease.emitFileUpdatedEvent).toBe(true)
+
+    const uploadMeta = UploadSandboxFileMetadataSchema.parse({
+      path: 'proposal.docx',
+      filename: 'proposal.docx',
+      versionMode: 'draft',
+    })
+    expect(uploadMeta.versionMode).toBe('draft')
   })
 })

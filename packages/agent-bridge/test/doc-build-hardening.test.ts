@@ -138,8 +138,9 @@ describe('doc-build Best-of-N hardening invariants', () => {
     expect(docXml).toContain('<w:sz w:val="26"/><w:szCs w:val="26"/>')
     expect(docXml).toContain('<w:sz w:val="24"/><w:szCs w:val="24"/>')
     expect(docXml).toMatch(/<w:pPr><w:keepLines\/><w:widowControl\/><w:pBdr>[\s\S]*?第1条/)
-    // Parent list item preceding nested child gets <w:keepNext/>
-    expect(docXml).toMatch(/<w:pPr><w:keepNext\/><w:keepLines\/><w:widowControl\/><w:numPr><w:ilvl w:val="0"\/><w:numId w:val="1"\/><\/w:numPr>[\s\S]*?一级建设任务/)
+    // Parent list item preceding nested child gets <w:keepNext/> with hanging indent & ZERO <w:numPr>
+    expect(docXml).not.toContain('<w:numPr')
+    expect(docXml).toMatch(/<w:pPr><w:keepNext\/><w:keepLines\/><w:widowControl\/><w:spacing w:after="60"\/><w:ind w:left="420" w:hanging="240"\/><\/w:pPr>[\s\S]*?一级建设任务/)
     // Pure GB/T 9704 page-number footer (no footerText) omits top border
     const footerXml = entryMap.get('word/footer1.xml')!.toString('utf8')
     expect(footerXml).not.toContain('<w:pBdr>')
