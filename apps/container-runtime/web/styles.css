@@ -103,7 +103,7 @@
 @import './styles/skins/agentrouter-v6-white.css';
 @import './styles/features/v5-shell/v6-shell.css';
 @import './styles/features/v5-shell/v6-shell-surfaces.css';
-@import './styles/viewers/ops-canvas/miniprogram-ops.css';
 @import './styles/features/v5-shell/v6-personalization.css';
 @import './styles/features/v5-shell/v6-drop-intake.css';
 @import './styles/features/v6-mobile/personalization.css';
+@import './styles/viewers/ops-canvas/miniprogram-ops.css';

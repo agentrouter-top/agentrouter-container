@@ -12,6 +12,7 @@ import {
 import { tryRouteProjectMeetings } from './meetings.ts'
 import { tryRouteProjectDevopsTargets } from './projects/devops-targets.ts'
 import { tryRouteProjectFilesAndVoice } from './projects/project-files-and-voice.ts'
+import { tryRouteProjectIntakeAndPersonalization } from './projects/project-intake-and-personalization.ts'
 import {
   tryRouteProjectCollection,
   tryRouteProjectEarlyEndpoints,
@@ -89,6 +90,10 @@ export async function tryRouteCustomerProjects(
   }
 
   if (await tryRouteProjectMeetings(ctx, customer, projectId, rest, method, url, req, res)) {
+    return true
+  }
+
+  if (await tryRouteProjectIntakeAndPersonalization(ctx, customer, projectId, rest, method, req, res)) {
     return true
   }
 
