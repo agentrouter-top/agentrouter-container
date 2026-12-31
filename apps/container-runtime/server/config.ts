@@ -71,7 +71,10 @@ export function loadRuntimeConfig(
   const storageSlice = loadStorageConfig(env)
   const authSlice = loadAuthAndGatewayConfig(env, container)
   const storageCapsSlice = loadStorageCapsConfig(env, container)
-  const webDir = path.resolve(import.meta.dirname, '../web')
+  const webDirOverride = (env.WEB_DIR ?? '').trim()
+  const webDir = webDirOverride
+    ? path.resolve(webDirOverride)
+    : path.resolve(import.meta.dirname, '../web')
 
   const telemetrySlice = loadStoreTelemetryConfig(env, authSlice.publicBaseUrl, container.id)
   const agentProfile = loadAgentProfile(env, container, telemetrySlice.executionMode)

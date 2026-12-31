@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AiAccessGateService } from '../server/access-gate.ts'
 import type { AuthService } from '../server/auth.ts'
 import type { StoreBusinessSyncReporter } from '../server/business-sync.ts'
-import type { RuntimeConfig } from '../server/config.ts'
+import { loadRuntimeConfig, type RuntimeConfig } from '../server/config.ts'
 import { createContainerRuntimeServer } from '../server/http.ts'
 import type { ContainerStore } from '../server/store.ts'
 import {
@@ -225,5 +225,49 @@ describe('static-web hardening, O(1) LRU cache, x-gzip negotiation & modular spl
       visited.add(node)
     }
     for (const file of tsFiles) dfs(file)
+  })
+
+  it('6. honors WEB_DIR env override and serves Vite hashed SPA bundles with immutable caching & index.html buildHash', async () => {
+    const viteDir = await makeTempDir('ar-vite-webdir-')
+    const cfg = loadRuntimeConfig({
+      DATABASE_URL: 'postgres://local:local@127.0.0.1:5432/test',
+      BRIDGE_TOKEN: 'test-bridge-token',
+      SESSION_SECRET: 'test-session-secret-0123456789abcdef',
+      WEB_DIR: viteDir,
+    })
+    expect(cfg.webDir).toBe(path.resolve(viteDir))
+
+    await mkdir(path.join(viteDir, 'assets'), { recursive: true })
+    await writeFile(
+      path.join(viteDir, 'index.html'),
+      '<!doctype html><html><head><title>Desk</title></head><body><div id="root"></div><script type="module" src="/assets/index-AbCd1234.js"></script></body></html>',
+      'utf8',
+    )
+    await writeFile(
+      path.join(viteDir, 'assets', 'index-AbCd1234.js'),
+      'console.log("vite bundle ok");',
+      'utf8',
+    )
+
+    const hashA = await resolveRuntimeBuildHash(viteDir, '1.0.0')
+    const viteDirB = await makeTempDir('ar-vite-webdir-b-')
+    await writeFile(
+      path.join(viteDirB, 'index.html'),
+      '<!doctype html><html><head><title>Desk v2</title></head><body></body></html>',
+      'utf8',
+    )
+    const hashB = await resolveRuntimeBuildHash(viteDirB, '1.0.0')
+    expect(hashA).not.toBe(hashB)
+
+    const baseUrl = await startStaticServer(viteDir)
+    const htmlRes = await rawRequest(baseUrl, '/')
+    expect(htmlRes.status).toBe(200)
+    expect(htmlRes.headers['cache-control']).toBe('no-cache')
+    expect(htmlRes.body.toString('utf8')).toContain('/assets/index-AbCd1234.js')
+
+    const jsRes = await rawRequest(baseUrl, '/assets/index-AbCd1234.js')
+    expect(jsRes.status).toBe(200)
+    expect(jsRes.headers['cache-control']).toBe('public, max-age=31536000, immutable')
+    expect(jsRes.headers['content-type']).toContain('javascript')
   })
 })

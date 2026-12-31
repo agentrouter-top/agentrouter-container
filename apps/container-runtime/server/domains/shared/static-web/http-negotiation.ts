@@ -127,6 +127,9 @@ export function resolveCacheControl(
   if (digest && matchesVersionToken(reqVersion, digest)) {
     return IMMUTABLE_CACHE_CONTROL
   }
+  const isViteHashedAsset =
+    cleanRel.startsWith('assets/') && /-[A-Za-z0-9_-]{8,}\.(js|mjs|css)$/i.test(targetPath)
+  if (isViteHashedAsset) return IMMUTABLE_CACHE_CONTROL
   const isVendorAsset = cleanRel.startsWith('vendor/') && /\.(js|mjs|wasm)$/i.test(targetPath)
   if (isVendorAsset) return 'public, max-age=86400'
   const isMediaAsset = /\.(webp|png|jpe?g|gif|avif|svg|ico|woff2?)$/i.test(targetPath)
