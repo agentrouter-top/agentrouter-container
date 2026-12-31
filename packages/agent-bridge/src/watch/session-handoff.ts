@@ -2,7 +2,7 @@
 // for `agent-bridge watch`. Keeps foreground customer dialogue 100% continuous with ZERO user-facing
 // refusals or hard turn caps by transparently rotating bloated/broken CLI sessions into fresh
 // L2-seeded conversations.
-import { stat } from 'node:fs/promises'
+import { lstat, open, stat } from 'node:fs/promises'
 import type {
   HandoffContextResponse,
   HandoffRecentTurn,
@@ -32,6 +32,13 @@ export const DEFAULT_SESSION_MAX_TURNS = 40
 export const DEFAULT_SESSION_MAX_BYTES_IN = 2 * 1024 * 1024 // 2 MiB cumulative per-session input/traffic bytes
 export const DEFAULT_SESSION_MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024 // 16 MiB on-disk agy transcript.jsonl
 export const DEFAULT_SESSION_MAX_TURN_INPUT_BYTES = 512 * 1024 // 512 KiB single-turn incoming delta on warm session
+export const DEFAULT_SESSION_MAX_CONTEXT_TOKENS = 120_000 // Real LLM context tokens (cache_read_tokens + input_tokens); 0 disables
+export const DEFAULT_SESSION_COLD_CACHE_IDLE_MS = 20 * 60 * 1000 // 20 min idle threshold for cold-cache rotation; 0 disables
+export const DEFAULT_SESSION_COLD_CACHE_MIN_TOKENS = 60_000 // Minimum context tokens before cold-cache idle rotation fires on Frontdesk
+export const DEFAULT_TRANSCRIPT_TAIL_READ_BYTES = 64 * 1024 // 64 KiB fast tail read
+const MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES = 512 * 1024 // Bounded fallback window if trailing tool logs exceed 64 KiB
+const TAIL_READ_RETRY_DELAYS_MS = [0, 30, 100] as const
+const RETRYABLE_TAIL_FS_ERRORS = new Set(['EBUSY', 'EPERM', 'EACCES'])
 export const MAX_ARCHIVED_SESSION_RECORDS = 20
 export const AUTO_HANDOFF_RECENT_TURNS_LIMIT = 8
 const MAX_RECENT_TURN_CHARS = 1_200
@@ -42,6 +49,16 @@ export interface ResolvedSessionAutoHandoffConfig {
   maxBytesIn: number
   maxTranscriptBytes: number
   maxTurnInputBytes: number
+  maxContextTokens: number
+  coldCacheIdleMs: number
+  coldCacheMinTokens: number
+}
+
+export interface AgyTranscriptTailStats {
+  transcriptBytes: number
+  lastContextTokens: number
+  lastModelStepMs: number | null
+  mtimeMs: number | null
 }
 
 export interface SessionBloatMetrics {
@@ -49,11 +66,23 @@ export interface SessionBloatMetrics {
   sessionBytesIn: number
   transcriptBytes: number
   turnInputBytes: number
+  lastContextTokens: number
+  lastModelStepMs: number | null
+  idleMs: number
 }
 
 export interface ProactiveRotationEvaluation {
   shouldRotate: boolean
   reason: string | null
+  metrics: SessionBloatMetrics
+}
+
+export interface WorkerSessionRotationContext {
+  previousConversationId: string
+  roleKey: string
+  reason: string
+  rotatedAt: string
+  archivedRecord: ArchivedSessionRecord
   metrics: SessionBloatMetrics
 }
 
@@ -100,6 +129,9 @@ export function resolveSessionAutoHandoffConfig(
     | 'sessionMaxBytesIn'
     | 'sessionMaxTranscriptBytes'
     | 'sessionMaxTurnInputBytes'
+    | 'sessionMaxContextTokens'
+    | 'sessionColdCacheIdleMs'
+    | 'sessionColdCacheMinTokens'
   >,
   env: Record<string, string | undefined> = process.env,
 ): ResolvedSessionAutoHandoffConfig {
@@ -130,7 +162,183 @@ export function resolveSessionAutoHandoffConfig(
       env.AR_WATCH_SESSION_MAX_TURN_INPUT_BYTES,
       DEFAULT_SESSION_MAX_TURN_INPUT_BYTES,
     ),
+    maxContextTokens: parseNonNegIntOrDefault(
+      config.sessionMaxContextTokens,
+      env.AR_WATCH_SESSION_MAX_CONTEXT_TOKENS,
+      DEFAULT_SESSION_MAX_CONTEXT_TOKENS,
+    ),
+    coldCacheIdleMs: parseNonNegIntOrDefault(
+      config.sessionColdCacheIdleMs,
+      env.AR_WATCH_SESSION_COLD_CACHE_IDLE_MS,
+      DEFAULT_SESSION_COLD_CACHE_IDLE_MS,
+    ),
+    coldCacheMinTokens: parseNonNegIntOrDefault(
+      config.sessionColdCacheMinTokens,
+      env.AR_WATCH_SESSION_COLD_CACHE_MIN_TOKENS,
+      DEFAULT_SESSION_COLD_CACHE_MIN_TOKENS,
+    ),
   }
+}
+
+function parseIsoMsOrNull(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const ms = Date.parse(raw.trim())
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : null
+}
+
+function parseLatestModelStepFromTailChunk(
+  chunk: string,
+  dropLeadingPartialLine: boolean,
+): { lastContextTokens: number; lastModelStepMs: number | null } | null {
+  let view = chunk
+  if (dropLeadingPartialLine) {
+    const firstNl = view.indexOf('\n')
+    if (firstNl === -1) return null
+    view = view.slice(firstNl + 1)
+  }
+
+  let end = view.length
+  while (end > 0) {
+    const nl = view.lastIndexOf('\n', end - 1)
+    const lineStart = nl === -1 ? 0 : nl + 1
+    const trimmed = view.slice(lineStart, end).trim()
+    end = nl === -1 ? 0 : nl
+
+    if (!trimmed || !trimmed.startsWith('{')) continue
+    let obj: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      obj = parsed as Record<string, unknown>
+    } catch {
+      continue
+    }
+
+    const hasInput =
+      typeof obj.input_tokens === 'number' &&
+      Number.isFinite(obj.input_tokens) &&
+      obj.input_tokens >= 0
+    const hasCacheRead =
+      typeof obj.cache_read_tokens === 'number' &&
+      Number.isFinite(obj.cache_read_tokens) &&
+      obj.cache_read_tokens >= 0
+    if (!hasInput && !hasCacheRead) continue
+
+    const inputTokens = hasInput ? Math.floor(obj.input_tokens as number) : 0
+    const cacheReadTokens = hasCacheRead ? Math.floor(obj.cache_read_tokens as number) : 0
+    const totalContextTokens = inputTokens + cacheReadTokens
+    if (totalContextTokens <= 0) continue
+
+    return {
+      lastContextTokens: totalContextTokens,
+      lastModelStepMs: parseIsoMsOrNull(obj.created_at),
+    }
+  }
+  return null
+}
+
+async function readTailWindow(
+  transcriptPath: string,
+  fileSize: number,
+  windowBytes: number,
+): Promise<{ chunk: string; startOffset: number }> {
+  const bytesToRead = Math.min(fileSize, Math.max(1, Math.floor(windowBytes)))
+  const startOffset = Math.max(0, fileSize - bytesToRead)
+  const buf = Buffer.allocUnsafe(bytesToRead)
+  const fh = await open(transcriptPath, 'r')
+  try {
+    let totalRead = 0
+    while (totalRead < bytesToRead) {
+      const { bytesRead } = await fh.read(
+        buf,
+        totalRead,
+        bytesToRead - totalRead,
+        startOffset + totalRead,
+      )
+      if (bytesRead <= 0) break
+      totalRead += bytesRead
+    }
+    return {
+      chunk: buf.subarray(0, totalRead).toString('utf8'),
+      startOffset,
+    }
+  } finally {
+    await fh.close().catch(() => {})
+  }
+}
+
+/**
+ * Reads on-disk size, mtime, and the latest model step's real context tokens
+ * (`cache_read_tokens + input_tokens`) and `created_at` timestamp from the tail of `agy`'s
+ * `transcript.jsonl` without parsing multi-MB files from the beginning.
+ */
+export async function readAgyTranscriptTailStatsSafe(
+  conversationId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+  options?: { tailBytes?: number },
+): Promise<AgyTranscriptTailStats> {
+  const empty: AgyTranscriptTailStats = {
+    transcriptBytes: 0,
+    lastContextTokens: 0,
+    lastModelStepMs: null,
+    mtimeMs: null,
+  }
+  if (!conversationId || !isSafeConversationId(conversationId)) return empty
+
+  let transcriptPath: string
+  try {
+    transcriptPath = getAgyTranscriptPath(conversationId, env)
+  } catch {
+    return empty
+  }
+
+  const initialTailBytes =
+    typeof options?.tailBytes === 'number' &&
+    Number.isFinite(options.tailBytes) &&
+    options.tailBytes > 0
+      ? Math.floor(options.tailBytes)
+      : DEFAULT_TRANSCRIPT_TAIL_READ_BYTES
+
+  for (let i = 0; i < TAIL_READ_RETRY_DELAYS_MS.length; i += 1) {
+    const delay = TAIL_READ_RETRY_DELAYS_MS[i] ?? 0
+    if (delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+    try {
+      const st = await lstat(transcriptPath)
+      if (st.isSymbolicLink() || !st.isFile()) return empty
+      const transcriptBytes = Number.isFinite(st.size) && st.size > 0 ? Math.floor(st.size) : 0
+      const mtimeMs = Number.isFinite(st.mtimeMs) && st.mtimeMs > 0 ? Math.floor(st.mtimeMs) : null
+      if (transcriptBytes === 0) {
+        return { transcriptBytes: 0, lastContextTokens: 0, lastModelStepMs: null, mtimeMs }
+      }
+
+      const firstPass = await readTailWindow(transcriptPath, transcriptBytes, initialTailBytes)
+      let latest = parseLatestModelStepFromTailChunk(firstPass.chunk, firstPass.startOffset > 0)
+
+      if (!latest && firstPass.startOffset > 0 && initialTailBytes < MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES) {
+        const secondPass = await readTailWindow(
+          transcriptPath,
+          transcriptBytes,
+          MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES,
+        )
+        latest = parseLatestModelStepFromTailChunk(secondPass.chunk, secondPass.startOffset > 0)
+      }
+
+      return {
+        transcriptBytes,
+        lastContextTokens: latest?.lastContextTokens ?? 0,
+        lastModelStepMs: latest?.lastModelStepMs ?? mtimeMs,
+        mtimeMs,
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code ?? ''
+      if (!RETRYABLE_TAIL_FS_ERRORS.has(code) || i === TAIL_READ_RETRY_DELAYS_MS.length - 1) {
+        return empty
+      }
+    }
+  }
+  return empty
 }
 
 export async function readAgyTranscriptBytesSafe(
@@ -172,6 +380,9 @@ export function computeSessionBloatMetrics(params: {
   currentConversationId: string
   transcriptBytes: number
   turnInputBytes: number
+  lastContextTokens?: number
+  lastModelStepMs?: number | null
+  nowMs?: number
 }): SessionBloatMetrics {
   const { state, project, currentConversationId, transcriptBytes, turnInputBytes } = params
   const matchingActive =
@@ -187,12 +398,22 @@ export function computeSessionBloatMetrics(params: {
   const projectTrafficBytesIn = Math.max(0, Math.floor(project.usageSummary?.trafficBytesIn ?? 0))
   const trafficDeltaBytes = Math.max(0, projectTrafficBytesIn - trafficBaseline)
   const sessionBytesIn = Math.max(promptBytesIn, trafficDeltaBytes)
+  const nowMs = params.nowMs ?? Date.now()
+  const resolvedLastStepMs =
+    params.lastModelStepMs ??
+    parseIsoMsOrNull(matchingActive?.updatedAt) ??
+    parseIsoMsOrNull(state.lastRunAt) ??
+    parseIsoMsOrNull(matchingActive?.startedAt)
+  const idleMs = resolvedLastStepMs !== null ? Math.max(0, nowMs - resolvedLastStepMs) : 0
 
   return {
     sessionTurnCount,
     sessionBytesIn,
     transcriptBytes: Math.max(0, Math.floor(transcriptBytes)),
     turnInputBytes: Math.max(0, Math.floor(turnInputBytes)),
+    lastContextTokens: Math.max(0, Math.floor(params.lastContextTokens ?? 0)),
+    lastModelStepMs: resolvedLastStepMs,
+    idleMs,
   }
 }
 
@@ -204,31 +425,48 @@ export async function evaluateProactiveSessionRotation(params: {
   newCustomerEvents: readonly ProjectEvent[]
   syncResult?: Pick<PromptSyncResult, 'downloaded'> | null
   env?: Record<string, string | undefined>
+  nowMs?: number
 }): Promise<ProactiveRotationEvaluation> {
   const zeroMetrics: SessionBloatMetrics = {
     sessionTurnCount: 0,
     sessionBytesIn: 0,
     transcriptBytes: 0,
     turnInputBytes: 0,
+    lastContextTokens: 0,
+    lastModelStepMs: null,
+    idleMs: 0,
   }
   const cfg = resolveSessionAutoHandoffConfig(params.config, params.env)
   if (!cfg.enabled || !params.currentConversationId) {
     return { shouldRotate: false, reason: null, metrics: zeroMetrics }
   }
 
-  const transcriptBytes =
+  const tailStats =
     params.config.runner === 'agy'
-      ? await readAgyTranscriptBytesSafe(params.currentConversationId, params.env)
-      : 0
+      ? await readAgyTranscriptTailStatsSafe(params.currentConversationId, params.env)
+      : { transcriptBytes: 0, lastContextTokens: 0, lastModelStepMs: null, mtimeMs: null }
   const turnInputBytes = estimateTurnInputBytes(params.newCustomerEvents, params.syncResult)
   const metrics = computeSessionBloatMetrics({
     state: params.state,
     project: params.project,
     currentConversationId: params.currentConversationId,
-    transcriptBytes,
+    transcriptBytes: tailStats.transcriptBytes,
     turnInputBytes,
+    lastContextTokens: tailStats.lastContextTokens,
+    lastModelStepMs: tailStats.lastModelStepMs ?? tailStats.mtimeMs,
+    nowMs: params.nowMs,
   })
 
+  if (cfg.maxContextTokens > 0 && metrics.lastContextTokens >= cfg.maxContextTokens) {
+    return { shouldRotate: true, reason: 'context_tokens_threshold', metrics }
+  }
+  if (
+    cfg.coldCacheIdleMs > 0 &&
+    metrics.lastContextTokens >= cfg.coldCacheMinTokens &&
+    metrics.idleMs >= cfg.coldCacheIdleMs
+  ) {
+    return { shouldRotate: true, reason: 'cold_cache_idle_threshold', metrics }
+  }
   if (cfg.maxTranscriptBytes > 0 && metrics.transcriptBytes >= cfg.maxTranscriptBytes) {
     return { shouldRotate: true, reason: 'transcript_bytes_threshold', metrics }
   }
@@ -244,6 +482,64 @@ export async function evaluateProactiveSessionRotation(params: {
     metrics.turnInputBytes >= cfg.maxTurnInputBytes
   ) {
     return { shouldRotate: true, reason: 'single_turn_input_bytes_threshold', metrics }
+  }
+
+  return { shouldRotate: false, reason: null, metrics }
+}
+
+/**
+ * Evaluates whether a Lane 2 Studio Worker conversation should rotate cleanly to a fresh window
+ * seeded from `handoff-context` + workspace files instead of resuming a stale/oversized session
+ * across idle waves.
+ */
+export async function evaluateWorkerProactiveSessionRotation(params: {
+  config: WatchConfig
+  state: ProjectWatchState | null
+  currentConversationId: string | null
+  env?: Record<string, string | undefined>
+  nowMs?: number
+}): Promise<ProactiveRotationEvaluation> {
+  const zeroMetrics: SessionBloatMetrics = {
+    sessionTurnCount: 0,
+    sessionBytesIn: 0,
+    transcriptBytes: 0,
+    turnInputBytes: 0,
+    lastContextTokens: 0,
+    lastModelStepMs: null,
+    idleMs: 0,
+  }
+  const cfg = resolveSessionAutoHandoffConfig(params.config, params.env)
+  if (!cfg.enabled || !params.currentConversationId) {
+    return { shouldRotate: false, reason: null, metrics: zeroMetrics }
+  }
+
+  const tailStats =
+    params.config.runner === 'agy'
+      ? await readAgyTranscriptTailStatsSafe(params.currentConversationId, params.env)
+      : { transcriptBytes: 0, lastContextTokens: 0, lastModelStepMs: null, mtimeMs: null }
+  const nowMs = params.nowMs ?? Date.now()
+  const resolvedLastStepMs =
+    tailStats.lastModelStepMs ?? tailStats.mtimeMs ?? parseIsoMsOrNull(params.state?.lastWorkerRunAt)
+  const idleMs = resolvedLastStepMs !== null ? Math.max(0, nowMs - resolvedLastStepMs) : 0
+
+  const metrics: SessionBloatMetrics = {
+    sessionTurnCount: Math.max(0, params.state?.workerTurnCount ?? 0),
+    sessionBytesIn: 0,
+    transcriptBytes: tailStats.transcriptBytes,
+    turnInputBytes: 0,
+    lastContextTokens: tailStats.lastContextTokens,
+    lastModelStepMs: resolvedLastStepMs,
+    idleMs,
+  }
+
+  if (cfg.maxContextTokens > 0 && metrics.lastContextTokens >= cfg.maxContextTokens) {
+    return { shouldRotate: true, reason: 'worker_context_tokens_threshold', metrics }
+  }
+  if (cfg.coldCacheIdleMs > 0 && resolvedLastStepMs !== null && metrics.idleMs >= cfg.coldCacheIdleMs) {
+    return { shouldRotate: true, reason: 'worker_cold_cache_idle_threshold', metrics }
+  }
+  if (cfg.maxTranscriptBytes > 0 && metrics.transcriptBytes >= cfg.maxTranscriptBytes) {
+    return { shouldRotate: true, reason: 'worker_transcript_bytes_threshold', metrics }
   }
 
   return { shouldRotate: false, reason: null, metrics }
@@ -354,7 +650,9 @@ function summarizeEventToRecentTurn(
   return null
 }
 
-function buildFallbackSpaceManifest(syncResult?: PromptSyncResult | null): HandoffSpaceFileItem[] {
+export function buildFallbackSpaceManifest(
+  syncResult?: PromptSyncResult | null,
+): HandoffSpaceFileItem[] {
   if (!syncResult) return []
   const items: HandoffSpaceFileItem[] = []
   const seen = new Set<string>()
@@ -427,6 +725,7 @@ export function computeNextActiveSessionMetrics(params: {
     return {
       conversationId: nextConversationId,
       startedAt: existing.startedAt,
+      updatedAt: nowIso,
       turnCount: existing.turnCount + 1,
       promptBytesIn: existing.promptBytesIn + safeTurnBytes,
       trafficBaselineBytesIn: existing.trafficBaselineBytesIn,
@@ -446,6 +745,7 @@ export function computeNextActiveSessionMetrics(params: {
     return {
       conversationId: nextConversationId,
       startedAt: nowIso,
+      updatedAt: nowIso,
       turnCount: Math.floor(priorProjectTurnCount) + 1,
       promptBytesIn: safeTurnBytes,
       trafficBaselineBytesIn: 0,
@@ -455,6 +755,7 @@ export function computeNextActiveSessionMetrics(params: {
   return {
     conversationId: nextConversationId,
     startedAt: nowIso,
+    updatedAt: nowIso,
     turnCount: 1,
     promptBytesIn: safeTurnBytes,
     trafficBaselineBytesIn: safeTraffic,
@@ -617,6 +918,8 @@ export async function prepareAutoSessionRotation(
     sessionTurnCount: metrics.sessionTurnCount,
     sessionBytesIn: metrics.sessionBytesIn,
     transcriptBytes: metrics.transcriptBytes,
+    ...(metrics.lastContextTokens > 0 ? { lastContextTokens: metrics.lastContextTokens } : {}),
+    ...(metrics.idleMs > 0 ? { idleMs: metrics.idleMs } : {}),
   }
 
   // 3. Clear old conversationId & prompt-cache fingerprints while preserving `transcriptCursors[oldId]`
@@ -649,6 +952,8 @@ export async function prepareAutoSessionRotation(
     sessionBytesIn: metrics.sessionBytesIn,
     transcriptBytes: metrics.transcriptBytes,
     turnInputBytes: metrics.turnInputBytes,
+    lastContextTokens: metrics.lastContextTokens,
+    idleMs: metrics.idleMs,
     recentTurnsCarried: recentTurns.length,
     summaryChars: compactedSummary.length,
     targetSeq,
@@ -694,6 +999,8 @@ export async function recordCompletedSessionRotation(
     sessionTurnCount: rotation.metrics.sessionTurnCount,
     sessionBytesIn: rotation.metrics.sessionBytesIn,
     transcriptBytes: rotation.metrics.transcriptBytes,
+    lastContextTokens: rotation.metrics.lastContextTokens,
+    idleMs: rotation.metrics.idleMs,
     targetSeq,
   })
 
@@ -725,6 +1032,8 @@ export async function recordCompletedSessionRotation(
           sessionTurnCount: rotation.metrics.sessionTurnCount,
           sessionBytesIn: rotation.metrics.sessionBytesIn,
           transcriptBytes: rotation.metrics.transcriptBytes,
+          lastContextTokens: rotation.metrics.lastContextTokens,
+          idleMs: rotation.metrics.idleMs,
           rotatedAt: rotation.rotatedAt,
         },
       },

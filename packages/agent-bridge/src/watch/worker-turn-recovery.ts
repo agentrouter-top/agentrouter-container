@@ -17,6 +17,7 @@ import {
   classifyReactiveSessionFailure,
   resolveSessionAutoHandoffConfig,
   upsertArchivedSessionRecord,
+  type WorkerSessionRotationContext,
 } from './session-handoff.ts'
 import {
   hasLegacyPendingDispatchFile,
@@ -49,6 +50,7 @@ export async function settleWorkerTurnFailure(
     targetFileId: string | undefined
     targetFilename: string | undefined
     turnBudget: TurnEdgeBudget
+    workerRotation?: WorkerSessionRotationContext | null
   },
 ): Promise<boolean> {
   const {
@@ -63,6 +65,7 @@ export async function settleWorkerTurnFailure(
     targetFileId,
     targetFilename,
     turnBudget,
+    workerRotation,
   } = args
   const { project, dispatch, dispatchId, inflightPath, requeuePath } = params
 
@@ -97,36 +100,42 @@ export async function settleWorkerTurnFailure(
       const nextSpecialists = { ...(cur.specialistConversations ?? {}) }
       if (persistedWorkerConvId) {
         nextSpecialists[roleKey] = persistedWorkerConvId
-      } else if (workerReactiveReason) {
+      } else if (workerReactiveReason || workerRotation) {
         delete nextSpecialists[roleKey]
+      }
+      let nextArchived = cur.archivedSessions
+      if (workerRotation) {
+        nextArchived = upsertArchivedSessionRecord(nextArchived, {
+          ...workerRotation.archivedRecord,
+          replacedByConversationId: persistedWorkerConvId,
+        })
+      }
+      if (workerReactiveReason && nextWorkerConversationId) {
+        nextArchived = upsertArchivedSessionRecord(nextArchived, {
+          conversationId: nextWorkerConversationId,
+          replacedByConversationId: null,
+          lane: 'worker',
+          trigger: 'reactive',
+          reason: workerReactiveReason,
+          rotatedAt: finishedAtIso,
+          sessionTurnCount: cur.workerTurnCount,
+          sessionBytesIn: 0,
+          transcriptBytes: 0,
+        })
       }
       return {
         ...cur,
         workerConversationId:
           roleKey === 'default' ? persistedWorkerConvId : cur.workerConversationId,
         specialistConversations: nextSpecialists,
-        ...(workerReactiveReason && nextWorkerConversationId
-          ? {
-              archivedSessions: upsertArchivedSessionRecord(cur.archivedSessions, {
-                conversationId: nextWorkerConversationId,
-                replacedByConversationId: null,
-                lane: 'worker',
-                trigger: 'reactive',
-                reason: workerReactiveReason,
-                rotatedAt: finishedAtIso,
-                sessionTurnCount: cur.workerTurnCount,
-                sessionBytesIn: 0,
-                transcriptBytes: 0,
-              }),
-            }
-          : {}),
+        ...(nextArchived ? { archivedSessions: nextArchived } : {}),
         lastWorkerRunAt: finishedAtIso,
         lastWorkerStatus: 'error',
         lastWorkerError: errorText.slice(0, 500),
       }
     },
     undefined,
-    workerReactiveReason ? { resetWorkerRoles: [roleKey] } : undefined,
+    workerReactiveReason || workerRotation ? { resetWorkerRoles: [roleKey] } : undefined,
   )
   if (workerReactiveReason && nextWorkerConversationId) {
     ctx.log('INFO', 'session_auto_handoff_triggered', {

@@ -6,7 +6,10 @@ import {
   DEFAULT_FRONTDESK_IDLE_STALL_MS,
   DEFAULT_FRONTDESK_TIMEOUT_MS,
   DEFAULT_SESSION_AUTO_HANDOFF_ENABLED,
+  DEFAULT_SESSION_COLD_CACHE_IDLE_MS,
+  DEFAULT_SESSION_COLD_CACHE_MIN_TOKENS,
   DEFAULT_SESSION_MAX_BYTES_IN,
+  DEFAULT_SESSION_MAX_CONTEXT_TOKENS,
   DEFAULT_SESSION_MAX_TRANSCRIPT_BYTES,
   DEFAULT_SESSION_MAX_TURNS,
   DEFAULT_SESSION_MAX_TURN_INPUT_BYTES,
@@ -91,6 +94,9 @@ export interface WatchFlagState {
   sessionMaxBytesIn: number
   sessionMaxTranscriptBytes: number
   sessionMaxTurnInputBytes: number
+  sessionMaxContextTokens: number
+  sessionColdCacheIdleMs: number
+  sessionColdCacheMinTokens: number
   drain: boolean
   drainPid?: number | 'all'
   drainReason?: string
@@ -229,6 +235,30 @@ export function initWatchFlagState(env: Record<string, string | undefined>): Wat
         'AR_WATCH_SESSION_MAX_TURN_INPUT_BYTES',
       ),
     ),
+    sessionMaxContextTokens: Math.max(
+      0,
+      parseIntArg(
+        env.AR_WATCH_SESSION_MAX_CONTEXT_TOKENS,
+        DEFAULT_SESSION_MAX_CONTEXT_TOKENS,
+        'AR_WATCH_SESSION_MAX_CONTEXT_TOKENS',
+      ),
+    ),
+    sessionColdCacheIdleMs: Math.max(
+      0,
+      parseIntArg(
+        env.AR_WATCH_SESSION_COLD_CACHE_IDLE_MS,
+        DEFAULT_SESSION_COLD_CACHE_IDLE_MS,
+        'AR_WATCH_SESSION_COLD_CACHE_IDLE_MS',
+      ),
+    ),
+    sessionColdCacheMinTokens: Math.max(
+      0,
+      parseIntArg(
+        env.AR_WATCH_SESSION_COLD_CACHE_MIN_TOKENS,
+        DEFAULT_SESSION_COLD_CACHE_MIN_TOKENS,
+        'AR_WATCH_SESSION_COLD_CACHE_MIN_TOKENS',
+      ),
+    ),
     drain: false,
     drainWait: false,
     drainTimeoutMs: DEFAULT_DRAIN_MAX_WAIT_MS,
@@ -340,6 +370,9 @@ export function finalizeWatchArgs(
       sessionMaxBytesIn: w.sessionMaxBytesIn,
       sessionMaxTranscriptBytes: w.sessionMaxTranscriptBytes,
       sessionMaxTurnInputBytes: w.sessionMaxTurnInputBytes,
+      sessionMaxContextTokens: w.sessionMaxContextTokens,
+      sessionColdCacheIdleMs: w.sessionColdCacheIdleMs,
+      sessionColdCacheMinTokens: w.sessionColdCacheMinTokens,
     },
   }
 }

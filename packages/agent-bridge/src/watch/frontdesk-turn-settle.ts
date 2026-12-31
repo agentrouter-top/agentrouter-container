@@ -513,6 +513,7 @@ export async function settleFrontdeskTurnFailure(
               ? {
                   conversationId: nextConversationId,
                   startedAt: failedAtIso,
+                  updatedAt: failedAtIso,
                   turnCount: 0,
                   promptBytesIn: 0,
                   trafficBaselineBytesIn: projectTrafficIn,

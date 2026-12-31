@@ -331,11 +331,15 @@ export interface WatchConfig {
   sessionMaxBytesIn?: number
   sessionMaxTranscriptBytes?: number
   sessionMaxTurnInputBytes?: number
+  sessionMaxContextTokens?: number
+  sessionColdCacheIdleMs?: number
+  sessionColdCacheMinTokens?: number
 }
 
 export interface ActiveSessionMetrics {
   conversationId: string
   startedAt: string
+  updatedAt?: string
   turnCount: number
   promptBytesIn: number
   trafficBaselineBytesIn: number
@@ -351,6 +355,8 @@ export interface ArchivedSessionRecord {
   sessionTurnCount: number
   sessionBytesIn: number
   transcriptBytes: number
+  lastContextTokens?: number
+  idleMs?: number
 }
 
 export interface UploadSoftHintState {
