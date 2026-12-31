@@ -12,6 +12,7 @@ export interface AuthRuntimeConfigSlice {
   allowDevSimulatedPayment: boolean
   sessionSecret: string
   cookieSecure: boolean
+  corsAllowedOrigins: string[]
   publicBaseUrl?: string
   oidc?: OidcConfig
   modelGateway?: ModelGatewayConfig
@@ -151,6 +152,7 @@ export function loadAuthAndGatewayConfig(
     allowDevSimulatedPayment,
     sessionSecret,
     cookieSecure,
+    corsAllowedOrigins: parseCsvList(env.CORS_ALLOWED_ORIGINS),
     publicBaseUrl,
     oidc,
     modelGateway,

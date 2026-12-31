@@ -142,6 +142,7 @@ export interface RuntimeConfig {
   autoGrantStarterCredits: boolean
   sessionSecret: string
   cookieSecure: boolean
+  corsAllowedOrigins: string[]
   publicBaseUrl?: string
   oidc?: OidcConfig
   modelGateway?: ModelGatewayConfig
