@@ -1,5 +1,5 @@
 // HTTP request parsing, multipart/raw upload reading, gzip JSON serialization, and MIME helpers.
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingMessage, OutgoingHttpHeader, ServerResponse } from 'node:http'
 import path from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { HttpError } from '../errors.ts'
@@ -256,25 +256,14 @@ function hasHeaderCaseInsensitive(
   return Object.keys(headers).some((k) => k.toLowerCase() === targetLower)
 }
 
-function mergeVaryAcceptEncoding(
-  headers: Record<string, string | string[]>,
-): Record<string, string | string[]> {
-  const existingKey = Object.keys(headers).find((k) => k.toLowerCase() === 'vary')
-  if (!existingKey) {
-    headers.Vary = 'Accept-Encoding'
-    return headers
+export function mergeVary(...values: (OutgoingHttpHeader | undefined)[]): string {
+  const tokens = new Map<string, string>()
+  for (const part of values.join(',').split(',')) {
+    const token = part.trim()
+    const key = token.toLowerCase()
+    if (token && !tokens.has(key)) tokens.set(key, token)
   }
-  const existingVal = headers[existingKey]
-  const raw = Array.isArray(existingVal) ? existingVal.join(', ') : String(existingVal ?? '')
-  const tokens = raw
-    .split(',')
-    .map((t) => t.trim())
-    .filter(Boolean)
-  if (!tokens.some((t) => t.toLowerCase() === 'accept-encoding' || t === '*')) {
-    tokens.push('Accept-Encoding')
-    headers[existingKey] = tokens.join(', ')
-  }
-  return headers
+  return [...tokens.values()].join(', ')
 }
 
 function prepareJsonResponseBody(
@@ -294,14 +283,17 @@ function prepareJsonResponseBody(
   }
   const req = (res as ServerResponse & { req?: IncomingMessage }).req
   const alreadyEncoded = hasHeaderCaseInsensitive(extraHeaders, 'content-encoding')
-  const shouldCompress =
-    !alreadyEncoded && rawBody.byteLength > JSON_GZIP_THRESHOLD_BYTES && acceptsGzipEncoding(req)
+  const canCompress = rawBody.byteLength > JSON_GZIP_THRESHOLD_BYTES && !alreadyEncoded
+  const varyKeys = Object.keys(headers).filter((key) => key.toLowerCase() === 'vary')
+  const vary = mergeVary(
+    res.getHeader?.('Vary'),
+    ...varyKeys.map((key) => headers[key]),
+    canCompress ? 'Accept-Encoding' : undefined,
+  )
+  for (const key of varyKeys) delete headers[key]
+  if (vary) headers.Vary = vary
 
-  if (rawBody.byteLength > JSON_GZIP_THRESHOLD_BYTES && !alreadyEncoded) {
-    mergeVaryAcceptEncoding(headers)
-  }
-
-  if (shouldCompress) {
+  if (canCompress && acceptsGzipEncoding(req)) {
     const wireBody = gzipSync(rawBody, { level: 6 })
     headers['Content-Encoding'] = 'gzip'
     headers['Content-Length'] = String(wireBody.byteLength)

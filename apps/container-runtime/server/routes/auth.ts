@@ -5,7 +5,7 @@ import {
   ModelTokenRequestSchema,
   estimateContainerPricing,
 } from '@agentrouter-top/container-protocol'
-import { isAuthorizedOperator, type CustomerIdentity } from '../auth.ts'
+import { DEFAULT_SESSION_TTL_SEC, isAuthorizedOperator, type CustomerIdentity } from '../auth.ts'
 import { tryRouteOidcAuth } from './auth-oidc.ts'
 import { resolveEffectiveReleaseMode } from '../config.ts'
 import {
@@ -201,6 +201,7 @@ export async function tryRoutePublicAuth(
       if (existing) {
         sendJson(res, 200, {
           authenticated: true,
+          accessToken: auth.createSessionToken(existing.subject, existing.name),
           subject: existing.subject,
           name: existing.name,
           isGuest: await computeIsGuest(ctx, existing),
@@ -217,6 +218,7 @@ export async function tryRoutePublicAuth(
         201,
         {
           authenticated: true,
+          accessToken: auth.createSessionToken(guestSubject, guestName),
           subject: guestSubject,
           name: guestName,
           isGuest: true,
@@ -242,12 +244,26 @@ export async function tryRoutePublicAuth(
         200,
         {
           authenticated: true,
+          accessToken: auth.createSessionToken(body.subject, body.name),
           subject: body.subject,
           name: body.name ?? body.subject,
           authMode: auth.authMode,
         },
         { 'Set-Cookie': setCookie },
       )
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/container/v1/auth/session-token') {
+      const identity = await auth.requireCustomerIdentity(req)
+      const accessToken = auth.createSessionToken(identity.subject, identity.name, DEFAULT_SESSION_TTL_SEC)
+      sendJson(res, 200, {
+        accessToken,
+        expiresInSec: DEFAULT_SESSION_TTL_SEC,
+        subject: identity.subject,
+        name: identity.name,
+        authMode: auth.authMode,
+      }, { 'Cache-Control': 'no-store' })
       return true
     }
 
@@ -269,7 +285,8 @@ export async function tryRoutePublicAuth(
       }
       const existing = await auth.resolveCustomerIdentity(req)
       const guestSubject =
-        existing?.source === 'session_cookie' && existing.subject.startsWith('gst_')
+        (existing?.source === 'session_cookie' || existing?.source === 'session_bearer') &&
+        existing.subject.startsWith('gst_')
           ? existing.subject
           : null
       const account = await store.registerLocalAccount(await readJsonBody(req), guestSubject)
@@ -280,6 +297,7 @@ export async function tryRoutePublicAuth(
         201,
         {
           authenticated: true,
+          accessToken: auth.createSessionToken(account.subject, account.name),
           subject: account.subject,
           username: account.username,
           name: account.name,
@@ -306,6 +324,7 @@ export async function tryRoutePublicAuth(
         200,
         {
           authenticated: true,
+          accessToken: auth.createSessionToken(account.subject, account.name),
           subject: account.subject,
           username: account.username,
           name: account.name,

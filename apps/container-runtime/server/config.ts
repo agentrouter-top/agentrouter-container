@@ -106,6 +106,7 @@ export function loadRuntimeConfig(
     autoGrantStarterCredits: billingSlice.autoGrantStarterCredits,
     sessionSecret: authSlice.sessionSecret,
     cookieSecure: authSlice.cookieSecure,
+    corsAllowedOrigins: authSlice.corsAllowedOrigins,
     publicBaseUrl: authSlice.publicBaseUrl,
     oidc: authSlice.oidc,
     modelGateway: authSlice.modelGateway,

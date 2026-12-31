@@ -27,6 +27,7 @@ import { tryRoutePublicArtifactShares } from './routes/artifacts.ts'
 import { handleRedeemInvite, tryRoutePublicAuth } from './routes/auth.ts'
 import { tryRouteCustomerBilling, tryRoutePreAuthBilling } from './routes/billing.ts'
 import { routeBridge } from './routes/bridge.ts'
+import { applyCorsHeaders } from './routes/cors.ts'
 import { tryRouteExternalIngest } from './routes/external-ingest.ts'
 import {
   tryRouteBridgeExternalChannelReply,
@@ -237,6 +238,7 @@ export function createContainerRuntimeServer(options: {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       const method = (req.method ?? 'GET').toUpperCase()
       const pathname = url.pathname
+      if (applyCorsHeaders(req, res, pathname, config.corsAllowedOrigins)) return
 
       if (method === 'GET' && pathname === '/api/live') {
         sendJson(res, 200, {

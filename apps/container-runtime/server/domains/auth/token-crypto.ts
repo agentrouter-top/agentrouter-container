@@ -15,7 +15,7 @@ export const DEFAULT_SESSION_TTL_SEC = 60 * 60 * 24 * 7 // 7 days
 export interface CustomerIdentity {
   subject: string
   name: string | null
-  source: 'dev_header' | 'session_cookie' | 'oidc_bearer'
+  source: 'dev_header' | 'session_cookie' | 'session_bearer' | 'oidc_bearer'
 }
 
 export interface OperatorPrincipal {

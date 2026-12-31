@@ -25,6 +25,7 @@ import { HttpError } from './errors.ts'
 import type { ProxyTrustOptions } from './routes/proxy-trust.ts'
 
 export {
+  DEFAULT_SESSION_TTL_SEC,
   SESSION_COOKIE_NAME,
   hashPassword,
   isAuthorizedOperator,
@@ -238,10 +239,6 @@ export class AuthService {
       throw new HttpError(401, 'operator_unauthorized', 'Invalid operator token')
     }
 
-    if (this.authMode !== 'oidc' && req.headers.authorization !== undefined) {
-      throw new HttpError(401, 'operator_unauthorized', 'Invalid operator token')
-    }
-
     let identity: CustomerIdentity | null
     try {
       identity = await this.resolveCustomerIdentity(req)
@@ -250,6 +247,14 @@ export class AuthService {
         throw new HttpError(401, 'operator_unauthorized', err.message)
       }
       throw err
+    }
+
+    if (
+      req.headers.authorization !== undefined &&
+      identity?.source !== 'session_bearer' &&
+      identity?.source !== 'oidc_bearer'
+    ) {
+      throw new HttpError(401, 'operator_unauthorized', 'Invalid operator token')
     }
 
     if (!identity) {
@@ -287,26 +292,28 @@ export class AuthService {
       }
     }
 
-    if (this.authMode === 'oidc') {
-      const bearer = extractBearerToken(req)
-      if (bearer) {
-        const verified = await this.verifyOidcJwt(bearer)
-        return {
-          subject: verified.subject,
-          name: verified.name,
-          source: 'oidc_bearer',
-        }
-      }
+    const bearer = extractBearerToken(req)
+    if (
+      bearer &&
+      (timingSafeTokenMatch(bearer, this.bridgeToken) ||
+        (this.operatorToken && timingSafeTokenMatch(bearer, this.operatorToken)) ||
+        (this.adminToken && timingSafeTokenMatch(bearer, this.adminToken)))
+    ) {
+      return null
     }
 
-    const cookies = parseCookies(req.headers.cookie)
-    const session = verifyToken<SessionPayload>(cookies[SESSION_COOKIE_NAME], this.sessionSecret)
+    const token = bearer || parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME]
+    const session = verifyToken<SessionPayload>(token, this.sessionSecret)
     if (session?.sub && (!session.sid || !this.isSidRevoked(session.sid))) {
       return {
         subject: session.sub,
         name: session.name ?? session.sub,
-        source: 'session_cookie',
+        source: bearer ? 'session_bearer' : 'session_cookie',
       }
+    }
+    if (bearer && this.authMode === 'oidc') {
+      const verified = await this.verifyOidcJwt(bearer)
+      return { subject: verified.subject, name: verified.name, source: 'oidc_bearer' }
     }
     return null
   }
@@ -332,7 +339,7 @@ export class AuthService {
     return identity
   }
 
-  createSessionCookieHeader(
+  createSessionToken(
     subject: string,
     name?: string | null,
     ttlSec = DEFAULT_SESSION_TTL_SEC,
@@ -346,7 +353,16 @@ export class AuthService {
       iat: now,
       exp: now + ttlSec,
     }
-    const value = signToken(payload, this.sessionSecret)
+    return signToken(payload, this.sessionSecret)
+  }
+
+  createSessionCookieHeader(
+    subject: string,
+    name?: string | null,
+    ttlSec = DEFAULT_SESSION_TTL_SEC,
+    sid?: string | null,
+  ): string {
+    const value = this.createSessionToken(subject, name, ttlSec, sid)
     return buildAuthCookieHeader(SESSION_COOKIE_NAME, encodeURIComponent(value), ttlSec, this.cookieSecure)
   }
 
