@@ -8,7 +8,9 @@ import {
   enrichProjectsForList,
   getOwnerPreferences,
   getPersonalSpaceFileContent,
+  getPersonalizationView,
   listPersonalSpaceFiles,
+  putGlobalPersonalization,
   putOwnerPreferences,
   uploadPersonalSpaceItems,
   writeProjectReadme,
@@ -246,7 +248,7 @@ export async function tryRoutePersonalSpaceAndAliases(
     // Hard write-gate: Bridge / Agent tokens have ZERO write/overwrite/delete permission on Personal Space / USER_MEMORY.
     if (
       auth.isBridgeRequest(req) &&
-      ((method === 'PUT' && psSubpath === '/preferences') ||
+      ((method === 'PUT' && (psSubpath === '/preferences' || psSubpath === '/personalization')) ||
         (method === 'POST' && psSubpath === '/upload') ||
         (method === 'DELETE' && /^\/files\/[^/]+$/.test(psSubpath)))
     ) {
@@ -254,6 +256,26 @@ export async function tryRoutePersonalSpaceAndAliases(
     }
 
     const customer = await resolveCustomerIdentityForRoute(ctx, req)
+
+    if (method === 'GET' && psSubpath === '/personalization') {
+      const projectIdParam = url.searchParams.get('projectId')?.trim() || undefined
+      const view = await getPersonalizationView(
+        store,
+        customer.subject,
+        projectIdParam ? { projectId: projectIdParam, expectedAccess: customer.access } : undefined,
+      )
+      sendJson(res, 200, view)
+      return true
+    }
+
+    if (method === 'PUT' && psSubpath === '/personalization') {
+      const rawBody = await readJsonBody(req, MAX_PREFERENCES_BYTES + 64 * 1024)
+      const view = await putGlobalPersonalization(store, customer.subject, rawBody, {
+        actorRole: 'customer',
+      })
+      sendJson(res, 200, view)
+      return true
+    }
 
     if (method === 'GET' && psSubpath === '/preferences') {
       const prefs = await getOwnerPreferences(store, customer.subject)

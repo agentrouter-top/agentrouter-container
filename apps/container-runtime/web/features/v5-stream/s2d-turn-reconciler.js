@@ -79,6 +79,7 @@ export function createTurnReconciler({
               onJumpToSeq,
               onQuoteMessage,
               onCopyMessage,
+              onOpenPreviewDrawer,
             })
             userNodesByKey.set(seg.key, userEl)
           }

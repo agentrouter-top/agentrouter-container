@@ -8,6 +8,7 @@
 import { clearPreviewProjectUpdated, getChatProjectId, getPreviewFiles, state as runtimeState } from '../../modules/state.js'
 import { createMobileChatView } from './mobile-chat.js'
 import { createMobileListView } from './mobile-list.js'
+import { createMobilePersonalizationPage } from './mobile-personalization.js'
 import { createMobileSheetsController, h } from './mobile-sheets.js'
 
 export const MOBILE_BREAKPOINT_PX = 767
@@ -47,16 +48,9 @@ export function createV6MobileShell(shellApi = {}, opts = {}) {
   const getStore = () => opts.state || shellApi.getState?.() || runtimeState
   if (!doc) return null
 
-  let mounted = false
-  let active = false
-  let view = opts.initialView === 'chat' ? 'chat' : 'list'
-  let homeTab = 'messages'
+  let mounted = false, active = false, view = opts.initialView === 'chat' ? 'chat' : 'list', homeTab = 'messages'
   let activeThreadId = getChatProjectId(getStore()) || '__chief__'
-  let activeSheet = null
-  let activeQuote = null
-  let pendingFiles = []
-  let toastTimer = null
-  let mediaQuery = null
+  let activeSheet = null, activeQuote = null, pendingFiles = [], toastTimer = null, mediaQuery = null
   const clearedUnreadIds = new Set()
 
   const shellEl = h(doc, 'section', {
@@ -153,6 +147,23 @@ export function createV6MobileShell(shellApi = {}, opts = {}) {
     onOpenAccount: () => (shellApi.openAccount?.() ?? shellApi.openAccountDrawer?.() ?? shellApi.identityDialog?.open?.() ?? showToast('请在账户设置中管理身份信息')),
   })
 
+  const personalization = createMobilePersonalizationPage({
+    doc, hostEl: shellEl,
+    ...(opts.fetchPersonalizationFn ? { fetchPersonalizationFn: opts.fetchPersonalizationFn } : {}),
+    ...(opts.saveGlobalFn ? { saveGlobalFn: opts.saveGlobalFn } : {}),
+    ...(opts.saveProjectFn ? { saveProjectFn: opts.saveProjectFn } : {}),
+    onClose: () => render(),
+    onSaved: (v) => { getStore().activePersonalization = v; render() },
+    onNotice: (msg) => showToast(msg),
+  })
+
+  function openPersonalization() {
+    const snap = buildSnapshot()
+    const proj = snap.projects.find((p) => p?.id === activeThreadId) || getStore().activeProject || null
+    const isMain = activeThreadId === '__chief__' || proj?.kind === 'main' || !snap.activeProjectId
+    return personalization.open({ isMain, projectId: isMain ? null : snap.activeProjectId, title: snap.spaceTitle })
+  }
+
   const chatView = createMobileChatView({
     doc, win, voiceRecorderFactory: opts.voiceRecorderFactory,
     onBack: () => openList(),
@@ -160,6 +171,7 @@ export function createV6MobileShell(shellApi = {}, opts = {}) {
     onOpenTasks: () => { activeSheet = { type: 'tasks' }; render() },
     onOpenVault: () => { activeSheet = { type: 'vault' }; render() },
     onOpenFile: openFileSheet,
+    onOpenPersonalization: () => { void openPersonalization() },
     onSendText: (text) => {
       const s = getStore()
       const q = activeQuote
@@ -180,7 +192,11 @@ export function createV6MobileShell(shellApi = {}, opts = {}) {
       if (typeof voiceFn === 'function') void voiceFn(payload)
       else showToast('语音已录制')
     },
-    onFilesPicked: (files) => { pendingFiles = [...pendingFiles, ...files]; render() },
+    onFilesPicked: (files) => {
+      const directFn = opts.directIntakeFiles || shellApi.directIntakeFiles
+      if (typeof directFn === 'function') { void Promise.resolve(directFn(files)).then(() => render()); return }
+      pendingFiles = [...pendingFiles, ...files]; render()
+    },
     onRemovePendingFile: (idx) => { pendingFiles = pendingFiles.filter((_, i) => i !== idx); render() },
     onQuoteMessage: (q) => {
       const s = getStore()
@@ -198,7 +214,7 @@ export function createV6MobileShell(shellApi = {}, opts = {}) {
     canRecord: () => !shellApi.sendingMessage,
   })
 
-  shellEl.append(listView.el, chatView.el, sheets.el, toastEl)
+  shellEl.append(listView.el, chatView.el, personalization.el, sheets.el, toastEl)
 
   function syncViewportHeight() {
     const vh = win?.visualViewport?.height || win?.innerHeight || 0
@@ -223,12 +239,12 @@ export function createV6MobileShell(shellApi = {}, opts = {}) {
     doc.getElementById?.('app')?.classList?.toggle?.('v6m-active', active)
     doc.body?.classList?.toggle?.('v6m-active', active)
     if (active) { syncViewportHeight(); render() }
-    else { activeSheet = null; sheets.render(null); chatView.setVisible(false) }
+    else { activeSheet = null; personalization.close(); sheets.render(null); chatView.setVisible(false) }
   }
 
   function openList(tab) {
     if (tab) homeTab = tab
-    view = 'list'; activeSheet = null; listView.closeSearch(); render()
+    view = 'list'; activeSheet = null; personalization.close(); listView.closeSearch(); render()
   }
 
   function openChat(threadId) {
@@ -240,13 +256,14 @@ export function createV6MobileShell(shellApi = {}, opts = {}) {
         if (typeof shellApi.openProject === 'function' && getChatProjectId(getStore()) !== threadId) void shellApi.openProject(threadId)
       }
     }
-    view = 'chat'; activeSheet = null; chatView.resetForThread(); render()
+    view = 'chat'; activeSheet = null; personalization.close(); chatView.resetForThread(); render()
   }
 
   const onViewportChange = () => { syncViewportHeight(); syncActivation() }
   const onStateSync = () => { if (active) render() }
   const onKeyDown = (evt) => {
     if (!active || evt.key !== 'Escape') return
+    if (personalization.isOpen()) { personalization.close(); return }
     if (activeSheet) { activeSheet = null; render() }
     else if (activeQuote) { activeQuote = null; render() }
   }
@@ -279,19 +296,21 @@ export function createV6MobileShell(shellApi = {}, opts = {}) {
     doc.removeEventListener?.('keydown', onKeyDown)
     doc.getElementById?.('app')?.classList?.remove?.('v6m-active')
     doc.body?.classList?.remove?.('v6m-active')
-    listView.destroy(); chatView.destroy(); sheets.destroy(); shellEl.remove()
+    listView.destroy(); chatView.destroy(); personalization.destroy(); sheets.destroy(); shellEl.remove()
   }
 
   const controller = {
     mount, destroy, sync: syncActivation, isActive: () => active,
-    openList, openChat, setTab: (tab) => { homeTab = tab; render() },
+    openList, openChat, openPersonalization, closePersonalization: () => personalization.close(),
+    isPersonalizationOpen: () => personalization.isOpen(),
+    setTab: (tab) => { homeTab = tab; render() },
     openSheet: (type, payload = {}) => { activeSheet = { type, ...payload }; render() },
     closeSheet: () => { activeSheet = null; render() },
     setQuote: (q) => { activeQuote = q; render() },
     toggleVoiceMode: (force) => chatView.setVoiceMode(force ?? !chatView.getState().voiceMode),
     toggleToolGrid: (force) => chatView.setToolGrid(force ?? !chatView.getState().toolGridOpen),
     getRootEl: () => shellEl,
-    getState: () => ({ active, view, homeTab, activeThreadId, activeSheet, activeQuote, pendingFiles, chat: chatView.getState() }),
+    getState: () => ({ active, view, homeTab, activeThreadId, activeSheet, activeQuote, pendingFiles, personalizationOpen: personalization.isOpen(), chat: chatView.getState() }),
   }
   return controller
 }

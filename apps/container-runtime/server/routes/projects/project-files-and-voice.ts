@@ -1,4 +1,4 @@
-// Project file listing, upload/presign/instant-check/import, intake-notify,
+// Project file listing, upload/presign/instant-check/import,
 // voice upload (with `validateSafeNodeName` hardening), promote, export, download, draft-save, and soft-delete routes.
 
 import { randomUUID } from 'node:crypto'
@@ -17,7 +17,6 @@ import {
 } from '../../domains/spaces/tree-crud-schemas.ts'
 import { isPinnedReadmeFile } from '../../domains/spaces/tree-taxonomy.ts'
 import { HttpError } from '../../errors.ts'
-import { emitIntakeSubmittedTelemetry } from '../../telemetry.ts'
 import {
   MAX_VOICE_BYTES,
   VOICE_MIME_EXT,
@@ -33,7 +32,6 @@ import {
   type CustomerRouteIdentity,
   type RouteContext,
 } from '../helpers.ts'
-import { IntakeNotifyBodySchema, consumeIntakeNotifyRateLimit } from './slash-and-intake.ts'
 
 /**
  * Validate `X-Sandbox-Filename` for `POST /voice` via `validateSafeNodeName`
@@ -71,7 +69,7 @@ export async function tryRouteProjectFilesAndVoice(
   res: ServerResponse,
 ): Promise<boolean> {
   const { config, store } = ctx
-  const { subject, isExplicitOperator, access } = customer
+  const { isExplicitOperator, access } = customer
 
   if (method === 'GET' && rest === '/files') {
     const project = await store.getProjectOrThrow(projectId, access)
@@ -184,34 +182,6 @@ export async function tryRouteProjectFilesAndVoice(
       await store.recordProjectTrafficAsync(projectId, { fileBytesIn: result.file.bytes })
     }
     sendJson(res, result.deduplicated ? 200 : 201, result)
-    return true
-  }
-
-  if (method === 'POST' && rest === '/intake-notify') {
-    const existingProj = await store.getProjectOrThrow(projectId, access)
-    const parsed = IntakeNotifyBodySchema.parse(await readJsonBody(req))
-    const releaseMode = existingProj.deliveryReleaseMode ?? 'auto'
-    if (releaseMode !== 'manual_release' && parsed.entry !== 'concierge_drop') {
-      sendJson(res, 200, {
-        accepted: false, skipped: true, reason: 'not_intake_release_mode', batchId: parsed.batchId,
-      })
-      return true
-    }
-    if (!consumeIntakeNotifyRateLimit(`${projectId}:${subject}`)) {
-      throw new HttpError(429, 'rate_limited', 'Too many intake notifications for this project; please wait a moment')
-    }
-    let inserted = false
-    try {
-      const resEmit = await emitIntakeSubmittedTelemetry(store.pool, config, {
-        projectId, title: existingProj.title, customerSubject: existingProj.subject,
-        batchId: parsed.batchId, fileCount: parsed.fileCount, totalBytes: parsed.totalBytes,
-        releaseMode, entry: parsed.entry,
-      })
-      inserted = resEmit.inserted
-    } catch {
-      // Never fail or block customer intake if telemetry outbox encounters a transient error
-    }
-    sendJson(res, 202, { accepted: true, deduplicated: !inserted, batchId: parsed.batchId })
     return true
   }
 

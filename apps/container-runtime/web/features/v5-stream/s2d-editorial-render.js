@@ -157,6 +157,70 @@ export function renderEditorialMarkdown(containerEl, rawText, doc) {
   }
 }
 
+function buildMaterialsLandedElement(evt, payload, { doc, projectId, onOpenPreviewDrawer = null } = {}) {
+  const meta = payload.meta || {}
+  const destination = meta.destination === 'personal_space' ? 'personal_space' : 'project'
+  const label = String(meta.destinationLabel || (destination === 'personal_space' ? '我的资料' : '当前空间'))
+  const rawFiles =
+    Array.isArray(meta.files) && meta.files.length > 0
+      ? meta.files
+      : Array.isArray(payload.attachments)
+        ? payload.attachments
+        : []
+  const fileCount = Number(meta.fileCount) > 0 ? Number(meta.fileCount) : rawFiles.length
+  const folderNames = Array.isArray(meta.folderNames) ? meta.folderNames.filter(Boolean) : []
+  const folderHint = folderNames.length > 0 ? `（含目录：${folderNames.slice(0, 2).join('、')}）` : ''
+
+  const row = createEl(doc, 'div', 'v5-s2d-user v6-msg-item v6-landed-receipt')
+  if (evt.seq != null) row.dataset.eventSeq = String(evt.seq)
+  row.dataset.eventKind = 'materials_landed'
+
+  const head = createEl(doc, 'div', 'v6-landed-receipt-head')
+  head.append(
+    createEl(doc, 'span', 'v6-landed-receipt-badge', '已收件'),
+    createEl(doc, 'span', 'v6-landed-receipt-summary', `已直接放入「${label}」· ${fileCount || 1} 份资料${folderHint}`),
+  )
+  const timeText = formatTime(evt.createdAt)
+  if (timeText) head.appendChild(createEl(doc, 'span', 'v5-s2d-time', timeText))
+  row.appendChild(head)
+
+  if (rawFiles.length > 0) {
+    const chips = createEl(doc, 'div', 'v6-landed-receipt-chips')
+    rawFiles.slice(0, 8).forEach((f) => {
+      const fname = String(f?.filename || f?.name || '').trim()
+      if (!fname) return
+      const chip = createEl(doc, 'button', 'v6-landed-chip')
+      chip.type = 'button'
+      if (f.fileId || f.id) chip.dataset.fileId = String(f.fileId || f.id)
+      chip.dataset.filename = fname
+      chip.append(
+        createAttachmentIconSvg(doc, fname, f.mimeType),
+        createEl(doc, 'span', 'v6-landed-chip-name', fname),
+      )
+      if (Number(f.bytes) > 0) {
+        chip.appendChild(createEl(doc, 'span', 'v6-landed-chip-size', formatBytes(f.bytes)))
+      }
+      chip.addEventListener('click', () => {
+        onOpenPreviewDrawer?.({
+          projectId,
+          fileId: f.fileId || f.id || null,
+          filename: fname,
+          path: f.relativePath || f.path || fname,
+          space: destination === 'personal_space' ? 'personal' : 'repo',
+          mode: 'read',
+          source: 'chat',
+        })
+      })
+      chips.appendChild(chip)
+    })
+    if (rawFiles.length > 8) {
+      chips.appendChild(createEl(doc, 'span', 'v6-landed-more', `+${rawFiles.length - 8} 份`))
+    }
+    row.appendChild(chips)
+  }
+  return row
+}
+
 export function buildUserTurnElement(
   evt,
   {
@@ -167,9 +231,13 @@ export function buildUserTurnElement(
     onJumpToSeq = null,
     onQuoteMessage = null,
     onCopyMessage = null,
+    onOpenPreviewDrawer = null,
   } = {},
 ) {
   const payload = evt.payload || evt
+  if (payload?.meta?.eventKind === 'materials_landed') {
+    return buildMaterialsLandedElement(evt, payload, { doc, projectId, onOpenPreviewDrawer })
+  }
   const rawBody = String(payload.body || '').trim()
   const row = createEl(doc, 'div', 'v5-s2d-user v6-msg-item v6-user-msg')
   if (evt.seq != null) row.dataset.eventSeq = String(evt.seq)

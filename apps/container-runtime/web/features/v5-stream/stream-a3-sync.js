@@ -52,6 +52,8 @@ export function createStreamA3AndSync({
       path: detail.path,
       basename: detail.filename,
       section: detail.section,
+      source: detail.source,
+      mode: detail.mode,
     })
   }
 
@@ -124,6 +126,8 @@ export function createStreamA3AndSync({
       basename: focusPayload?.basename || null,
       section: focusPayload?.section || null,
       page: focusPayload?.page ?? null,
+      ...(focusPayload?.source ? { source: focusPayload.source } : {}),
+      ...(focusPayload?.mode ? { mode: focusPayload.mode } : {}),
       issuedAt: new Date(nowFn()).toISOString(),
     }
     if (view === 'personal') {

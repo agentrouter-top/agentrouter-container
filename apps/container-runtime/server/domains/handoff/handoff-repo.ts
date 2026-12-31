@@ -25,7 +25,13 @@ import { HttpError } from '../../errors.ts'
 import {
   MAX_USER_MEMORY_PROMPT_BYTES,
   getBoundedOwnerPreferencesForPrompt,
+  truncateUtf8ToByteLimit,
 } from '../personal-space/preferences-service.ts'
+import {
+  formatEffectivePersonalizationForPrompt,
+  normalizeSpacePersonalization,
+  parseGlobalPersonalizationFromMarkdown,
+} from '../personal-space/personalization-service.ts'
 import { mapProjectEvent, toIso } from '../shared/mappers.ts'
 import type {
   ExecutorPresenceInput,
@@ -567,12 +573,35 @@ export class HandoffDomain {
       effectiveSeq = recentTurns[recentTurns.length - 1]!.seq
     }
 
-    // Bounded read-only USER_MEMORY (`偏好与规范.md`, <= 4 KB) surfaced strictly in Handoff / Turn Envelope
-    const userMemory = await getBoundedOwnerPreferencesForPrompt(
+    // Bounded read-only USER_MEMORY (`偏好与规范.md`, <= 4 KB) + effective per-space personalization
+    let userMemory = await getBoundedOwnerPreferencesForPrompt(
       this.ctx,
       project.subject,
       MAX_USER_MEMORY_PROMPT_BYTES,
     ).catch(() => null)
+    const rawSpacePers =
+      project.kind !== 'main' && project.intakeData && typeof project.intakeData === 'object'
+        ? (project.intakeData as Record<string, unknown>).personalization
+        : undefined
+    const parsedGlobalPers = parseGlobalPersonalizationFromMarkdown(userMemory?.content ?? '', userMemory?.updatedAt ?? null)
+    const spacePers = project.kind !== 'main' ? normalizeSpacePersonalization(rawSpacePers) : null
+    const persPromptBlock = formatEffectivePersonalizationForPrompt(parsedGlobalPers, spacePers, project.title)
+    if (persPromptBlock) {
+      const mergedRaw = userMemory?.content
+        ? `${persPromptBlock}\n\n${userMemory.content}`
+        : persPromptBlock
+      const bounded = truncateUtf8ToByteLimit(mergedRaw, MAX_USER_MEMORY_PROMPT_BYTES)
+      userMemory = {
+        fileId: userMemory?.fileId ?? `pers_${project.id}`,
+        path: userMemory?.path ?? '偏好与规范.md',
+        content: bounded.content,
+        sha256: userMemory?.sha256 ?? '0'.repeat(64),
+        bytes: bounded.bytes,
+        truncated: Boolean(userMemory?.truncated || bounded.truncated),
+        updatedAt: userMemory?.updatedAt ?? project.updatedAt,
+        readOnly: true,
+      }
+    }
 
     return {
       projectId: project.id,

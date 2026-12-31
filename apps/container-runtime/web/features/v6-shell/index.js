@@ -10,6 +10,7 @@ import { createV6PopoversController } from './popovers.js'
 import { createV6PreviewDrawerController } from './preview-drawer.js'
 import { createV6SidebarController } from './sidebar.js'
 import { createV6SpaceViewController, registerSpaceRenderer, unregisterSpaceRenderer } from './space-view.js'
+import { createV6StageAddons } from './stage-addons.js'
 import { createV6TopbarController } from './topbar.js'
 import { renderV6VaultViewInto } from './vault-view.js'
 
@@ -23,26 +24,10 @@ export function createV6ShellController(ctx = {}, opts = {}) {
   const getStream = () => ctx.v5Stream || getWin()?.__v5Stream || null
   const getExtras = () => ctx.v5Extras || getWin()?.__v5Extras || null
 
-  let mounted = false
-  let activeView = 'chat'
-  let vaultTab = 'files'
-  let sidebarCollapsed = false
-  let mainFocus = false
-
-  let mountsEl = null
-  let sidebarMountEl = null
-  let workspaceEl = null
-  let headerMountEl = null
-  let stageEl = null
-  let spaceMountEl = null
-  let vaultMountEl = null
-  let vaultPrefsHostEl = null
-  let modalPortalEl = null
-  let sidebarCtrl = null
-  let topbarCtrl = null
-  let spaceViewCtrl = null
-  let drawerCtrl = null
-  let popoversCtrl = null
+  let mounted = false, activeView = 'chat', vaultTab = 'files', sidebarCollapsed = false, mainFocus = false
+  let mountsEl = null, sidebarMountEl = null, workspaceEl = null, headerMountEl = null
+  let stageEl = null, spaceMountEl = null, vaultMountEl = null, vaultPrefsHostEl = null, modalPortalEl = null
+  let sidebarCtrl = null, topbarCtrl = null, spaceViewCtrl = null, drawerCtrl = null, popoversCtrl = null, addonsCtrl = null
 
   const focusInput = () => {
     const el = getDoc()?.getElementById?.('v5-c3-input') || getDoc()?.getElementById?.('chat-input')
@@ -79,20 +64,16 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     const ensureFn = opts.ensureMainFn || (typeof ctx.openProject === 'function' ? ensureMainAssistant : null)
     if (typeof ensureFn === 'function') {
       try {
-        const res = await ensureFn()
-        const proj = res?.project
+        const proj = (await ensureFn())?.project
         if (proj?.id) {
           state.projects = [proj, ...(state.projects || []).filter((p) => p && p.id !== proj.id)]
           if (ctx.openProject) await ctx.openProject(proj.id)
           else await getShell()?.switchRepoPreview?.(proj.id)
           mainFocus = true
         }
-      } catch {
-        // graceful fallback to main focus state
-      }
+      } catch { /* graceful fallback */ }
     }
-    sync()
-    focusInput()
+    sync(); focusInput()
   }
 
   function openVault(tab = 'files') {
@@ -190,7 +171,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
       mountEl: spaceMountEl, doc: opts.doc, ctx, devopsFetchFn: opts.devopsFetchFn || null,
       onVault: () => openVault('files'),
       onFile: (file, mode) => drawerCtrl?.openPreviewDrawer?.({
-        file, mode: mode === 'compare' ? 'compare' : 'read', tab: mode === 'history' ? 'history' : 'current',
+        file, source: 'space', mode: mode === 'compare' ? 'compare' : 'read', tab: mode === 'history' ? 'history' : 'current',
       }),
       onSend: sendFromSpace, onUpload: uploadToSpace,
     })
@@ -202,6 +183,11 @@ export function createV6ShellController(ctx = {}, opts = {}) {
       onChange: () => { sync(); opts.onStateSync?.() },
     })
     drawerCtrl.ensureStructure()
+    addonsCtrl = createV6StageAddons({
+      mountsEl, stageEl, doc: opts.doc, win: opts.win, ctx, opts,
+      getActiveView: () => activeView, onSync: () => { sync(); opts.onStateSync?.() },
+    })
+    addonsCtrl.mount()
     return true
   }
 
@@ -275,6 +261,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
   const onOpenEvt = (e) => drawerCtrl?.openPreviewDrawer?.(e?.detail || {})
   const onKey = (e) => {
     if (e?.key !== 'Escape' || e.defaultPrevented) return
+    if (addonsCtrl?.getPersonalizationOpen?.()) { e.preventDefault?.(); addonsCtrl.closePersonalization(); return }
     if (popoversCtrl?.isOpen?.()) { e.preventDefault?.(); popoversCtrl.close(); return }
     if (drawerCtrl?.isOpen?.() && !drawerCtrl?.isPinned?.()) { e.preventDefault?.(); drawerCtrl.closePreviewDrawer() }
   }
@@ -294,7 +281,8 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     mounted = false
     getWin()?.removeEventListener?.('ar:open-preview-drawer', onOpenEvt)
     getDoc()?.removeEventListener?.('keydown', onKey)
-    popoversCtrl?.destroy?.(); drawerCtrl?.destroy?.(); spaceViewCtrl?.destroy?.(); topbarCtrl?.destroy?.(); sidebarCtrl?.destroy?.()
+    addonsCtrl?.destroy?.(); popoversCtrl?.destroy?.(); drawerCtrl?.destroy?.(); spaceViewCtrl?.destroy?.(); topbarCtrl?.destroy?.(); sidebarCtrl?.destroy?.()
+    addonsCtrl = null
     sidebarMountEl?.remove?.(); workspaceEl?.remove?.(); modalPortalEl?.remove?.()
     mountsEl?.classList?.remove?.('v6-mode', 'is-sidebar-collapsed', 'is-drawer-open', 'is-drawer-pinned')
     getDoc()?.getElementById?.('app')?.classList?.remove?.('v6-shell-active')
@@ -310,8 +298,11 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     isDrawerOpen: () => Boolean(drawerCtrl?.isOpen?.()),
     isDrawerPinned: () => Boolean(drawerCtrl?.isPinned?.()),
     getDrawerState: () => drawerCtrl?.getState?.() || { open: false, pinned: false },
-    registerSpaceRenderer, unregisterSpaceRenderer,
-    openVault, startNewChat, selectProject,
+    openPersonalization: (e) => addonsCtrl?.openPersonalization?.(e) ?? false,
+    closePersonalization: () => addonsCtrl?.closePersonalization?.() ?? false,
+    getPersonalizationOpen: () => Boolean(addonsCtrl?.getPersonalizationOpen?.()),
+    getChatDropIntake: () => addonsCtrl?.getChatDropIntake?.() || null,
+    registerSpaceRenderer, unregisterSpaceRenderer, openVault, startNewChat, selectProject,
   }
 
   if (getWin() && opts.exposeGlobal !== false) getWin().__v6Shell = controller

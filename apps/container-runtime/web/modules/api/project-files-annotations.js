@@ -133,6 +133,24 @@ export async function notifyProjectIntake(
   })
 }
 
+export async function notifyMaterialsLanded(
+  projectId,
+  { batchId, destination = 'project', destinationLabel = '', files = [], folderNames = [] } = {},
+) {
+  const safeBatchId = String(batchId || '').trim() || generateIdempotencyKey('drop')
+  return apiFetch(`/api/container/v1/projects/${encodeURIComponent(projectId)}/intake-landed`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      batchId: safeBatchId,
+      destination: destination === 'personal_space' ? 'personal_space' : 'project',
+      ...(destinationLabel ? { destinationLabel: String(destinationLabel).slice(0, 120) } : {}),
+      files: Array.isArray(files) ? files : [],
+      folderNames: Array.isArray(folderNames) ? folderNames : [],
+    }),
+  })
+}
+
 export async function uploadProjectFile(projectId, file, prefix = null, options = {}) {
   const { filename: safeName, relativePath: relPath, mimeType } = resolveProjectUploadMeta(
     file,
@@ -170,6 +188,7 @@ export async function uploadProjectFiles(
   files,
   {
     prefix = null,
+    area = undefined,
     batchSize = DEFAULT_UPLOAD_BATCH_SIZE,
     concurrency = DEFAULT_UPLOAD_CONCURRENCY,
     maxBatchBytes = DEFAULT_MAX_BATCH_BYTES,
@@ -181,7 +200,11 @@ export async function uploadProjectFiles(
 ) {
   return uploadFilesInBatches(
     files,
-    (file, ctx) => uploadProjectFile(projectId, file, prefix, ctx?.sha256 ? { sha256: ctx.sha256 } : {}),
+    (file, ctx) =>
+      uploadProjectFile(projectId, file, prefix, {
+        ...(area ? { area } : {}),
+        ...(ctx?.sha256 ? { sha256: ctx.sha256 } : {}),
+      }),
     {
       batchSize,
       concurrency,

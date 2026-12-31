@@ -3,24 +3,41 @@
 import { clearEl, formatRelativeTimeZh, h } from '../v5-shell/dom-utils.js'
 import { createV6Icon, v6Btn } from './icons.js'
 
-export function renderDrawerHeadInto(headEl, d, { activeTab, archivedCount, pinned, onSelectTab, onTogglePin, onClose }) {
+export function renderDrawerHeadInto(headEl, d, {
+  activeTab, archivedCount, pinned, presentation = 'drawer',
+  onSelectTab, onTogglePin, onExpandFull, onClose,
+}) {
   clearEl(headEl)
+  const isLightModal = presentation === 'light-modal'
+  const isFullEditor = presentation === 'full'
   const tab = (id, key, text) => v6Btn({
     id, role: 'tab', class: `v6-drawer-tab${activeTab === key ? ' is-active' : ''}`,
     'aria-selected': String(activeTab === key), text, on: { click: () => onSelectTab(key) },
   }, [], d)
-  headEl.append(
+  headEl.append(...[
+    isFullEditor
+      ? v6Btn({ id: 'v6-drawer-back-space', class: 'v6-drawer-action-btn', on: { click: onClose } }, [
+          createV6Icon('back', 16, '', d), h('span', { text: '返回' }, [], d),
+        ], d)
+      : null,
     h('div', { class: 'v6-drawer-tabs', role: 'tablist' }, [
-      tab('v6-drawer-tab-current', 'current', '当前主稿'),
+      tab('v6-drawer-tab-current', 'current', isLightModal ? '轻浮窗预览' : '当前主稿'),
       tab('v6-drawer-tab-history', 'history', archivedCount > 0 ? `历史归档 (${archivedCount})` : '历史归档'),
     ], d),
-    v6Btn({ id: 'v6-drawer-pin', class: `v6-drawer-pin-btn${pinned ? ' is-pinned' : ''}`, 'aria-pressed': String(pinned), on: { click: onTogglePin } }, [
-      createV6Icon('pin', 15, '', d), h('span', { text: pinned ? '取消分屏' : '钉住分屏' }, [], d),
-    ], d),
-    v6Btn({ id: 'v6-drawer-close', class: 'v6-icon-btn', 'aria-label': '关闭预览抽屉', title: '关闭 (Esc)', on: { click: onClose } }, [
+    isLightModal && onExpandFull
+      ? v6Btn({ id: 'v6-drawer-expand-full', class: 'v6-drawer-action-btn', on: { click: onExpandFull } }, [
+          createV6Icon('maximize', 15, '', d), h('span', { text: '打开完整版' }, [], d),
+        ], d)
+      : null,
+    !isLightModal
+      ? v6Btn({ id: 'v6-drawer-pin', class: `v6-drawer-pin-btn${pinned ? ' is-pinned' : ''}`, 'aria-pressed': String(pinned), on: { click: onTogglePin } }, [
+          createV6Icon('pin', 15, '', d), h('span', { text: pinned ? '取消分屏' : '钉住分屏' }, [], d),
+        ], d)
+      : null,
+    v6Btn({ id: 'v6-drawer-close', class: 'v6-icon-btn', 'aria-label': isLightModal ? '关闭预览浮窗' : '关闭预览抽屉', title: '关闭 (Esc)', on: { click: onClose } }, [
       createV6Icon('close', 18, '', d),
     ], d),
-  )
+  ].filter(Boolean))
 }
 
 export function renderDrawerToolsInto(toolsEl, d, { docLabel, viewMode, onOpenFilePicker, onSelectMode }) {

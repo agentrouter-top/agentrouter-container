@@ -23,18 +23,13 @@ const getUserMonogram = (me) => {
 
 export function createMobileChatView({
   doc, win, voiceRecorderFactory = createVoiceRecorder,
-  onBack, onOpenSpace, onOpenTasks, onOpenVault, onOpenFile,
+  onBack, onOpenSpace, onOpenTasks, onOpenVault, onOpenFile, onOpenPersonalization,
   onSendText, onSendVoice, onFilesPicked, onRemovePendingFile,
   onQuoteMessage, onClearQuote, onCopyText, onNotice, canRecord = () => true,
 }) {
-  let voiceMode = false
-  let toolGridOpen = false
-  let tasksDismissed = false
-  let draft = ''
-  let lastStreamSig = ''
-  let voiceRecorder = null
-  let activeActionsMsgId = ''
-  let pendingFilesRef = []
+  let voiceMode = false, toolGridOpen = false, tasksDismissed = false
+  let draft = '', lastStreamSig = '', activeActionsMsgId = ''
+  let voiceRecorder = null, pendingFilesRef = []
 
   const rootEl = h(doc, 'div', { className: 'v6m-page v6m-page-chat', dataset: { page: 'chat' }, hidden: true })
   const titleStrong = h(doc, 'strong', { className: 'v6m-chat-heading', text: '主助理' })
@@ -42,7 +37,10 @@ export function createMobileChatView({
   const headerEl = h(doc, 'header', { className: 'v6m-header v6m-chat-header' }, [
     h(doc, 'button', { type: 'button', className: 'v6m-tool-btn', dataset: { action: 'back' }, 'aria-label': '返回', on: { click: () => onBack?.() } }, svgIcon(doc, 'back', 23)),
     h(doc, 'div', { className: 'v6m-chat-title' }, [
-      titleStrong,
+      h(doc, 'button', {
+        type: 'button', className: 'v6m-chat-heading-btn', dataset: { action: 'open-personalization' },
+        'aria-label': '打开会话个性化设置', on: { click: () => onOpenPersonalization?.() },
+      }, titleStrong),
       h(doc, 'button', { type: 'button', className: 'v6m-chat-status', dataset: { action: 'open-tasks' }, on: { click: () => onOpenTasks?.() } }, [
         h(doc, 'i', { className: 'v6m-live-dot', 'aria-hidden': 'true' }), statusText,
       ]),
@@ -121,17 +119,12 @@ export function createMobileChatView({
 
   function ensureVoiceRecorder() {
     if (voiceRecorder || typeof voiceRecorderFactory !== 'function') return
+    const byId = (id) => doc.getElementById?.(id) || null
     voiceRecorder = voiceRecorderFactory({
-      holdButton: holdBtn,
-      hudElement: doc.getElementById?.('voice-hud') || null,
-      hudTimerEl: doc.getElementById?.('voice-hud-timer') || null,
-      hudStatusEl: doc.getElementById?.('voice-hud-status') || null,
-      hudHintEl: doc.getElementById?.('voice-hud-hint') || null,
-      hudBarsContainer: doc.getElementById?.('voice-hud-bars') || null,
-      canRecord,
-      onSendVoice: (payload) => onSendVoice?.(payload),
-      onNotice: (msg, tone) => onNotice?.(msg, tone || 'warn'),
-      onUnsupportedFallback: (msg) => { setVoiceMode(false); onNotice?.(msg, 'warn') },
+      holdButton: holdBtn, hudElement: byId('voice-hud'), hudTimerEl: byId('voice-hud-timer'),
+      hudStatusEl: byId('voice-hud-status'), hudHintEl: byId('voice-hud-hint'), hudBarsContainer: byId('voice-hud-bars'),
+      canRecord, onSendVoice: (p) => onSendVoice?.(p), onNotice: (m, t) => onNotice?.(m, t || 'warn'),
+      onUnsupportedFallback: (m) => { setVoiceMode(false); onNotice?.(m, 'warn') },
     })
   }
 
@@ -209,6 +202,14 @@ export function createMobileChatView({
       if (kind === 'system' || kind === 'receipt' || role === 'system') {
         const receipt = String(p.body || p.summary || '').trim()
         if (receipt) nodes.push(h(doc, 'div', { className: 'v6m-chat-receipt', text: receipt }))
+        return
+      }
+      if (p.meta?.eventKind === 'materials_landed') {
+        const dst = String(p.meta.destinationLabel || (p.meta.destination === 'personal_space' ? '我的资料' : '当前空间'))
+        const flist = Array.isArray(p.meta.files) && p.meta.files.length ? p.meta.files : (Array.isArray(p.attachments) ? p.attachments : [])
+        const names = flist.map((f) => String(f?.filename || f?.name || '')).filter(Boolean)
+        const desc = names.length > 2 ? `${names.slice(0, 2).join('、')} 等 ${flist.length} 份` : (names.join('、') || `${flist.length || 1} 份资料`)
+        nodes.push(h(doc, 'div', { className: 'v6m-chat-receipt is-landed', dataset: { eventKind: 'materials_landed' }, text: `已收进「${dst}」· ${desc}` }))
         return
       }
 

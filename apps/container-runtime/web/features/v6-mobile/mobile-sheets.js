@@ -30,7 +30,7 @@ const ICON_PATHS = {
 }
 
 const DIRECT_PROPS = new Set(['type', 'value', 'placeholder', 'id', 'title', 'accept'])
-const BOOL_PROPS = new Set(['hidden', 'disabled', 'multiple'])
+const BOOL_PROPS = new Set(['hidden', 'disabled', 'multiple', 'checked'])
 
 export function h(doc, tag, attrs = null, children = []) {
   const el = doc.createElement(tag)

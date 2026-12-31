@@ -23,6 +23,9 @@ const PATHS = {
   history: 'M3 4v6h6m-6 0a9 9 0 1 1 2 8m7-11v5l3 2',
   shield: 'M12 2c3 2 6 3 8 3v6c0 5-3 9-8 11-5-2-8-6-8-11V5c2 0 5-1 8-3Zm-3 9 2 2 5-5',
   check: 'm4 12 5 5L20 6',
+  sliders: 'M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M2 14h4m4-6h4m4 8h4',
+  maximize: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
+  bell: 'M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9m-4.27 13a2 2 0 0 1-3.46 0',
 }
 
 export function createV6Icon(name, size = 18, cls = '', d = null) {

@@ -114,6 +114,38 @@ export const IntakeNotifyBodySchema = z.object({
   entry: z.enum(['concierge_drop', 'drop', 'workspace']).optional().default('concierge_drop'),
 })
 
+export const IntakeLandedFileSchema = z.object({
+  fileId: z.string().trim().min(1).max(128).optional(),
+  filename: z.string().trim().min(1).max(260),
+  relativePath: z.string().trim().min(1).max(512).optional(),
+  bytes: z.number().int().nonnegative().optional().default(0),
+  mimeType: z.string().trim().min(1).max(160).optional().default('application/octet-stream'),
+  area: z.enum(['inputs', 'working', 'deliverables', 'personal']).optional(),
+})
+
+export const IntakeLandedBodySchema = z.object({
+  batchId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, 'batchId must be a safe ASCII identifier'),
+  destination: z.enum(['project', 'personal_space']).default('project'),
+  destinationLabel: z.string().trim().min(1).max(120).optional(),
+  files: z.array(IntakeLandedFileSchema).min(1).max(200),
+  folderNames: z.array(z.string().trim().min(1).max(120)).max(32).optional().default([]),
+})
+
+export function buildMaterialsLandedMessage(input: z.infer<typeof IntakeLandedBodySchema>): string {
+  const label = input.destinationLabel || (input.destination === 'personal_space' ? '我的资料' : '当前空间')
+  const names = input.files.map((f) => f.filename).slice(0, 3)
+  const preview =
+    input.files.length > 3 ? `${names.join('、')} 等 ${input.files.length} 份` : names.join('、')
+  const folderHint =
+    input.folderNames.length > 0 ? `（含目录：${input.folderNames.slice(0, 3).join('、')}）` : ''
+  return `已直接放入 ${input.files.length} 份资料至「${label}」${folderHint}：${preview}。请先读取核对实际内容，给我简明核对摘要与下一步建议。`
+}
+
 const INTAKE_NOTIFY_WINDOW_MS = 60_000
 const INTAKE_NOTIFY_MAX_PER_WINDOW = 5
 const INTAKE_NOTIFY_MAX_KEYS = 2_000
