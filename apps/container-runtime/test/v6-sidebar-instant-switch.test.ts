@@ -402,6 +402,21 @@ describe('V6 Left-Sidebar Instant Responsiveness & Zero-Waterfall Switching', ()
       workspaceCanvas: { hasUnsavedChanges: () => false, setProjectContext: vi.fn(), isOpen: () => false },
     })
 
+    // Pre-hydrate proj_main into cache before rapid uncached clicks (proves rapid A -> B NEVER corrupts proj_main's cached snapshot!)
+    await session.openProject('proj_main', {
+      prefetched: {
+        detail: {
+          project: state.projects[0],
+          files: [],
+          annotations: [],
+          events: [{ seq: 1, createdAt: '2026-12-31T08:00:00Z', actor: { role: 'customer' }, payload: { kind: 'text', body: '主助理缓存对话' } }],
+          lastEventSeq: 1,
+        },
+        masterDoc: { available: false },
+        readme: null,
+      },
+    })
+
     // Rapid click: start opening Space A (slow), then immediately open Space B (fast)!
     const openAPromise = session.openProject('space_a')
     const openBPromise = session.openProject('space_b')
@@ -469,6 +484,11 @@ describe('V6 Left-Sidebar Instant Responsiveness & Zero-Waterfall Switching', ()
       expect(state.events).toHaveLength(2)
       expect(state.events[1]?.payload?.body).toBe('后台静默刷新新回复')
     })
+
+    // Switching back to proj_main MUST still have its cached conversation intact (NOT clobbered during rapid A->B switch!)
+    await expect(session.openProject('proj_main')).resolves.toBe(true)
+    expect(state.activeProjectId).toBe('proj_main')
+    expect(state.events[0]?.payload?.body).toBe('主助理缓存对话')
   })
 
   it('3. skips ensureMainAssistant() when main project already exists in state.projects, and routes 小书桌 click to selectMain() when storefrontEnabled=false', async () => {
