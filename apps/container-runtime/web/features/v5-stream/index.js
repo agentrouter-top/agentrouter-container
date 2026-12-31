@@ -22,7 +22,6 @@ import {
 import { getDocument } from './dom-svg.js'
 import { createStreamA3AndSync } from './stream-a3-sync.js'
 import { createStreamComposerCluster } from './stream-composer-wiring.js'
-import { createStreamIslandHeader } from './stream-island-header.js'
 import { createStreamCoreSurfaces, mountV5StreamDockWithFactory } from './stream-mount-adapter.js'
 import { createStreamQueueController } from './stream-queue-controller.js'
 import { createStreamRatingController } from './stream-rating-controller.js'
@@ -111,7 +110,6 @@ export function createV5StreamDock({
     layer2Mount.replaceChildren()
   }
 
-  const islandHeader = createStreamIslandHeader({ root, doc: d })
   let userStoppedTurn = false
   let activeRatingHint = { active: false, phase: 'hidden', placeholder: null, followup: false }
   let composerCluster = null
@@ -157,9 +155,6 @@ export function createV5StreamDock({
     isUserStopped: () => userStoppedTurn,
     clearStoppedLatch: () => { userStoppedTurn = false },
     isFrontdeskActiveRaw,
-    isEngineRunning,
-    syncIslandHeader: (opts) =>
-      islandHeader.sync({ events: state.events, sseConnectionState: state.sseConnectionState, ...opts }),
     onCanvasFocus,
     onOpenFileDrawer,
     onQuoteMessage,
@@ -236,7 +231,7 @@ export function createV5StreamDock({
   })
 
   syncFromState = createStreamSyncLoop({
-    state, nowFn, layer2Mount, manualReleaseWhisperEl, islandHeader,
+    state, nowFn, layer2Mount, manualReleaseWhisperEl,
     s2dStream, heartbeat, q3Queue, r1Rating, composerCluster, submitCtrl, ratingCtrl, a3Sync,
     getFailedMessages, getActiveRatingHint: () => activeRatingHint,
     isEngineRunning, isComposerDisabled,
@@ -245,14 +240,17 @@ export function createV5StreamDock({
     drainNextQueuedMessage,
   })
 
+  const onQuotaStatus = () => syncFromState({ skipDrain: true })
+  win?.addEventListener?.('xuzhang:quota-status', onQuotaStatus)
   hydrateQueuedMessages(storageOverride, state)
   syncFromState({ skipDrain: true })
   composerCluster.restoreDraftForProject(getChatProjectId(state))
 
   function destroy() {
+    win?.removeEventListener?.('xuzhang:quota-status', onQuotaStatus)
+    if (win?.__v5Stream === instance) delete win.__v5Stream
     draftStore.destroy()
     a3Sync.destroy()
-    islandHeader.destroy()
     sseBar?.destroy()
     s2dStream?.destroy()
     heartbeat?.destroy()

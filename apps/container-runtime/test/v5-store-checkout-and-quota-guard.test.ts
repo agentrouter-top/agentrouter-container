@@ -9,7 +9,9 @@ import { createPlansViewController, hydrateEntitlementConfigFromApi } from '../w
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { sanitizeExternalCheckoutUrl } from '../web/features/v5-extras/plans-store-checkout.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { createQuotaGuardController, deriveQuotaGuardStatus } from '../web/features/v5-extras/quota-guard.js'
+import { deriveQuotaGuardStatus } from '../web/features/v5-extras/quota-status.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { buildStreamQuotaNotice } from '../web/features/v5-stream/s2d-quota-notice.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const WEB_DIR = path.resolve(__dirname, '..', 'web')
@@ -208,14 +210,8 @@ describe('XuZhang Prod Store Checkout CTAs & Quota Guard ¥0.00 Hardening', () =
     expect(xssCfg.storeCheckout).toBeNull()
   })
 
-  it('3. Quota Guard blocks ¥0.00 fake resume, renders Store top-up CTAs, and catches persist failures honestly', async () => {
+  it('3. Stream Quota Notice blocks ¥0.00 fake resume, renders Store top-up CTA, and opens plans on 查看套餐', async () => {
     const env = createEnv()
-    const whisper = new MiniEl('div')
-    const pause = new MiniEl('div')
-    const resume = new MiniEl('div')
-    const toasts: Array<{ msg: string; tone: string }> = []
-    let openedPlans = 0
-    let resumed = 0
 
     const zeroStatus = deriveQuotaGuardStatus(
       {
@@ -228,43 +224,20 @@ describe('XuZhang Prod Store Checkout CTAs & Quota Guard ¥0.00 Hardening', () =
     expect(zeroStatus.hasSharedBalance).toBe(false)
     expect(zeroStatus.storeTopUpUrl).toContain('/plans?term=usage')
 
-    const persistSpy = vi.fn(async () => ({ ok: true }))
-    const guard = createQuotaGuardController({
-      whisperHostEl: whisper, pauseRowHostEl: pause, resumeSlotHostEl: resume,
-      doc: env.doc, win: env.win, storage: env.storage, fetchImpl: persistSpy,
-      onOpenPlans: () => { openedPlans += 1 },
-      onResumeWithBalance: () => { resumed += 1 },
-      onShowToast: (msg: string, tone: string) => toasts.push({ msg, tone }),
+    const notice = buildStreamQuotaNotice({
+      doc: env.doc, win: env.win, storageOverride: env.storage, quotaStatus: zeroStatus,
     })
-    guard.setStatus(zeroStatus)
 
-    // ¥0.00 users never see fake "余额续接 (¥0.00)" or "余额续接并继续"
-    expect(whisper.textContent).not.toContain('余额续接 (¥0.00)')
-    expect(whisper.findByTestId('v5x-qwb-topup-cta')?.href).toContain('/plans?term=usage')
-    expect(pause.findByTestId('v5x-inline-topup-cta')?.href).toContain('/plans?term=usage')
-    expect(resume.findByTestId('v5x-dock-topup-cta')?.href).toContain('/plans?term=usage')
-
-    // Direct programmatic call with ¥0.00 refuses fake resume, warns honestly, opens plans
-    const okZero = await guard.enableBalanceFallbackAndResume({ triggerResume: true })
-    expect(okZero).toBe(false)
-    expect(resumed).toBe(0)
-    expect(openedPlans).toBe(1)
-    expect(toasts.at(-1)?.tone).toBe('warn')
+    // ¥0.00 users never see fake "使用余额续接"
+    expect(notice.textContent).not.toContain('使用余额续接')
+    expect(notice.textContent).toContain('前往充值')
+    expect((notice.querySelector('.v6-stream-quota-link') as MiniEl | null)?.href).toContain('/plans?term=usage')
     expect(env.dispatched.some((e) => e.type === 'xuzhang:quota-resume')).toBe(false)
 
-    // Positive balance + failing storage/fetch catches error cleanly (no false green toast!)
-    const failingGuard = createQuotaGuardController({
-      whisperHostEl: new MiniEl('div'), pauseRowHostEl: new MiniEl('div'), resumeSlotHostEl: new MiniEl('div'),
-      doc: env.doc, win: env.win, storage: env.storage,
-      persistFallbackImpl: vi.fn(async () => { throw new Error('persist_failed') }),
-      onResumeWithBalance: () => { resumed += 1 },
-      onShowToast: (msg: string, tone: string) => toasts.push({ msg, tone }),
-    })
-    failingGuard.setStatus({ state: 'exhausted', used: 6000, limit: 6000, sharedBalanceCny: '88.00', autoBalanceFallback: false })
-    const okFail = await failingGuard.enableBalanceFallbackAndResume({ triggerResume: true })
-    expect(okFail).toBe(false)
-    expect(resumed).toBe(0)
-    expect(toasts.at(-1)?.tone).toBe('warn')
+    // Clicking 查看套餐 dispatches xuzhang:open-plans cleanly
+    const plansBtn = (notice.childNodes[1] as MiniEl).childNodes[1] as MiniEl
+    plansBtn.click()
+    expect(env.dispatched.some((e) => e.type === 'xuzhang:open-plans')).toBe(true)
   })
 
   it('4. Hydrates top-level sharedBalanceCny/usedQuota, preserves usage.sharedBalanceCny across null credits, and reads entitlements.storeCheckout', () => {
@@ -304,7 +277,8 @@ describe('XuZhang Prod Store Checkout CTAs & Quota Guard ¥0.00 Hardening', () =
       path.join(WEB_DIR, 'features/v5-extras/plans-tier-cards.js'),
       path.join(WEB_DIR, 'features/v5-extras/plans-modal-sections.js'),
       path.join(WEB_DIR, 'features/v5-extras/plans-view.js'),
-      path.join(WEB_DIR, 'features/v5-extras/quota-guard.js'),
+      path.join(WEB_DIR, 'features/v5-extras/quota-status.js'),
+      path.join(WEB_DIR, 'features/v5-stream/s2d-quota-notice.js'),
     ]
     for (const f of files) {
       const src = await readFile(f, 'utf8')

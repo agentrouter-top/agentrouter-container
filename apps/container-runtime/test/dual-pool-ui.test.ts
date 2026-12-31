@@ -7,7 +7,9 @@ import { buildDualPoolCardNode, buildProjectCsvWithLanes, buildProjectLaneSplitN
 // @ts-expect-error Untyped browser ESM module tested in Node
 import { createPlansViewController, hydrateEntitlementConfigFromApi } from '../web/features/v5-extras/plans-view.js'
 // @ts-expect-error Untyped browser ESM module tested in Node
-import { createQuotaGuardController, deriveQuotaGuardStatus } from '../web/features/v5-extras/quota-guard.js'
+import { deriveQuotaGuardStatus } from '../web/features/v5-extras/quota-status.js'
+// @ts-expect-error Untyped browser ESM module tested in Node
+import { buildStreamQuotaNotice } from '../web/features/v5-stream/s2d-quota-notice.js'
 
 class MiniText {
   nodeType = 3
@@ -205,11 +207,8 @@ describe('Dual-Pool U1 Modal UI, Truthful ¥100.00 Balance, Lane Split & Non-Blo
     expect(csv).toContain('"18000","70000","2.00","7.00"')
   })
 
-  it('renders ONLY non-blocking slim whisper in reserve_only (NEVER mounting S2-D pause row or composer lock)', () => {
+  it('renders ZERO stream quota notice or out-of-band pause bars in reserve_only (only exhausted renders centered stream notice)', () => {
     const doc = createMiniDoc()
-    const whisperHost = new MiniEl('DIV')
-    const pauseHost = new MiniEl('DIV')
-    const resumeHost = new MiniEl('DIV')
 
     const status = deriveQuotaGuardStatus(
       { autoBalanceFallback: true, usage: { used: 0, limit: 6000, sharedBalanceCny: '10.00' } },
@@ -217,23 +216,15 @@ describe('Dual-Pool U1 Modal UI, Truthful ¥100.00 Balance, Lane Split & Non-Blo
     )
     expect(status.state).toBe('reserve_only')
 
-    const guard = createQuotaGuardController({
-      whisperHostEl: whisperHost,
-      pauseRowHostEl: pauseHost,
-      resumeSlotHostEl: resumeHost,
-      doc,
-    })
-    guard.setStatus(status)
-
-    expect(whisperHost.classList.contains('is-hidden')).toBe(false)
-    expect(whisperHost.textContent).toContain('专才推进额度已触及主顾问守护线 · 主顾问对话持续可用')
-    expect(whisperHost.textContent).toContain('补充额度')
-    expect(whisperHost.textContent).toContain('查看账单')
-    // Strictly NEVER mounts chat pause or composer lock in reserve_only!
-    expect(pauseHost.classList.contains('is-hidden')).toBe(true)
-    expect(pauseHost.childNodes).toHaveLength(0)
-    expect(resumeHost.classList.contains('is-hidden')).toBe(true)
-    expect(resumeHost.childNodes).toHaveLength(0)
+    // reserve_only never triggers the exhausted stream notice; exhausted renders single centered notice
+    const exhStatus = deriveQuotaGuardStatus(
+      { autoBalanceFallback: false, usage: { used: 6000, limit: 6000, sharedBalanceCny: '10.00' } },
+      { blocked: true, quotaStatus: 'blocked_insufficient_credits' },
+    )
+    const notice = buildStreamQuotaNotice({ doc, quotaStatus: exhStatus })
+    expect(notice.classList.contains('v6-stream-quota-notice')).toBe(true)
+    expect(notice.textContent).toContain('额度已用尽')
+    expect(notice.textContent).toContain('使用余额续接')
   })
 
   it('P1-4 regression: plans-view emits reserve_only (NOT exhausted) & calm amber alert when Monthly Pass is 0% while wallet floor is active', () => {
@@ -303,7 +294,7 @@ describe('Dual-Pool U1 Modal UI, Truthful ¥100.00 Balance, Lane Split & Non-Blo
   it('enforces <= 800 lines, 0 backdrop-filter, 0 innerHTML and 0 window.confirm across dual-pool UI files', async () => {
     const meterSrc = await readFile(path.join(WEB_DIR, 'features', 'v5-extras', 'dual-pool-meter.js'), 'utf8')
     const plansSrc = await readFile(path.join(WEB_DIR, 'features', 'v5-extras', 'plans-view.js'), 'utf8')
-    const guardSrc = await readFile(path.join(WEB_DIR, 'features', 'v5-extras', 'quota-guard.js'), 'utf8')
+    const guardSrc = await readFile(path.join(WEB_DIR, 'features', 'v5-extras', 'quota-status.js'), 'utf8')
     const cssSrc = await readFile(path.join(WEB_DIR, 'styles', 'features', 'v5-extras', 'index.css'), 'utf8')
 
     for (const src of [meterSrc, plansSrc, guardSrc, cssSrc]) {

@@ -2916,7 +2916,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
     }
   })
 
-  it('21. renders BP-2 aligned 40px Right Conversation Island header (#v5-stream-island-head) with live turn count and status pill', () => {
+  it('21. omits legacy #v5-stream-island-head so topbar owns conversation location without redundant island headers', () => {
     const env = installV5DomEnv()
     try {
       state.activeProjectId = 'prj_bp2_stream'
@@ -2924,44 +2924,16 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       state.activeProject = { id: 'prj_bp2_stream', title: 'BP-2 对话岛测试', status: 'in_progress' }
 
       const dock = createV5StreamDock({ doc: env.doc, win: env.win, storageOverride: env.storage })!
-      const head = env.doc.getElementById('v5-stream-island-head')!
-      expect(head).toBeTruthy()
-      expect(head.textContent).toContain('项目主对话')
-      expect(head.textContent).toContain('协同执行')
-      expect(env.doc.getElementById('v5-stream-head-meta')?.textContent).toBe('新会话')
-      expect(env.doc.getElementById('v5-stream-head-pill')?.classList.contains('is-hidden')).toBe(true)
+      expect(env.doc.getElementById('v5-stream-island-head')).toBeNull()
 
-      // Add 2 customer turns + pending interactive card -> updates meta & status pill
       state.events = [
         { seq: 1, actor: { role: 'customer' }, payload: { kind: 'text', body: '第一轮问题' } },
         { seq: 2, actor: { role: 'agent' }, payload: { kind: 'text', body: '第一轮答复' } },
-        { seq: 3, actor: { role: 'customer' }, payload: { kind: 'text', body: '第二轮问题' } },
-        {
-          seq: 4,
-          actor: { role: 'agent' },
-          payload: { kind: 'card', cardId: 'crd_1', status: 'pending', title: '确认口径', questions: [] },
-        },
       ]
       dock.syncFromState()
-      expect(env.doc.getElementById('v5-stream-head-meta')?.textContent).toBe('2 轮')
-      expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('待确认')
-      expect(env.doc.getElementById('v5-stream-head-pill')?.classList.contains('is-hidden')).toBe(false)
-
-      // Card reply settles Frontdesk even if background studioStatus is running -> stays `待确认`
-      state.studioStatus = { state: 'running', startedAt: new Date().toISOString() }
-      dock.syncFromState()
-      expect(head.querySelector('.v5-stream-head-dot')?.classList.contains('is-running')).toBe(false)
-      expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('待确认')
-
-      // Running state while awaiting Frontdesk updates live dot & pill to `执行中`
-      state.awaitingFrontdesk = true
-      dock.syncFromState()
-      expect(head.querySelector('.v5-stream-head-dot')?.classList.contains('is-running')).toBe(true)
-      expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('执行中')
-
-      // Destroy removes injected header cleanly
-      dock.destroy()
       expect(env.doc.getElementById('v5-stream-island-head')).toBeNull()
+
+      dock.destroy()
     } finally {
       env.restore()
     }
@@ -4071,7 +4043,7 @@ describe('XuZhang V5 FE-4 — Right 40% Pure-White S2-D Stream & Bottom Dock', (
       expect(dock.heartbeat!.isRunning()).toBe(false)
       expect(env.streamMount.queryByClass('v5-p-live-anchor')).toHaveLength(0)
       expect(env.streamMount.queryByClass('v5-spin-svg')).toHaveLength(0)
-      expect(env.doc.getElementById('v5-stream-head-pill')?.textContent).toBe('待确认')
+      expect(env.doc.getElementById('v5-stream-head-pill')).toBeNull()
       // Pre-card rail in Turn 2 MUST be collapsed (`settled-compact`), NOT permanently expanded!
       const allTurns = env.streamMount.queryByClass('v5-s2d-turn')
       const turn2Rail = allTurns[1]!.queryByClass('v5-s2d-rail-wrap')[0]!

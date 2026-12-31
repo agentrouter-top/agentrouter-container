@@ -139,34 +139,23 @@ export function createV6ShellController(ctx = {}, opts = {}) {
 
     popoversCtrl = createV6PopoversController({
       doc: opts.doc, win: opts.win, storageOverride: opts.storageOverride,
-      onMain: selectMain, onProj: selectProject, onNew: startNewChat,
       onFile: (file) => drawerCtrl?.openPreviewDrawer?.({ file, mode: 'read' }),
       onPendingDecision: (item) => addonsCtrl?.jumpToPendingDecision?.(item),
       isPendingLoading: () => Boolean(addonsCtrl?.isPendingDecisionsLoading?.()),
-      onSwarm: () => {
-        drawerCtrl?.openPreviewDrawer?.({ tab: 'current', mode: 'read', skipCanvasLoad: true })
-        const w = getWin()
-        w?.dispatchEvent?.(typeof CustomEvent === 'function'
-          ? new CustomEvent('xuzhang:canvas-focus', { detail: { view: 'swarm' } })
-          : { type: 'xuzhang:canvas-focus', detail: { view: 'swarm' } })
-      },
     })
 
     sidebarCtrl = createV6SidebarController({
       mountEl: sidebarMountEl, doc: opts.doc,
       onHome: () => { if (state.definition?.canvasPolicy?.storefrontEnabled !== false) void ctx.returnToStorefrontLayer?.() },
       onNew: startNewChat, onMain: selectMain, onProj: selectProject,
-      onVault: () => openVault('files'), onProfile: openProfile,
+      onProfile: openProfile,
     })
 
     topbarCtrl = createV6TopbarController({
       mountEl: headerMountEl, doc: opts.doc,
       onToggleSide: () => toggleSidebar(),
-      onSwitchProj: (a) => popoversCtrl?.open?.('projects', a),
       onView: setActiveView,
-      onTasks: (a) => popoversCtrl?.open?.('tasks', a),
       onPending: (a) => { if (popoversCtrl?.getOpenType?.() === 'pending') { popoversCtrl.close(); return } void addonsCtrl?.refreshPendingDecisions?.(); popoversCtrl?.open?.('pending', a) },
-      onDrawer: () => (drawerCtrl?.isOpen?.() ? drawerCtrl.closePreviewDrawer() : drawerCtrl?.openPreviewDrawer?.({ mode: 'read' })),
       onReload: () => ctx.reloadPreservingWorkspaceState?.(),
     })
 
@@ -181,7 +170,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
 
     drawerCtrl = createV6PreviewDrawerController({
       hostEl: mountsEl, doc: opts.doc, win: opts.win, getCanvas,
-      getWsCanvas: () => ctx.workspaceCanvas || null,
+      fetchFileDiff: opts.fetchFileDiff,
       onPicker: (a) => popoversCtrl?.open?.('files', a),
       onChange: () => { sync(); opts.onStateSync?.() },
     })
@@ -251,7 +240,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     vaultMountEl?.classList?.toggle?.('hidden', activeView !== 'vault')
 
     sidebarCtrl?.render?.({ activeView, mainFocus })
-    topbarCtrl?.render?.({ activeView, sidebarCollapsed, drawerOpen: Boolean(drawerCtrl?.isOpen?.()) })
+    topbarCtrl?.render?.({ activeView, mainFocus, sidebarCollapsed, drawerOpen: Boolean(drawerCtrl?.isOpen?.()) })
     popoversCtrl?.refresh?.('pending')
     if (activeView === 'space') spaceViewCtrl?.render?.()
     if (activeView === 'vault') {

@@ -1,10 +1,12 @@
 // State-to-DOM Synchronization Cycle for V5 Stream & Bottom Dock (`v5-stream`).
 
 import {
+  getChatProject,
   getChatProjectId,
   getQueuedMessagesForProject,
   isManualReleaseProject,
 } from '../../modules/state.js'
+import { DEFAULT_C3_PLACEHOLDER } from './c3-composer.js'
 import {
   deriveActiveTurnStats,
   deriveHeartbeatMessage,
@@ -19,7 +21,6 @@ export function createStreamSyncLoop({
   nowFn,
   layer2Mount,
   manualReleaseWhisperEl,
-  islandHeader,
   s2dStream,
   heartbeat,
   q3Queue,
@@ -81,20 +82,15 @@ export function createStreamSyncLoop({
     const turnHealth = running
       ? deriveTurnHealthState(state, { nowMs: nowFn(), turnStartedAtMs: turnStartMs })
       : null
-    const projectTitle = String(state.activeProject?.title || state.chatProject?.title || '').trim()
-
-    islandHeader.sync({
-      events: state.events,
-      sseConnectionState: state.sseConnectionState,
-      running,
-      queuedCount: queued.length,
-      manualReleaseWaiting,
-    })
+    const activeProj = getChatProject(state)
+    const isMainAssistant = !pid || activeProj?.kind === 'main'
+    const projectTitle = isMainAssistant ? '主助理' : String(activeProj?.title || '').trim()
 
     if (!state.sseCatchingUp) {
       s2dStream?.sync({
         projectId: pid,
         projectTitle,
+        quotaStatus: state.v5QuotaStatus,
         events: state.events,
         processRowsById: state.s2dProcessRowsById,
         processRowOrder: state.s2dProcessRowOrder,
@@ -136,6 +132,7 @@ export function createStreamSyncLoop({
       running,
       disabled: composerDisabled,
       voiceEnabled: Boolean(state.me?.voiceTranscribeEnabled && pid),
+      defaultPlaceholder: isMainAssistant ? '给主助理发消息…' : DEFAULT_C3_PLACEHOLDER,
       placeholder: ratingHint.active ? ratingHint.placeholder : null,
       followup: Boolean(ratingHint.followup),
       files: state.composerPendingFiles || [],
@@ -146,7 +143,7 @@ export function createStreamSyncLoop({
       mode: activeCollaborationMode,
       disabled: composerDisabled || !pid,
       saving: submitCtrl.isSavingCollaborationMode(),
-      visible: Boolean(pid) && (!c3Composer || c3Composer.getTone() === 'project'),
+      visible: Boolean(pid) && !isMainAssistant && (!c3Composer || c3Composer.getTone() === 'project'),
     })
 
     if (switchedProject) composerCluster.restoreDraftForProject(pid)

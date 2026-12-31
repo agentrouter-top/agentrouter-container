@@ -1,9 +1,9 @@
 /* ==========================================================================
-   AgentRouter V6 — Pure-White Chat Stream, Trust Receipts & Floating Pill Dock
+   AgentRouter V6 — Pure-White Chat Stream, Trust Receipts & Two-Row Composer
    Matches approved V6 aesthetic (`astra-v2-01-main-chat.png`): pure #FFFFFF canvas,
    crisp #18191C ink, #F2F3F5 neutral user bubbles, borderless Agent typography with
    charcoal A emblem, hover-only Quote/Copy actions, compact Artifact Card, whisper
-   Trust Receipt, honest >=45s stall notice, single slim task capsule & pill composer.
+   Trust Receipt, honest >=45s stall notice, single slim task capsule & two-row composer.
    ZERO blur filters · Pure CSS custom-property skinning · <= 800 lines.
    ========================================================================== */
 
@@ -35,41 +35,12 @@
 }
 .v5-stream-root.hidden { display: none; }
 
-/* Flex slot ordering: Slim Background Task Capsule floats directly ABOVE Floating Pill Composer */
-.v5-stream-island-head { order: 0; }
+/* The background task capsule floats directly above the composer. */
 .v5-sse-whisper-host { order: 1; }
 .v5-s2d-stream-host { order: 2; }
 .v5-dock-layer2-host { order: 3; }
 .v5-a3-console-host { order: 4; }
 .v5-c3-composer-host { order: 5; }
-
-/* ---- 0. Conversation Island Header ---- */
-.v5-stream-island-head {
-  flex: 0 0 var(--v5-island-head-h, 40px); height: var(--v5-island-head-h, 40px);
-  padding: 0 var(--v5-stream-px, 24px); background: var(--v6-paper);
-  border-bottom: 1px solid var(--v6-line);
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0;
-}
-.v5-stream-head-l { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
-.v5-stream-head-dot {
-  width: 6.5px; height: 6.5px; border-radius: 50%; flex-shrink: 0;
-  background: var(--v6-live); transition: background-color 0.18s ease;
-}
-.v5-stream-head-dot.is-running { background: var(--v6-blue); animation: v5SsePulse 1.6s ease-in-out infinite; }
-.v5-stream-head-dot.is-reconnecting { background: var(--v6-amber); animation: v5SsePulse 1.4s ease-in-out infinite; }
-.v5-stream-head-title { font-size: 13px; font-weight: 600; color: var(--v6-ink); white-space: nowrap; }
-.v5-stream-head-sep { font-size: 11.5px; color: var(--v6-ink-muted); user-select: none; }
-.v5-stream-head-sub { font-size: 12px; font-weight: 450; color: var(--v6-ink-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.v5-stream-head-r { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.v5-stream-head-meta { font-family: var(--v5-font-mono, var(--font-mono)); font-size: 11px; color: var(--v6-ink-muted); white-space: nowrap; }
-.v5-stream-head-pill {
-  height: 20px; padding: 0 8px; border-radius: 999px; display: inline-flex; align-items: center;
-  font-size: 11px; font-weight: 560; white-space: nowrap;
-  color: var(--v6-blue); background: var(--v6-blue-soft);
-}
-.v5-stream-head-pill.is-pending { color: var(--v6-ink-sec); background: var(--v6-surface); }
-.v5-stream-head-pill.is-warn { color: var(--v6-amber-deep); background: #FCF9F2; }
-.v5-stream-head-pill.is-hidden { display: none; }
 
 /* ---- 1. Whisper SSE Reconnect Strip & Version-Update Whisper ---- */
 .v5-sse-whisper-host { flex: 0 0 auto; background: var(--v6-paper); }
@@ -117,7 +88,24 @@
   background: var(--v6-paper); display: flex; flex-direction: column; gap: 0;
 }
 .v5-s2d-stream.is-cold { padding-bottom: 18px; }
-.v5-s2d-cold { margin-top: auto; padding: 24px 0 8px; font-size: 14px; line-height: 1.7; color: var(--v6-ink-sec); background: transparent; }
+.v5-s2d-cold { padding: 12px 0 8px; font-size: 15px; line-height: 1.7; color: var(--v6-ink); overflow-wrap: anywhere; }
+.v5-s2d-cold .v6-byline { gap: 8px; margin-bottom: 8px; }
+.v5-s2d-cold .v6-assistant-badge { width: 27px; height: 27px; }
+.v5-s2d-cold-copy { padding-left: 35px; }
+
+.v6-stream-quota-notice {
+  border-left: 2.5px solid var(--v6-amber); background: var(--v6-surface);
+  padding: 10px 14px; border-radius: 0 10px 10px 0; margin: 16px 0 4px;
+  color: var(--v6-ink); font-size: 14px; line-height: 1.6;
+}
+.v6-stream-quota-title { font-weight: 540; }
+.v6-stream-quota-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 5px; }
+.v6-stream-quota-actions button, .v6-stream-quota-link {
+  appearance: none; background: transparent; border: 0; padding: 0;
+  color: var(--v6-blue); font: inherit; font-size: 13px; font-weight: 540; text-decoration: none; cursor: pointer;
+}
+.v6-stream-quota-actions button:last-child { color: var(--v6-ink-sec); }
+.v6-stream-quota-actions :is(button, a):hover { color: var(--v6-blue-hover); text-decoration: underline; text-underline-offset: 3px; }
 
 .v5-s2d-turn { display: flex; flex-direction: column; gap: 12px; }
 .v5-s2d-turn + .v5-s2d-turn { margin-top: 24px; }
@@ -471,7 +459,7 @@
 .v5-r1-thanks-row { color: #16805C; font-weight: 560; }
 .v5-r1-thanks-sub { font-size: 11px; color: var(--v6-ink-muted); flex-shrink: 0; }
 
-/* ---- 6. V6 Floating Pill Composer + Slash Palette + Screenshot Lightbox ---- */
+/* ---- 6. V6 Composer + Slash Palette + Screenshot Lightbox ---- */
 .v5-c3-composer-host {
   flex: 0 0 auto; width: min(var(--v6-thread-max), 100%); margin: 0 auto; box-sizing: border-box;
   padding: 6px var(--v5-stream-px, 24px) clamp(16px, 2.8vh, 28px); background: var(--v6-paper);
@@ -510,10 +498,9 @@
 .sd-row.is-active .sd-lbl { color: var(--v6-ink); font-weight: 560; }
 .sd-foot { padding: 5.5px 10px; border-top: 1px solid var(--v6-line); background: var(--v6-surface); font-size: 10.5px; color: var(--v6-ink-muted); text-align: center; white-space: nowrap; }
 
-/* Floating #FFFFFF Pill Composer (`border-radius: 26px`, subtle shadow, cobalt `↑`) */
 .v5-c3-pill {
-  background: #FFFFFF; border: 1px solid var(--v6-border); border-radius: 26px; overflow: hidden;
-  box-shadow: var(--v6-shadow-float); min-height: 54px; display: flex; flex-direction: column; justify-content: center;
+  background: var(--v6-paper); border: 1px solid var(--v6-border); border-radius: 19px; overflow: hidden;
+  box-shadow: var(--v6-shadow-float); display: flex; flex-direction: column;
   transition: border-color 0.18s ease, box-shadow 0.2s ease, background-color 0.16s ease;
 }
 .v5-c3-pill[data-tone="project"]:focus-within,
@@ -535,7 +522,7 @@
 .v5-c3-tone-exit { appearance: none; border: 0; background: transparent; height: 20px; padding: 0 8px; border-radius: 6px; font-size: 11px; font-weight: 560; color: var(--v6-ink-sec); cursor: pointer; flex-shrink: 0; }
 .v5-c3-tone-exit:hover { background: #FFFFFF; color: var(--v6-ink); }
 
-.v5-c3-inner { padding: 8px 10px 8px 12px; display: flex; flex-direction: column; gap: 6px; }
+.v5-c3-inner { padding: 13px 13px 10px 14px; display: flex; flex-direction: column; gap: 8px; }
 .v5-c3-quote-slot { display: flex; align-items: center; padding: 2px 6px 0 4px; }
 .v5-c3-quote-slot.hidden { display: none; }
 .v5-c3-quote-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 10px; border-radius: 12px; background: var(--v6-surface); border: 1px solid var(--v6-line); font-size: 12.5px; line-height: 1.4; color: var(--v6-ink-sec); }
@@ -564,8 +551,12 @@
 .v5-shot-lb-meta { font-family: var(--v5-font-mono, var(--font-mono)); font-size: 11px; color: var(--v6-ink-sec); }
 .v5-shot-lb-ok { appearance: none; border: 1px solid var(--v6-blue); background: var(--v6-blue); color: #FFFFFF; height: 28px; padding: 0 12px; border-radius: 8px; font-size: 12px; font-weight: 560; cursor: pointer; }
 
-.v5-c3-row { display: flex; align-items: center; gap: 10px; min-height: 38px; }
-.v5-c3-editor-wrap { position: relative; flex: 1; min-width: 0; display: grid; }
+.v5-c3-controls { display: flex; align-items: center; gap: 5px; }
+.v5-c3-controls-left { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.v5-composer-act-label, .v5-voice-idle-label { font-size: 13px; font-weight: 500; white-space: nowrap; }
+.v5-ghost-voice.is-recording .v5-voice-idle-label,
+.v5-ghost-voice.is-transcribing .v5-voice-idle-label { display: none; }
+.v5-c3-editor-wrap { position: relative; min-width: 0; display: grid; }
 .v5-c3-highlight-backdrop {
   position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 1;
   font-family: inherit; font-size: 15px; line-height: 1.52; padding: 4px 0;
@@ -598,12 +589,11 @@
 .v5-c3-input::placeholder { color: var(--v6-ink-muted); -webkit-text-fill-color: var(--v6-ink-muted); }
 
 .v5-ghost-clip.v6-composer-add {
-  appearance: none; border: 0; background: var(--v6-surface); width: 34px; height: 34px; border-radius: 50%;
-  color: #40444B; display: inline-flex; align-items: center; justify-content: center;
-  cursor: pointer; flex-shrink: 0; transition: background-color 0.16s ease, color 0.16s ease;
+  display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 8px; border-radius: 8px;
+  color: var(--v6-ink-sec); cursor: pointer; flex-shrink: 0;
 }
-.v5-ghost-clip.v6-composer-add:hover { background: #E9EBEE; color: var(--v6-ink); }
-.v5-ghost-clip.v6-composer-add svg { width: 18px; height: 18px; display: block; }
+.v5-ghost-clip.v6-composer-add:hover { background: var(--v6-surface); color: var(--v6-ink); }
+.v5-ghost-clip.v6-composer-add svg { width: 16px; height: 16px; display: block; }
 .v5-ghost-capture {
   appearance: none; border: 0; background: transparent; width: 32px; height: 32px; border-radius: 50%;
   color: var(--v6-ink-sec); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;
@@ -618,7 +608,7 @@
 .v5-voice-ctrl.hidden { display: none; }
 .v5-ghost-voice {
   appearance: none; border: 1px solid transparent; background: transparent;
-  width: 34px; height: 34px; padding: 0; border-radius: 50%; color: var(--v6-ink-sec);
+  height: 34px; padding: 0 8px; border-radius: 8px; color: var(--v6-ink-sec);
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   cursor: pointer; flex-shrink: 0; font-family: inherit; transition: background-color 0.15s ease, color 0.15s ease;
 }
@@ -649,7 +639,7 @@
 
 /* Circular Cobalt `↑` Send Orb (morphs calmly to Stop `■` when running & empty) */
 .v5-c3-orb {
-  appearance: none; border: 1px solid transparent; width: 38px; height: 38px; border-radius: 50%;
+  appearance: none; border: 1px solid transparent; width: 35px; height: 35px; border-radius: 50%; margin-left: auto;
   background: var(--v6-blue); color: #FFFFFF; display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer; flex-shrink: 0; box-shadow: 0 1px 2px rgba(24, 25, 28, 0.08);
   transition: background-color 0.16s ease, transform 0.16s ease;
@@ -734,7 +724,6 @@
 
 /* ---- Compact Responsive Adjustments (<= 1340px) ---- */
 @media (max-width: 1340px) {
-  .v5-stream-island-head { flex-basis: var(--v5-island-head-h, 38px); height: var(--v5-island-head-h, 38px); padding: 0 var(--v5-stream-px-compact, 18px); }
   .v5-sse-whisper, .v5-update-whisper { padding: 0 var(--v5-stream-px-compact, 18px); }
   .v5-s2d-stream { padding: 14px var(--v5-stream-px-compact, 18px) clamp(76px, 14vh, 120px); }
   .v5-s2d-turn + .v5-s2d-turn { margin-top: 18px; }
@@ -742,7 +731,7 @@
   .v5-dock-layer2-host { padding: 4px var(--v5-stream-px-compact, 18px) 0; }
   .v5-c3-composer-host { padding: 4px var(--v5-stream-px-compact, 18px) 16px; }
   .v5-a3-console-host { padding: 3px var(--v5-stream-px-compact, 18px) 5px; }
-  .v5-c3-pill { min-height: 48px; }
+  .v5-c3-inner { padding: 10px 11px 8px 12px; gap: 5px; }
   .v5-c3-orb { width: 34px; height: 34px; }
   .v5-agent-viewport { height: 87px; }
   .v5-fn-row-click, .v5-fn-row-static { flex: 0 0 21px; height: 21px; line-height: 21px; font-size: 11.4px; }

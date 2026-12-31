@@ -1,11 +1,11 @@
-// Component #6: C3 Porcelain Pill Composer with 3 Semantic Tones (`project | feedback | iteration`),
+// Component #6: Two-row C3 Composer with 3 Semantic Tones (`project | feedback | iteration`),
 // Inline `/cmd` Twilight Indigo Highlight Backdrop, Optional Region-Capture Slot (`onCaptureClick`),
 // C1 Compact 28px Screenshot Chips (click-to-preview & remove), and Zero-Jump Stop/Send Orb.
 
 import { formatBytes } from '../../modules/state.js'
 import {
   createEl,
-  createPlusSvg,
+  createPaperclipSvg,
   createSendArrowSvg,
   getDocument,
 } from './dom-svg.js'
@@ -101,7 +101,8 @@ export function createC3Composer({
   const inner = createEl(d, 'div', 'v5-c3-inner')
   const quoteSlot = createEl(d, 'div', 'v5-c3-quote-slot hidden')
   const attStrip = createEl(d, 'div', 'v5-c3-attachments hidden')
-  const row = createEl(d, 'div', 'v5-c3-row')
+  const controls = createEl(d, 'div', 'v5-c3-controls')
+  const controlsLeft = createEl(d, 'div', 'v5-c3-controls-left')
 
   // Mirrored highlight backdrop layer behind native <textarea> (preserves IME, selection, undo, paste!)
   const editorWrap = createEl(d, 'div', 'v5-c3-editor-wrap')
@@ -116,7 +117,7 @@ export function createC3Composer({
   input.setAttribute('aria-label', '对话输入框')
   editorWrap.append(highlightBackdrop, input)
 
-  // Optional region-capture button slot beside the ghost paperclip
+  // Optional region capture in the controls row
   let captureHandler = typeof onCaptureClick === 'function' ? onCaptureClick : null
   const captureBtn = createEl(d, 'button', 'v5-ghost-capture hidden')
   captureBtn.type = 'button'
@@ -129,7 +130,6 @@ export function createC3Composer({
     }
   })
 
-  // Circular `+` attach trigger (preserves `.v5-ghost-clip` class, SVG icon with zero literal '+' text)
   const clipLabel = createEl(d, 'label', 'v5-ghost-clip v6-composer-add')
   clipLabel.title = '添加文件或引用资产'
   clipLabel.setAttribute('aria-label', '添加文件')
@@ -137,9 +137,9 @@ export function createC3Composer({
   fileInput.type = 'file'
   fileInput.multiple = true
   fileInput.hidden = true
-  clipLabel.append(createPlusSvg(d), fileInput)
+  clipLabel.append(createPaperclipSvg(d), createEl(d, 'span', 'v5-composer-act-label', '附加'), fileInput)
 
-  // Fixed 32x32 zero-jump circular orb (morphs Stop ■ <-> Send/Queue ↑)
+  // Fixed-size send/stop button
   const orbBtn = createEl(d, 'button', 'v5-c3-orb')
   orbBtn.type = 'button'
   orbBtn.dataset.orbMode = 'send'
@@ -154,6 +154,7 @@ export function createC3Composer({
   let pendingFiles = []
   let activeQuote = null
   let customPlaceholder = null
+  let activeDefaultPlaceholder = DEFAULT_C3_PLACEHOLDER
   let ratingFollowup = false
   let activeTone = normalizeTone(tone)
   let activeToneOpts = toneOptions && typeof toneOptions === 'object' ? { ...toneOptions } : {}
@@ -177,11 +178,13 @@ export function createC3Composer({
     onNotice: onVoiceNotice,
   })
 
-  row.append(clipLabel, editorWrap, captureBtn, voiceDictation.el, orbBtn)
-  inner.append(quoteSlot, attStrip, row)
+  voiceDictation.btnEl.appendChild(createEl(d, 'span', 'v5-voice-idle-label', '语音'))
+  controlsLeft.append(clipLabel, voiceDictation.el, captureBtn, chatModeBarSlot)
+  controls.append(controlsLeft, orbBtn)
+  inner.append(quoteSlot, attStrip, editorWrap, controls)
   pill.append(toneBar, inner)
   anchor.appendChild(pill)
-  mountEl.replaceChildren(whisperHost, chatModeBannerSlot, anchor, chatModeBarSlot)
+  mountEl.replaceChildren(whisperHost, chatModeBannerSlot, anchor)
 
   let lastQuoteSig = '__none__'
   let hasRenderedFiles = false
@@ -405,7 +408,7 @@ export function createC3Composer({
           ? RUNNING_C3_PLACEHOLDER
           : isChatFirst && !isNonProjectTone
             ? CHAT_FIRST_COMPOSER_PLACEHOLDER
-            : DEFAULT_C3_PLACEHOLDER
+            : activeDefaultPlaceholder || DEFAULT_C3_PLACEHOLDER
     const hasCapture = typeof captureHandler === 'function'
     const nextSig = [
       showStop ? '1' : '0',
@@ -706,6 +709,7 @@ export function createC3Composer({
     disabled = isDisabled,
     voiceEnabled: nextVoiceEnabled = undefined,
     placeholder = undefined,
+    defaultPlaceholder = activeDefaultPlaceholder,
     followup = ratingFollowup,
     files = undefined,
     quote = undefined,
@@ -719,6 +723,7 @@ export function createC3Composer({
       isVoiceEnabled = Boolean(nextVoiceEnabled)
     }
     ratingFollowup = Boolean(followup)
+    activeDefaultPlaceholder = defaultPlaceholder
     if (placeholder !== undefined) {
       customPlaceholder = placeholder || null
     }

@@ -1,6 +1,5 @@
 // Safe SVG icon builders, shared helpers & brand/skin resolvers (`v6-shell/icons.js`).
 
-import { resolveRecipeBranding } from '../../modules/oidc-link-helper.js'
 import { h, svgEl } from '../v5-shell/dom-utils.js'
 import { isHiddenProjectFile } from '../v5-shell/tree-taxonomy.js'
 
@@ -61,11 +60,10 @@ export function createV6MiniDocBadge(filename = '', small = false, d = null) {
 }
 
 export function resolveV6BrandTitle(def) {
-  if (!def || typeof def !== 'object') return 'AgentRouter'
-  const raw = String(def.displayName || def.name || '').trim()
-  if (raw && !['序章', '智能协作交付空间', '服务交付工作室'].includes(raw)) return raw
-  const b = resolveRecipeBranding(def)?.shortBrand
-  return b && b !== '序章' ? b : 'AgentRouter'
+  const raw = String(def?.displayName || def?.name || '').trim()
+  if (!raw || ['序章', '智能协作交付空间', '服务交付工作室'].includes(raw)) return 'AgentRouter'
+  if (raw.includes('标书智能交付') || raw === '小书桌') return '小书桌'
+  return raw
 }
 
 export const isMiniprogramDevopsRecipe = (def) =>

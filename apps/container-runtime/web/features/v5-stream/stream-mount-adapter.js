@@ -74,6 +74,7 @@ export function createStreamCoreSurfaces({
           syncFromState()
           return res
         },
+        onSyncFromState: () => syncFromState({ skipDrain: true }),
         onQuickOptionSelect: async (promptText) => {
           const text = String(promptText || '').trim()
           if (!text) return

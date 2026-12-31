@@ -314,8 +314,9 @@ describe('AgentRouter V6 Skin Decoupling, Chat-First Shell, Living Space & On-De
     })
     expect(ctrl.isDrawerOpen()).toBe(true)
     expect(mounts.classList.contains('is-drawer-open')).toBe(true)
-    expect(openDeliverableDiff).toHaveBeenCalled()
-    expect(openVersions).toHaveBeenCalledWith('proj_1')
+    expect(openDeliverableDiff).not.toHaveBeenCalled()
+    expect(doc.body.querySelector('.v5-dd-overlay')).toBeNull()
+    expect(doc.getElementById('v6-drawer-compare-pane')?.classList.contains('hidden')).toBe(false)
 
     doc.getElementById('v6-drawer-mode-read')?.click()
     expect(openFile).toHaveBeenCalled()
@@ -365,10 +366,10 @@ describe('AgentRouter V6 Skin Decoupling, Chat-First Shell, Living Space & On-De
     )
     ctrl.mount()
 
-    const tasksBtn = doc.getElementById('v6-btn-tasks')
-    expect(tasksBtn?.textContent).toContain('1 项运行中')
-    tasksBtn?.click()
-    expect(doc.getElementById('v6-popover-tasks')?.textContent).toContain('核对清单')
+    expect(doc.getElementById('v6-btn-tasks')).toBeNull()
+    expect(doc.getElementById('v6-btn-files-drawer')).toBeNull()
+    expect(doc.getElementById('v6-btn-pending-bell')).not.toBeNull()
+    expect(doc.getElementById('v6-place-title')?.textContent).toBe('华东园区交付空间')
 
     doc.getElementById('v6-seg-space')?.click()
     expect(ctrl.getActiveView()).toBe('space')

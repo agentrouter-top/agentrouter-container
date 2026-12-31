@@ -52,7 +52,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 6px 12px 10px;
+  gap: 5px;
+  padding: 16px 0 12px;
   flex: 0 0 auto;
 }
 
@@ -110,6 +111,11 @@
 }
 
 .v6-new-chat-btn {
+  width: auto;
+  padding: 0 10px;
+  gap: 5px;
+  font-size: 13px;
+  white-space: nowrap;
   background: var(--ar-bg-canvas);
   color: var(--ar-ink-primary);
   box-shadow: var(--ar-shadow-sm), inset 0 0 0 1px var(--ar-border-hair);
@@ -139,8 +145,21 @@
   letter-spacing: 0.02em;
 }
 
-.v6-nav-section-title:first-child {
-  margin-top: 12px;
+.v6-nav-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 18px 5px 4px 11px;
+}
+
+.v6-nav-section-head .v6-nav-section-title {
+  margin: 0;
+}
+
+.v6-nav-section-add {
+  width: 28px;
+  height: 28px;
+  color: var(--ar-ink-secondary);
 }
 
 .v6-nav-row {
@@ -223,10 +242,6 @@
   padding-top: 6px;
 }
 
-.v6-vault-link {
-  margin-bottom: 10px;
-}
-
 .v6-profile-btn {
   appearance: none;
   border: 0;
@@ -262,13 +277,25 @@
   flex: 0 0 auto;
 }
 
-.v6-profile-name {
+.v6-profile-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   flex: 1 1 auto;
   min-width: 0;
   text-align: left;
+}
+
+.v6-profile-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.v6-profile-plan-badge {
+  font-size: 12px;
+  font-weight: 460;
+  color: var(--ar-ink-secondary);
 }
 
 .v6-profile-more {
@@ -313,43 +340,14 @@
   min-width: 0;
 }
 
-.v6-selector-btn {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  height: 34px;
-  padding: 0 9px;
-  border-radius: 9px;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+.v6-place-title {
   font-size: 15.5px;
-  font-weight: 590;
-  letter-spacing: -0.015em;
+  font-weight: 600;
   color: var(--ar-ink-primary);
-  cursor: pointer;
-  max-width: 280px;
-}
-
-.v6-selector-btn:hover {
-  background: var(--ar-bg-icon-hover);
-}
-
-.v6-selector-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.v6-selector-ver {
-  font-family: var(--ar-font-mono);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--ar-ink-muted);
-  background: var(--ar-bg-sidebar);
-  padding: 1px 6px;
-  border-radius: 6px;
-  flex: 0 0 auto;
+  max-width: 280px;
 }
 
 .v6-segments {
@@ -362,6 +360,8 @@
   box-shadow: var(--ar-shadow-seg-track);
   isolation: isolate;
 }
+
+.v6-segments.hidden { display: none; }
 
 .v6-header > .v6-segments {
   position: absolute;
@@ -433,23 +433,6 @@
   background: var(--ar-bg-icon-hover);
 }
 
-.v6-header-action-btn.is-active {
-  color: var(--ar-accent);
-  background: var(--ar-accent-soft);
-}
-
-.v6-header-task-btn {
-  font-size: 13px;
-  color: var(--ar-ink-secondary);
-}
-
-.v6-header-divider {
-  width: 1px;
-  height: 15px;
-  background: var(--ar-border);
-  display: inline-block;
-}
-
 .v6-update-chip {
   appearance: none;
   border: 1px solid var(--ar-accent-line);
@@ -490,10 +473,6 @@
   align-items: stretch;
 }
 
-#v5-workroom-mounts.v6-mode #v5-stream-root .v5-stream-island-head {
-  display: none !important;
-}
-
 #v5-workroom-mounts.v6-mode #v5-stream-root > #v5-s2d-stream-mount {
   flex: 1 1 0%;
   min-height: 0;
@@ -501,7 +480,7 @@
   background: var(--ar-bg-canvas);
 }
 
-/* ---- V6 Popovers (Space Selector, Tasks, Drawer File Picker) ---- */
+/* ---- V6 Popovers (Pending Decisions, Drawer File Picker) ---- */
 .v6-popover-scrim {
   position: fixed;
   inset: 0;
@@ -563,32 +542,6 @@
 .v6-popover-item-check {
   margin-left: auto;
   color: var(--ar-accent);
-}
-
-.v6-task-card {
-  padding: 12px;
-  border-top: 1px solid var(--ar-border-hair);
-}
-
-.v6-task-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 13.5px;
-  font-weight: 560;
-  color: var(--ar-ink-primary);
-}
-
-.v6-task-state {
-  font-size: 12px;
-  color: var(--ar-accent);
-}
-
-.v6-task-summary {
-  margin-top: 4px;
-  font-size: 12px;
-  color: var(--ar-ink-muted);
 }
 
 /* ---- Modal Portal (Plans Modal floats over entire V6 viewport even when Drawer is closed) ---- */
