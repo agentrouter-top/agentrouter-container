@@ -309,6 +309,34 @@ export function filterOutboundTurnEvent(
           })
           .filter((r): r is NonNullable<typeof r> => r !== null)
       : undefined
+    const sanitizedCitations = p.citations
+      ? p.citations
+          .slice(0, 32)
+          .map((c) => {
+            const fileId = String(c.fileId || '').trim()
+            if (!fileId || c.endLine < c.startLine) return null
+            const filename = c.filename
+              ? sanitizeEdgeText(c.filename, { secrets, maxChars: 260 }) || undefined
+              : undefined
+            const excerpt = c.excerpt
+              ? sanitizeEdgeText(c.excerpt, { secrets, maxChars: 1200 }) || undefined
+              : undefined
+            const label = c.label
+              ? sanitizeEdgeText(c.label, { secrets, maxChars: 80 }) || undefined
+              : undefined
+            return {
+              ...(c.id ? { id: c.id } : {}),
+              fileId,
+              ...(filename ? { filename } : {}),
+              startLine: c.startLine,
+              endLine: c.endLine,
+              ...(c.headerLine !== undefined ? { headerLine: c.headerLine } : {}),
+              ...(excerpt ? { excerpt } : {}),
+              ...(label ? { label } : {}),
+            }
+          })
+          .filter((c): c is NonNullable<typeof c> => c !== null)
+      : undefined
     const nextPayload: Extract<PostAgentEventInput['payload'], { kind: 'text' }> = {
       ...p,
       body: sanitizedBody,
@@ -322,6 +350,11 @@ export function filterOutboundTurnEvent(
       nextPayload.fileReceipts = sanitizedReceipts
     } else {
       delete nextPayload.fileReceipts
+    }
+    if (sanitizedCitations && sanitizedCitations.length > 0) {
+      nextPayload.citations = sanitizedCitations
+    } else {
+      delete nextPayload.citations
     }
     const filtered: PostAgentEventInput = {
       ...input,

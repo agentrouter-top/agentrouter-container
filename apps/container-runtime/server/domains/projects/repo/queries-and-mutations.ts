@@ -190,6 +190,68 @@ export async function updateProjectTitle(
   return { project: enriched[0]! }
 }
 
+export interface PendingDecisionItem {
+  cardId: string
+  projectId: string
+  projectTitle: string
+  cardType: string
+  title: string
+  summary: string
+  seq: number
+  createdAt: string
+}
+
+export async function listCustomerPendingDecisions(
+  ctx: StoreDomainContext,
+  subject: string,
+): Promise<{ count: number; items: PendingDecisionItem[] }> {
+  const { rows } = await ctx.pool.query(
+    `SELECT
+       pe.card_id,
+       pe.project_id,
+       p.title AS project_title,
+       pe.seq,
+       pe.created_at,
+       pe.payload
+     FROM project_events pe
+     INNER JOIN projects p ON p.id = pe.project_id
+     WHERE p.subject = $1
+       AND p.purged_at IS NULL
+       AND p.status NOT IN ('cancelled', 'completed')
+       AND pe.card_id IS NOT NULL
+       AND pe.card_status = 'open'
+     ORDER BY pe.created_at DESC, pe.seq DESC
+     LIMIT 50`,
+    [subject],
+  )
+  const items: PendingDecisionItem[] = rows.map((row) => {
+    const payload =
+      row.payload && typeof row.payload === 'object'
+        ? (row.payload as Record<string, unknown>)
+        : {}
+    const card =
+      payload.card && typeof payload.card === 'object'
+        ? (payload.card as Record<string, unknown>)
+        : {}
+    const cardType = String(card.type ?? '').trim()
+    const title = String(card.title ?? '').trim() || '待确认事项'
+    const summary = String(card.summary ?? card.description ?? '').trim()
+    const createdAt =
+      row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at ?? '')
+    return {
+      cardId: String(row.card_id),
+      projectId: String(row.project_id),
+      projectTitle: String(row.project_title ?? '').trim() || '未命名空间',
+      cardType,
+      title,
+      summary,
+      seq: Number(row.seq),
+      createdAt,
+    }
+  })
+  return { count: items.length, items }
+}
+
 export async function updateProjectCollaborationMode(
   ctx: StoreDomainContext,
   projectId: string,

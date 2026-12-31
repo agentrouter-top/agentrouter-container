@@ -5,6 +5,7 @@ import {
   FileReceiptSchema,
   InteractiveCardSchema,
   MilestoneStatusSchema,
+  SourceCitationSchema,
   type EventAttachment,
   type PostAgentEventInput,
 } from '@agentrouter-top/container-protocol'
@@ -194,7 +195,7 @@ export function createEventsMessagingTools(rt: BridgeToolRuntime): BridgeToolDef
 
     defineTool(
       'container_post_message',
-      'Send a proactive text message or workflow milestone update into the customer project timeline. Pass optional replyToSeq/replyToExcerpt to quote-reply a specific timeline event, fileReceipts for server-verified read/write/archive file receipts, or downloadLinks (fileId + optional label/exportFormat) for direct download links.',
+      'Send a proactive text message or workflow milestone update into the customer project timeline. Pass optional replyToSeq/replyToExcerpt to quote-reply a specific timeline event, fileReceipts for server-verified read/write/archive file receipts, citations for line-level source citations (fileId + startLine..endLine + optional headerLine), or downloadLinks (fileId + optional label/exportFormat) for direct download links.',
       z.object({
         projectId: z.string().min(1),
         kind: z.enum(['text', 'milestone']).default('text'),
@@ -203,6 +204,7 @@ export function createEventsMessagingTools(rt: BridgeToolRuntime): BridgeToolDef
         replyToSeq: z.number().int().positive().optional(),
         replyToExcerpt: z.string().trim().min(1).max(240).optional(),
         fileReceipts: z.array(FileReceiptSchema).max(12).optional(),
+        citations: z.array(SourceCitationSchema).max(32).optional(),
         downloadLinks: z.array(DownloadLinkInputSchema).max(20).optional(),
         stageId: z.string().min(1).optional(),
         label: z.string().min(1).optional(),
@@ -280,6 +282,9 @@ export function createEventsMessagingTools(rt: BridgeToolRuntime): BridgeToolDef
             ...(args.replyToExcerpt ? { replyToExcerpt: args.replyToExcerpt } : {}),
             ...(args.fileReceipts && args.fileReceipts.length > 0
               ? { fileReceipts: args.fileReceipts }
+              : {}),
+            ...(args.citations && args.citations.length > 0
+              ? { citations: args.citations }
               : {}),
             ...(resolvedDownloads.links.length > 0
               ? { meta: { downloadLinks: resolvedDownloads.links } }

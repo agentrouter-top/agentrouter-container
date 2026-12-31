@@ -335,6 +335,13 @@ export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText, fa
     })
   }
 
+  const confirmBeforeSubmit = Boolean(
+    card.confirmBeforeSubmit === true ||
+      card.requireConfirm === true ||
+      (Array.isArray(card.options) &&
+        card.options.some((o) => o && typeof o === 'object' && o.requireConfirm === true)),
+  )
+
   return {
     source: 'card',
     cardId,
@@ -342,8 +349,9 @@ export function extractCardDecisionSpec(evt, sanitize = sanitizeActivityText, fa
     semanticHeader,
     status: String(payload.status || 'open'),
     title,
-    hint: '点选一项即可继续推进',
+    hint: confirmBeforeSubmit ? '选择后点击确认提交' : '点选一项即可继续推进',
     desc,
+    confirmBeforeSubmit,
     items,
     ...(cardType === 'deliverable_bundle'
       ? {

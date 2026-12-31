@@ -138,9 +138,10 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     mountsEl.append(sidebarMountEl, workspaceEl, modalPortalEl)
 
     popoversCtrl = createV6PopoversController({
-      doc: opts.doc, win: opts.win,
+      doc: opts.doc, win: opts.win, storageOverride: opts.storageOverride,
       onMain: selectMain, onProj: selectProject, onNew: startNewChat,
       onFile: (file) => drawerCtrl?.openPreviewDrawer?.({ file, mode: 'read' }),
+      onPendingDecision: (item) => addonsCtrl?.jumpToPendingDecision?.(item),
       onSwarm: () => {
         drawerCtrl?.openPreviewDrawer?.({ tab: 'current', mode: 'read', skipCanvasLoad: true })
         const w = getWin()
@@ -163,6 +164,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
       onSwitchProj: (a) => popoversCtrl?.open?.('projects', a),
       onView: setActiveView,
       onTasks: (a) => popoversCtrl?.open?.('tasks', a),
+      onPending: (a) => { void addonsCtrl?.refreshPendingDecisions?.(); popoversCtrl?.open?.('pending', a) },
       onDrawer: () => (drawerCtrl?.isOpen?.() ? drawerCtrl.closePreviewDrawer() : drawerCtrl?.openPreviewDrawer?.({ mode: 'read' })),
       onReload: () => ctx.reloadPreservingWorkspaceState?.(),
     })
@@ -185,7 +187,9 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     drawerCtrl.ensureStructure()
     addonsCtrl = createV6StageAddons({
       mountsEl, stageEl, doc: opts.doc, win: opts.win, ctx, opts,
-      getActiveView: () => activeView, onSync: () => { sync(); opts.onStateSync?.() },
+      getActiveView: () => activeView,
+      onSelectProject: selectProject, onSetChatView: () => setActiveView('chat'),
+      onSync: () => { sync(); opts.onStateSync?.() },
     })
     addonsCtrl.mount()
     return true
@@ -302,6 +306,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     closePersonalization: () => addonsCtrl?.closePersonalization?.() ?? false,
     getPersonalizationOpen: () => Boolean(addonsCtrl?.getPersonalizationOpen?.()),
     getChatDropIntake: () => addonsCtrl?.getChatDropIntake?.() || null,
+    refreshPendingDecisions: (o) => addonsCtrl?.refreshPendingDecisions?.(o),
     registerSpaceRenderer, unregisterSpaceRenderer, openVault, startNewChat, selectProject,
   }
 

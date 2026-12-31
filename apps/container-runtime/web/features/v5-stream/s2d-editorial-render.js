@@ -5,6 +5,7 @@ import { appendGfmInlineTokens, lexGfmBlocks } from '../../kit/markdown-gfm.js'
 import { formatBytes, formatTime } from '../../modules/state.js'
 import { appendInlineAudioBars, isInlineAudioAttachment } from '../../modules/inline-audio-bar.js'
 import { isVoiceAttachment } from '../../modules/voice-bubble.js'
+import { buildCitationPillsRow } from './citation-peek.js'
 import { createAttachmentIconSvg, createEl, getDocument } from './dom-svg.js'
 import {
   buildArtifactCardElement,
@@ -232,6 +233,7 @@ export function buildUserTurnElement(
     onQuoteMessage = null,
     onCopyMessage = null,
     onOpenPreviewDrawer = null,
+    onOpenCitation = null,
   } = {},
 ) {
   const payload = evt.payload || evt
@@ -318,6 +320,7 @@ export function buildAgentAnswerElement(
     onQuoteMessage = null,
     onCopyMessage = null,
     onOpenPreviewDrawer = null,
+    onOpenCitation = null,
   } = {},
 ) {
   // Pure #FFFFFF V6 editorial response: charcoal geometric A emblem + crisp byline +
@@ -362,6 +365,14 @@ export function buildAgentAnswerElement(
   if (cleanBody) renderEditorialMarkdown(contentWrap, cleanBody, doc)
   appendInlineAudioBars(contentWrap, payload?.attachments, { projectId, doc })
   bodyCol.appendChild(contentWrap)
+
+  const citationsRow = buildCitationPillsRow({
+    doc,
+    citations: payload?.citations,
+    projectId,
+    onOpenCitation,
+  })
+  if (citationsRow) bodyCol.appendChild(citationsRow)
 
   const { artifacts, receipts } = extractTurnArtifactsAndReceipts(evt, turnFileEvents)
   if (artifacts.length > 0) {

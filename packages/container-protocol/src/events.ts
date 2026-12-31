@@ -56,6 +56,22 @@ export const FileReceiptSchema = z.object({
 })
 export type FileReceipt = z.infer<typeof FileReceiptSchema>
 
+export const SourceCitationSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64).optional(),
+    fileId: z.string().trim().min(1).max(128),
+    filename: z.string().trim().min(1).max(260).optional(),
+    startLine: z.number().int().positive(),
+    endLine: z.number().int().positive(),
+    headerLine: z.number().int().positive().optional(),
+    excerpt: z.string().max(1200).optional(),
+    label: z.string().trim().min(1).max(80).optional(),
+  })
+  .refine((c) => c.endLine >= c.startLine, {
+    message: 'endLine must be >= startLine',
+  })
+export type SourceCitation = z.infer<typeof SourceCitationSchema>
+
 export const TextEventBodySchema = z.object({
   kind: z.literal('text'),
   body: z.string().min(1),
@@ -65,6 +81,7 @@ export const TextEventBodySchema = z.object({
   replyToSeq: z.number().int().positive().optional(),
   replyToExcerpt: z.string().max(240).optional(),
   fileReceipts: z.array(FileReceiptSchema).max(12).optional(),
+  citations: z.array(SourceCitationSchema).max(32).optional(),
   meta: z.record(z.string(), z.unknown()).optional(),
 })
 export type TextEventBody = z.infer<typeof TextEventBodySchema>

@@ -3,6 +3,7 @@
 import { getChatProject, getPreviewProject, state } from '../../modules/state.js'
 import { clearEl, h, resolveDoc } from '../v5-shell/dom-utils.js'
 import { createV6Icon, v6Btn } from './icons.js'
+import { resolvePendingDecisions } from './pending-bell.js'
 
 export function countRunningBackgroundTasks(s = state) {
   const bg = (s.backgroundTasks || []).filter((t) => t && (t.state === 'running' || t.state === 'waiting')).length
@@ -12,7 +13,7 @@ export function countRunningBackgroundTasks(s = state) {
 }
 
 export function createV6TopbarController({
-  mountEl = null, doc = null, onToggleSide = null, onSwitchProj = null, onView = null, onTasks = null, onDrawer = null, onReload = null,
+  mountEl = null, doc = null, onToggleSide = null, onSwitchProj = null, onView = null, onTasks = null, onPending = null, onDrawer = null, onReload = null,
 } = {}) {
   const getDoc = () => resolveDoc(doc)
   let lastSig = ''
@@ -27,10 +28,11 @@ export function createV6TopbarController({
       : ''
     const runningCount = countRunningBackgroundTasks(state)
     const unreadNotifs = (state.crossProjectNotifications || []).filter((n) => n && !n.read).length
+    const pendingCount = resolvePendingDecisions(state).length
     const hasUpdate = Boolean(state.availableUpdateBuildHash && state.availableUpdateBuildHash !== state.runtimeBuildHash)
     const isSpace = activeView === 'space'
 
-    const sig = `${activeView}|${sidebarCollapsed ? 1 : 0}|${drawerOpen ? 1 : 0}|${proj?.id || ''}|${projTitle}|${draftVer}|${runningCount}|${unreadNotifs}|${hasUpdate ? 1 : 0}`
+    const sig = `${activeView}|${sidebarCollapsed ? 1 : 0}|${drawerOpen ? 1 : 0}|${proj?.id || ''}|${projTitle}|${draftVer}|${runningCount}|${unreadNotifs}|${pendingCount}|${hasUpdate ? 1 : 0}`
     if (!force && sig === lastSig && mountEl.childNodes?.length > 0) return false
     lastSig = sig
     clearEl(mountEl)
@@ -58,6 +60,19 @@ export function createV6TopbarController({
       }, [h('span', { class: 'v6-live-dot', 'aria-hidden': 'true' }, [], d), h('span', { text: runningCount > 0 ? `${runningCount} 项运行中` : `${unreadNotifs} 条新动态` }, [], d)], d)
       end.push(taskBtn, h('span', { class: 'v6-header-divider', 'aria-hidden': 'true' }, [], d))
     }
+    const bellBtn = v6Btn({
+      id: 'v6-btn-pending-bell',
+      class: `v6-header-action-btn v6-pending-bell-btn${pendingCount > 0 ? ' has-pending' : ''}`,
+      'aria-label': pendingCount > 0 ? `待你确认（${pendingCount} 项）` : '待你确认',
+      dataset: { pendingCount: String(pendingCount) },
+      on: { click: (e) => { e?.stopPropagation?.(); onPending?.(bellBtn) } },
+    }, [
+      createV6Icon('bell', 18, '', d),
+      pendingCount > 0
+        ? h('span', { id: 'v6-pending-bell-badge', class: 'v6-pending-badge', text: String(pendingCount) }, [], d)
+        : null,
+    ], d)
+    end.push(bellBtn)
     end.push(v6Btn({
       id: 'v6-btn-files-drawer', class: `v6-header-action-btn${drawerOpen ? ' is-active' : ''}`,
       'aria-expanded': String(Boolean(drawerOpen)), 'aria-controls': 'v6-doc-drawer', on: { click: onDrawer },

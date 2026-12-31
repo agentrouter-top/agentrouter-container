@@ -9,8 +9,13 @@ import {
   formatSettledTurnCompactSummary,
   sanitizeActivityText,
 } from '../../kit/elements/cli-activity-stream.js'
+import { createCitationPeekController } from './citation-peek.js'
 import { createEl, getDocument } from './dom-svg.js'
 import { extractDesignComparisonSpec } from './iga-comparison-card.js'
+import {
+  OFFSCREEN_SCROLL_THRESHOLD_PX,
+  createOffscreenSignalDock,
+} from './offscreen-signal-dock.js'
 import { extractQaStepperSpec } from './qa-stepper.js'
 import { createDecisionRenderer } from './s2d-decision-renderer.js'
 import { extractCardDecisionSpec, extractQuickOptionsSpec } from './s2d-decision-specs.js'
@@ -56,9 +61,12 @@ const COLD_WELCOME_COPY =
 
 export function createS2dStream({
   mountEl,
+  offscreenHostEl = null,
   doc,
   win = typeof window !== 'undefined' ? window : null,
   fetchImpl = null,
+  fetchFileLines = null,
+  storageOverride = undefined,
   onShowToast = null,
   onCanvasFocus = null,
   onOpenFileDrawer = null,
@@ -90,6 +98,9 @@ export function createS2dStream({
   let activeRailEl = null
   let currentProjectId = null
   let localMutationVersion = 0
+  let hasHydratedCurrentProject = false
+  let lastObservedEventCount = 0
+  let lastObservedTailSeq = 0
   const flashTimersByEl = new Map()
 
   function clearFlashTimers() {
@@ -160,10 +171,25 @@ export function createS2dStream({
   const decodeCaches = createDecodeCaches()
   const deltaTracker = createSyncDeltaTracker()
   const liveAnchorCtrl = createLiveAnchorController({ doc: d, nowFn, processNodesById })
+  const citationPeekCtrl = createCitationPeekController({
+    doc: d,
+    win,
+    ...(typeof fetchFileLines === 'function' ? { fetchLinesFn: fetchFileLines } : {}),
+    onOpenPreviewDrawer: handleOpenPreviewDrawer,
+  })
+  const offscreenDock = createOffscreenSignalDock({
+    hostEl:
+      offscreenHostEl ||
+      (mountEl.parentNode && mountEl.parentNode.id === 'v5-stream-root' ? mountEl.parentNode : null),
+    scrollEl: mountEl,
+    doc: d,
+    thresholdPx: OFFSCREEN_SCROLL_THRESHOLD_PX,
+  })
   const decisionRenderer = createDecisionRenderer({
     doc: d,
     win,
     fetchImpl,
+    storageOverride,
     onShowToast,
     onRespondCard,
     onQuickOptionSelect,
@@ -171,6 +197,18 @@ export function createS2dStream({
     getProjectId: () => currentProjectId,
     onLocalMutation: () => {
       localMutationVersion += 1
+    },
+    onQaDraftMutation: (detail) => {
+      if (!win || typeof win.dispatchEvent !== 'function') return
+      try {
+        win.dispatchEvent(
+          typeof CustomEvent === 'function'
+            ? new CustomEvent('ar:qa-draft-change', { detail })
+            : { type: 'ar:qa-draft-change', detail },
+        )
+      } catch {
+        // ignore event dispatch errors in minimal test hosts
+      }
     },
   })
   const railRenderer = createRailRenderer({
@@ -208,6 +246,11 @@ export function createS2dStream({
 
   function clearAllRegistries() {
     clearFlashTimers()
+    citationPeekCtrl?.close()
+    offscreenDock?.reset()
+    hasHydratedCurrentProject = false
+    lastObservedEventCount = 0
+    lastObservedTailSeq = 0
     liveAnchorCtrl.reset()
     railRenderer.reset()
     decisionRenderer.reset()
@@ -307,7 +350,8 @@ export function createS2dStream({
     const markBeforeDomMutation = () => {
       if (wasNearBottomCached === null) {
         wasNearBottomCached =
-          mountEl.scrollHeight - mountEl.scrollTop - mountEl.clientHeight <= 260 ||
+          mountEl.scrollHeight - mountEl.scrollTop - mountEl.clientHeight <=
+            OFFSCREEN_SCROLL_THRESHOLD_PX ||
           mountEl.scrollHeight <= mountEl.clientHeight
       }
       domMutated = true
@@ -391,6 +435,8 @@ export function createS2dStream({
       onQuoteMessage,
       onCopyMessage: handleCopyMessage,
       onOpenPreviewDrawer: handleOpenPreviewDrawer,
+      onOpenCitation: (citation, anchorEl, pid) =>
+        citationPeekCtrl?.open({ projectId: pid || currentProjectId, citation, anchorEl }),
       decisionRenderer,
       railRenderer,
       markBeforeDomMutation,
@@ -401,14 +447,32 @@ export function createS2dStream({
     activeRailEl = lastRailEl
     deltaTracker.commit(snapshot)
 
+    const tailSeq =
+      evList.length > 0 && Number.isFinite(Number(evList[evList.length - 1]?.seq))
+        ? Number(evList[evList.length - 1].seq)
+        : 0
+    const newEventDelta =
+      hasHydratedCurrentProject &&
+      (evList.length > lastObservedEventCount || (tailSeq > 0 && tailSeq > lastObservedTailSeq))
+        ? Math.max(1, evList.length - lastObservedEventCount)
+        : 0
+    hasHydratedCurrentProject = true
+    lastObservedEventCount = evList.length
+    lastObservedTailSeq = Math.max(lastObservedTailSeq, tailSeq)
+
     liveAnchorCtrl.ensureTimer()
     if ((hasNewOpenCard || (wasNearBottomCached && domMutated)) && Number.isFinite(mountEl.scrollHeight)) {
       mountEl.scrollTop = mountEl.scrollHeight
+      offscreenDock?.hide()
+    } else if (newEventDelta > 0 && domMutated && offscreenDock?.isScrolledUp()) {
+      offscreenDock.notifyNewActivity({ count: newEventDelta })
     }
   }
 
   function destroy() {
     clearAllRegistries()
+    citationPeekCtrl?.destroy()
+    offscreenDock?.destroy()
     mountEl.replaceChildren()
   }
 
@@ -420,6 +484,8 @@ export function createS2dStream({
     upsertProcessRow,
     reset,
     jumpToMessageSeq,
+    citationPeek: citationPeekCtrl,
+    offscreenDock,
     isLiveAnchorStalled: () => liveAnchorCtrl.isStalled(),
     getLiveAnchorElement: () => liveAnchorCtrl.getElement(),
     getProcessRowElement: (eventId) =>

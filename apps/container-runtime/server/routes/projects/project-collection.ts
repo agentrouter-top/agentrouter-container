@@ -30,6 +30,11 @@ export async function tryRouteProjectCollection(
   const { store, accessGate } = ctx
   const { identity, subject, access } = customer
 
+  if (method === 'GET' && pathname === '/api/container/v1/pending-decisions') {
+    sendJson(res, 200, await store.listCustomerPendingDecisions(subject))
+    return true
+  }
+
   if (method === 'GET' && pathname === '/api/container/v1/projects') {
     const rawProjects = await store.listProjectsForAccess(access)
     const projectQuota = await store.getProjectQuotaForAccess(access)

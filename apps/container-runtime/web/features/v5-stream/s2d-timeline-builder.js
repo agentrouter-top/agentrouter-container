@@ -215,10 +215,15 @@ export function collectStreamSegments({
         const receiptsSig = Array.isArray(payload.fileReceipts)
           ? payload.fileReceipts.map((r) => `${r?.action || ''}:${r?.fileId || r?.filename || ''}`).join(',')
           : ''
+        const citationsSig = Array.isArray(payload.citations)
+          ? payload.citations
+              .map((c) => `${c?.fileId || ''}:${c?.startLine || ''}-${c?.endLine || ''}:${c?.headerLine || ''}`)
+              .join(',')
+          : ''
         const fileEvtsSig = turnFileEvents
           .map((fe) => `${fe?.payload?.fileId || fe?.payload?.filename || ''}`)
           .join(',')
-        const bodyKey = `${rawBody}|a${hasAudioAtts ? payload.attachments.length : 0}|q${replyToSeq ?? ''}:${replyToExcerpt}|r${receiptsSig}|f${fileEvtsSig}`
+        const bodyKey = `${rawBody}|a${hasAudioAtts ? payload.attachments.length : 0}|q${replyToSeq ?? ''}:${replyToExcerpt}|r${receiptsSig}|c${citationsSig}|f${fileEvtsSig}`
         const hasCachedNode = agentNodesByKey.has(key) && agentBodyByKey.get(key) === bodyKey
         let cleanBody = ''
         let qoSpec = null

@@ -342,6 +342,17 @@ describe('V6 Coordinator Runtime: Frontdesk decoupling, quote-reply & fileReceip
         { action: 'write', filename: '预算明细.xlsx', section: '总表', fileId: 'fil_budget_1' },
         { action: 'archive', filename: '旧版草稿.docx', fileId: 'fil_old_1' },
       ],
+      citations: [
+        {
+          id: 'cit_budget_1',
+          fileId: 'fil_budget_csv',
+          filename: '报价明细.csv',
+          startLine: 4,
+          endLine: 6,
+          headerLine: 1,
+          label: '报价明细 · 第 4–6 行',
+        },
+      ],
     })
 
     expect(posted).toHaveLength(1)
@@ -354,9 +365,20 @@ describe('V6 Coordinator Runtime: Frontdesk decoupling, quote-reply & fileReceip
         { action: 'write', filename: '预算明细.xlsx', section: '总表', fileId: 'fil_budget_1' },
         { action: 'archive', filename: '旧版草稿.docx', fileId: 'fil_old_1' },
       ])
+      expect(payload.citations).toEqual([
+        {
+          id: 'cit_budget_1',
+          fileId: 'fil_budget_csv',
+          filename: '报价明细.csv',
+          startLine: 4,
+          endLine: 6,
+          headerLine: 1,
+          label: '报价明细 · 第 4–6 行',
+        },
+      ])
     }
 
-    // Edge filter scrubs secrets & <think> tags from replyToExcerpt & fileReceipts without dropping valid receipts
+    // Edge filter scrubs secrets & <think> tags from replyToExcerpt, fileReceipts & citations without dropping valid items
     const filtered = filterOutboundTurnEvent(
       {
         payload: {
@@ -374,6 +396,17 @@ describe('V6 Coordinator Runtime: Frontdesk decoupling, quote-reply & fileReceip
               fileId: 'fil_doc_1',
             },
           ],
+          citations: [
+            {
+              id: 'cit_sec',
+              fileId: 'fil_doc_1',
+              filename: '方案说明.md',
+              startLine: 10,
+              endLine: 12,
+              excerpt: '<think>raw</think>预算口径 sk-1234567890abcdef',
+              label: '方案说明 · 第 10–12 行',
+            },
+          ],
         },
       },
       resolveCliStreamProfile({ tier: 'L1' }),
@@ -388,6 +421,11 @@ describe('V6 Coordinator Runtime: Frontdesk decoupling, quote-reply & fileReceip
       expect(filtered.payload.fileReceipts?.[0]?.filename).toBe('方案说明.md')
       expect(filtered.payload.fileReceipts?.[0]?.section).not.toContain('sk-1234567890abcdef')
       expect(filtered.payload.fileReceipts?.[0]?.fileId).toBe('fil_doc_1')
+      expect(filtered.payload.citations?.[0]?.fileId).toBe('fil_doc_1')
+      expect(filtered.payload.citations?.[0]?.startLine).toBe(10)
+      expect(filtered.payload.citations?.[0]?.endLine).toBe(12)
+      expect(filtered.payload.citations?.[0]?.excerpt).not.toContain('sk-1234567890abcdef')
+      expect(filtered.payload.citations?.[0]?.excerpt).not.toContain('<think>')
     }
   })
 

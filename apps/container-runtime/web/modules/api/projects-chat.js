@@ -11,6 +11,10 @@ export async function listProjects() {
   return apiFetch('/api/container/v1/projects')
 }
 
+export async function listPendingDecisions() {
+  return apiFetch('/api/container/v1/pending-decisions')
+}
+
 export async function ensureMainAssistant() {
   return apiFetch('/api/container/v1/spaces/main', {
     method: 'POST',

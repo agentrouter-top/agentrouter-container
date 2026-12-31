@@ -11,6 +11,7 @@ import {
   renderIgaComparisonCard,
   resolveIgaConfirmedLabel,
 } from './iga-comparison-card.js'
+import { clearQaDraft, loadQaDraft, saveQaDraft } from './qa-draft-store.js'
 import {
   createInitialQaState,
   renderQaStepperElement,
@@ -22,16 +23,19 @@ export function createDecisionRenderer({
   doc,
   win,
   fetchImpl,
+  storageOverride,
   onShowToast,
   onRespondCard,
   onQuickOptionSelect,
   sanitizeAgentText,
   getProjectId,
   onLocalMutation,
+  onQaDraftMutation,
 }) {
   const decisionNodesByKey = new Map() // decKey -> HTMLElement
-  const qaStateByCardId = new Map() // cardId -> { currentIdx, answers, submitting, errorText }
+  const qaStateByCardId = new Map() // cardId -> { currentIdx, layoutMode, answers, submitting, errorText }
   const igaStateByKey = new Map() // decKey -> IGA comparison card state
+  const confirmSelectedByKey = new Map() // decKey -> selected item.id (confirmBeforeSubmit strips)
   const seenOpenCardIds = new Set() // cardId already revealed in viewport
   const localRespondedCards = new Map() // cardId -> chosenLabel
   const localSelectedQuickOpts = new Map() // decKey -> chosenLabel
@@ -106,12 +110,21 @@ export function createDecisionRenderer({
   function renderQaElement(seg, { isResponded, confirmedLabel }) {
     const spec = seg.spec
     const key = seg.key
+    const projectId = getProjectId?.() || null
+    if (isResponded) {
+      clearQaDraft(projectId, spec.cardId, storageOverride)
+    }
     let stepState = qaStateByCardId.get(spec.cardId)
     if (!stepState) {
-      stepState = createInitialQaState(spec)
+      const savedDraft = isResponded ? null : loadQaDraft(projectId, spec.cardId, storageOverride)
+      stepState = createInitialQaState(spec, savedDraft)
       qaStateByCardId.set(spec.cardId, stepState)
     }
     const existing = decisionNodesByKey.get(key) || null
+    const handleDraftChange = (nextState) => {
+      saveQaDraft(getProjectId?.() || projectId, spec.cardId, nextState, storageOverride)
+      onQaDraftMutation?.({ projectId: getProjectId?.() || projectId, cardId: spec.cardId })
+    }
     const rerenderSelf = () => {
       const localChosen = localRespondedCards.get(spec.cardId) || ''
       const nowResponded = Boolean(isResponded || localChosen || spec.status !== 'open')
@@ -125,6 +138,7 @@ export function createDecisionRenderer({
         confirmedLabel: nowLabel,
         onSubmitPayload: handleQaSubmit,
         onRerender: rerenderSelf,
+        onDraftChange: handleDraftChange,
       })
     }
     const handleQaSubmit = (cardId, payload, nextConfirmed) => {
@@ -132,6 +146,8 @@ export function createDecisionRenderer({
       pendingCardSubmissions.add(cardId)
       return Promise.resolve(onRespondCard?.(cardId, payload))
         .then(() => {
+          clearQaDraft(getProjectId?.() || projectId, cardId, storageOverride)
+          onQaDraftMutation?.({ projectId: getProjectId?.() || projectId, cardId })
           localRespondedCards.set(cardId, nextConfirmed)
           stepState.submitting = false
           onLocalMutation?.()
@@ -144,6 +160,7 @@ export function createDecisionRenderer({
             confirmedLabel: nextConfirmed,
             onSubmitPayload: handleQaSubmit,
             onRerender: rerenderSelf,
+            onDraftChange: handleDraftChange,
           })
         })
         .finally(() => {
@@ -159,6 +176,7 @@ export function createDecisionRenderer({
       confirmedLabel,
       onSubmitPayload: handleQaSubmit,
       onRerender: rerenderSelf,
+      onDraftChange: handleDraftChange,
     })
     decisionNodesByKey.set(key, qaEl)
     return qaEl
@@ -176,6 +194,8 @@ export function createDecisionRenderer({
 
     const currentProjectId = getProjectId?.() || null
     const isDeliverableBundle = spec.cardType === 'deliverable_bundle'
+    const isConfirmChoice = Boolean(spec.confirmBeforeSubmit)
+    const selectedConfirmId = isConfirmChoice ? confirmSelectedByKey.get(key) || '' : ''
     const bundleFilesCount = Array.isArray(spec.bundleFiles) ? spec.bundleFiles.length : 0
     const desiredState = isResponded ? 'confirmed' : 'open'
     const headerLabel =
@@ -184,7 +204,7 @@ export function createDecisionRenderer({
       !spec.title.includes(spec.semanticHeader)
         ? `${spec.semanticHeader} · ${spec.title}`
         : spec.title
-    const stateSig = `${desiredState}:${confirmedLabel || ''}:${spec.items.length}:${headerLabel}:${isDeliverableBundle ? (isLatestBundle ? 'latest' : 'old') : ''}:${bundleFilesCount}:${currentProjectId || ''}`
+    const stateSig = `${desiredState}:${confirmedLabel || ''}:${spec.items.length}:${headerLabel}:${isDeliverableBundle ? (isLatestBundle ? 'latest' : 'old') : ''}:${bundleFilesCount}:${currentProjectId || ''}:${isConfirmChoice ? `confirm:${selectedConfirmId}` : 'instant'}`
     const existing = decisionNodesByKey.get(key)
     if (existing && existing.dataset.decisionSig === stateSig) {
       return existing
@@ -208,7 +228,8 @@ export function createDecisionRenderer({
       return wrap
     }
 
-    wrap.className = `v5-decision-strip${isDeliverableBundle ? (isLatestBundle ? ' is-latest-deliverable-bundle' : ' is-superseded-deliverable-bundle') : ''}`
+    wrap.className = `v5-decision-strip${isDeliverableBundle ? (isLatestBundle ? ' is-latest-deliverable-bundle' : ' is-superseded-deliverable-bundle') : ''}${isConfirmChoice ? ' is-confirm-mode' : ''}`
+    wrap.dataset.choiceSemantics = isConfirmChoice ? 'confirm' : 'instant'
     const eyebrow = createEl(doc, 'div', 'v5-dec-eyebrow')
     const titleGroup = createEl(doc, 'span', 'v5-dec-title-grp')
     titleGroup.appendChild(createEl(doc, 'span', 'v5-dec-title', headerLabel))
@@ -283,12 +304,52 @@ export function createDecisionRenderer({
       kids.push(delivBox)
     }
 
+    const executeItemChoice = (item) => {
+      if (spec.source === 'card' && spec.cardId) {
+        if (pendingCardSubmissions.has(spec.cardId)) return
+        pendingCardSubmissions.add(spec.cardId)
+        wrap.classList.add('is-submitting')
+        for (const b of wrap.querySelectorAll('button')) b.disabled = true
+        const payload = item.actionPayload || {
+          action: 'submit',
+          values: { selection: item.id },
+          comment: item.label,
+        }
+        Promise.resolve(onRespondCard?.(spec.cardId, payload))
+          .then(() => {
+            confirmSelectedByKey.delete(key)
+            localRespondedCards.set(spec.cardId, item.label)
+            onLocalMutation?.()
+            renderDecisionElement(seg, { isResponded: true, confirmedLabel: item.label })
+          })
+          .catch(() => {
+            wrap.classList.remove('is-submitting')
+            for (const b of wrap.querySelectorAll('button')) b.disabled = false
+          })
+          .finally(() => {
+            pendingCardSubmissions.delete(spec.cardId)
+          })
+      } else {
+        confirmSelectedByKey.delete(key)
+        localSelectedQuickOpts.set(key, item.label)
+        onLocalMutation?.()
+        renderDecisionElement(seg, { isResponded: true, confirmedLabel: item.label })
+        void onQuickOptionSelect?.(item.promptText || item.label)
+      }
+    }
+
     const listEl = createEl(doc, 'div', 'v5-dec-list')
     spec.items.forEach((item, idx) => {
-      const btn = createEl(doc, 'button', `v5-dec-item${item.lead ? ' is-lead' : ''}`)
+      const isSelected = isConfirmChoice && selectedConfirmId === item.id
+      const btn = createEl(
+        doc,
+        'button',
+        `v5-dec-item${item.lead && !isConfirmChoice ? ' is-lead' : ''}${isConfirmChoice ? ' is-confirm-choice' : ''}${isSelected ? ' is-selected' : ''}`,
+      )
       btn.type = 'button'
       btn.dataset.decisionOptionId = item.id
       if (spec.cardId) btn.dataset.cardId = spec.cardId
+      if (isConfirmChoice) btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false')
 
       const main = createEl(doc, 'span', 'v5-dec-item-main')
       const badge = createEl(doc, 'span', 'v5-dec-num', CIRCLED_NUMS[idx] || `${idx + 1}.`)
@@ -300,45 +361,52 @@ export function createDecisionRenderer({
       if (item.hint) {
         right.appendChild(createEl(doc, 'span', 'v5-dec-tag', item.hint))
       }
-      const arrow = createEl(doc, 'span', 'v5-dec-arrow', '→')
-      arrow.setAttribute('aria-hidden', 'true')
-      right.appendChild(arrow)
+      if (isConfirmChoice) {
+        const circle = createEl(
+          doc,
+          'span',
+          `v5-dec-circle${isSelected ? ' is-selected' : ''}`,
+          isSelected ? '✓' : '○',
+        )
+        circle.dataset.choiceIndicator = 'circle'
+        circle.setAttribute('aria-hidden', 'true')
+        right.appendChild(circle)
+      } else {
+        const arrow = createEl(doc, 'span', 'v5-dec-arrow', '→')
+        arrow.dataset.choiceIndicator = 'arrow'
+        arrow.setAttribute('aria-hidden', 'true')
+        right.appendChild(arrow)
+      }
 
       btn.append(main, right)
       btn.addEventListener('click', () => {
-        if (spec.source === 'card' && spec.cardId) {
-          if (pendingCardSubmissions.has(spec.cardId)) return
-          pendingCardSubmissions.add(spec.cardId)
-          wrap.classList.add('is-submitting')
-          for (const b of listEl.querySelectorAll('button')) b.disabled = true
-          const payload = item.actionPayload || {
-            action: 'submit',
-            values: { selection: item.id },
-            comment: item.label,
-          }
-          Promise.resolve(onRespondCard?.(spec.cardId, payload))
-            .then(() => {
-              localRespondedCards.set(spec.cardId, item.label)
-              onLocalMutation?.()
-              renderDecisionElement(seg, { isResponded: true, confirmedLabel: item.label })
-            })
-            .catch(() => {
-              wrap.classList.remove('is-submitting')
-              for (const b of listEl.querySelectorAll('button')) b.disabled = false
-            })
-            .finally(() => {
-              pendingCardSubmissions.delete(spec.cardId)
-            })
-        } else {
-          localSelectedQuickOpts.set(key, item.label)
-          onLocalMutation?.()
-          renderDecisionElement(seg, { isResponded: true, confirmedLabel: item.label })
-          void onQuickOptionSelect?.(item.promptText || item.label)
+        if (isConfirmChoice) {
+          confirmSelectedByKey.set(key, item.id)
+          renderDecisionElement(seg, { isResponded: false, confirmedLabel: '', isLatestBundle })
+          return
         }
+        executeItemChoice(item)
       })
       listEl.appendChild(btn)
     })
     kids.push(listEl)
+
+    if (isConfirmChoice) {
+      const confirmFooter = createEl(doc, 'div', 'v5-dec-confirm-footer')
+      const selectedItem = spec.items.find((it) => it.id === selectedConfirmId) || null
+      const confirmBtn = createEl(doc, 'button', 'v5-dec-confirm-btn', '确认提交')
+      confirmBtn.type = 'button'
+      confirmBtn.disabled = !selectedItem
+      confirmBtn.dataset.decisionAction = 'confirm-submit'
+      confirmBtn.addEventListener('click', () => {
+        const chosen = spec.items.find((it) => it.id === confirmSelectedByKey.get(key))
+        if (!chosen) return
+        executeItemChoice(chosen)
+      })
+      confirmFooter.appendChild(confirmBtn)
+      kids.push(confirmFooter)
+    }
+
     wrap.replaceChildren(...kids)
     decisionNodesByKey.set(key, wrap)
     return wrap
@@ -406,6 +474,7 @@ export function createDecisionRenderer({
     decisionNodesByKey.clear()
     qaStateByCardId.clear()
     igaStateByKey.clear()
+    confirmSelectedByKey.clear()
     seenOpenCardIds.clear()
     localRespondedCards.clear()
     localSelectedQuickOpts.clear()

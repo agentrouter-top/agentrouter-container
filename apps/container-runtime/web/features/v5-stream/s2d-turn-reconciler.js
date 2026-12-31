@@ -35,6 +35,7 @@ export function createTurnReconciler({
     onQuoteMessage = null,
     onCopyMessage = null,
     onOpenPreviewDrawer = null,
+    onOpenCitation = null,
     decisionRenderer,
     railRenderer,
     markBeforeDomMutation,
@@ -80,6 +81,7 @@ export function createTurnReconciler({
               onQuoteMessage,
               onCopyMessage,
               onOpenPreviewDrawer,
+              onOpenCitation,
             })
             userNodesByKey.set(seg.key, userEl)
           }
@@ -99,6 +101,7 @@ export function createTurnReconciler({
               onQuoteMessage,
               onCopyMessage,
               onOpenPreviewDrawer,
+              onOpenCitation,
             })
             agentNodesByKey.set(seg.key, ansEl)
           }

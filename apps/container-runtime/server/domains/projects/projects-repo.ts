@@ -18,12 +18,14 @@ import { archiveProject, unarchiveProject } from './repo/lifecycle.ts'
 import { ensureMainAssistant, promoteProjectToSpace } from './repo/main-and-promote.ts'
 import {
   getProjectOrThrow,
+  listCustomerPendingDecisions,
   listProjectsBySubject,
   listProjectsForAccess,
   listProjectsForBridge,
   updateProjectCollaborationMode,
   updateProjectTitle,
   type ListProjectsForBridgeOptions,
+  type PendingDecisionItem,
 } from './repo/queries-and-mutations.ts'
 import { computeSubjectProjectQuota } from './repo/quota-and-locks.ts'
 
@@ -47,6 +49,12 @@ export class ProjectsDomain {
 
   async listProjectsBySubject(subject: string): Promise<Project[]> {
     return listProjectsBySubject(this.ctx, subject)
+  }
+
+  async listCustomerPendingDecisions(
+    subject: string,
+  ): Promise<{ count: number; items: PendingDecisionItem[] }> {
+    return listCustomerPendingDecisions(this.ctx, subject)
   }
 
   async updateProjectTitle(
