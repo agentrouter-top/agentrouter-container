@@ -323,9 +323,12 @@ export function renderAccountPopoverInto(
     )
   }
 
+  const isV6SidebarAnchored = Boolean(
+    d.documentElement?.getAttribute?.('data-skin') === 'v6-white' && d.getElementById?.('v6-sidebar'),
+  )
   const popover = h('aside', {
     id: 'v5-acct-popover',
-    class: 'v5-acct-popover',
+    class: isV6SidebarAnchored ? 'v5-acct-popover is-v6-sidebar-anchored' : 'v5-acct-popover',
     role: 'dialog',
     'aria-label': '个人账号与额度概览',
     on: { click: (e) => e.stopPropagation?.() },

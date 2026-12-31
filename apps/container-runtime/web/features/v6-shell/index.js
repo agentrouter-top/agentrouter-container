@@ -1,11 +1,11 @@
 // AgentRouter V6 Desktop Chat-First Shell Orchestrator (`v6-shell/index.js`).
 // Composes swappable UI regions (`sidebar`, `sidebar-footer`, `topbar`, `space-view`,
-// `preview-drawer`, `popovers`, `vault-view`) with clean public APIs.
+// `preview-drawer`, `popovers`, `vault-view`, `nav-actions`) with clean public APIs.
 
-import { ensureMainAssistant } from '../../modules/api/projects-chat.js'
 import { setActiveSpace, state } from '../../modules/state.js'
 import { h, resolveDoc, resolveWin } from '../v5-shell/dom-utils.js'
 import { isV6SkinDocument } from './icons.js'
+import { createV6NavActions } from './nav-actions.js'
 import { createV6PopoversController } from './popovers.js'
 import { createV6PreviewDrawerController } from './preview-drawer.js'
 import { createV6SidebarController } from './sidebar.js'
@@ -24,103 +24,28 @@ export function createV6ShellController(ctx = {}, opts = {}) {
   const getStream = () => ctx.v5Stream || getWin()?.__v5Stream || null
   const getExtras = () => ctx.v5Extras || getWin()?.__v5Extras || null
 
-  let mounted = false, activeView = 'chat', vaultTab = 'files', sidebarCollapsed = false, mainFocus = false
+  let mounted = false, activeView = 'chat', vaultTab = 'files', sidebarCollapsed = false, mainFocus = false, busyAction = ''
   let mountsEl = null, sidebarMountEl = null, workspaceEl = null, headerMountEl = null
   let stageEl = null, spaceMountEl = null, vaultMountEl = null, vaultPrefsHostEl = null, modalPortalEl = null
   let sidebarCtrl = null, topbarCtrl = null, spaceViewCtrl = null, drawerCtrl = null, popoversCtrl = null, addonsCtrl = null
 
-  const focusInput = () => {
-    const el = getDoc()?.getElementById?.('v5-c3-input') || getDoc()?.getElementById?.('chat-input')
-    if (el && !el.disabled) el.focus?.()
-  }
-
-  async function startNewChat() {
-    popoversCtrl?.close?.()
-    activeView = 'chat'
-    mainFocus = false
-    if (!drawerCtrl?.isPinned?.()) drawerCtrl?.closePreviewDrawer?.()
-    const sh = getShell()
-    if (typeof sh?.startChatProject === 'function') await sh.startChatProject('新对话')
-    else await sh?.startZeroFileProject?.('新对话')
-    sync()
-    focusInput()
-  }
-
-  async function selectProject(projectId) {
-    if (!projectId) return
-    popoversCtrl?.close?.()
-    mainFocus = false
-    if (activeView === 'vault') activeView = 'chat'
-    if (ctx.openProject) await ctx.openProject(projectId)
-    else await getShell()?.switchRepoPreview?.(projectId)
-    sync()
-  }
-
-  async function selectMain() {
-    popoversCtrl?.close?.()
-    mainFocus = true
-    activeView = 'chat'
-    if (!drawerCtrl?.isPinned?.()) drawerCtrl?.closePreviewDrawer?.()
-    const ensureFn = opts.ensureMainFn || (typeof ctx.openProject === 'function' ? ensureMainAssistant : null)
-    if (typeof ensureFn === 'function') {
-      try {
-        const proj = (await ensureFn())?.project
-        if (proj?.id) {
-          state.projects = [proj, ...(state.projects || []).filter((p) => p && p.id !== proj.id)]
-          if (ctx.openProject) await ctx.openProject(proj.id)
-          else await getShell()?.switchRepoPreview?.(proj.id)
-          mainFocus = true
-        }
-      } catch { /* graceful fallback */ }
-    }
-    sync(); focusInput()
-  }
-
-  function openVault(tab = 'files') {
-    popoversCtrl?.close?.()
-    activeView = 'vault'
-    vaultTab = tab === 'preferences' ? 'preferences' : 'files'
-    setActiveSpace('personal')
-    void getShell()?.refreshReposAndPersonalSpace?.({ skipRepos: true, skipPersonal: false })?.then?.(sync)
-    sync()
-  }
-
-  function openProfile() {
-    popoversCtrl?.close?.()
-    const sh = getShell()
-    if (!sh) return
-    if (sh.topbarPopovers?.isAccountOpen?.()) { sh.closePopovers?.(); return }
-    sh.openAccountPopover?.()
-    getDoc()?.getElementById?.('v5-acct-popover')?.classList?.add?.('is-v6-sidebar-anchored')
-  }
-
-  async function sendFromSpace(text) {
-    const clean = String(text || '').trim()
-    if (!clean) return
-    activeView = 'chat'
-    sync()
-    const st = getStream()
-    if (st?.handleComposerSubmit) await st.handleComposerSubmit(clean)
-    else await ctx.handleSendTextMessage?.(clean)
-    sync()
-  }
-
-  function uploadToSpace() {
-    const d = getDoc()
-    if (!d) return
-    const input = h('input', {
-      type: 'file', multiple: true, class: 'v5-sr-only',
-      on: {
-        change: (e) => {
-          const picked = Array.from(e.target?.files || [])
-          input.remove?.()
-          if (picked.length) void ctx.handleUploadProjectFiles?.(picked)?.then?.(sync)
-        },
-      },
-    }, [], d)
-    d.body?.appendChild?.(input)
-    input.click?.()
-  }
+  const navActions = createV6NavActions({
+    ctx,
+    opts,
+    getDoc,
+    getShell,
+    getStream,
+    getDrawer: () => drawerCtrl,
+    getPopovers: () => popoversCtrl,
+    getViewState: () => ({ activeView, vaultTab, mainFocus, busyAction }),
+    setViewState: (patch) => {
+      if (patch.activeView !== undefined) activeView = patch.activeView
+      if (patch.vaultTab !== undefined) vaultTab = patch.vaultTab
+      if (patch.mainFocus !== undefined) mainFocus = patch.mainFocus
+      if (patch.busyAction !== undefined) busyAction = patch.busyAction
+    },
+    onSync: () => sync(),
+  })
 
   function ensureLayout() {
     const d = getDoc()
@@ -146,26 +71,33 @@ export function createV6ShellController(ctx = {}, opts = {}) {
 
     sidebarCtrl = createV6SidebarController({
       mountEl: sidebarMountEl, doc: opts.doc,
-      onHome: () => { if (state.definition?.canvasPolicy?.storefrontEnabled !== false) void ctx.returnToStorefrontLayer?.() },
-      onNew: startNewChat, onMain: selectMain, onProj: selectProject,
-      onProfile: openProfile,
+      onHome: navActions.onHome,
+      onNew: navActions.startNewChat,
+      onNewSpace: navActions.startNewSpace,
+      onMain: navActions.selectMain,
+      onProj: navActions.selectProject,
+      onProfile: navActions.openProfile,
     })
 
     topbarCtrl = createV6TopbarController({
       mountEl: headerMountEl, doc: opts.doc,
       onToggleSide: () => toggleSidebar(),
       onView: setActiveView,
-      onPending: (a) => { if (popoversCtrl?.getOpenType?.() === 'pending') { popoversCtrl.close(); return } void addonsCtrl?.refreshPendingDecisions?.(); popoversCtrl?.open?.('pending', a) },
+      onPending: (a) => {
+        if (popoversCtrl?.getOpenType?.() === 'pending') { popoversCtrl.close(); return }
+        void addonsCtrl?.refreshPendingDecisions?.()
+        popoversCtrl?.open?.('pending', a)
+      },
       onReload: () => ctx.reloadPreservingWorkspaceState?.(),
     })
 
     spaceViewCtrl = createV6SpaceViewController({
       mountEl: spaceMountEl, doc: opts.doc, ctx, devopsFetchFn: opts.devopsFetchFn || null,
-      onVault: () => openVault('files'),
+      onVault: () => navActions.openVault('files'),
       onFile: (file, mode) => drawerCtrl?.openPreviewDrawer?.({
         file, source: 'space', mode: mode === 'compare' ? 'compare' : 'read', tab: mode === 'history' ? 'history' : 'current',
       }),
-      onSend: sendFromSpace, onUpload: uploadToSpace,
+      onSend: navActions.sendFromSpace, onUpload: navActions.uploadToSpace,
     })
 
     drawerCtrl = createV6PreviewDrawerController({
@@ -178,7 +110,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     addonsCtrl = createV6StageAddons({
       mountsEl, stageEl, doc: opts.doc, win: opts.win, ctx, opts,
       getActiveView: () => activeView,
-      onSelectProject: selectProject, onSetChatView: () => setActiveView('chat'),
+      onSelectProject: navActions.selectProject, onSetChatView: () => setActiveView('chat'),
       onSync: () => { sync(); opts.onStateSync?.() },
     })
     addonsCtrl.mount()
@@ -239,7 +171,7 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     spaceMountEl?.classList?.toggle?.('hidden', activeView !== 'space')
     vaultMountEl?.classList?.toggle?.('hidden', activeView !== 'vault')
 
-    sidebarCtrl?.render?.({ activeView, mainFocus })
+    sidebarCtrl?.render?.({ activeView, mainFocus, busyAction })
     topbarCtrl?.render?.({ activeView, mainFocus, sidebarCollapsed, drawerOpen: Boolean(drawerCtrl?.isOpen?.()) })
     popoversCtrl?.refresh?.('pending')
     if (activeView === 'space') spaceViewCtrl?.render?.()
@@ -298,7 +230,12 @@ export function createV6ShellController(ctx = {}, opts = {}) {
     getPersonalizationOpen: () => Boolean(addonsCtrl?.getPersonalizationOpen?.()),
     getChatDropIntake: () => addonsCtrl?.getChatDropIntake?.() || null,
     refreshPendingDecisions: (o) => addonsCtrl?.refreshPendingDecisions?.(o),
-    registerSpaceRenderer, unregisterSpaceRenderer, openVault, startNewChat, selectProject,
+    registerSpaceRenderer, unregisterSpaceRenderer,
+    openVault: navActions.openVault,
+    startNewChat: navActions.startNewChat,
+    startNewSpace: navActions.startNewSpace,
+    selectProject: navActions.selectProject,
+    selectMain: navActions.selectMain,
   }
 
   if (getWin() && opts.exposeGlobal !== false) getWin().__v6Shell = controller

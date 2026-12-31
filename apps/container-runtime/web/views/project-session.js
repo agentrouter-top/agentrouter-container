@@ -81,8 +81,11 @@ export function shouldTriggerMetaRefreshForEvent(evt) {
 export function createProjectSession(ctx) {
   let fallbackPollTimer = null
   let fallbackPollInFlight = false
+  let openProjectSeq = 0
   let previewSwitchSeq = 0
   let personalSpaceSwitchSeq = 0
+  let loadedProjectId = null
+  let loadedProjectObj = null
   let sseCountdownTimer = null
   let sseWasDisconnected = false
   let metaRefreshDebounceTimer = null
@@ -96,6 +99,83 @@ export function createProjectSession(ctx) {
   let catchupNeedsSyncEvents = false
   let catchupFileUpdatedPayloads = []
   const lastKnownProjectSnapshots = new Map()
+  const PROJECT_DETAIL_CACHE_MAX = 12
+  const projectDetailCache = new Map()
+
+  const getCacheOwnerSubject = () => String(state.me?.subject || '')
+
+  function getCachedProjectSnapshot(projectId) {
+    if (!projectId) return null
+    const snap = projectDetailCache.get(projectId)
+    if (!snap) return null
+    if (snap.ownerSubject !== getCacheOwnerSubject()) {
+      projectDetailCache.delete(projectId)
+      return null
+    }
+    projectDetailCache.delete(projectId)
+    projectDetailCache.set(projectId, snap)
+    return snap
+  }
+
+  function saveProjectSnapshot(projectId, snap) {
+    if (!projectId || !snap?.project?.id) return
+    const existing = projectDetailCache.get(projectId)
+    const entry = {
+      ownerSubject: getCacheOwnerSubject(),
+      project: snap.project,
+      files: Array.isArray(snap.files) ? [...snap.files] : [],
+      folders: Array.isArray(snap.folders) ? [...snap.folders] : existing?.folders,
+      externalRefs: Array.isArray(snap.externalRefs) ? [...snap.externalRefs] : existing?.externalRefs,
+      trashCount: snap.trashCount !== undefined ? snap.trashCount : existing?.trashCount,
+      artifacts: Array.isArray(snap.artifacts) ? [...snap.artifacts] : existing?.artifacts,
+      artifactCounts: snap.artifactCounts !== undefined ? snap.artifactCounts : existing?.artifactCounts,
+      artifactConfig: snap.artifactConfig !== undefined ? snap.artifactConfig : existing?.artifactConfig,
+      annotations: Array.isArray(snap.annotations) ? [...snap.annotations] : [],
+      events: Array.isArray(snap.events) ? [...snap.events] : [],
+      lastEventSeq: Number.isFinite(Number(snap.lastEventSeq)) ? Number(snap.lastEventSeq) : 0,
+      hasOlderEvents: Boolean(snap.hasOlderEvents),
+      oldestLoadedSeq: snap.oldestLoadedSeq ?? null,
+      masterDoc: snap.masterDoc !== undefined ? snap.masterDoc : existing?.masterDoc,
+      readme: snap.readme !== undefined ? snap.readme : existing?.readme,
+      savedAt: Date.now(),
+    }
+    projectDetailCache.delete(projectId)
+    projectDetailCache.set(projectId, entry)
+    while (projectDetailCache.size > PROJECT_DETAIL_CACHE_MAX) {
+      const oldestKey = projectDetailCache.keys().next().value
+      if (oldestKey === undefined) break
+      projectDetailCache.delete(oldestKey)
+    }
+  }
+
+  function captureCurrentProjectSnapshot(nextProjectId = null) {
+    const pid = loadedProjectId
+    if (!pid || pid === nextProjectId || state.projectSwitchingId === pid) return
+    const proj =
+      (loadedProjectObj && loadedProjectObj.id === pid ? loadedProjectObj : null) ||
+      (state.activeProject && state.activeProject.id === pid ? state.activeProject : null) ||
+      (state.projects || []).find((p) => p?.id === pid) ||
+      null
+    if (!proj) return
+    const samePreview = !state.previewProjectId || state.previewProjectId === pid
+    saveProjectSnapshot(pid, {
+      project: { ...proj, studioStatus: state.studioStatus ?? proj.studioStatus, usageSummary: state.usageSummary ?? proj.usageSummary },
+      files: state.activeFiles,
+      folders: samePreview ? state.previewFolders : undefined,
+      externalRefs: samePreview ? state.previewExternalRefs : undefined,
+      trashCount: samePreview ? state.previewTrashCount : undefined,
+      artifacts: samePreview ? state.previewArtifacts : undefined,
+      artifactCounts: samePreview ? state.previewArtifactCounts : undefined,
+      artifactConfig: samePreview ? state.previewArtifactConfig : undefined,
+      annotations: state.annotations,
+      events: state.events,
+      lastEventSeq: state.lastSeq,
+      hasOlderEvents: state.hasOlderEvents,
+      oldestLoadedSeq: state.oldestLoadedSeq,
+      masterDoc: samePreview ? state.previewMasterDoc : undefined,
+      readme: samePreview && state.activeReadme?.projectId === pid ? state.activeReadme : undefined,
+    })
+  }
 
   function resetCatchupState({ clearFlag = true } = {}) {
     catchupHadSubstantiveEvent = false
@@ -855,6 +935,14 @@ export function createProjectSession(ctx) {
     }
     state.lastSeq = Math.max(state.lastSeq, evt.seq)
     state.closeSse?.updateCursor?.(state.lastSeq)
+    if (loadedProjectId && loadedProjectId === state.activeProjectId) {
+      const cached = projectDetailCache.get(loadedProjectId)
+      if (cached && cached.ownerSubject === getCacheOwnerSubject()) {
+        cached.events = [...state.events]
+        cached.lastEventSeq = state.lastSeq
+        cached.savedAt = Date.now()
+      }
+    }
 
     const kind = evt.payload?.kind
     const hydrated = hydrateV5EventIntoState(evt)
@@ -1249,47 +1337,13 @@ export function createProjectSession(ctx) {
     ensureFallbackPolling()
   }
 
-  async function openProject(projectId, openOpts = {}) {
-    if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
-      await ctx.workspaceCanvas.flushUnsavedDraft()
-    }
-    ctx.cancelInlineProjectRename()
-    cancelPendingSessionCoalescers()
-    state.closeSse?.()
-    state.closeSse = null
-    stopActiveVoicePlayback()
-
-    state.activeProjectId = projectId
-    state.chatProjectId = projectId
-    state.previewProjectId = projectId
-    state.previewLimitError = null
-    ctx.seenTimelineProjectId = null
-    ctx.seenTimelineEventKeys.clear()
-    rememberActiveProjectId(projectId)
-    state.composerPendingFiles = []
-    ctx.clearComposerQuote()
-    ctx.renderComposerAttachments()
-    ctx.showBanner('')
-
-    const prefetched = openOpts?.prefetched || null
-    const hasPrefetchedDetail = Boolean(prefetched?.detail?.project?.id === projectId)
-    const [detail, masterDoc, readme] = hasPrefetchedDetail
-      ? [
-          prefetched.detail,
-          prefetched.masterDoc && prefetched.masterDoc.available === true
-            ? prefetched.masterDoc
-            : { available: false },
-          prefetched.readme && typeof prefetched.readme.markdown === 'string'
-            ? prefetched.readme
-            : null,
-        ]
-      : await Promise.all([
-          api.getProjectDetail(projectId),
-          safeFetchMasterDoc(projectId),
-          safeFetchProjectReadme(projectId),
-        ])
+  function applyProjectDetailToState(detail, { masterDoc = null, readme = null } = {}) {
+    const proj = detail.project
+    const pid = proj?.id || state.activeProjectId
+    loadedProjectId = pid || null
+    loadedProjectObj = proj || null
     syncChatAndPreviewProject({
-      project: detail.project,
+      project: proj,
       files: detail.files || [],
       folders: Array.isArray(detail.folders) ? detail.folders : undefined,
       externalRefs: Array.isArray(detail.externalRefs) ? detail.externalRefs : undefined,
@@ -1303,9 +1357,9 @@ export function createProjectSession(ctx) {
       state.previewArtifactCounts = detail.artifactCounts || null
       state.previewArtifactConfig = detail.artifactConfig || null
     }
-    state.activeReadme = readme
-    state.events = detail.events || []
-    const detailLastEventSeq = Number(detail.lastEventSeq ?? detail.project?.lastEventSeq ?? 0)
+    state.activeReadme = readme && typeof readme.markdown === 'string' ? readme : null
+    state.events = Array.isArray(detail.events) ? [...detail.events] : []
+    const detailLastEventSeq = Number(detail.lastEventSeq ?? proj?.lastEventSeq ?? 0)
     const maxLoadedSeq = state.events.reduce((max, e) => Math.max(max, Number(e?.seq) || 0), 0)
     state.lastSeq = Math.max(
       Number.isFinite(detailLastEventSeq) ? detailLastEventSeq : 0,
@@ -1319,15 +1373,15 @@ export function createProjectSession(ctx) {
           ? state.events[0].seq
           : null
     state.sseCatchingUp = false
-    state.studioStatus = detail.project?.studioStatus || null
-    state.usageSummary = detail.project?.usageSummary || null
+    state.studioStatus = proj?.studioStatus || null
+    state.usageSummary = proj?.usageSummary || null
     hydrateV5EventsBatch(state.events, state.studioStatus)
     state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, false, state.activeProject)
     state.coordinatorReceiptState = null
     state.liveOpsExpanded = false
     ctx.teamBoardKit?.reset?.()
 
-    ctx.workspaceCanvas?.setProjectContext({
+    ctx.workspaceCanvas?.setProjectContext?.({
       definition: state.definition,
       project: state.previewProject,
       chatProjectId: state.chatProjectId,
@@ -1339,24 +1393,27 @@ export function createProjectSession(ctx) {
       annotationPresets: state.definition?.annotationPresets,
       masterDoc: state.previewMasterDoc || { available: false },
     })
+  }
 
+  function renderOpenedWorkroom(projectId, detail, openOpts = {}) {
     if (openOpts?.suspendAutoCanvasLoad) {
       ctx.v5Integration?.setSuspendAutoCanvasLoad?.(true)
     }
-    ctx.enterWorkroomLayer()
-    ctx.setViewMode('workroom')
-    ctx.syncBrowserUrl({ layer: 'workroom', viewMode: 'workroom', projectId })
-    ctx.renderWorkroomChrome()
-    ctx.renderComposerStagedBar()
-    ctx.renderTimeline()
-    ctx.refreshAccountAndProjectDrawers()
+    ctx.enterWorkroomLayer?.()
+    ctx.setViewMode?.('workroom')
+    ctx.syncBrowserUrl?.({ layer: 'workroom', viewMode: 'workroom', projectId })
+    ctx.renderWorkroomChrome?.()
+    ctx.renderComposerStagedBar?.()
+    ctx.renderTimeline?.()
+    ctx.refreshAccountAndProjectDrawers?.()
+    ctx.v5Integration?.sync?.()
     connectWorkroomSse(projectId)
 
     // On desktop (legacy V4 / non-V5 recipes only), auto-open linked Master Doc or latest deliverable
-    if (!isV5ShellActiveNow() && window.innerWidth >= 1024 && !ctx.workspaceCanvas?.isOpen()) {
+    if (!isV5ShellActiveNow() && typeof window !== 'undefined' && window.innerWidth >= 1024 && !ctx.workspaceCanvas?.isOpen?.()) {
       const starterFileId = detail.project?.intakeData?.starterTemplateFileId
       const defaultTarget =
-        ctx.workspaceCanvas?.getDefaultOpenFile() ||
+        ctx.workspaceCanvas?.getDefaultOpenFile?.() ||
         (starterFileId ? state.activeFiles.find((f) => f.id === starterFileId) : null)
       const primaryFilenames = state.definition?.canvasPolicy?.primaryArtifactFilenames || []
       const autoOpenPlugin =
@@ -1371,7 +1428,7 @@ export function createProjectSession(ctx) {
           primaryFilenames.includes(defaultTarget.filename) ||
           (autoOpenPlugin && (defaultTarget.area === 'inputs' || defaultTarget.isVirtualOpsCanvas)))
       ) {
-        void ctx.openFileInWorkspaceCanvas(defaultTarget)
+        void ctx.openFileInWorkspaceCanvas?.(defaultTarget)
       } else if (
         state.definition?.canvasPluginId !== 'ops-canvas' &&
         countVisibleProjectFiles(state.activeFiles) > 0
@@ -1381,6 +1438,219 @@ export function createProjectSession(ctx) {
         ctx.renderCanvasProjectTabs?.()
       }
     }
+  }
+
+  function lazyHydrateMasterDocAndReadme(projectId, seq, { skipMasterDoc = false, skipReadme = false } = {}) {
+    if (!projectId || (skipMasterDoc && skipReadme)) return
+    void Promise.all([
+      skipMasterDoc ? Promise.resolve(undefined) : safeFetchMasterDoc(projectId),
+      skipReadme ? Promise.resolve(undefined) : safeFetchProjectReadme(projectId),
+    ]).then(([masterDoc, readme]) => {
+      if (seq !== openProjectSeq || getPreviewProjectId() !== projectId) return
+      let changed = false
+      if (masterDoc !== undefined) {
+        const nextMaster = masterDoc?.available ? masterDoc : null
+        if (state.previewMasterDoc?.docId !== nextMaster?.docId || state.previewMasterDoc?.version !== nextMaster?.version || Boolean(state.previewMasterDoc) !== Boolean(nextMaster)) {
+          state.previewMasterDoc = nextMaster
+          changed = true
+        }
+      }
+      if (readme !== undefined) {
+        const nextReadme = readme && typeof readme.markdown === 'string' ? readme : null
+        if (state.activeReadme?.version !== nextReadme?.version || state.activeReadme?.markdown !== nextReadme?.markdown) {
+          state.activeReadme = nextReadme
+          changed = true
+        }
+      }
+      const cached = projectDetailCache.get(projectId)
+      if (cached && cached.ownerSubject === getCacheOwnerSubject()) {
+        if (masterDoc !== undefined) cached.masterDoc = masterDoc?.available ? masterDoc : null
+        if (readme !== undefined) cached.readme = readme && typeof readme.markdown === 'string' ? readme : null
+      }
+      if (changed) {
+        ctx.workspaceCanvas?.setProjectContext?.({
+          definition: state.definition,
+          project: state.previewProject,
+          chatProjectId: state.chatProjectId,
+          isExplicitOperator: Boolean(state.me?.isExplicitOperator),
+          files: state.previewFiles,
+          events: state.events,
+          sharedSpaces: state.sharedSpaces,
+          annotations: state.previewAnnotations,
+          annotationPresets: state.definition?.annotationPresets,
+          masterDoc: state.previewMasterDoc || { available: false },
+        })
+        ctx.v5Integration?.sync?.()
+      }
+    }).catch(() => {})
+  }
+
+  function refreshCachedProjectInBackground(projectId, seq) {
+    void api.getProjectDetail(projectId).then((detail) => {
+      if (seq !== openProjectSeq || getChatProjectId() !== projectId || !detail?.project) return
+      const freshEvents = Array.isArray(detail.events) ? detail.events : []
+      const mergedBySeq = new Map()
+      for (const evt of freshEvents) {
+        if (evt && typeof evt.seq === 'number') mergedBySeq.set(evt.seq, evt)
+      }
+      for (const evt of state.events || []) {
+        if (evt && typeof evt.seq === 'number' && !mergedBySeq.has(evt.seq)) {
+          mergedBySeq.set(evt.seq, evt)
+        }
+      }
+      const mergedEvents = [...mergedBySeq.values()].sort((a, b) => a.seq - b.seq)
+      loadedProjectId = projectId
+      loadedProjectObj = detail.project
+      state.chatProject = detail.project
+      state.activeProject = detail.project
+      state.activeFiles = detail.files || []
+      if (Array.isArray(detail.annotations)) state.annotations = detail.annotations
+      if (!isPreviewDetachedFromChat()) {
+        state.previewProject = detail.project
+        state.previewFiles = state.activeFiles
+        state.previewAnnotations = state.annotations
+        if (Array.isArray(detail.folders)) state.previewFolders = detail.folders
+        if (Array.isArray(detail.externalRefs)) state.previewExternalRefs = detail.externalRefs
+        if (detail.trashCount !== undefined) state.previewTrashCount = Math.max(0, Number(detail.trashCount) || 0)
+        if (Array.isArray(detail.artifacts)) {
+          state.previewArtifacts = detail.artifacts
+          state.previewArtifactCounts = detail.artifactCounts || null
+          state.previewArtifactConfig = detail.artifactConfig || null
+        }
+      }
+      state.events = mergedEvents
+      const detailLastEventSeq = Number(detail.lastEventSeq ?? detail.project?.lastEventSeq ?? 0)
+      const maxSeq = mergedEvents.reduce((m, e) => Math.max(m, Number(e?.seq) || 0), 0)
+      state.lastSeq = Math.max(state.lastSeq, Number.isFinite(detailLastEventSeq) ? detailLastEventSeq : 0, maxSeq)
+      state.closeSse?.updateCursor?.(state.lastSeq)
+      state.hasOlderEvents = Boolean(detail.hasOlderEvents)
+      state.oldestLoadedSeq =
+        typeof detail.oldestLoadedSeq === 'number' && Number.isFinite(detail.oldestLoadedSeq)
+          ? detail.oldestLoadedSeq
+          : mergedEvents.length > 0 && typeof mergedEvents[0]?.seq === 'number'
+            ? mergedEvents[0].seq
+            : null
+      state.studioStatus = detail.project?.studioStatus || null
+      state.usageSummary = detail.project?.usageSummary || null
+      hydrateV5EventsBatch(state.events, state.studioStatus)
+      state.awaitingFrontdesk = computeFrontdeskWaiting(state.events, ctx.sendingMessage, state.activeProject)
+      if (!state.awaitingFrontdesk) state.coordinatorReceiptState = null
+      saveProjectSnapshot(projectId, {
+        ...detail,
+        events: state.events,
+        lastEventSeq: state.lastSeq,
+        oldestLoadedSeq: state.oldestLoadedSeq,
+      })
+      ctx.renderWorkroomChrome?.()
+      ctx.renderTimeline?.()
+      ctx.v5Integration?.sync?.()
+    }).catch(() => {})
+  }
+
+  async function openProject(projectId, openOpts = {}) {
+    const seq = ++openProjectSeq
+    if (ctx.workspaceCanvas?.hasUnsavedChanges?.()) {
+      await ctx.workspaceCanvas.flushUnsavedDraft()
+      if (seq !== openProjectSeq) return false
+    }
+    captureCurrentProjectSnapshot(projectId)
+    ctx.cancelInlineProjectRename?.()
+    cancelPendingSessionCoalescers()
+    state.closeSse?.()
+    state.closeSse = null
+    stopActiveVoicePlayback()
+
+    state.activeProjectId = projectId
+    state.chatProjectId = projectId
+    state.previewProjectId = projectId
+    state.previewLimitError = null
+    ctx.seenTimelineProjectId = null
+    ctx.seenTimelineEventKeys?.clear?.()
+    rememberActiveProjectId(projectId)
+    state.composerPendingFiles = []
+    ctx.clearComposerQuote?.()
+    ctx.renderComposerAttachments?.()
+    ctx.showBanner?.('')
+
+    const prefetched = openOpts?.prefetched || null
+    const hasPrefetchedDetail = Boolean(prefetched?.detail?.project?.id === projectId)
+    if (hasPrefetchedDetail) {
+      state.projectSwitchingId = null
+      const masterDoc = prefetched.masterDoc?.available === true ? prefetched.masterDoc : null
+      const readme = typeof prefetched.readme?.markdown === 'string' ? prefetched.readme : null
+      applyProjectDetailToState(prefetched.detail, { masterDoc, readme })
+      saveProjectSnapshot(projectId, {
+        ...prefetched.detail,
+        masterDoc: 'masterDoc' in prefetched ? masterDoc : undefined,
+        readme: 'readme' in prefetched ? readme : undefined,
+      })
+      renderOpenedWorkroom(projectId, prefetched.detail, openOpts)
+      lazyHydrateMasterDocAndReadme(projectId, seq, {
+        skipMasterDoc: 'masterDoc' in prefetched,
+        skipReadme: 'readme' in prefetched,
+      })
+      return true
+    }
+
+    const cachedSnap = openOpts?.skipCache ? null : getCachedProjectSnapshot(projectId)
+    if (cachedSnap) {
+      state.projectSwitchingId = null
+      applyProjectDetailToState(cachedSnap, {
+        masterDoc: cachedSnap.masterDoc || null,
+        readme: cachedSnap.readme || null,
+      })
+      renderOpenedWorkroom(projectId, cachedSnap, openOpts)
+      refreshCachedProjectInBackground(projectId, seq)
+      lazyHydrateMasterDocAndReadme(projectId, seq, {
+        skipMasterDoc: cachedSnap.masterDoc !== undefined,
+        skipReadme: cachedSnap.readme !== undefined,
+      })
+      return true
+    }
+
+    // Uncached project: paint instant inline loading placeholder inside centered stream before awaiting detail!
+    const knownProj = (state.projects || []).find((p) => p?.id === projectId) || { id: projectId, title: '' }
+    state.projectSwitchingId = projectId
+    syncChatAndPreviewProject({ project: knownProj, files: [], annotations: [], masterDoc: null })
+    setActiveSpace('repo')
+    state.activeReadme = null
+    state.events = []
+    state.lastSeq = 0
+    state.hasOlderEvents = false
+    state.oldestLoadedSeq = null
+    state.sseCatchingUp = false
+    state.studioStatus = knownProj?.studioStatus || null
+    state.usageSummary = knownProj?.usageSummary || null
+    hydrateV5EventsBatch([], state.studioStatus)
+    state.awaitingFrontdesk = false
+    state.coordinatorReceiptState = null
+    ctx.enterWorkroomLayer?.()
+    ctx.setViewMode?.('workroom')
+    ctx.syncBrowserUrl?.({ layer: 'workroom', viewMode: 'workroom', projectId })
+    ctx.v5Integration?.sync?.()
+
+    let detail
+    try {
+      detail = await api.getProjectDetail(projectId)
+    } catch (err) {
+      if (seq === openProjectSeq) {
+        state.projectSwitchingId = null
+        ctx.v5Integration?.sync?.()
+      }
+      throw err
+    }
+    if (seq !== openProjectSeq) return false
+
+    state.projectSwitchingId = null
+    applyProjectDetailToState(detail, { masterDoc: null, readme: null })
+    saveProjectSnapshot(projectId, {
+      ...detail,
+      lastEventSeq: state.lastSeq,
+      oldestLoadedSeq: state.oldestLoadedSeq,
+    })
+    renderOpenedWorkroom(projectId, detail, openOpts)
+    lazyHydrateMasterDocAndReadme(projectId, seq)
+    return true
   }
 
   async function executeRefreshActiveProjectMeta({
@@ -1478,6 +1748,17 @@ export function createProjectSession(ctx) {
     }
 
     ctx.renderWorkroomChrome()
+    loadedProjectId = chatPid
+    loadedProjectObj = detail.project
+    saveProjectSnapshot(chatPid, {
+      ...detail,
+      files: state.activeFiles,
+      annotations: state.annotations,
+      events: state.events,
+      lastEventSeq: state.lastSeq,
+      hasOlderEvents: state.hasOlderEvents,
+      oldestLoadedSeq: state.oldestLoadedSeq,
+    })
     const notifiedFileIds = new Set()
     for (const fp of updatedFilePayloads) {
       const key = `${fp?.fileId || ''}:${fp?.version || ''}`
@@ -1619,6 +1900,7 @@ export function createProjectSession(ctx) {
     applyIncomingProjectEvent,
     connectWorkroomSse,
     openProject,
+    clearProjectDetailCache: () => { projectDetailCache.clear(); loadedProjectId = null; loadedProjectObj = null },
     refreshActiveProjectMeta,
     handleRespondCard,
     handleDevSimulatedCheckout,

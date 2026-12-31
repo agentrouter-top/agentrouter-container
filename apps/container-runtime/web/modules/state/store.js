@@ -40,6 +40,7 @@ export const state = {
   previewUpdatedProjectIds: {}, // { [projectId]: timestampMs }
   previewLimitError: null, // { activeCount, archivedCount, maxActiveProjects, message } | null
   activeProjectId: null,
+  projectSwitchingId: null,
   activeProject: null,
   activeFiles: [],
   sharedSpaces: { studioFiles: [], customerFiles: [] },

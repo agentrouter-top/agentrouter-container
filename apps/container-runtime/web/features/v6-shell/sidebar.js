@@ -12,7 +12,7 @@ export function partitionSidebarProjects(projects = [], activeProjectId = '') {
   const branches = []
   for (const p of active) {
     const isBranch = p?.kind === 'chat' || String(p?.intakeData?.threadKind || '') === 'branch' ||
-      (p?.intakeData?.entry === 'zero_file' && !Number(p?.fileCount || 0) && !p?.hasReadme && active.length > 1)
+      (p?.kind !== 'space' && p?.intakeData?.entry === 'zero_file' && !Number(p?.fileCount || 0) && !p?.hasReadme && active.length > 1)
     ;(isBranch ? branches : spaces).push(p)
   }
   if (!spaces.length && branches.length) {
@@ -26,7 +26,10 @@ const isRunning = (p, cid) => Boolean(p?.id && (
   (p.id === cid && (state.studioStatus?.state === 'running' || state.awaitingFrontdesk || (state.backgroundTasks || []).some((t) => t?.state === 'running')))
 ))
 
-export function createV6SidebarController({ mountEl = null, doc = null, onHome = null, onNew = null, onMain = null, onProj = null, onProfile = null } = {}) {
+export function createV6SidebarController({
+  mountEl = null, doc = null,
+  onHome = null, onNew = null, onNewSpace = null, onMain = null, onProj = null, onProfile = null,
+} = {}) {
   const getDoc = () => resolveDoc(doc)
   let footerCtrl = null
   let navEl = null
@@ -46,7 +49,7 @@ export function createV6SidebarController({ mountEl = null, doc = null, onHome =
     return true
   }
 
-  function render({ activeView = 'chat', mainFocus = false, force = false } = {}) {
+  function render({ activeView = 'chat', mainFocus = false, busyAction = '', force = false } = {}) {
     const d = getDoc()
     if (!d || !ensureStructure()) return false
     const brand = resolveV6BrandTitle(state.definition)
@@ -60,7 +63,7 @@ export function createV6SidebarController({ mountEl = null, doc = null, onHome =
       lastSig = sig
       clearEl(brandEl)
       brandEl.append(
-        v6Btn({ id: 'v6-sidebar-brand', class: 'v6-brand', on: { click: onHome } }, [
+        v6Btn({ id: 'v6-sidebar-brand', class: 'v6-brand', on: { click: () => void onHome?.() } }, [
           createV6BrandMarkSvg('v6-brand-mark', d), h('span', { class: 'v6-brand-name', text: brand }, [], d),
         ], d),
         v6Btn({ id: 'v6-btn-new-chat', class: 'v6-icon-btn v6-new-chat-btn', 'aria-label': '新对话', title: '新对话', on: { click: () => void onNew?.() } }, [
@@ -79,20 +82,31 @@ export function createV6SidebarController({ mountEl = null, doc = null, onHome =
         ], d)
       }
       navEl.append(
-        v6Btn({ id: 'v6-nav-main-assistant', class: `v6-nav-row${activeId === '__main__' || (!cid && activeView !== 'vault') ? ' is-active' : ''}`, on: { click: onMain } }, [
+        v6Btn({ id: 'v6-nav-main-assistant', class: `v6-nav-row${activeId === '__main__' || (!cid && activeView !== 'vault') ? ' is-active' : ''}`, on: { click: () => void onMain?.() } }, [
           createV6AssistantBadge(d), h('span', { class: 'v6-nav-label', text: '主助理' }, [], d),
         ], d),
         h('div', { class: 'v6-nav-section-head' }, [
           sec('空间'),
           v6Btn({
             id: 'v6-btn-new-space', class: 'v6-icon-btn v6-nav-section-add', 'aria-label': '新建空间', title: '新建空间',
-            on: { click: () => void onNew?.() },
+            on: { click: () => void (onNewSpace || onNew)?.() },
           }, [createV6Icon('plus', 17, '', d)], d),
         ], d),
         ...spaces.map((p) => row(p, 'folder', 'spaceProjectId', '未命名空间')),
         ...(branches.length ? [sec('支线对话'), ...branches.map((p) => row(p, 'chat', 'branchProjectId', '新对话'))] : []),
       )
     }
+
+    const applyBusy = (id, busy) => {
+      const btn = d.getElementById?.(id)
+      if (!btn) return
+      btn.classList?.toggle?.('is-busy', busy)
+      if (busy) btn.setAttribute?.('aria-busy', 'true')
+      else btn.removeAttribute?.('aria-busy')
+    }
+    applyBusy('v6-btn-new-chat', busyAction === 'new-chat')
+    applyBusy('v6-btn-new-space', busyAction === 'new-space')
+    applyBusy('v6-nav-main-assistant', busyAction === 'main')
 
     footerCtrl?.render({ force })
     return true

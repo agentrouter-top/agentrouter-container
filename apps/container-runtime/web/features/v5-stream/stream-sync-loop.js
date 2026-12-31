@@ -86,6 +86,7 @@ export function createStreamSyncLoop({
     const isMainAssistant = !pid || activeProj?.kind === 'main'
     const projectTitle = isMainAssistant ? '主助理' : String(activeProj?.title || '').trim()
 
+    const isLoading = Boolean(pid && state.projectSwitchingId === pid)
     if (!state.sseCatchingUp) {
       s2dStream?.sync({
         projectId: pid,
@@ -97,6 +98,7 @@ export function createStreamSyncLoop({
         turnTracesById: state.s2dTurnTracesById,
         failedMessages: getFailedMessages(),
         isRunning: running,
+        isLoading,
         turnStartedAt: activeTurnStartedAtIso,
         activeStats,
         activeHeadline: heartbeatMessage,

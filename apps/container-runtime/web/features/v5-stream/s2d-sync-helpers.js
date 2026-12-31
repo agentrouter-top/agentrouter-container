@@ -344,6 +344,7 @@ export function createSyncDeltaTracker() {
   let lastSyncTurnHealthSig = ''
   let lastSyncQuotaSig = ''
   let lastSyncProjectTitle = ''
+  let lastSyncLoading = false
   let lastSyncMutationVersion = -1
 
   function invalidate() {
@@ -366,6 +367,7 @@ export function createSyncDeltaTracker() {
     turnHealth,
     quotaStatus,
     projectTitle,
+    isLoading,
     localMutationVersion,
   }) {
     const turnHealthSig = turnHealth
@@ -386,6 +388,7 @@ export function createSyncDeltaTracker() {
         quotaStatus.sharedBalanceCny, quotaStatus.storeTopUpUrl, quotaStatus.storeCheckoutUrl,
       ].join('\u0000') : '',
       projectTitle: String(projectTitle || ''),
+      isLoading: Boolean(isLoading),
       localMutationVersion,
     }
   }
@@ -409,6 +412,7 @@ export function createSyncDeltaTracker() {
       snap.turnHealthSig !== lastSyncTurnHealthSig ||
       snap.quotaSig !== lastSyncQuotaSig ||
       snap.projectTitle !== lastSyncProjectTitle ||
+      snap.isLoading !== lastSyncLoading ||
       snap.localMutationVersion !== lastSyncMutationVersion
     ) {
       return false
@@ -436,6 +440,7 @@ export function createSyncDeltaTracker() {
     lastSyncTurnHealthSig = snap.turnHealthSig
     lastSyncQuotaSig = snap.quotaSig
     lastSyncProjectTitle = snap.projectTitle
+    lastSyncLoading = snap.isLoading
     lastSyncMutationVersion = snap.localMutationVersion
   }
 

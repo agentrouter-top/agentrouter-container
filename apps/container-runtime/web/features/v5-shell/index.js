@@ -329,20 +329,34 @@ export function createV5ShellController(ctx = {}, opts = {}) {
         return null
       }
 
+      state.projects = [project, ...(state.projects || []).filter((p) => p && p.id !== project.id)]
       if (typeof ctx.openProject === 'function') {
-        await ctx.openProject(project.id)
+        await ctx.openProject(project.id, {
+          prefetched: {
+            detail: {
+              project,
+              files: [],
+              events: [],
+              annotations: [],
+              folders: [],
+              lastEventSeq: 0,
+              hasOlderEvents: false,
+            },
+            masterDoc: { available: false },
+            readme: null,
+          },
+        })
       } else {
         syncChatAndPreviewProject({ project, files: [], annotations: [], masterDoc: null })
         setActiveSpace('repo')
         setActiveLeftTab('brief')
-        state.projects = [project, ...(state.projects || []).filter((p) => p && p.id !== project.id)]
       }
 
       if (typeof ctx.refreshProjectsOnly === 'function') {
         void ctx.refreshProjectsOnly().catch(() => {})
       }
       focusComposerInput()
-      ctx.showToast?.('已零资料立项建仓，请直接输入项目需求', 'ok', 3200)
+      ctx.showToast?.(isChat ? '已开启新对话' : '已零资料立项建仓，请直接输入项目需求', 'ok', 3200)
       sync()
       return project
     } catch (err) {
@@ -371,6 +385,7 @@ export function createV5ShellController(ctx = {}, opts = {}) {
     state.crossProjectNotifications = []
     state.platformCommsUnreadCount = 0
     topbarPopovers.resetForSignOut?.()
+    ctx.clearProjectDetailCache?.()
     syncChatAndPreviewProject({ project: null, files: [], annotations: [], masterDoc: null })
     if (typeof ctx.refreshSessionData === 'function') {
       await ctx.refreshSessionData().catch(() => {})

@@ -260,6 +260,26 @@ export function createS2dStream({
     activeRailEl = null
   }
 
+  function renderLoadingState(projectTitle) {
+    const name = projectTitle || '空间'
+    const wrap = createEl(d, 'div', 'v6-stream-loading')
+    wrap.setAttribute('role', 'status')
+    wrap.setAttribute('aria-live', 'polite')
+    wrap.setAttribute('data-stream-loading', 'true')
+    const byline = createEl(d, 'div', 'v6-byline')
+    byline.append(createAssistantBadge(d), createEl(d, 'span', 'v6-byline-name', name))
+    const bars = createEl(d, 'div', 'v6-stream-loading-bars')
+    bars.setAttribute('aria-hidden', 'true')
+    bars.append(
+      createEl(d, 'span', 'v6-stream-loading-bar is-wide'),
+      createEl(d, 'span', 'v6-stream-loading-bar is-mid'),
+    )
+    wrap.append(byline, createEl(d, 'div', 'v6-stream-loading-copy', '正在载入对话…'), bars)
+    streamEl.classList.add('is-cold')
+    streamEl.replaceChildren(wrap)
+    activeRailEl = null
+  }
+
   function clearAllRegistries() {
     clearFlashTimers()
     citationPeekCtrl?.close()
@@ -334,6 +354,7 @@ export function createS2dStream({
     turnTracesById = {},
     failedMessages = [],
     isRunning = false,
+    isLoading = false,
     turnStartedAt = null,
     activeStats = null,
     activeHeadline = '',
@@ -345,6 +366,7 @@ export function createS2dStream({
 
     const evList = Array.isArray(events) ? events : []
     const runningNow = Boolean(isRunning)
+    const loadingNow = Boolean(isLoading)
     const snapshot = deltaTracker.buildSnapshot({
       evList,
       runningNow,
@@ -358,9 +380,21 @@ export function createS2dStream({
       turnHealth,
       quotaStatus,
       projectTitle,
+      isLoading: loadingNow,
       localMutationVersion,
     })
     if (deltaTracker.canSkip(snapshot)) return
+
+    if (loadingNow && evList.length === 0) {
+      liveAnchorCtrl.remove()
+      processNodesById.clear()
+      processRowSigById.clear()
+      railRenderer.clearSettledCompact()
+      renderLoadingState(projectTitle)
+      liveAnchorCtrl.stopTimer()
+      deltaTracker.commit(snapshot)
+      return
+    }
 
     // Lazy scroll-proximity reader: NEVER reads `mountEl.scrollHeight` until the first actual DOM mutation!
     let wasNearBottomCached = null
