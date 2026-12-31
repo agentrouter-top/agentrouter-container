@@ -90,6 +90,7 @@ export async function resolveRuntimeBuildHash(
     appDigest =
       (await tryReadRawFileDigest(realWebDir, path.join('.dist', 'app.bundle.js'))) ??
       (await tryReadRawFileDigest(realWebDir, 'app.js')) ??
+      (await tryReadRawFileDigest(realWebDir, 'index.html')) ??
       ''
   }
 
