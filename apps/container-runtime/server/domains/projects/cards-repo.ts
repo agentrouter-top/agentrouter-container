@@ -21,6 +21,7 @@ import {
   type ProjectAccessContext,
   type StoreDomainContext,
 } from '../shared/types.ts'
+import { emitTurnStatusRunningTx } from './turn-status.ts'
 
 export class CardsDomain {
   private readonly ctx: StoreDomainContext
@@ -48,6 +49,7 @@ export class CardsDomain {
       creditLedgerEntry: CreditLedgerEntry | null
       committedVaultItems: VaultItem[]
       deduplicated: boolean
+      turnStatusEvent: ProjectEvent | null
       unblockedEvents: ProjectEvent[]
       updatedUsageSummary: ProjectUsageSummary | null
       enqueuedCallback: boolean
@@ -85,6 +87,7 @@ export class CardsDomain {
               creditLedgerEntry: null,
               committedVaultItems: [],
               deduplicated: true,
+              turnStatusEvent: null as ProjectEvent | null,
               unblockedEvents: [] as ProjectEvent[],
               updatedUsageSummary: null as ProjectUsageSummary | null,
               enqueuedCallback: false,
@@ -651,12 +654,18 @@ export class CardsDomain {
           })
         }
 
+        const turnStatusEvent =
+          !deduplicated && AI_TRIGGERING_CARD_ACTIONS.has(body.action)
+            ? await emitTurnStatusRunningTx(client, this.ctx, project, event)
+            : null
+
         return {
           event,
           creditHold,
           creditLedgerEntry,
           committedVaultItems,
           deduplicated,
+          turnStatusEvent,
           unblockedEvents: quotaCheck.unblockedEvents,
           updatedUsageSummary: quotaCheck.updatedUsageSummary,
           enqueuedCallback,
@@ -679,6 +688,9 @@ export class CardsDomain {
     }
     if (!result.deduplicated) {
       this.ctx.notifyProject(projectId, result.event)
+    }
+    if (result.turnStatusEvent) {
+      this.ctx.notifyProject(projectId, result.turnStatusEvent)
     }
     if (result.enqueuedCallback) {
       this.ctx.eventsBus.emit('approval_callback_enqueued')

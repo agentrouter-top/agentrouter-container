@@ -3,7 +3,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { UiComponentInteractRequestSchema } from '@agentrouter-top/container-protocol'
-import { normalizeProjectEventForStream, parseEventsFormatParam } from '../../domains/projects/event-normalizer.ts'
+import { parseEventsFormatParam, projectEventsForV2Stream } from '../../domains/projects/event-normalizer.ts'
 import { findProjectEventByKey } from '../../domains/projects/events-repo.ts'
 import { shouldHideWorkingArea } from '../../domains/shared/types.ts'
 import { getProjectFreshnessSnapshot } from '../../domains/signals/turn-sla-watchdog.ts'
@@ -92,7 +92,9 @@ export async function tryRouteProjectMessagesAndEvents(
       })
       sendJson(res, 200, {
         projectId,
-        events: normalizeForV2 ? page.events.map(normalizeProjectEventForStream) : page.events,
+        events: normalizeForV2
+          ? projectEventsForV2Stream(page.events)
+          : page.events.filter((evt) => evt.payload.kind !== 'turn_status'),
         lastSeq: page.events.length > 0 ? page.events[page.events.length - 1]!.seq : 0,
         lastEventSeq: page.lastEventSeq,
         hasMore: page.hasOlderEvents,
@@ -102,7 +104,13 @@ export async function tryRouteProjectMessagesAndEvents(
       return true
     }
     const page = await store.getEvents(projectId, { afterSeq, limit, expectedSubject: access })
-    sendJson(res, 200, normalizeForV2 ? { ...page, events: page.events.map(normalizeProjectEventForStream) } : page)
+    sendJson(
+      res,
+      200,
+      normalizeForV2
+        ? { ...page, events: projectEventsForV2Stream(page.events) }
+        : { ...page, events: page.events.filter((evt) => evt.payload.kind !== 'turn_status') },
+    )
     return true
   }
 

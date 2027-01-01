@@ -395,15 +395,20 @@ describe('Backend PR 2: Event Stream v2, /interact, pending-decisions, container
       expect(rawEvents.events.map((e) => e.payload.kind)).toEqual(['text', 'card', 'card_response'])
 
       // Normalized GET /events?format=v2 and ?normalized=1 and GET /projects/:id?format=v2
+      // On format=v2, server-driven `turn_status` tracks in-flight/completed turns; hydration drops completed turn_status
+      // and keeps only the live active `running` turn_status for the unanswered ui_interaction.
       const v2Events = (await (
         await fetch(`${base}/api/container/v1/projects/${proj.id}/events?format=v2`, { headers: hdr })
       ).json()) as { events: ProjectEvent[] }
       expect(v2Events.events.map((e) => e.payload.kind)).toEqual([
         'materials_landed',
+        'turn_status',
         'ui_component',
+        'turn_status',
         'ui_interaction',
+        'turn_status',
       ])
-      expect(v2Events.events[1]!.payload).toMatchObject({
+      expect(v2Events.events[2]!.payload).toMatchObject({
         kind: 'ui_component',
         componentId: 'crd_norm_1',
         componentType: 'choice',
@@ -428,6 +433,7 @@ describe('Backend PR 2: Event Stream v2, /interact, pending-decisions, container
         'materials_landed',
         'ui_component',
         'ui_interaction',
+        'turn_status',
       ])
 
       // Live SSE stream with ?format=v2 emits normalized project_event payloads
@@ -441,7 +447,7 @@ describe('Backend PR 2: Event Stream v2, /interact, pending-decisions, container
       const decoder = new TextDecoder()
       let buf = ''
       const seenKinds: string[] = []
-      while (seenKinds.length < 3) {
+      while (seenKinds.length < 4) {
         const { value, done } = await reader.read()
         if (done) break
         buf += decoder.decode(value, { stream: true })
@@ -455,7 +461,7 @@ describe('Backend PR 2: Event Stream v2, /interact, pending-decisions, container
         }
       }
       ac.abort()
-      expect(seenKinds).toEqual(['materials_landed', 'ui_component', 'ui_interaction'])
+      expect(seenKinds).toEqual(['materials_landed', 'turn_status', 'ui_component', 'ui_interaction'])
     },
   )
 

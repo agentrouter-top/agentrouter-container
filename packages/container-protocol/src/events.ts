@@ -187,6 +187,21 @@ export const MaterialsLandedEventBodySchema = z.object({
 })
 export type MaterialsLandedEventBody = z.infer<typeof MaterialsLandedEventBodySchema>
 
+export const TURN_STATUS_STATES = ['running', 'done', 'failed'] as const
+export const TurnStatusStateSchema = z.enum(TURN_STATUS_STATES)
+export type TurnStatusState = z.infer<typeof TurnStatusStateSchema>
+
+export const TurnStatusEventBodySchema = z.object({
+  kind: z.literal('turn_status'),
+  turnId: z.string().min(1).max(128),
+  status: TurnStatusStateSchema,
+  label: z.string().min(1).max(120),
+  detail: z.string().max(240).optional(),
+  replyToSeq: z.number().int().positive().optional(),
+  lane: EventLaneSchema.optional(),
+})
+export type TurnStatusEventBody = z.infer<typeof TurnStatusEventBodySchema>
+
 export const SystemNoticeActionSchema = z.object({
   id: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
@@ -479,6 +494,7 @@ export const EventPayloadSchema = z.discriminatedUnion('kind', [
   UiInteractionEventBodySchema,
   MaterialsLandedEventBodySchema,
   SystemNoticeEventBodySchema,
+  TurnStatusEventBodySchema,
   AnnotationEventBodySchema,
   AnnotationBatchEventBodySchema,
   AnnotationResolutionEventBodySchema,
@@ -528,6 +544,7 @@ export const PostAgentEventInputSchema = z.object({
       componentId: UiComponentEventBodySchema.shape.componentId.default(() => `uic_${crypto.randomUUID().slice(0, 12)}`),
     }),
     SystemNoticeEventBodySchema,
+    TurnStatusEventBodySchema,
     CoordinatorReceiptEventBodySchema,
     TeamActivityEventBodySchema,
     AgentHandoffEventBodySchema,

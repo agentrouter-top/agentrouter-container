@@ -272,7 +272,7 @@ export class LiveTurnActivityRelay {
     const wakeupKey = `step_${this.turnId}_wakeup`
     const nowMs = this.now()
     const wakeupLabel =
-      this.collaborationMode === 'swarm' ? '正在唤醒专家团协同中枢…' : '正在唤醒工作引擎…'
+      this.collaborationMode === 'swarm' ? '正在协同处理…' : '正在思考…'
     this.toolLifecycle.registerWakeup(wakeupKey, wakeupLabel, nowMs, this.skipWakeupEmit)
 
     if (!this.livenessTimer) {

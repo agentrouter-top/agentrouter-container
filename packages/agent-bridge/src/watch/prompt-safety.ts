@@ -146,8 +146,8 @@ export function sanitizeWatchCustomerSummary(
     const filesMatch = text.match(/project\s+materials\s*\(([^)]+)\)/i)
     const noteMatch = text.match(/Customer note:\s*(.+)$/i)
     const parts: string[] = []
-    if (filesMatch?.[1]) parts.push(`已接收项目资料（${filesMatch[1]}），正在分析整理`)
-    else parts.push('已接收项目资料，正在分析整理')
+    if (filesMatch?.[1]) parts.push(`正在分析整理项目资料（${filesMatch[1]}）`)
+    else parts.push('正在分析整理项目资料')
     if (noteMatch?.[1]) parts.push(noteMatch[1])
     text = parts.join('：')
   } else if (/^Safety-net\s+artifact\s+edit\s+dispatch/i.test(text)) {
@@ -545,6 +545,9 @@ export function formatEventForPrompt(event: ProjectEvent): string {
     if (p.specialistRole) parts.push(`  SpecialistRole: ${p.specialistRole}`)
     if (p.note) parts.push(`  Note: ${p.note.replace(/\r?\n/g, ' ')}`)
     return parts.join('\n')
+  }
+  if (p.kind === 'turn_status') {
+    return `${header} [turn_status] turnId=${p.turnId} status=${p.status} label=${p.label}${p.detail ? ` detail=${p.detail}` : ''}`
   }
   if (p.kind === 'coordinator_receipt') {
     return `${header} [coordinator_receipt] stage=${p.stage}${p.summary ? ` summary=${p.summary}` : ''}`

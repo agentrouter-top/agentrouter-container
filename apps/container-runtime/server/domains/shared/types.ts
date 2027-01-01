@@ -74,6 +74,7 @@ export const MANUAL_RELEASE_HIDDEN_EVENT_KINDS = new Set<string>([
   'canvas_activity',
   'subagent_tree',
   'coordinator_receipt',
+  'turn_status',
 ])
 
 export function shouldHideWorkingArea(

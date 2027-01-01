@@ -151,14 +151,14 @@ export async function getProjectLastTurnProgressAt(
   project: { id: string; studioStatus?: { updatedAt?: string | null } | null },
   options: {
     hideWorking?: boolean
-    visibleEvents?: ReadonlyArray<{ actor: { role: string }; createdAt: string }>
+    visibleEvents?: ReadonlyArray<{ actor: { role: string }; payload?: { kind?: string }; createdAt: string }>
   } = {},
 ): Promise<string | null> {
   if (options.hideWorking) {
     if (options.visibleEvents) {
       let latest: string | null = null
       for (const evt of options.visibleEvents) {
-        if (evt.actor.role === 'customer') continue
+        if (evt.actor.role === 'customer' || evt.payload?.kind === 'turn_status') continue
         latest = pickLatestIsoTimestamp(latest, toIsoTimestampOrNull(evt.createdAt))
       }
       return latest
@@ -187,7 +187,9 @@ export async function getProjectLastTurnProgressAt(
     const { rows } = await pool.query<{ created_at: Date | string | null }>(
       `SELECT created_at
        FROM project_events
-       WHERE project_id = $1 AND actor_role <> 'customer'
+       WHERE project_id = $1
+         AND actor_role <> 'customer'
+         AND COALESCE(payload->>'kind', '') <> 'turn_status'
        ORDER BY seq DESC
        LIMIT 1`,
       [project.id],
@@ -206,7 +208,7 @@ export async function getProjectFreshnessSnapshot(
   options: {
     onlineTtlMs?: number
     hideWorking?: boolean
-    visibleEvents?: ReadonlyArray<{ actor: { role: string }; createdAt: string }>
+    visibleEvents?: ReadonlyArray<{ actor: { role: string }; payload?: { kind?: string }; createdAt: string }>
   } = {},
 ): Promise<ProjectFreshnessSnapshot> {
   const liveness = await getExecutorLivenessSnapshot(
@@ -275,6 +277,7 @@ export async function findStalledCustomerTurns(
          WHERE r.project_id = l.project_id
            AND r.seq > l.customer_seq
            AND r.actor_role IN ('agent', 'assistant', 'operator', 'system')
+           AND COALESCE(r.payload->>'kind', '') <> 'turn_status'
        )
      ORDER BY l.customer_at ASC
      LIMIT $4`,

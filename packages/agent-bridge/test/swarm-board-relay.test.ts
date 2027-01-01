@@ -941,7 +941,7 @@ describe('SwarmBoardRelay — sanitization, incremental tailing & budgets', () =
       (e): e is Extract<SwarmBoardRelayEvent, { kind: 'tool_activity' }> =>
         e.kind === 'tool_activity',
     )
-    expect(toolEvents.some((e) => e.step.label.includes('正在唤醒工作引擎'))).toBe(true)
+    expect(toolEvents.some((e) => e.step.label.includes('正在思考'))).toBe(true)
     const doneStep = toolEvents.find(
       (e) => e.step.label === '正在盘点项目目录…' && e.step.status === 'done',
     )

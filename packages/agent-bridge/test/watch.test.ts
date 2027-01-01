@@ -910,7 +910,7 @@ describe('agent-bridge Dual-Lane Frontdesk + Background Studio Worker & SSE arch
       expect(dualDefault.config.workerModel).toBe(DEFAULT_WORKER_AGY_MODEL)
       expect(dualDefault.config.useServer).toBe(true)
       expect(dualDefault.config.useSse).toBe(true)
-      expect(dualDefault.config.emitCoordinatorReceipts).toBe(true)
+      expect(dualDefault.config.emitCoordinatorReceipts).toBe(false)
     }
 
     const singleOverride = parseCliArgs(

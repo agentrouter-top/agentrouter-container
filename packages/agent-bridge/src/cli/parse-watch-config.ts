@@ -167,7 +167,7 @@ export function initWatchFlagState(env: Record<string, string | undefined>): Wat
     useServer: parseBoolEnv(env.AR_WATCH_USE_SERVER, true),
     useSse: parseBoolEnv(env.AR_WATCH_USE_SSE, true),
     smartStartupSeed: !parseBoolEnv(env.AR_WATCH_NO_SEED, false),
-    emitCoordinatorReceipts: parseBoolEnv(env.AR_WATCH_COORDINATOR_RECEIPTS, true),
+    emitCoordinatorReceipts: parseBoolEnv(env.AR_WATCH_COORDINATOR_RECEIPTS, false),
     storeApiUrl: env.AR_STORE_API_URL?.trim() || undefined,
     storeProjectId: env.AR_STORE_PROJECT_ID?.trim() || undefined,
     storeTelemetryToken: env.AR_STORE_TELEMETRY_TOKEN?.trim() || undefined,

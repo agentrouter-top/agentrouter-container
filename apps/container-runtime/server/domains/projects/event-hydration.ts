@@ -151,6 +151,7 @@ export function createHydrationCompactor(options: { historicalPage?: boolean } =
   const seenTeamActivityDispatchKeys = new Set<string>()
   const seenCanvasActivityRoles = new Set<string>()
   const seenSwarmPostKeys = new Set<string>()
+  const seenTurnStatusIds = new Set<string>()
 
   let seenBackgroundTasks = false
   let seenSwarmSnapshot = false
@@ -223,9 +224,18 @@ export function createHydrationCompactor(options: { historicalPage?: boolean } =
       return true
     }
 
-    // 6. Superseded ephemeral telemetry: `coordinator_receipt`, `subagent_tree`, `tool_activity`, `canvas_activity`.
-    //    Drop all historical rows once superseded by a newer substantive agent reply; for an active in-flight
-    //    turn keep at most the single latest row per logical key.
+    // 6. Superseded ephemeral telemetry: `turn_status`, `coordinator_receipt`, `subagent_tree`, `tool_activity`, `canvas_activity`.
+    //    For `turn_status`: keep ONLY the latest row per `turnId`, and drop any row that is `'done'`
+    //    or superseded by a later substantive agent reply so reloads never show historical/stale progress bars.
+    if (kind === 'turn_status') {
+      const turnId = asNonEmptyString(payload.turnId) ?? `evt:${evt.id}`
+      if (seenTurnStatusIds.has(turnId)) return false
+      seenTurnStatusIds.add(turnId)
+      if (payload.status === 'done' || sawSubstantiveAgentReply) return false
+      keptDesc.push(evt)
+      return true
+    }
+
     if (kind === 'coordinator_receipt') {
       if (sawSubstantiveAgentReply || seenCoordinatorReceipt) return false
       seenCoordinatorReceipt = true
