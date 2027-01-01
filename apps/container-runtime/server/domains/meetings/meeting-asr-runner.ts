@@ -168,6 +168,7 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
       }
       const win = windows[wi]!
       const res = await transcribeAudioWithProvider({
+        provider: config.asrProvider,
         baseUrl: config.asrBaseUrl,
         apiKey: config.asrApiKey,
         model: config.asrModel,
@@ -240,6 +241,7 @@ export async function runMeetingChunkAsr(input: RunChunkAsrInput): Promise<RunCh
 
   const ext = mimeType.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'wav'
   const asrResult = await transcribeAudioWithProvider({
+    provider: config.asrProvider,
     baseUrl: config.asrBaseUrl,
     apiKey: config.asrApiKey,
     model: config.asrModel,

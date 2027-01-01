@@ -17,6 +17,10 @@ export type EnvMap = Record<string, string | undefined>
 
 export type AuthMode = 'dev_header' | 'local_account' | 'oidc'
 
+export type AsrProviderKind = 'openai_compat' | 'gemini'
+
+export type VoiceLiveProviderKind = 'gemini' | 'moss_live'
+
 export type ExecutionMode = 'local_bridge' | 'cloud_sandbox'
 
 export interface OidcConfig {
@@ -155,6 +159,7 @@ export interface RuntimeConfig {
   officePreviewGotenbergUrl: string | null
   officePreviewTimeoutMs: number
   officePreviewMaxBytes: number
+  asrProvider: AsrProviderKind
   asrBaseUrl: string
   asrApiKey: string
   asrModel: string
@@ -162,6 +167,13 @@ export interface RuntimeConfig {
   asrMaxBytes: number
   asrMaxDurationSec: number
   asrEnabled: boolean
+  voiceLiveProvider: VoiceLiveProviderKind
+  voiceLiveBaseUrl: string
+  voiceLiveApiKey: string
+  voiceLiveModel: string
+  voiceLiveEnabled: boolean
+  voiceLiveMaxSessionSec: number
+  voiceLiveIdleTimeoutMs: number
   ttsBaseUrl: string
   ttsApiKey: string
   ttsModel: string

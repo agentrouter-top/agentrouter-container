@@ -383,9 +383,10 @@ export async function tryRouteProjectVoiceTranscribe(
   // 5. Pre-flight quota & access-gate check (strictly BEFORE calling external ASR)
   await assertProjectQuotaAllowsVoiceTranscribe(ctx, customer, projectId, req)
 
-  // 6. Call decoupled OpenAI-compatible ASR provider
+  // 6. Call decoupled ASR provider (`openai_compat` | `gemini`)
   const startedAtMs = Date.now()
   const asrResult = await transcribeAudioWithProvider({
+    provider: config.asrProvider,
     baseUrl: config.asrBaseUrl,
     apiKey: config.asrApiKey,
     model: config.asrModel,

@@ -15,9 +15,11 @@ import {
 } from './env-helpers.ts'
 import {
   DEFAULT_MAX_PROJECT_STORAGE_BYTES,
+  type AsrProviderKind,
   type EnvMap,
   type StorageProviderKind,
   type StorageRuntimeConfig,
+  type VoiceLiveProviderKind,
 } from './types.ts'
 
 export interface StorageConfigSlice {
@@ -34,6 +36,7 @@ export interface PreviewAndVoiceConfigSlice {
   officePreviewGotenbergUrl: string | null
   officePreviewTimeoutMs: number
   officePreviewMaxBytes: number
+  asrProvider: AsrProviderKind
   asrBaseUrl: string
   asrApiKey: string
   asrModel: string
@@ -41,6 +44,13 @@ export interface PreviewAndVoiceConfigSlice {
   asrMaxBytes: number
   asrMaxDurationSec: number
   asrEnabled: boolean
+  voiceLiveProvider: VoiceLiveProviderKind
+  voiceLiveBaseUrl: string
+  voiceLiveApiKey: string
+  voiceLiveModel: string
+  voiceLiveEnabled: boolean
+  voiceLiveMaxSessionSec: number
+  voiceLiveIdleTimeoutMs: number
   ttsBaseUrl: string
   ttsApiKey: string
   ttsModel: string
@@ -177,10 +187,25 @@ export function loadPreviewAndVoiceConfig(env: EnvMap): PreviewAndVoiceConfigSli
     )
   }
 
+  const rawAsrProvider = (env.ASR_PROVIDER?.trim().toLowerCase() || 'openai_compat') as string
+  if (rawAsrProvider !== 'openai_compat' && rawAsrProvider !== 'gemini') {
+    throw new Error(
+      `Invalid ASR_PROVIDER "${env.ASR_PROVIDER}": expected "openai_compat" or "gemini"`,
+    )
+  }
+  const asrProvider: AsrProviderKind = rawAsrProvider
+  const geminiApiKey = env.GEMINI_API_KEY?.trim() || ''
+
   const rawAsrBaseUrl = env.ASR_BASE_URL?.trim().replace(/\/+$/, '') || null
-  const asrBaseUrl = parseOptionalHttpUrl(rawAsrBaseUrl, 'ASR_BASE_URL') ?? ''
-  const asrApiKey = env.ASR_API_KEY?.trim() || ''
-  const asrModel = env.ASR_MODEL?.trim() || 'moss-transcribe-diarize-flash-2026-09-02'
+  const asrBaseUrl =
+    parseOptionalHttpUrl(rawAsrBaseUrl, 'ASR_BASE_URL') ??
+    (asrProvider === 'gemini' ? 'https://generativelanguage.googleapis.com/v1beta' : '')
+  const asrApiKey = env.ASR_API_KEY?.trim() || (asrProvider === 'gemini' ? geminiApiKey : '')
+  const asrModel =
+    env.ASR_MODEL?.trim() ||
+    (asrProvider === 'gemini'
+      ? 'gemini-transcribe-1'
+      : 'moss-transcribe-diarize-flash-2026-09-02')
 
   const rawAsrTimeoutMs = parseOptionalEnvInt(env, 'ASR_TIMEOUT_MS')
   const asrTimeoutMs = rawAsrTimeoutMs ?? 25_000
@@ -206,6 +231,59 @@ export function loadPreviewAndVoiceConfig(env: EnvMap): PreviewAndVoiceConfigSli
 
   const asrEnabledFlag = parseOptionalEnvBoolean(env, 'ASR_ENABLED')
   const asrEnabled = asrEnabledFlag !== false && Boolean(asrBaseUrl && asrApiKey)
+
+  const rawVoiceLiveProvider = (
+    env.VOICE_LIVE_PROVIDER?.trim().toLowerCase() || 'gemini'
+  ) as string
+  if (rawVoiceLiveProvider !== 'gemini' && rawVoiceLiveProvider !== 'moss_live') {
+    throw new Error(
+      `Invalid VOICE_LIVE_PROVIDER "${env.VOICE_LIVE_PROVIDER}": expected "gemini" or "moss_live"`,
+    )
+  }
+  const voiceLiveProvider: VoiceLiveProviderKind = rawVoiceLiveProvider
+  const rawVoiceLiveBaseUrl = env.VOICE_LIVE_BASE_URL?.trim() || ''
+  let voiceLiveBaseUrl = ''
+  if (rawVoiceLiveBaseUrl) {
+    let parsedWs: URL
+    try {
+      parsedWs = new URL(rawVoiceLiveBaseUrl)
+    } catch {
+      throw new Error(`Invalid VOICE_LIVE_BASE_URL "${rawVoiceLiveBaseUrl}": expected ws:// or wss:// URL`)
+    }
+    if (parsedWs.protocol !== 'ws:' && parsedWs.protocol !== 'wss:') {
+      throw new Error(`Invalid VOICE_LIVE_BASE_URL "${rawVoiceLiveBaseUrl}": expected ws:// or wss:// URL`)
+    }
+    voiceLiveBaseUrl = rawVoiceLiveBaseUrl
+  } else if (voiceLiveProvider === 'gemini') {
+    voiceLiveBaseUrl =
+      'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'
+  }
+  const voiceLiveApiKey =
+    env.VOICE_LIVE_API_KEY?.trim() || (voiceLiveProvider === 'gemini' ? geminiApiKey : '')
+  const voiceLiveModel =
+    env.VOICE_LIVE_MODEL?.trim() ||
+    (voiceLiveProvider === 'gemini' ? 'gemini-3.8-live' : 'moss-live-1.1')
+
+  const rawVoiceLiveMaxSessionSec = parseOptionalEnvInt(env, 'VOICE_LIVE_MAX_SESSION_SEC')
+  const voiceLiveMaxSessionSec = rawVoiceLiveMaxSessionSec ?? 900
+  if (voiceLiveMaxSessionSec < 30 || voiceLiveMaxSessionSec > 7200) {
+    throw new Error(
+      `Invalid VOICE_LIVE_MAX_SESSION_SEC="${voiceLiveMaxSessionSec}" (expected integer 30..7200)`,
+    )
+  }
+
+  const rawVoiceLiveIdleTimeoutMs = parseOptionalEnvInt(env, 'VOICE_LIVE_IDLE_TIMEOUT_MS')
+  const voiceLiveIdleTimeoutMs = rawVoiceLiveIdleTimeoutMs ?? 120_000
+  if (voiceLiveIdleTimeoutMs < 5_000 || voiceLiveIdleTimeoutMs > 600_000) {
+    throw new Error(
+      `Invalid VOICE_LIVE_IDLE_TIMEOUT_MS="${voiceLiveIdleTimeoutMs}" (expected integer 5000..600000)`,
+    )
+  }
+
+  const voiceLiveEnabledFlag = parseOptionalEnvBoolean(env, 'VOICE_LIVE_ENABLED')
+  const voiceLiveEnabled = Boolean(
+    voiceLiveEnabledFlag === true && voiceLiveBaseUrl && voiceLiveApiKey,
+  )
 
   const rawTtsBaseUrl = env.TTS_API_BASE_URL?.trim().replace(/\/+$/, '') || null
   const ttsBaseUrl = parseOptionalHttpUrl(rawTtsBaseUrl, 'TTS_API_BASE_URL') ?? ''
@@ -256,6 +334,7 @@ export function loadPreviewAndVoiceConfig(env: EnvMap): PreviewAndVoiceConfigSli
     officePreviewGotenbergUrl,
     officePreviewTimeoutMs,
     officePreviewMaxBytes,
+    asrProvider,
     asrBaseUrl,
     asrApiKey,
     asrModel,
@@ -263,6 +342,13 @@ export function loadPreviewAndVoiceConfig(env: EnvMap): PreviewAndVoiceConfigSli
     asrMaxBytes,
     asrMaxDurationSec,
     asrEnabled,
+    voiceLiveProvider,
+    voiceLiveBaseUrl,
+    voiceLiveApiKey,
+    voiceLiveModel,
+    voiceLiveEnabled,
+    voiceLiveMaxSessionSec,
+    voiceLiveIdleTimeoutMs,
     ttsBaseUrl,
     ttsApiKey,
     ttsModel,

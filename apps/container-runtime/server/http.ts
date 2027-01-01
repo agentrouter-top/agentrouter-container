@@ -52,6 +52,9 @@ import { tryRouteBridgeReleases, tryRouteChangelogApi } from './routes/releases.
 import { tryRouteBridgeSignals, tryRoutePlatformThreads } from './routes/signal-bus.ts'
 import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.ts'
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
+import { attachVoiceLiveUpgradeHandler } from './routes/voice-live.ts'
+import { VoiceLiveSessionStore } from './domains/voice/live/session-store.ts'
+import type { VoiceLiveAdapterFactory } from './domains/voice/live/types.ts'
 import type { AgentPulseWorker } from './domains/pulse/pulse-worker.ts'
 import type { ContainerStore } from './store.ts'
 
@@ -79,6 +82,7 @@ export function createContainerRuntimeServer(options: {
   businessSyncReporter?: StoreBusinessSyncReporter
   externalIngest?: ExternalIngestDomain
   ttsSynthesizer?: TtsSynthesizer | null
+  voiceLiveAdapterFactory?: VoiceLiveAdapterFactory
   onOfficeVerifyQueued?: () => void
   agentPulseWorker?: AgentPulseWorker
 }): ContainerRuntimeServer {
@@ -103,6 +107,7 @@ export function createContainerRuntimeServer(options: {
       },
       asrConfig: {
         enabled: Boolean(config.asrEnabled),
+        provider: config.asrProvider,
         baseUrl: config.asrBaseUrl ?? '',
         apiKey: config.asrApiKey ?? '',
         model: config.asrModel ?? '',
@@ -200,6 +205,7 @@ export function createContainerRuntimeServer(options: {
   const businessSyncReporter =
     options.businessSyncReporter ?? new StoreBusinessSyncReporter(store.pool, config)
   const activeSseCleanups = new Set<SseCleanupFn>()
+  const voiceLiveSessionStore = new VoiceLiveSessionStore()
   const startedAtMs = Date.now()
   let boundUrl: string | null = null
   let draining = false
@@ -227,10 +233,15 @@ export function createContainerRuntimeServer(options: {
     getCredentialVault: () => getOrCreateExternalIngest()?.vault,
     onOfficeVerifyQueued: options.onOfficeVerifyQueued,
     agentPulseWorker: options.agentPulseWorker,
+    voiceLiveSessionStore,
   }
 
   const server = createServer((req, res) => {
     void handleRequest(req, res)
+  })
+  attachVoiceLiveUpgradeHandler(server, ctx, {
+    sessionStore: voiceLiveSessionStore,
+    adapterFactory: options.voiceLiveAdapterFactory,
   })
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -620,6 +631,7 @@ export function createContainerRuntimeServer(options: {
           cleanup({ immediate: true, restarting: true, retryMs: 300, reason })
         }
         activeSseCleanups.clear()
+        voiceLiveSessionStore.closeAll(reason)
 
         if (ownsExternalIngestInstance && externalIngestInstance) {
           await externalIngestInstance.stop().catch(() => {})
