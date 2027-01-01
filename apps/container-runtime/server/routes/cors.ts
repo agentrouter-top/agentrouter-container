@@ -40,12 +40,52 @@ export function applyCorsHeaders(
 
   res.setHeader('Access-Control-Allow-Origin', origin)
   res.setHeader('Access-Control-Allow-Credentials', 'true')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS')
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Subject, X-Subject-Name, Last-Event-ID, Idempotency-Key',
+    [
+      'Content-Type',
+      'Authorization',
+      'X-Subject',
+      'X-Subject-Name',
+      'Last-Event-ID',
+      'Idempotency-Key',
+      'X-Idempotency-Key',
+      'Range',
+      'If-None-Match',
+      'X-Sandbox-Path',
+      'X-Sandbox-Filename',
+      'X-Sandbox-Mime-Type',
+      'X-Sandbox-Sha256',
+      'X-Sandbox-Area',
+      'X-Sandbox-Bucket',
+      'X-Sandbox-Collision',
+      'X-Sandbox-Version-Note',
+      'X-Space-Path',
+      'X-Space-Filename',
+      'X-Space-Mime-Type',
+      'X-Space-Description',
+      'X-Space-Tags',
+      'X-Space-Sha256',
+      'X-Voice-Duration-Sec',
+      'X-Audio-Duration-Ms',
+    ].join(', '),
   )
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Type, ETag, Retry-After')
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    [
+      'Content-Type',
+      'Content-Disposition',
+      'Content-Length',
+      'Content-Range',
+      'Accept-Ranges',
+      'ETag',
+      'Retry-After',
+      'X-Compiled-File-Id',
+      'X-Latest-Bundle-Excluded-Count',
+      'X-External-Ref-ReadOnly',
+    ].join(', '),
+  )
   if ((req.method ?? '').toUpperCase() === 'OPTIONS') {
     res.setHeader('Access-Control-Max-Age', '600')
     res.writeHead(204)

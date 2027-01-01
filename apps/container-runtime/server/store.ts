@@ -657,6 +657,7 @@ export class ContainerStore {
   resolveTopUpWalletSubject: BillingAccountsDomain['resolveTopUpWalletSubject'] = (...args) => this.accountsDomain.resolveTopUpWalletSubject(...args)
   createOrganization: BillingAccountsDomain['createOrganization'] = (...args) => this.accountsDomain.createOrganization(...args)
   switchBillingContext: BillingAccountsDomain['switchBillingContext'] = (...args) => this.accountsDomain.switchBillingContext(...args)
+  setBillingAccountWalletOverflow: BillingAccountsDomain['setBillingAccountWalletOverflow'] = (...args) => this.accountsDomain.setBillingAccountWalletOverflow(...args)
   listOrganizationMembers: OrgSubscriptionsDomain['listOrganizationMembers'] = (...args) => this.orgSubsDomain.listOrganizationMembers(...args)
   addOrganizationMember: OrgSubscriptionsDomain['addOrganizationMember'] = (...args) => this.orgSubsDomain.addOrganizationMember(...args)
   updateOrganizationMember: OrgSubscriptionsDomain['updateOrganizationMember'] = (...args) => this.orgSubsDomain.updateOrganizationMember(...args)

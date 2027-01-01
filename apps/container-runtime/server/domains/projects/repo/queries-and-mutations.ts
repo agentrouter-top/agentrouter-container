@@ -28,23 +28,38 @@ export interface ListProjectsForBridgeOptions {
   hasPendingWork?: boolean
 }
 
+export interface ListProjectsFilterOptions {
+  kinds?: ProjectKind[] | null
+}
+
 export async function listProjectsBySubject(
   ctx: StoreDomainContext,
   subject: string,
+  options: ListProjectsFilterOptions = {},
 ): Promise<Project[]> {
-  const { rows } = await ctx.pool.query(
-    `SELECT * FROM projects
-     WHERE subject = $1 AND purged_at IS NULL
-     ORDER BY updated_at DESC, created_at DESC`,
-    [subject],
-  )
+  const kinds = options.kinds && options.kinds.length > 0 ? options.kinds : null
+  const { rows } = kinds
+    ? await ctx.pool.query(
+        `SELECT * FROM projects
+         WHERE subject = $1 AND purged_at IS NULL AND kind = ANY($2::text[])
+         ORDER BY updated_at DESC, created_at DESC`,
+        [subject, kinds],
+      )
+    : await ctx.pool.query(
+        `SELECT * FROM projects
+         WHERE subject = $1 AND purged_at IS NULL
+         ORDER BY updated_at DESC, created_at DESC`,
+        [subject],
+      )
   return ctx.enrichProjectRows(rows)
 }
 
 export async function listProjectsForAccess(
   ctx: StoreDomainContext,
   access: ProjectAccessContext,
+  options: ListProjectsFilterOptions = {},
 ): Promise<Project[]> {
+  const kinds = options.kinds && options.kinds.length > 0 ? options.kinds : null
   if (ctx.getWorkspaceAccess() === 'operator_shared') {
     if (!access.isOperator || access.isGuest || access.subject.startsWith('gst_')) {
       throw new HttpError(
@@ -53,15 +68,22 @@ export async function listProjectsForAccess(
         'Authenticated operator account required; anonymous guests cannot access operational workspaces',
       )
     }
-    const { rows } = await ctx.pool.query(
-      `SELECT * FROM projects
-       WHERE container_id = $1 AND purged_at IS NULL
-       ORDER BY updated_at DESC`,
-      [ctx.container.id],
-    )
+    const { rows } = kinds
+      ? await ctx.pool.query(
+          `SELECT * FROM projects
+           WHERE container_id = $1 AND purged_at IS NULL AND kind = ANY($2::text[])
+           ORDER BY updated_at DESC`,
+          [ctx.container.id, kinds],
+        )
+      : await ctx.pool.query(
+          `SELECT * FROM projects
+           WHERE container_id = $1 AND purged_at IS NULL
+           ORDER BY updated_at DESC`,
+          [ctx.container.id],
+        )
     return ctx.enrichProjectRows(rows)
   }
-  return listProjectsBySubject(ctx, access.subject)
+  return listProjectsBySubject(ctx, access.subject, options)
 }
 
 export async function listProjectsForBridge(

@@ -56,6 +56,11 @@ const SwitchBillingContextInputSchema = z.object({
   billingAccountId: z.string().trim().min(1).max(128),
 })
 
+const SetWalletOverflowInputSchema = z.object({
+  enabled: z.boolean().default(true),
+  billingAccountId: z.string().trim().min(1).max(128).optional(),
+})
+
 export interface BillingProjectUsageRow {
   projectId: string
   title: string
@@ -814,6 +819,71 @@ export class BillingAccountsDomain {
 
     const activeAccount = await this.buildBillingAccountSummary(this.ctx.pool, accountRow, subject)
     return { activeAccount }
+  }
+
+  async setBillingAccountWalletOverflow(
+    subject: string,
+    displayName: string | null,
+    rawBody: unknown,
+  ): Promise<{
+    billingAccountId: string
+    autoPlatformOverflow: boolean
+    activeAccount: BillingAccountSummary
+  }> {
+    const body = SetWalletOverflowInputSchema.parse(rawBody ?? {})
+    if (body.enabled && this.ctx.billingAuthority?.isWalletDrawAllowed?.() === false) {
+      throw new HttpError(
+        403,
+        'wallet_draw_disabled',
+        'Wallet draw is disabled on this runtime (monthly pass only)',
+      )
+    }
+
+    const updatedRow = await withTransaction(this.ctx.pool, async (client) => {
+      const resolvedActive = await this.resolveActiveBillingAccountTx(client, subject, displayName, {
+        grantStarter: false,
+      })
+      const targetAccountId = body.billingAccountId ?? resolvedActive.account.id
+      const { rows } = await client.query(
+        `SELECT a.*, m.role AS member_role, m.status AS member_status
+         FROM billing_accounts a
+         INNER JOIN billing_account_members m
+           ON m.billing_account_id = a.id AND m.subject = $2
+         WHERE a.id = $1
+         FOR UPDATE OF a`,
+        [targetAccountId, subject],
+      )
+      const row = rows[0]
+      if (!row || row.member_status !== 'active') {
+        throw new HttpError(
+          403,
+          'billing_account_forbidden',
+          'Billing account does not exist or you are not an active member',
+        )
+      }
+      if (row.type === 'organization' && row.member_role !== 'owner' && row.member_role !== 'admin') {
+        throw new HttpError(
+          403,
+          'org_admin_required',
+          'Only organization owner or admin can update wallet overflow policy',
+        )
+      }
+      const updateRes = await client.query(
+        `UPDATE billing_accounts
+         SET auto_platform_overflow = $2, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [targetAccountId, body.enabled],
+      )
+      return mapBillingAccountRow(updateRes.rows[0]!)
+    })
+
+    const activeAccount = await this.buildBillingAccountSummary(this.ctx.pool, updatedRow, subject)
+    return {
+      billingAccountId: updatedRow.id,
+      autoPlatformOverflow: updatedRow.autoPlatformOverflow !== false,
+      activeAccount,
+    }
   }
 
 }

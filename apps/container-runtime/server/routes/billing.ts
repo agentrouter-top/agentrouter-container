@@ -451,6 +451,26 @@ export async function tryRouteCustomerBilling(
       return true
     }
 
+    if (
+      (method === 'POST' || method === 'PATCH') &&
+      pathname === '/api/container/v1/billing/wallet-overflow'
+    ) {
+      const result = await store.setBillingAccountWalletOverflow(
+        subject,
+        identity.name,
+        await readJsonBody(req),
+      )
+      const reconciled = result.autoPlatformOverflow
+        ? await store.reconcileBlockedProjectsForBillingAccount(result.billingAccountId)
+        : []
+      sendJson(res, 200, {
+        ...result,
+        reconciledCount: reconciled.length,
+        resumedProjectIds: reconciled.filter((r) => r.unblocked).map((r) => r.projectId),
+      })
+      return true
+    }
+
     if (method === 'POST' && pathname === '/api/container/v1/billing/topup') {
       const allowSimulated =
         config.allowDevSimulatedPayment ||
