@@ -189,10 +189,15 @@ export class EventsDomain {
     )
     const event = mapProjectEvent(rows[0]!)
 
-    await client.query(
-      `UPDATE projects SET last_event_seq = $2, updated_at = NOW() WHERE id = $1`,
-      [projectId, event.seq],
-    )
+    // Keep `projects.last_event_seq` anchored to non-`turn_status` events so bridge daemons
+    // (which filter out synthetic `turn_status`) never loop-poll on `lastEventSeq > lastHandledSeq`.
+    // Customer hydration (`event-hydration.ts`) and SSE hubs still compute true tail seq from `project_events`.
+    if (payload.kind !== 'turn_status') {
+      await client.query(
+        `UPDATE projects SET last_event_seq = $2, updated_at = NOW() WHERE id = $1`,
+        [projectId, event.seq],
+      )
+    }
     return event
   }
 

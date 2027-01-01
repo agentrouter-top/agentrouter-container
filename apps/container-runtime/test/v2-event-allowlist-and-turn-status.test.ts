@@ -139,11 +139,20 @@ describe('format=v2 strict allowlist & server-driven turn_status lifecycle', () 
       })
       expect(JSON.stringify(midHydration.events)).not.toContain('已接收')
 
-      // Legacy raw GET /events (without format=v2) remains untouched (hides server turn_status)
+      // Legacy raw GET /events (without format=v2) and bridge GET /api/bridge/v1/.../events
+      // both exclude synthetic `turn_status` so legacy web and older watch daemons stay 100% compatible
       const rawMid = (await (
         await fetch(`${base}/api/container/v1/projects/${project.id}/events`, { headers: hdr })
       ).json()) as { events: ProjectEvent[] }
       expect(rawMid.events.map((e) => e.payload.kind)).toEqual(['text'])
+
+      const bridgeMid = (await (
+        await fetch(`${base}/api/bridge/v1/projects/${project.id}/events?afterSeq=0`, {
+          headers: { Authorization: 'Bearer brg_v2_strict' },
+        })
+      ).json()) as { events: ProjectEvent[]; lastSeq: number }
+      expect(bridgeMid.events.map((e) => e.payload.kind)).toEqual(['text'])
+      expect(bridgeMid.lastSeq).toBe(midHydration.lastEventSeq)
 
       // 2. Older/noisy bridge posts internal telemetry (turn_trace JSON + English CoT, coordinator_receipt,
       //    subagent_tree, swarm_snapshot, file_updated, internal whisper, JSON-label milestone)
