@@ -131,7 +131,9 @@ export function openSseStream(
     isManualReleaseActive: () => manualReleaseActive,
     isClosed: () => closed,
     deliverEvent: (evt) => {
-      if (evt.actor.role !== 'customer') bumpTurnProgressAt(evt.createdAt)
+      if (evt.actor.role !== 'customer' && evt.payload.kind !== 'turn_status') {
+        bumpTurnProgressAt(evt.createdAt)
+      }
       try {
         if (options.normalizeForV2) {
           const event = normalizeProjectEventForStream(evt)
