@@ -542,6 +542,27 @@ export async function settleFrontdeskTurnFailure(
       coordinatorStage: null,
       lane,
     }).catch(() => {})
+    const targetSeq = params.targetSeq
+    const consecutiveFailures = ctx.frontdeskRetryState.get(project.id)?.failures ?? 0
+    if (
+      targetSeq > 0 &&
+      consecutiveFailures >= 3 &&
+      typeof ctx.client.postEvent === 'function'
+    ) {
+      await ctx.client
+        .postEvent(project.id, {
+          idempotencyKey: `turn-status:failed:turn:${targetSeq}`,
+          payload: {
+            kind: 'turn_status',
+            turnId: `turn:${targetSeq}`,
+            status: 'failed',
+            label: '处理未完成，请稍后重试',
+            replyToSeq: targetSeq,
+            lane: lane === 'single' ? 'frontdesk' : lane,
+          },
+        })
+        .catch(() => {})
+    }
   }
 
   ctx.log('ERROR', 'run_finish', {

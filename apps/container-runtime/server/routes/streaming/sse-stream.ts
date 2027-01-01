@@ -133,8 +133,14 @@ export function openSseStream(
     deliverEvent: (evt) => {
       if (evt.actor.role !== 'customer') bumpTurnProgressAt(evt.createdAt)
       try {
-        const event = options.normalizeForV2 ? normalizeProjectEventForStream(evt) : evt
-        writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(event)}\n\n`)
+        if (options.normalizeForV2) {
+          const event = normalizeProjectEventForStream(evt)
+          if (!event) return
+          writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(event)}\n\n`)
+          return
+        }
+        if (access && evt.payload.kind === 'turn_status') return
+        writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
       } catch { cleanup(false) }
     },
     deliverSynced: (lastSeq) => {

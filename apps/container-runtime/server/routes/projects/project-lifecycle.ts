@@ -11,7 +11,7 @@ import {
   withPreviewKind,
   writeProjectReadme,
 } from '../../domains/personal-space/index.ts'
-import { normalizeProjectEventForStream, parseEventsFormatParam } from '../../domains/projects/event-normalizer.ts'
+import { parseEventsFormatParam, projectEventsForV2Stream } from '../../domains/projects/event-normalizer.ts'
 import { getProjectEvidenceLedger } from '../../domains/projects/evidence-ledger-service.ts'
 import { resolveLatestDeliverablesBundleForCustomer } from '../../domains/projects/latest-deliverables-bundle.ts'
 import { shouldHideWorkingArea } from '../../domains/shared/types.ts'
@@ -72,8 +72,8 @@ export async function tryRouteProjectEarlyEndpoints(
       artifactCounts: artifactListing.counts,
       artifactConfig: artifactListing.config,
       events: parseEventsFormatParam(url) === 'v2'
-        ? hydration.events.map(normalizeProjectEventForStream)
-        : hydration.events,
+        ? projectEventsForV2Stream(hydration.events)
+        : hydration.events.filter((evt) => evt.payload.kind !== 'turn_status'),
       annotations,
       lastEventSeq: hydration.lastEventSeq,
       hasOlderEvents: hydration.hasOlderEvents,

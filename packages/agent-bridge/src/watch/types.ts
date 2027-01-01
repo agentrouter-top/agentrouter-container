@@ -622,6 +622,7 @@ export const NON_SUBSTANTIVE_AGENT_EVENT_KINDS = new Set<string>([
   'canvas_activity',
   'file_updated',
   'subagent_tree',
+  'turn_status',
 ])
 
 export function isSubstantiveAgentEvent(evt: ProjectEvent): boolean {

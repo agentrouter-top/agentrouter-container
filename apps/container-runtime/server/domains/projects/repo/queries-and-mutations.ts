@@ -21,7 +21,7 @@ const BRIDGE_PENDING_SIGNAL_TOPICS: readonly string[] = [
   ...CANONICAL_MESH_TOPICS,
 ]
 
-const NON_SUBSTANTIVE_AGENT_EVENT_KINDS_SQL = `'coordinator_receipt', 'team_activity', 'agent_handoff', 'agent_challenge', 'canvas_activity', 'file_updated', 'subagent_tree'`
+const NON_SUBSTANTIVE_AGENT_EVENT_KINDS_SQL = `'coordinator_receipt', 'team_activity', 'agent_handoff', 'agent_challenge', 'canvas_activity', 'file_updated', 'subagent_tree', 'turn_status'`
 
 export interface ListProjectsForBridgeOptions {
   kinds?: ProjectKind[] | null

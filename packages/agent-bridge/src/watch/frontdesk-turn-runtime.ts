@@ -217,13 +217,13 @@ export async function executeFrontdeskOrSingleTurn(
       return
     }
 
-    // 1b. Instant <1s Coordinator Receipt strictly AFTER claim + quota pass
+    // 1b. Studio status update strictly AFTER claim + quota pass (coordinator_receipt upload disabled by default)
     if (!suppressInternalReplyStage) {
       await emitCoordinatorStage(ctx, {
         project: claimed.project,
         stage: 'received',
         replyToSeq: targetSeq,
-        summary: '已接收请求，正在整理上下文',
+        summary: '正在思考…',
         lane,
         budget: turnBudget,
       })
@@ -317,14 +317,13 @@ export async function executeFrontdeskOrSingleTurn(
     const seqsSummary =
       newCustomerEvents.length > 0 ? newCustomerEvents.map((e) => e.seq).join(',') : 'initial'
 
-    // 3c. Emit triaging receipt stage right before invoking Frontdesk runner
+    // 3c. Emit triaging studio status right before invoking Frontdesk runner
     if (!suppressInternalReplyStage) {
       await emitCoordinatorStage(ctx, {
         project: claimed.project,
         stage: 'triaging',
         replyToSeq: targetSeq,
-        summary:
-          collaborationMode === 'swarm' ? '正在唤醒专家团协同中枢…' : '正在唤醒工作引擎…',
+        summary: '正在思考…',
         lane,
         budget: turnBudget,
       })
@@ -440,6 +439,9 @@ export async function executeFrontdeskOrSingleTurn(
         conversationId: attemptArgs.convId,
         resumeTranscriptFromEnd: Boolean(attemptArgs.convId),
         traceEmitMode: 'folded',
+        emitProtocolEvents:
+          process.env.AR_WATCH_UPLOAD_TURN_TRACE === '1' ||
+          process.env.AR_WATCH_UPLOAD_TURN_TRACE === 'true',
         skipWakeupEmit: true,
         onLog: (level, event, fields) => ctx.log(level, event, fields),
       })

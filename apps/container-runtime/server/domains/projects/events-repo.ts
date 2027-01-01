@@ -36,6 +36,7 @@ import {
   shouldHideLiveTeamBoardEvents,
 } from './event-hydration.ts'
 import { resolveReplyToQuoteTx, verifyFileReceiptsTx } from './text-event-enricher.ts'
+import { emitTurnStatusDoneTx, emitTurnStatusRunningTx } from './turn-status.ts'
 import { deriveConciseChatTitle, isDefaultChatPlaceholderTitle } from './repo/chat-title.ts'
 import { isDraftVersionLabel, resolveReleaseVersionLabel } from '../spaces/deliverable-versioning.ts'
 
@@ -239,6 +240,7 @@ export class EventsDomain {
     let result: {
       event: ProjectEvent
       deduplicated: boolean
+      turnStatusEvent: ProjectEvent | null
       unblockedEvents: ProjectEvent[]
       updatedUsageSummary: ProjectUsageSummary | null
     }
@@ -262,6 +264,7 @@ export class EventsDomain {
             return {
               event: mapProjectEvent(existing.rows[0]),
               deduplicated: true,
+              turnStatusEvent: null as ProjectEvent | null,
               unblockedEvents: [] as ProjectEvent[],
               updatedUsageSummary: null as ProjectUsageSummary | null,
             }
@@ -417,8 +420,12 @@ export class EventsDomain {
             }
           }
         }
+        const turnStatusEvent = !appended.deduplicated
+          ? await emitTurnStatusRunningTx(client, this.ctx, project, appended.event, input.lane)
+          : null
         return {
           ...appended,
+          turnStatusEvent,
           unblockedEvents: quotaCheck.unblockedEvents,
           updatedUsageSummary: quotaCheck.updatedUsageSummary,
         }
@@ -440,6 +447,9 @@ export class EventsDomain {
     }
     if (!result.deduplicated) {
       this.ctx.notifyProject(projectId, result.event)
+    }
+    if (result.turnStatusEvent) {
+      this.ctx.notifyProject(projectId, result.turnStatusEvent)
     }
     return { event: result.event, deduplicated: result.deduplicated }
   }
@@ -545,7 +555,7 @@ export class EventsDomain {
         payload.kind === 'text' ? deriveWebImActorMeta(project.id, project.subject, 'agent', body.actor?.agentRole) : undefined,
       )
 
-      if (appended.deduplicated) return appended
+      if (appended.deduplicated) return { ...appended, turnStatusEvent: null as ProjectEvent | null }
       if (payload.kind === 'ui_component' && payload.supersedesComponentId) {
         await client.query(
           `UPDATE project_events
@@ -560,6 +570,7 @@ export class EventsDomain {
           [project.id, nextStatus, nextStageId],
         )
       }
+      let turnStatusEvent: ProjectEvent | null = null
       if (payload.kind === 'text' || payload.kind === 'card' || payload.kind === 'ui_component') {
         await this.ctx.refreshDeterministicHandoffSummaryTx(
           client,
@@ -567,14 +578,18 @@ export class EventsDomain {
           appended.event.seq,
           agentId,
         )
+        turnStatusEvent = await emitTurnStatusDoneTx(client, this.ctx, project, appended.event)
       }
-      return appended
+      return { ...appended, turnStatusEvent }
     })
 
     if (!result.deduplicated) {
       this.ctx.notifyProject(projectId, result.event)
     }
-    return result
+    if (result.turnStatusEvent) {
+      this.ctx.notifyProject(projectId, result.turnStatusEvent)
+    }
+    return { event: result.event, deduplicated: result.deduplicated }
   }
 
   async interactWithComponent(
@@ -585,7 +600,7 @@ export class EventsDomain {
     rawBody: unknown,
   ): Promise<UiComponentInteractResponse> {
     const { idempotencyKey, ...body } = UiComponentInteractRequestSchema.parse(rawBody)
-    const result = await withTransaction<UiComponentInteractResponse>(this.ctx.pool, async (client) => {
+    const result = await withTransaction<UiComponentInteractResponse & { turnStatusEvent: ProjectEvent | null }>(this.ctx.pool, async (client) => {
       const { rows } = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [projectId])
       if (!rows[0]) throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
       const project = this.ctx.mapProjectRow(rows[0])
@@ -600,6 +615,7 @@ export class EventsDomain {
           componentId,
           status: existing.payload.action === 'dismiss' ? 'dismissed' : 'resolved',
           deduplicated: true,
+          turnStatusEvent: null,
         }
       }
       if (rows[0].purged_at) {
@@ -640,10 +656,20 @@ export class EventsDomain {
       if (project.status === 'awaiting_customer' || project.status === 'completed') {
         await client.query(`UPDATE projects SET status = 'in_progress' WHERE id = $1`, [projectId])
       }
-      return { event, componentId, status, deduplicated: false }
+      const turnStatusEvent =
+        body.action !== 'dismiss'
+          ? await emitTurnStatusRunningTx(client, this.ctx, project, event)
+          : null
+      return { event, componentId, status, deduplicated: false, turnStatusEvent }
     })
     if (!result.deduplicated) this.ctx.notifyProject(projectId, result.event)
-    return result
+    if (result.turnStatusEvent) this.ctx.notifyProject(projectId, result.turnStatusEvent)
+    return {
+      event: result.event,
+      componentId: result.componentId,
+      status: result.status,
+      deduplicated: result.deduplicated,
+    }
   }
 
   async publishDeliverables(
@@ -697,6 +723,7 @@ export class EventsDomain {
             ledgerEntry: null,
             artifacts: undefined as ProjectArtifactView[] | undefined,
             artifactSsePayloads: [] as ArtifactSseUpsertedPayload[],
+            turnStatusEvent: null as ProjectEvent | null,
             deduplicated: true,
           }
         }
@@ -889,6 +916,7 @@ export class EventsDomain {
 
       let syncedArtifacts: ProjectArtifactView[] | undefined
       let artifactSsePayloads: ArtifactSseUpsertedPayload[] = []
+      let turnStatusEvent: ProjectEvent | null = null
       if (!deduplicated) {
         if (this.ctx.syncPublishedDeliverablesTx) {
           const synced = await this.ctx.syncPublishedDeliverablesTx(client, {
@@ -900,6 +928,7 @@ export class EventsDomain {
           artifactSsePayloads = synced.ssePayloads
         }
         await this.ctx.refreshDeterministicHandoffSummaryTx(client, project.id, event.seq, agentId)
+        turnStatusEvent = await emitTurnStatusDoneTx(client, this.ctx, project, event)
       }
       return {
         event,
@@ -908,6 +937,7 @@ export class EventsDomain {
         ledgerEntry,
         artifacts: syncedArtifacts,
         artifactSsePayloads,
+        turnStatusEvent,
         deduplicated,
         ownerSubject: project.subject,
         version: body.version,
@@ -917,6 +947,9 @@ export class EventsDomain {
 
     if (!result.deduplicated) {
       this.ctx.notifyProject(projectId, result.event)
+      if (result.turnStatusEvent) {
+        this.ctx.notifyProject(projectId, result.turnStatusEvent)
+      }
       if (result.artifactSsePayloads.length > 0) {
         this.ctx.emitArtifactUpsertedPayloads?.(result.artifactSsePayloads)
       }
@@ -959,7 +992,7 @@ export class EventsDomain {
       const agentId = agentIdHeader ?? project.claimedBy ?? 'agent'
       const cardId = `crd_${randomUUID().slice(0, 12)}`
 
-      return this.appendEventTx(
+      const appended = await this.appendEventTx(
         client,
         project.id,
         { role: 'agent', id: agentId },
@@ -979,12 +1012,19 @@ export class EventsDomain {
         },
         body.idempotencyKey,
       )
+      const turnStatusEvent = !appended.deduplicated
+        ? await emitTurnStatusDoneTx(client, this.ctx, project, appended.event)
+        : null
+      return { ...appended, turnStatusEvent }
     })
 
     if (!result.deduplicated) {
       this.ctx.notifyProject(projectId, result.event)
     }
-    return result
+    if (result.turnStatusEvent) {
+      this.ctx.notifyProject(projectId, result.turnStatusEvent)
+    }
+    return { event: result.event, deduplicated: result.deduplicated }
   }
 
 }

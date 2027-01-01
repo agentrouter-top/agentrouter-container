@@ -377,6 +377,26 @@ export function filterOutboundTurnEvent(
     return filtered
   }
 
+  if (p.kind === 'turn_status') {
+    const cleanLabel = sanitizeEdgeText(p.label, { secrets, maxChars: 120 }) || '正在思考…'
+    const cleanDetail = p.detail
+      ? sanitizeEdgeText(p.detail, { secrets, maxChars: 240 }) || undefined
+      : undefined
+    const filtered: PostAgentEventInput = {
+      ...input,
+      payload: {
+        ...p,
+        label: cleanLabel,
+        ...(cleanDetail ? { detail: cleanDetail } : {}),
+      },
+    }
+    if (!cleanDetail && 'detail' in filtered.payload) {
+      delete (filtered.payload as { detail?: unknown }).detail
+    }
+    budget.recordAlwaysAllowed(filtered, originalBytes)
+    return filtered
+  }
+
   let sanitizedPayload: PostAgentEventInput['payload']
 
   if (p.kind === 'coordinator_receipt') {

@@ -386,6 +386,9 @@ export async function executeWorkerTurn(
       conversationId: specialistConversationId,
       resumeTranscriptFromEnd: Boolean(specialistConversationId),
       traceEmitMode: 'folded',
+      emitProtocolEvents:
+        process.env.AR_WATCH_UPLOAD_TURN_TRACE === '1' ||
+        process.env.AR_WATCH_UPLOAD_TURN_TRACE === 'true',
       skipWakeupEmit: isSpecialistJob,
       onLog: (level, event, fields) => ctx.log(level, event, fields),
     })

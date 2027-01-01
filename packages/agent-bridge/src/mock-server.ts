@@ -1076,6 +1076,7 @@ export class InMemoryContainerServer {
         'canvas_activity',
         'file_updated',
         'subagent_tree',
+        'turn_status',
       ])
       const projectHasPendingWork = (p: Project): boolean => {
         if (

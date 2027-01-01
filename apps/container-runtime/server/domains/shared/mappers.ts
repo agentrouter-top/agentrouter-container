@@ -219,6 +219,14 @@ export function redactEventPayload(payload: EventPayload): EventPayload {
         nodes: [],
         summary: '[REDACTED]',
       }
+    case 'turn_status':
+      return {
+        kind: 'turn_status',
+        turnId: payload.turnId,
+        status: payload.status,
+        label: '[REDACTED]',
+        ...(payload.replyToSeq !== undefined ? { replyToSeq: payload.replyToSeq } : {}),
+      }
   }
 }
 
