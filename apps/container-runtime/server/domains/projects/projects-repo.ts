@@ -5,6 +5,7 @@ import type {
   Project,
   ProjectCollaborationMode,
   ProjectEvent,
+  ProjectKind,
   ProjectQuotaSummary,
   ProjectStatus,
   SandboxFile,
@@ -73,8 +74,11 @@ export class ProjectsDomain {
     return updateProjectCollaborationMode(this.ctx, projectId, expectedAccess, rawBody)
   }
 
-  async listProjectsForAccess(access: ProjectAccessContext): Promise<Project[]> {
-    return listProjectsForAccess(this.ctx, access)
+  async listProjectsForAccess(
+    access: ProjectAccessContext,
+    options?: { kinds?: ProjectKind[] | null },
+  ): Promise<Project[]> {
+    return listProjectsForAccess(this.ctx, access, options)
   }
 
   async getProjectQuotaForAccess(access: ProjectAccessContext): Promise<ProjectQuotaSummary> {

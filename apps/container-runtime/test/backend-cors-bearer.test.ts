@@ -172,7 +172,7 @@ describe('PR 1: Env-gated CORS (CORS_ALLOWED_ORIGINS) & Cross-origin Customer Be
       expect(optRes.headers.get('access-control-allow-credentials')).toBe('true')
       expect(optRes.headers.get('access-control-max-age')).toBe('600')
       expect(optRes.headers.get('access-control-allow-methods')).toBe(
-        'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
       )
       expect(optRes.headers.get('access-control-allow-headers')).toContain('Authorization')
       expect(optRes.headers.get('access-control-allow-headers')).toContain('Last-Event-ID')

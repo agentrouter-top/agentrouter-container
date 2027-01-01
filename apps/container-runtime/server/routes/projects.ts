@@ -55,7 +55,12 @@ export async function tryRouteCustomerProjects(
     return true
   }
 
-  if (await tryRouteProjectCollection(ctx, customer, method, pathname, req, res, routeOptions)) {
+  if (
+    await tryRouteProjectCollection(ctx, customer, method, pathname, req, res, {
+      ...routeOptions,
+      url,
+    })
+  ) {
     return true
   }
 

@@ -1,6 +1,7 @@
 // Project collection listing & creation routes (including starter README bootstrap & active-project quota gate).
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { ProjectKind } from '@agentrouter-top/container-protocol'
 import {
   buildStarterReadmeMarkdown,
   countOwnerPersonalSpaceFiles,
@@ -18,6 +19,32 @@ import {
 } from '../helpers.ts'
 import { sendActiveProjectLimitError } from './slash-and-intake.ts'
 
+const ALLOWED_PROJECT_KINDS = new Set<ProjectKind>(['main', 'space', 'chat'])
+
+function parseKindFilterParam(url?: URL): ProjectKind[] | null {
+  const raw = url?.searchParams.get('kind')?.trim()
+  if (!raw) return null
+  const tokens = raw
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean)
+  if (tokens.length === 0) return null
+  const parsed: ProjectKind[] = []
+  for (const token of tokens) {
+    if (!ALLOWED_PROJECT_KINDS.has(token as ProjectKind)) {
+      throw new HttpError(
+        400,
+        'invalid_project_kind',
+        `Unsupported project kind filter: "${token}" (allowed: main, space, chat)`,
+      )
+    }
+    if (!parsed.includes(token as ProjectKind)) {
+      parsed.push(token as ProjectKind)
+    }
+  }
+  return parsed
+}
+
 export async function tryRouteProjectCollection(
   ctx: RouteContext,
   customer: CustomerRouteIdentity,
@@ -25,7 +52,7 @@ export async function tryRouteProjectCollection(
   pathname: string,
   req: IncomingMessage,
   res: ServerResponse,
-  routeOptions: { isV5AliasRoute?: boolean } = {},
+  routeOptions: { isV5AliasRoute?: boolean; url?: URL } = {},
 ): Promise<boolean> {
   const { store, accessGate } = ctx
   const { identity, subject, access } = customer
@@ -36,7 +63,8 @@ export async function tryRouteProjectCollection(
   }
 
   if (method === 'GET' && pathname === '/api/container/v1/projects') {
-    const rawProjects = await store.listProjectsForAccess(access)
+    const kinds = parseKindFilterParam(routeOptions.url)
+    const rawProjects = await store.listProjectsForAccess(access, kinds ? { kinds } : undefined)
     const projectQuota = await store.getProjectQuotaForAccess(access)
     const projects = await enrichProjectsForList(store, rawProjects, access)
     const executorLiveness = await getExecutorLivenessSnapshot(
