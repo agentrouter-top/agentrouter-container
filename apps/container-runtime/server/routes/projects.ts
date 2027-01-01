@@ -30,6 +30,7 @@ import {
 } from './projects/slash-and-intake.ts'
 import { tryRouteProjectShares } from './shares.ts'
 import { tryRouteProjectTreeCrud } from './tree-crud.ts'
+import { tryRouteProjectVoiceLive } from './voice-live.ts'
 import { tryRouteProjectVoiceTranscribe } from './voice-transcribe.ts'
 
 export {
@@ -88,6 +89,10 @@ export async function tryRouteCustomerProjects(
   }
 
   if (await tryRouteProjectTreeCrud(ctx, customer, projectId, rest, method, url, req, res)) {
+    return true
+  }
+
+  if (await tryRouteProjectVoiceLive(ctx, customer, projectId, rest, method, req, res)) {
     return true
   }
 

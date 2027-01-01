@@ -228,6 +228,7 @@ export async function startContainerRuntime(
       env,
       asrConfig: {
         enabled: config.asrEnabled,
+        provider: config.asrProvider,
         baseUrl: config.asrBaseUrl,
         apiKey: config.asrApiKey,
         model: config.asrModel,

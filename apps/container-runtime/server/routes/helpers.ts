@@ -8,6 +8,7 @@ import type { RuntimeConfig } from '../config.ts'
 import { convertOfficeFileToPdf } from '../domains/preview/office-preview-service.ts'
 import type { ExternalCredentialVault } from '../domains/external-ingest/credential-vault.ts'
 import type { AgentPulseWorker } from '../domains/pulse/pulse-worker.ts'
+import type { VoiceLiveSessionStore } from '../domains/voice/live/session-store.ts'
 import { HttpError } from '../errors.ts'
 import type { ContainerStore, ProjectAccessContext } from '../store.ts'
 import { headerStr } from './http-io-helpers.ts'
@@ -44,6 +45,7 @@ export interface RouteContext {
   getCredentialVault?: () => ExternalCredentialVault | undefined
   onOfficeVerifyQueued?: () => void
   agentPulseWorker?: AgentPulseWorker
+  voiceLiveSessionStore?: VoiceLiveSessionStore
 }
 
 export interface CustomerRouteIdentity {

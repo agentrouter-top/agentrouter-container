@@ -55,6 +55,7 @@ const ASR_SUPPORTED_MIMES = new Set([
 
 export interface WechatAsrRuntimeConfig {
   enabled: boolean
+  provider?: 'openai_compat' | 'gemini'
   baseUrl: string
   apiKey: string
   model: string
@@ -550,6 +551,7 @@ export async function processWechatVoiceItem(input: {
       if (permitted) {
         try {
           const asrResult = await transcribeAudioWithProvider({
+            provider: asr.provider,
             baseUrl: asr.baseUrl,
             apiKey: asr.apiKey,
             model: asr.model,
