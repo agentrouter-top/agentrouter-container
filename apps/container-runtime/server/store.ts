@@ -289,8 +289,8 @@ export class ContainerStore {
       getCreditStatusForWalletSubject: (walletSubject) =>
         this.accountsDomain.getCreditStatusForWalletSubject(walletSubject),
 
-      ensurePersonalBillingAccount: (subject, displayName) =>
-        this.accountsDomain.ensurePersonalBillingAccount(subject, displayName),
+      ensurePersonalBillingAccount: (subject, displayName, opts) =>
+        this.accountsDomain.ensurePersonalBillingAccount(subject, displayName, opts),
       ensurePersonalBillingAccountTx: (client, subject, displayName, opts) =>
         this.accountsDomain.ensurePersonalBillingAccountTx(client, subject, displayName, opts),
       getActiveSubscriptionTx: (client, billingAccountId, forUpdate) =>
@@ -652,6 +652,7 @@ export class ContainerStore {
   getTopUpOrder: WalletDomain['getTopUpOrder'] = (...args) => this.walletDomain.getTopUpOrder(...args)
   completeEpayTopUpOrder: WalletDomain['completeEpayTopUpOrder'] = (...args) => this.walletDomain.completeEpayTopUpOrder(...args)
   ensurePersonalBillingAccount: BillingAccountsDomain['ensurePersonalBillingAccount'] = (...args) => this.accountsDomain.ensurePersonalBillingAccount(...args)
+  grantStarterCreditsOnInviteRedemption: BillingAccountsDomain['grantStarterCreditsOnInviteRedemption'] = (...args) => this.accountsDomain.grantStarterCreditsOnInviteRedemption(...args)
   getBillingSummary: BillingAccountsDomain['getBillingSummary'] = (...args) => this.accountsDomain.getBillingSummary(...args)
   resolveTopUpWalletSubject: BillingAccountsDomain['resolveTopUpWalletSubject'] = (...args) => this.accountsDomain.resolveTopUpWalletSubject(...args)
   createOrganization: BillingAccountsDomain['createOrganization'] = (...args) => this.accountsDomain.createOrganization(...args)

@@ -86,17 +86,34 @@ export class BillingAccountsDomain {
   async ensurePersonalBillingAccount(
     subject: string,
     displayName?: string | null,
+    options: { grantStarter?: boolean; bypassGuestGateCheck?: boolean } = {},
   ): Promise<BillingAccountRow> {
     return withTransaction(this.ctx.pool, (client) =>
-      this.ensurePersonalBillingAccountTx(client, subject, displayName, { grantStarter: true }),
+      this.ensurePersonalBillingAccountTx(client, subject, displayName, {
+        grantStarter: options.grantStarter ?? true,
+        bypassGuestGateCheck: options.bypassGuestGateCheck ?? false,
+      }),
     )
+  }
+
+  async grantStarterCreditsOnInviteRedemption(
+    subject: string,
+    displayName?: string | null,
+  ): Promise<void> {
+    const starterGrant = this.ctx.container.pricingPolicy?.starterGrantCredits ?? 0
+    if (!this.ctx.autoGrantStarterCredits || starterGrant <= 0) return
+    await this.ensurePersonalBillingAccount(subject, displayName, {
+      grantStarter: true,
+      bypassGuestGateCheck: true,
+    })
+    await this.ctx.reconcileBlockedProjectsForSubject(subject)
   }
 
   async ensurePersonalBillingAccountTx(
     client: PoolClient,
     subject: string,
     displayName?: string | null,
-    options: { grantStarter?: boolean } = {},
+    options: { grantStarter?: boolean; bypassGuestGateCheck?: boolean } = {},
   ): Promise<BillingAccountRow> {
     const personalId = personalBillingAccountIdFor(subject)
     const accountName = displayName?.trim() ? `${displayName.trim()}（个人账户）` : '个人账户'
@@ -120,7 +137,10 @@ export class BillingAccountsDomain {
     )
 
     await this.ctx.ensureCreditAccountTx(client, subject)
-    const skipGuestStarter = this.ctx.aiAccessGateMode !== 'open' && subject.startsWith('gst_')
+    const skipGuestStarter =
+      !options.bypassGuestGateCheck &&
+      this.ctx.aiAccessGateMode !== 'open' &&
+      subject.startsWith('gst_')
     if (options.grantStarter !== false && this.ctx.autoGrantStarterCredits && !skipGuestStarter) {
       const starterGrant = this.ctx.container.pricingPolicy?.starterGrantCredits ?? 0
       if (starterGrant > 0) {
