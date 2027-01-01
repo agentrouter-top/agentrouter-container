@@ -141,7 +141,7 @@ export function openSseStream(
           writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(event)}\n\n`)
           return
         }
-        if (access && evt.payload.kind === 'turn_status') return
+        if (evt.payload.kind === 'turn_status') return
         writeSseFrame(`id: ${evt.seq}\nevent: project_event\ndata: ${JSON.stringify(evt)}\n\n`)
       } catch { cleanup(false) }
     },

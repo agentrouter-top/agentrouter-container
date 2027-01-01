@@ -258,7 +258,11 @@ export async function routeBridge(
         afterSeq,
         limit: Number.isFinite(limit) ? limit : 100,
       })
-      await sendJsonAndMeter(res, 200, page, (outBytes) =>
+      const bridgePage = {
+        ...page,
+        events: page.events.filter((evt) => evt.payload.kind !== 'turn_status'),
+      }
+      await sendJsonAndMeter(res, 200, bridgePage, (outBytes) =>
         store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesOut: outBytes }),
       )
       return
