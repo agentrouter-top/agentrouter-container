@@ -68,6 +68,7 @@ const makeBaseEnv = (databaseUrl: string, storageDir: string, extra: Record<stri
   USAGE_QUOTA_OVERAGE_CREDITS_PER_UNIT: '100',
   USAGE_QUOTA_MIN_CREDITS_TO_CONTINUE: '100',
   FRONTDESK_RESERVE_CREDITS: '1000',
+  AGENT_PULSE_CALENDAR_FEED_JSON: '[]',
   ...extra,
 })
 

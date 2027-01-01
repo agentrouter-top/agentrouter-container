@@ -110,12 +110,31 @@ export async function hasFundedBalanceOrActiveSubscription(
   subject: string,
   projectId: string,
 ): Promise<{ hasCreditBalance: boolean; hasActiveSubscription: boolean }> {
+  // Exclude free-trial starter-grant-only wallets (`starter-grant:%` with no other topup/grant)
+  // so auto-granted trial credits satisfy PAYG execution checks without exempting free-trial
+  // users from Tier 2 free-trial daily caps or funded-only pilot privileges.
+  const nonStarterFundedPredicate = (alias: string) => `
+    ${alias}.balance_credits > 0
+    AND NOT (
+      EXISTS (
+        SELECT 1 FROM credit_ledger cl
+        WHERE cl.subject = ${alias}.subject
+          AND cl.idempotency_key LIKE 'starter-grant:%'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM credit_ledger cl
+        WHERE cl.subject = ${alias}.subject
+          AND cl.type IN ('topup', 'grant')
+          AND COALESCE(cl.idempotency_key, '') NOT LIKE 'starter-grant:%'
+      )
+    )
+  `
   const res = await queryable.query(
     `SELECT
        (
          EXISTS (
-           SELECT 1 FROM credit_accounts
-           WHERE subject = $1 AND balance_credits > 0
+           SELECT 1 FROM credit_accounts ca
+           WHERE ca.subject = $1 AND ${nonStarterFundedPredicate('ca')}
          )
          OR EXISTS (
            SELECT 1
@@ -125,7 +144,7 @@ export async function hasFundedBalanceOrActiveSubscription(
            LEFT JOIN billing_account_members m
              ON m.billing_account_id = ba.id AND m.subject = $1
            WHERE p.id = $2
-             AND ca.balance_credits > 0
+             AND ${nonStarterFundedPredicate('ca')}
              AND (
                (ba.type = 'personal' AND ba.wallet_subject = $1)
                OR (ba.type = 'organization' AND m.status = 'active')
@@ -139,7 +158,7 @@ export async function hasFundedBalanceOrActiveSubscription(
            LEFT JOIN billing_account_members m
              ON m.billing_account_id = ba.id AND m.subject = $1
            WHERE u.subject = $1
-             AND ca.balance_credits > 0
+             AND ${nonStarterFundedPredicate('ca')}
              AND (
                (ba.type = 'personal' AND ba.wallet_subject = $1)
                OR (ba.type = 'organization' AND m.status = 'active')

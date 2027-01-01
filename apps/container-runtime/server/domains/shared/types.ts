@@ -308,12 +308,13 @@ export interface StoreDomainContext {
   ensurePersonalBillingAccount(
     subject: string,
     displayName?: string | null,
+    options?: { grantStarter?: boolean; bypassGuestGateCheck?: boolean },
   ): Promise<BillingAccountRow>
   ensurePersonalBillingAccountTx(
     client: PoolClient,
     subject: string,
     displayName?: string | null,
-    options?: { grantStarter?: boolean },
+    options?: { grantStarter?: boolean; bypassGuestGateCheck?: boolean },
   ): Promise<BillingAccountRow>
   getActiveSubscriptionTx(
     client: Pool | PoolClient,

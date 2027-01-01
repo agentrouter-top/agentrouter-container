@@ -31,20 +31,26 @@ export async function handleRedeemInvite(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const { config, auth, accessGate } = ctx
-    const identity = await auth.requireCustomerIdentity(req)
-    const isGuest = await computeIsGuest(ctx, identity)
-    const body = RedeemInviteBodySchema.parse(await readJsonBody(req))
-    const redeemed = await accessGate.redeemInviteCode(identity.subject, body.code)
-    const isExplicitOperator = Boolean(
-      identity && !isGuest && !identity.subject.startsWith('gst_') && config.operatorSubjects.includes(identity.subject),
-    )
-    const aiAccess = await accessGate.evaluateAccess({
-      subject: identity.subject,
-      isGuest,
-      isOperator: isExplicitOperator,
-    })
-    sendJson(res, 200, { ...redeemed, aiAccess })
+  const { config, store, auth, accessGate } = ctx
+  const identity = await auth.requireCustomerIdentity(req)
+  const isGuest = await computeIsGuest(ctx, identity)
+  const body = RedeemInviteBodySchema.parse(await readJsonBody(req))
+  const redeemed = await accessGate.redeemInviteCode(identity.subject, body.code)
+  if (
+    config.autoGrantStarterCredits &&
+    (config.container.pricingPolicy?.starterGrantCredits ?? 0) > 0
+  ) {
+    await store.grantStarterCreditsOnInviteRedemption(identity.subject, identity.name)
+  }
+  const isExplicitOperator = Boolean(
+    identity && !isGuest && !identity.subject.startsWith('gst_') && config.operatorSubjects.includes(identity.subject),
+  )
+  const aiAccess = await accessGate.evaluateAccess({
+    subject: identity.subject,
+    isGuest,
+    isOperator: isExplicitOperator,
+  })
+  sendJson(res, 200, { ...redeemed, aiAccess })
 }
 
 export async function tryRoutePublicAuth(
