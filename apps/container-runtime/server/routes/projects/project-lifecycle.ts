@@ -55,17 +55,17 @@ export async function tryRouteProjectEarlyEndpoints(
       { annotations },
       artifactListing,
     ] = await Promise.all([
-      store.treeCrud.listProjectFilesWithTreeMeta(projectId, access),
-      store.treeCrud.listProjectFolders(projectId, access),
-      store.externalRefs.listExternalRefs(projectId, access),
+      store.treeCrud.listProjectFilesWithTreeMeta(projectId, access, project),
+      store.treeCrud.listProjectFolders(projectId, access, project),
+      store.externalRefs.listExternalRefs(projectId, access, project),
       store.treeTrash.getTrashSummaryCounts(
         projectId,
         hideWorking,
         resolveTrashRetentionDays(process.env),
       ),
-      store.getHydrationEvents(projectId, { limit: 250, expectedSubject: access }),
-      store.listAnnotations(projectId, {}, access),
-      store.artifacts.listArtifacts(projectId, {}, access),
+      store.getHydrationEvents(projectId, { limit: 250, expectedSubject: access, project }),
+      store.listAnnotations(projectId, {}, access, project),
+      store.artifacts.listArtifacts(projectId, {}, access, project),
     ])
     const files = rawFiles.map(withPreviewKind)
     const freshness = await getProjectFreshnessSnapshot(store.pool, project, {

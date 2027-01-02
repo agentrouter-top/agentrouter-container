@@ -16,6 +16,7 @@ import {
   type ArtifactSseArchivedPayload,
   type ArtifactSseUpsertedPayload,
   type ArtifactSubstrateConfig,
+  type Project,
   type ProjectArtifactView,
   type SandboxArea,
 } from '@agentrouter-top/container-protocol'
@@ -117,6 +118,7 @@ export class ArtifactsDomain {
     projectId: string,
     rawQuery: unknown,
     expectedAccess?: string | ProjectAccessContext,
+    preloadedProject?: Project,
   ): Promise<{
     projectId: string
     config: ArtifactSubstrateConfig
@@ -124,7 +126,7 @@ export class ArtifactsDomain {
     counts: ArtifactCounts
   }> {
     const query = ListProjectArtifactsQuerySchema.parse(rawQuery ?? {})
-    const project = await this.ctx.getProjectOrThrow(projectId, expectedAccess)
+    const project = preloadedProject ?? (await this.ctx.getProjectOrThrow(projectId, expectedAccess))
     const hideWorking = shouldHideWorkingArea(project, expectedAccess)
     const config = this.getConfig()
 
@@ -141,15 +143,17 @@ export class ArtifactsDomain {
     if (hideWorking) clauses.push(`sf.area <> 'working'`)
     if (!query.includeStale) clauses.push(`sf.deleted_at IS NULL AND sf.purged_at IS NULL`)
 
-    const { rows } = await this.ctx.pool.query(
-      `${ARTIFACT_VIEW_SELECT_SQL}
-       WHERE ${clauses.join(' AND ')}
-       ORDER BY pa.display_order ASC, pa.updated_at DESC, pa.created_at ASC`,
-      params,
-    )
+    const [{ rows }, counts] = await Promise.all([
+      this.ctx.pool.query(
+        `${ARTIFACT_VIEW_SELECT_SQL}
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY pa.display_order ASC, pa.updated_at DESC, pa.created_at ASC`,
+        params,
+      ),
+      this.computeCounts(project.id, hideWorking),
+    ])
 
     const artifacts = rows.map((r) => buildArtifactViewFromJoinedRow(r, hideWorking))
-    const counts = await this.computeCounts(project.id, hideWorking)
     return { projectId: project.id, config, artifacts, counts }
   }
 

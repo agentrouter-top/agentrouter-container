@@ -2,7 +2,11 @@
 // Zero blob duplication: resolves live pointers to same-tenant Personal Space or sibling Projects.
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { SafeRelativePathSchema, type ProjectEvent } from '@agentrouter-top/container-protocol'
+import {
+  SafeRelativePathSchema,
+  type Project,
+  type ProjectEvent,
+} from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { toIso } from '../shared/mappers.ts'
@@ -306,8 +310,9 @@ export class ExternalRefsDomain {
   async listExternalRefs(
     projectId: string,
     expectedAccess?: string | ProjectAccessContext,
+    preloadedProject?: Project,
   ): Promise<ProjectExternalRef[]> {
-    const project = await this.ctx.getProjectOrThrow(projectId, expectedAccess)
+    const project = preloadedProject ?? (await this.ctx.getProjectOrThrow(projectId, expectedAccess))
     const { rows } = await this.ctx.pool.query(
       `SELECT * FROM project_external_refs
        WHERE project_id = $1 AND owner_subject = $2

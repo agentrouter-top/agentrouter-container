@@ -1,7 +1,7 @@
 // Tree CRUD Domain Facade: listing with 4-bucket metadata, explicit folder creation,
 // unified file/folder inline rename, plus delegates to `tree-move-ops.ts` & `tree-versions-repo.ts`.
 import { randomUUID } from 'node:crypto'
-import type { ProjectEvent, SandboxArea } from '@agentrouter-top/container-protocol'
+import type { Project, ProjectEvent, SandboxArea } from '@agentrouter-top/container-protocol'
 import { withTransaction } from '../../db.ts'
 import { HttpError } from '../../errors.ts'
 import { mapSandboxFile, toIso } from '../shared/mappers.ts'
@@ -62,27 +62,29 @@ export class TreeCrudDomain {
   async listProjectFilesWithTreeMeta(
     projectId: string,
     expectedSubject?: string | ProjectAccessContext,
+    preloadedProject?: Project,
   ): Promise<SandboxFileWithTreeMeta[]> {
-    const project = await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const project = preloadedProject ?? (await this.ctx.getProjectOrThrow(projectId, expectedSubject))
     const hideWorking = shouldHideWorkingArea(project, expectedSubject)
-    const { rows } = await this.ctx.pool.query(
-      hideWorking
-        ? `SELECT * FROM sandbox_files
-           WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working'
-           ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC`
-        : `SELECT * FROM sandbox_files
-           WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
-           ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC`,
-      [project.id],
-    )
-
-    const verCountsRes = await this.ctx.pool.query(
-      `SELECT file_id, COUNT(*)::int AS cnt
-       FROM sandbox_file_versions
-       WHERE project_id = $1
-       GROUP BY file_id`,
-      [project.id],
-    )
+    const [{ rows }, verCountsRes] = await Promise.all([
+      this.ctx.pool.query(
+        hideWorking
+          ? `SELECT * FROM sandbox_files
+             WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL AND area <> 'working'
+             ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC`
+          : `SELECT * FROM sandbox_files
+             WHERE project_id = $1 AND purged_at IS NULL AND deleted_at IS NULL
+             ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC`,
+        [project.id],
+      ),
+      this.ctx.pool.query(
+        `SELECT file_id, COUNT(*)::int AS cnt
+         FROM sandbox_file_versions
+         WHERE project_id = $1
+         GROUP BY file_id`,
+        [project.id],
+      ),
+    ])
     const archivedByFile = new Map<string, number>()
     for (const vr of verCountsRes.rows) {
       archivedByFile.set(String(vr.file_id), Number(vr.cnt ?? 0))
@@ -106,8 +108,9 @@ export class TreeCrudDomain {
   async listProjectFolders(
     projectId: string,
     expectedSubject?: string | ProjectAccessContext,
+    preloadedProject?: Project,
   ): Promise<ProjectFolder[]> {
-    const project = await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const project = preloadedProject ?? (await this.ctx.getProjectOrThrow(projectId, expectedSubject))
     const hideWorking = shouldHideWorkingArea(project, expectedSubject)
     const { rows } = await this.ctx.pool.query(
       hideWorking

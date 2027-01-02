@@ -74,12 +74,17 @@ export async function tryRouteProjectFilesAndVoice(
   if (method === 'GET' && rest === '/files') {
     const project = await store.getProjectOrThrow(projectId, access)
     const hideWorking = shouldHideWorkingArea(project, access)
-    const files = (await store.treeCrud.listProjectFilesWithTreeMeta(projectId, access)).map(withPreviewKind)
-    const folders = await store.treeCrud.listProjectFolders(projectId, access)
-    const externalRefs = await store.externalRefs.listExternalRefs(projectId, access)
-    const { trashCount } = await store.treeTrash.getTrashSummaryCounts(
-      projectId, hideWorking, resolveTrashRetentionDays(process.env),
-    )
+    const [rawFiles, folders, externalRefs, { trashCount }] = await Promise.all([
+      store.treeCrud.listProjectFilesWithTreeMeta(projectId, access, project),
+      store.treeCrud.listProjectFolders(projectId, access, project),
+      store.externalRefs.listExternalRefs(projectId, access, project),
+      store.treeTrash.getTrashSummaryCounts(
+        projectId,
+        hideWorking,
+        resolveTrashRetentionDays(process.env),
+      ),
+    ])
+    const files = rawFiles.map(withPreviewKind)
     sendJson(res, 200, { files, folders, externalRefs, trashCount })
     return true
   }

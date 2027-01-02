@@ -15,6 +15,7 @@ import {
   type EventAttachment,
   type EventLane,
   type EventPayload,
+  type Project,
   type ProjectArtifactView,
   type ProjectEvent,
   type ProjectUsageSummary,
@@ -123,6 +124,7 @@ export class EventsDomain {
       limit?: number
       beforeSeq?: number
       expectedSubject?: string | ProjectAccessContext
+      project?: Project
     } = {},
   ): Promise<{
     projectId: string
@@ -131,7 +133,7 @@ export class EventsDomain {
     hasOlderEvents: boolean
     oldestLoadedSeq: number | null
   }> {
-    const project = await this.ctx.getProjectOrThrow(projectId, options.expectedSubject)
+    const project = options.project ?? (await this.ctx.getProjectOrThrow(projectId, options.expectedSubject))
     return queryCompactedHydrationEvents(this.ctx.pool, project, options)
   }
 
