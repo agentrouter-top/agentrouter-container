@@ -1,13 +1,16 @@
-// Matrix /sync cursor engine with automatic timeline.limited offline gap backfill.
+// Matrix /sync cursor engine with automatic timeline.limited offline gap backfill,
+// unified alert filtering, and optional authenticated media download into IM_MEDIA_DIR.
 import type { CursorStore } from './cursor-store.ts'
 import type { MatrixClient } from './matrix-client.ts'
-import { sanitizeUntrustedContent } from './sanitize.ts'
+import { enrichEventsWithMedia } from './media-inbox.ts'
+import { sanitizeUntrustedContent, sanitizeUntrustedText } from './sanitize.ts'
 import type {
   BackfilledRoomInfo,
   MatrixAccountDataEvent,
   MatrixEvent,
   MatrixInvitedRoomSync,
   RoomInviteSummary,
+  RoomMeta,
   SanitizedRoomEvent,
 } from './types.ts'
 import {
@@ -25,6 +28,10 @@ export interface SyncWaitOptions {
   roomIds?: string[]
   includeInvites?: boolean
   autoMarkHandled?: boolean
+  /** Read-only poll: do not persist next_batch, directRoomsByUser, or handledEventIds. */
+  peek?: boolean
+  /** When set, download media attachments for returned events into IM_MEDIA_DIR (`default: 'auto'`). */
+  enrichMedia?: 'auto' | 'none'
   signal?: AbortSignal
 }
 
@@ -46,6 +53,13 @@ export interface SyncEngineConfig {
   taskEventTypes: string[]
   resultEventTypes: string[]
   authorizedTaskSenders?: string[]
+  ignoreRecoveredAlerts?: boolean
+  ignoreDevAlerts?: boolean
+  wakingAlertSeverities?: string[] | null
+  mediaDir?: string
+  redactionSecret?: string | null
+  roomMetaMap?: ReadonlyMap<string, RoomMeta>
+  extraDirectRoomIds?: ReadonlySet<string>
 }
 
 function extractInviteSummary(roomId: string, inviteSync: MatrixInvitedRoomSync): RoomInviteSummary {
@@ -56,7 +70,7 @@ function extractInviteSummary(roomId: string, inviteSync: MatrixInvitedRoomSync)
 
   for (const ev of events) {
     if (ev.type === 'm.room.name' && typeof ev.content?.name === 'string') {
-      name = ev.content.name
+      name = sanitizeUntrustedText(ev.content.name)
     } else if (ev.type === 'm.room.create' && ev.content?.type === 'm.space') {
       isSpace = true
     } else if (ev.type === 'm.room.member' && ev.content?.membership === 'invite' && typeof ev.sender === 'string') {
@@ -95,6 +109,13 @@ export class SyncEngine {
   private readonly taskEventTypes: ReadonlySet<string>
   private readonly resultEventTypes: ReadonlySet<string>
   private readonly authorizedTaskSenders?: ReadonlySet<string>
+  private readonly ignoreRecoveredAlerts: boolean
+  private readonly ignoreDevAlerts: boolean
+  private readonly wakingAlertSeverities: ReadonlySet<string> | null
+  private readonly mediaDir?: string
+  private readonly redactionSecret?: string | null
+  private readonly roomMetaMap: ReadonlyMap<string, RoomMeta>
+  private readonly extraDirectRoomIds: ReadonlySet<string>
   private syncQueue: Promise<void> = Promise.resolve()
 
   constructor(client: MatrixClient, cursorStore: CursorStore, config: SyncEngineConfig) {
@@ -107,6 +128,20 @@ export class SyncEngine {
       config.authorizedTaskSenders && config.authorizedTaskSenders.length > 0
         ? new Set(config.authorizedTaskSenders)
         : undefined
+    this.ignoreRecoveredAlerts = config.ignoreRecoveredAlerts !== false
+    this.ignoreDevAlerts = config.ignoreDevAlerts !== false
+    this.wakingAlertSeverities =
+      config.wakingAlertSeverities === null
+        ? null
+        : config.wakingAlertSeverities && config.wakingAlertSeverities.length > 0
+          ? new Set(config.wakingAlertSeverities.map((s) => s.trim().toUpperCase()).filter(Boolean))
+          : config.wakingAlertSeverities === undefined
+            ? new Set(['CRITICAL', 'HIGH'])
+            : null
+    this.mediaDir = config.mediaDir
+    this.redactionSecret = config.redactionSecret
+    this.roomMetaMap = config.roomMetaMap ?? new Map()
+    this.extraDirectRoomIds = config.extraDirectRoomIds ?? new Set()
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -131,6 +166,9 @@ export class SyncEngine {
       taskEventTypes: this.taskEventTypes,
       resultEventTypes: this.resultEventTypes,
       authorizedTaskSenders: this.authorizedTaskSenders,
+      ignoreRecoveredAlerts: this.ignoreRecoveredAlerts,
+      ignoreDevAlerts: this.ignoreDevAlerts,
+      wakingAlertSeverities: this.wakingAlertSeverities,
     }
   }
 
@@ -142,21 +180,29 @@ export class SyncEngine {
     userId: string,
     accountDataEvents?: ReadonlyArray<MatrixAccountDataEvent>,
     signal?: AbortSignal,
+    peek = false,
   ): Promise<Set<string>> {
+    const mergeExtra = (base: Set<string>): Set<string> => {
+      const merged = new Set(base)
+      for (const extra of this.extraDirectRoomIds) merged.add(extra)
+      return merged
+    }
+
     const fromSync = extractDirectRoomIdsFromAccountData(accountDataEvents)
     if (fromSync !== null) {
-      await this.cursorStore.setDirectRoomIds(userId, fromSync)
-      return fromSync
+      const merged = mergeExtra(fromSync)
+      if (!peek) await this.cursorStore.setDirectRoomIds(userId, merged)
+      return merged
     }
 
     const cached = await this.cursorStore.getDirectRoomIds(userId)
     if (cached !== null) {
-      return cached
+      return mergeExtra(cached)
     }
 
     const directContent = await this.client.getAccountData(userId, 'm.direct', signal)
-    const hydrated = extractDirectRoomIds(directContent)
-    await this.cursorStore.setDirectRoomIds(userId, hydrated)
+    const hydrated = mergeExtra(extractDirectRoomIds(directContent))
+    if (!peek) await this.cursorStore.setDirectRoomIds(userId, hydrated)
     return hydrated
   }
 
@@ -249,6 +295,7 @@ export class SyncEngine {
       options.userId,
       syncResp.account_data?.events,
       options.signal,
+      Boolean(options.peek),
     )
     const gateCtx = this.buildGateContext(options.userId, handledIds, directRoomIds)
 
@@ -259,6 +306,29 @@ export class SyncEngine {
     const joinedRooms = syncResp.rooms?.join ?? {}
     for (const [roomId, roomSync] of Object.entries(joinedRooms)) {
       if (roomFilter && !roomFilter.has(roomId)) continue
+
+      let meta = this.roomMetaMap.get(roomId)
+      if (!meta) {
+        const stateEvents = roomSync.state?.events ?? []
+        let roomName: string | null = null
+        let roomAlias: string | null = null
+        for (const se of stateEvents) {
+          if (se.type === 'm.room.name' && typeof se.content?.name === 'string') {
+            roomName = sanitizeUntrustedText(se.content.name)
+          } else if (se.type === 'm.room.canonical_alias' && typeof se.content?.alias === 'string') {
+            roomAlias = se.content.alias
+          }
+        }
+        if (roomName || roomAlias || directRoomIds.has(roomId)) {
+          meta = {
+            domain: directRoomIds.has(roomId) ? 'dm' : null,
+            roomId,
+            roomName,
+            roomAlias,
+            isDirect: directRoomIds.has(roomId),
+          }
+        }
+      }
 
       const timeline = roomSync.timeline
       const timelineEvents = timeline?.events ?? []
@@ -293,6 +363,11 @@ export class SyncEngine {
           untrusted: true,
           wakeup: decision,
         }
+        if (meta) {
+          if (meta.domain) sanitized.domain = meta.domain
+          if (meta.roomName) sanitized.roomName = meta.roomName
+          if (meta.roomAlias) sanitized.roomAlias = meta.roomAlias
+        }
         allEvents.push(sanitized)
         if (decision.actionable) {
           actionableEvents.push(sanitized)
@@ -309,12 +384,25 @@ export class SyncEngine {
       }
     }
 
+    // Download media attachments for selected events when IM_MEDIA_DIR is configured.
+    if (this.mediaDir && options.enrichMedia !== 'none') {
+      const targets = options.onlyActionable === false ? allEvents : actionableEvents
+      if (targets.length > 0) {
+        await enrichEventsWithMedia(targets, {
+          downloader: this.client,
+          mediaDir: this.mediaDir,
+          signal: options.signal,
+          redactionSecret: this.redactionSecret,
+        })
+      }
+    }
+
     // Commit next_batch ONLY after all gap backfills succeeded (zero-loss guarantee).
-    if (syncResp.next_batch) {
+    if (!options.peek && syncResp.next_batch) {
       await this.cursorStore.setNextBatch(options.userId, options.deviceId, syncResp.next_batch, scope)
     }
 
-    if (options.autoMarkHandled && actionableEvents.length > 0) {
+    if (!options.peek && options.autoMarkHandled && actionableEvents.length > 0) {
       await this.cursorStore.markHandled(
         options.userId,
         actionableEvents.map((e) => e.eventId),
@@ -354,6 +442,7 @@ export class SyncEngine {
       const remainingMs = totalTimeoutMs === 0 ? 0 : Math.max(0, deadline - Date.now())
       const round = await this.syncOnce({
         ...options,
+        onlyActionable,
         timeoutMs: remainingMs,
       })
 

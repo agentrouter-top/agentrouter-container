@@ -1,7 +1,9 @@
-// Pure Node 24 native fetch client for Matrix Client-Server API v3.
+// Pure Node 24 native fetch client for Matrix Client-Server API v3 (and v1.11 authenticated media).
 import { randomUUID } from 'node:crypto'
+import { MAX_MEDIA_BYTES, parseMxcUri } from './media-inbox.ts'
 import { redactSecret } from './sanitize.ts'
 import type {
+  MatrixDownloadedMedia,
   MatrixEvent,
   MatrixJoinedMembersResponse,
   MatrixMessagesResponse,
@@ -40,6 +42,12 @@ export interface MatrixMessagesOptions {
   signal?: AbortSignal
 }
 
+export interface MatrixDownloadMediaOptions {
+  maxBytes?: number
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
 export interface MatrixCreateRoomRequest {
   name?: string
   topic?: string
@@ -50,6 +58,51 @@ export interface MatrixCreateRoomRequest {
   room_alias_name?: string
   creation_content?: Record<string, unknown>
   initial_state?: Array<{ type: string; state_key: string; content: Record<string, unknown> }>
+}
+
+async function readResponseBytesCapped(
+  response: Response,
+  maxBytes: number,
+  abortController: AbortController,
+): Promise<Buffer> {
+  const declaredRaw = response.headers?.get?.('content-length')
+  if (declaredRaw !== null && declaredRaw !== undefined && declaredRaw.trim().length > 0) {
+    const declaredLen = Number(declaredRaw)
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new Error(`Matrix media exceeds max size (${maxBytes} bytes).`)
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader()
+    const chunks: Buffer[] = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) {
+          total += value.byteLength
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {})
+            abortController.abort()
+            throw new Error(`Matrix media exceeds max size (${maxBytes} bytes).`)
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+        }
+      }
+      return Buffer.concat(chunks, total)
+    } finally {
+      reader.releaseLock()
+    }
+  }
+
+  const bytes = Buffer.from(await response.arrayBuffer())
+  if (bytes.byteLength > maxBytes) {
+    throw new Error(`Matrix media exceeds max size (${maxBytes} bytes).`)
+  }
+  return bytes
 }
 
 export class MatrixClient {
@@ -290,5 +343,104 @@ export class MatrixClient {
       'GET',
       `/_matrix/client/v3/directory/room/${encodeURIComponent(roomAlias)}`,
     )
+  }
+
+  /**
+   * Download authenticated Matrix media (`mxc://server/mediaId`).
+   * Uses Matrix v1.11 `/_matrix/client/v1/media/download/:server/:mediaId` first,
+   * falling back to legacy `/_matrix/media/v3/download/:server/:mediaId` on 404/405.
+   * Enforces a hard size cap (default 20 MiB).
+   */
+  async downloadMedia(
+    mxcUrl: string,
+    options: MatrixDownloadMediaOptions = {},
+  ): Promise<MatrixDownloadedMedia> {
+    const parsed = parseMxcUri(mxcUrl)
+    if (!parsed) {
+      throw new Error('Invalid mxc:// media URI.')
+    }
+
+    const maxBytes = options.maxBytes ?? MAX_MEDIA_BYTES
+    const timeoutMs = Math.max(1000, Math.floor(options.timeoutMs ?? 20_000))
+    const encodedServer = encodeURIComponent(parsed.server)
+    const encodedMediaId = encodeURIComponent(parsed.mediaId)
+
+    const endpoints = [
+      `/_matrix/client/v1/media/download/${encodedServer}/${encodedMediaId}`,
+      `/_matrix/media/v3/download/${encodedServer}/${encodedMediaId}`,
+    ]
+
+    let lastStatus = 0
+    let lastEndpoint = endpoints[0]!
+
+    for (let i = 0; i < endpoints.length; i += 1) {
+      const endpoint = endpoints[i]!
+      lastEndpoint = endpoint
+      const reqController = new AbortController()
+      const onOuterAbort = (): void => reqController.abort()
+      if (options.signal) {
+        if (options.signal.aborted) reqController.abort()
+        else options.signal.addEventListener('abort', onOuterAbort, { once: true })
+      }
+      const timer = setTimeout(() => reqController.abort(new Error('Matrix media download timeout')), timeoutMs)
+      if (typeof timer.unref === 'function') timer.unref()
+
+      try {
+        let response: Response
+        try {
+          response = await this.fetchImpl(`${this.homeserver}${endpoint}`, {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${this.accessToken}`,
+            },
+            signal: reqController.signal,
+          })
+        } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err)
+          const safeMsg = redactSecret(rawMsg, this.accessToken)
+          throw new MatrixApiError({
+            status: 0,
+            errcode: 'NETWORK_ERROR',
+            endpoint,
+            message: `Matrix GET ${endpoint} network error: ${safeMsg}`,
+          })
+        }
+
+        if (response.ok) {
+          const bytes = await readResponseBytesCapped(response, maxBytes, reqController)
+          const contentType = response.headers?.get?.('content-type') ?? null
+          const lenHeader = response.headers?.get?.('content-length')
+          const parsedLen = lenHeader !== null && lenHeader !== undefined ? Number(lenHeader) : NaN
+          return {
+            bytes,
+            contentType,
+            contentLength: Number.isFinite(parsedLen) ? parsedLen : bytes.byteLength,
+            endpoint,
+          }
+        }
+
+        lastStatus = response.status
+        await response.body?.cancel?.().catch(() => {})
+        if (i === 0 && (response.status === 404 || response.status === 405)) {
+          continue
+        }
+        throw new MatrixApiError({
+          status: response.status,
+          errcode: null,
+          endpoint,
+          message: redactSecret(`Matrix media download failed (${response.status}) on ${endpoint}`, this.accessToken),
+        })
+      } finally {
+        clearTimeout(timer)
+        if (options.signal) options.signal.removeEventListener('abort', onOuterAbort)
+      }
+    }
+
+    throw new MatrixApiError({
+      status: lastStatus,
+      errcode: null,
+      endpoint: lastEndpoint,
+      message: redactSecret(`Matrix media download failed (${lastStatus})`, this.accessToken),
+    })
   }
 }
