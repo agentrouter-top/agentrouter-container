@@ -28,6 +28,7 @@ import { mapCreditHold, mapProjectEvent, mapSandboxFile } from '../shared/mapper
 import {
   shouldHideWorkingArea,
   type ProjectAccessContext,
+  type ProjectAccessRow,
   type StoreDomainContext,
 } from '../shared/types.ts'
 import {
@@ -83,6 +84,7 @@ export class EventsDomain {
       afterSeq?: number
       limit?: number
       expectedSubject?: string | ProjectAccessContext
+      skipLiveTeamBoardCheck?: boolean
     } = {},
   ): Promise<{
     projectId: string
@@ -90,7 +92,7 @@ export class EventsDomain {
     lastSeq: number
     hasMore: boolean
   }> {
-    const project = await this.ctx.getProjectOrThrow(projectId, options.expectedSubject)
+    const project = await this.ctx.getProjectAccessRowOrThrow(projectId, options.expectedSubject)
     const afterSeq = Math.max(0, Math.floor(options.afterSeq ?? 0))
     const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 100)))
 
@@ -111,8 +113,23 @@ export class EventsDomain {
       const filter = await buildManualReleaseEventFilter(this.ctx.pool, projectId)
       events = events.filter(filter)
     }
-    if (shouldHideLiveTeamBoardEvents(project, options.expectedSubject) && events.length > 0) {
-      events = events.filter((evt) => !isLiveTeamBoardSseEvent(evt))
+    const isOperatorOrUnscoped =
+      options.expectedSubject === undefined ||
+      (typeof options.expectedSubject === 'object' && Boolean(options.expectedSubject.isExplicitOperator))
+    if (
+      !options.skipLiveTeamBoardCheck &&
+      !isOperatorOrUnscoped &&
+      events.some((evt) => isLiveTeamBoardSseEvent(evt))
+    ) {
+      const runtimeEntitlements = this.ctx.resolveRuntimeEntitlementsForSubject
+        ? await this.ctx.resolveRuntimeEntitlementsForSubject({
+            subject: project.subject,
+            billingAccountId: project.billingAccountId,
+          })
+        : null
+      if (runtimeEntitlements?.liveTeamBoard !== true) {
+        events = events.filter((evt) => !isLiveTeamBoardSseEvent(evt))
+      }
     }
 
     return { projectId, events, lastSeq, hasMore }
@@ -124,7 +141,8 @@ export class EventsDomain {
       limit?: number
       beforeSeq?: number
       expectedSubject?: string | ProjectAccessContext
-      project?: Project
+      project?: Project | ProjectAccessRow
+      hideLiveTeamBoard?: boolean
     } = {},
   ): Promise<{
     projectId: string
@@ -133,8 +151,32 @@ export class EventsDomain {
     hasOlderEvents: boolean
     oldestLoadedSeq: number | null
   }> {
-    const project = options.project ?? (await this.ctx.getProjectOrThrow(projectId, options.expectedSubject))
-    return queryCompactedHydrationEvents(this.ctx.pool, project, options)
+    const project =
+      options.project ?? (await this.ctx.getProjectAccessRowOrThrow(projectId, options.expectedSubject))
+    let hideLiveTeamBoard = options.hideLiveTeamBoard
+    if (hideLiveTeamBoard === undefined) {
+      if ('runtimeEntitlements' in project && project.runtimeEntitlements !== undefined) {
+        hideLiveTeamBoard = shouldHideLiveTeamBoardEvents(project, options.expectedSubject)
+      } else if (
+        options.expectedSubject === undefined ||
+        (typeof options.expectedSubject === 'object' &&
+          Boolean(options.expectedSubject.isExplicitOperator))
+      ) {
+        hideLiveTeamBoard = false
+      } else {
+        const runtimeEntitlements = this.ctx.resolveRuntimeEntitlementsForSubject
+          ? await this.ctx.resolveRuntimeEntitlementsForSubject({
+              subject: project.subject,
+              billingAccountId: project.billingAccountId ?? null,
+            })
+          : null
+        hideLiveTeamBoard = runtimeEntitlements?.liveTeamBoard !== true
+      }
+    }
+    return queryCompactedHydrationEvents(this.ctx.pool, project, {
+      ...options,
+      hideLiveTeamBoard,
+    })
   }
 
   async appendEventTx(

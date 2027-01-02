@@ -439,21 +439,32 @@ export async function enrichProjectRowsQuery(params: {
   const accountsById = new Map<string, BillingAccountRow>()
   const personalBySubject = new Map<string, BillingAccountRow>()
 
-  if (accountIds.size > 0) {
-    const accRes = await queryable.query(
-      `SELECT * FROM billing_accounts WHERE id = ANY($1::text[])`,
-      [[...accountIds]],
-    )
+  const [accRes, legRes, effectiveAutoReleaseSubjects] = await Promise.all([
+    accountIds.size > 0
+      ? queryable.query(`SELECT * FROM billing_accounts WHERE id = ANY($1::text[])`, [
+          [...accountIds],
+        ])
+      : Promise.resolve(null),
+    legacySubjects.size > 0
+      ? queryable.query(
+          `SELECT * FROM billing_accounts WHERE type = 'personal' AND wallet_subject = ANY($1::text[])`,
+          [[...legacySubjects]],
+        )
+      : Promise.resolve(null),
+    mergeAutoReleaseSubjectsFromOverrides(
+      queryable,
+      rows.map((r) => String(r.subject)),
+      autoReleaseSubjects,
+    ),
+  ])
+
+  if (accRes) {
     for (const row of accRes.rows) {
       const mapped = mapBillingAccountRow(row)
       accountsById.set(mapped.id, mapped)
     }
   }
-  if (legacySubjects.size > 0) {
-    const legRes = await queryable.query(
-      `SELECT * FROM billing_accounts WHERE type = 'personal' AND wallet_subject = ANY($1::text[])`,
-      [[...legacySubjects]],
-    )
+  if (legRes) {
     for (const row of legRes.rows) {
       const mapped = mapBillingAccountRow(row)
       accountsById.set(mapped.id, mapped)
@@ -462,30 +473,64 @@ export async function enrichProjectRowsQuery(params: {
   }
 
   const allAccountIds = [...accountsById.keys()]
-  const activeSubsByAccount = new Map<string, BillingSubscription>()
-  let localLanePoolsByAccount = new Map<string, import('@agentrouter-top/container-protocol').BillingQuotaPool[]>()
-  if (allAccountIds.length > 0) {
-    const loaded = await loadLocalActiveLanePoolsByAccountsTx(queryable, allAccountIds)
-    localLanePoolsByAccount = loaded.lanePoolsByAccount
-    for (const [acctId, row] of loaded.primaryRowByAccount) {
-      activeSubsByAccount.set(acctId, mapBillingSubscription(row))
-    }
-  }
-
   const orgAccountIds = [...accountsById.values()]
     .filter((a) => a.type === 'organization')
     .map((a) => a.id)
 
+  const walletSubjects = new Set<string>()
+  for (const r of rows) {
+    const acc = r.billing_account_id
+      ? accountsById.get(String(r.billing_account_id))
+      : personalBySubject.get(String(r.subject))
+    walletSubjects.add(acc?.walletSubject ?? String(r.subject))
+  }
+
+  const [loadedPools, memRes, useRes, balRes, activeLeasesByWallet] = await Promise.all([
+    allAccountIds.length > 0
+      ? loadLocalActiveLanePoolsByAccountsTx(queryable, allAccountIds)
+      : Promise.resolve(null),
+    orgAccountIds.length > 0
+      ? queryable.query(
+          `SELECT billing_account_id, subject, monthly_token_limit
+           FROM billing_account_members
+           WHERE billing_account_id = ANY($1::text[])`,
+          [orgAccountIds],
+        )
+      : Promise.resolve(null),
+    orgAccountIds.length > 0
+      ? queryable.query(
+          `SELECT billing_account_id, subject, billable_tokens
+           FROM billing_member_period_usage
+           WHERE billing_account_id = ANY($1::text[]) AND period_key = $2`,
+          [orgAccountIds, periodKey],
+        )
+      : Promise.resolve(null),
+    walletSubjects.size > 0 && (policy?.overageMode === 'metered_overage' || policy?.enabled)
+      ? queryable.query(
+          `SELECT subject, balance_credits FROM credit_accounts WHERE subject = ANY($1::text[])`,
+          [[...walletSubjects]],
+        )
+      : Promise.resolve(null),
+    walletSubjects.size > 0 && loadActiveLeasesByWallet
+      ? loadActiveLeasesByWallet(queryable, [...walletSubjects])
+      : Promise.resolve(new Map<string, WalletActiveLeaseTotals>()),
+  ])
+
+  const activeSubsByAccount = new Map<string, BillingSubscription>()
+  let localLanePoolsByAccount = new Map<
+    string,
+    import('@agentrouter-top/container-protocol').BillingQuotaPool[]
+  >()
+  if (loadedPools) {
+    localLanePoolsByAccount = loadedPools.lanePoolsByAccount
+    for (const [acctId, row] of loadedPools.primaryRowByAccount) {
+      activeSubsByAccount.set(acctId, mapBillingSubscription(row))
+    }
+  }
+
   const memberLimits = new Map<string, number | null>()
   const memberUsage = new Map<string, number>()
-
-  if (orgAccountIds.length > 0) {
-    const memRes = await queryable.query(
-      `SELECT billing_account_id, subject, monthly_token_limit
-       FROM billing_account_members
-       WHERE billing_account_id = ANY($1::text[])`,
-      [orgAccountIds],
-    )
+  if (memRes) {
     for (const row of memRes.rows) {
       const key = `${String(row.billing_account_id)}::${String(row.subject)}`
       memberLimits.set(
@@ -495,13 +540,8 @@ export async function enrichProjectRowsQuery(params: {
           : null,
       )
     }
-
-    const useRes = await queryable.query(
-      `SELECT billing_account_id, subject, billable_tokens
-       FROM billing_member_period_usage
-       WHERE billing_account_id = ANY($1::text[]) AND period_key = $2`,
-      [orgAccountIds, periodKey],
-    )
+  }
+  if (useRes) {
     for (const row of useRes.rows) {
       const key = `${String(row.billing_account_id)}::${String(row.subject)}`
       memberUsage.set(key, Number(row.billable_tokens ?? 0))
@@ -509,31 +549,11 @@ export async function enrichProjectRowsQuery(params: {
   }
 
   const walletBalances = new Map<string, number>()
-  const walletSubjects = new Set<string>()
-  for (const r of rows) {
-    const acc = r.billing_account_id
-      ? accountsById.get(String(r.billing_account_id))
-      : personalBySubject.get(String(r.subject))
-    walletSubjects.add(acc?.walletSubject ?? String(r.subject))
-  }
-  if (walletSubjects.size > 0 && (policy?.overageMode === 'metered_overage' || policy?.enabled)) {
-    const balRes = await queryable.query(
-      `SELECT subject, balance_credits FROM credit_accounts WHERE subject = ANY($1::text[])`,
-      [[...walletSubjects]],
-    )
+  if (balRes) {
     for (const row of balRes.rows) {
       walletBalances.set(String(row.subject), Number(row.balance_credits ?? 0))
     }
   }
-  const activeLeasesByWallet =
-    walletSubjects.size > 0 && loadActiveLeasesByWallet
-      ? await loadActiveLeasesByWallet(queryable, [...walletSubjects])
-      : new Map<string, WalletActiveLeaseTotals>()
-  const effectiveAutoReleaseSubjects = await mergeAutoReleaseSubjectsFromOverrides(
-    queryable,
-    rows.map((r) => String(r.subject)),
-    autoReleaseSubjects,
-  )
 
   return rows.map((row) => {
     const subject = String(row.subject)

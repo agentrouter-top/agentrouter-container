@@ -62,9 +62,10 @@ export class TreeCrudDomain {
   async listProjectFilesWithTreeMeta(
     projectId: string,
     expectedSubject?: string | ProjectAccessContext,
-    preloadedProject?: Project,
+    preloadedProject?: Pick<Project, 'id' | 'deliveryReleaseMode'>,
   ): Promise<SandboxFileWithTreeMeta[]> {
-    const project = preloadedProject ?? (await this.ctx.getProjectOrThrow(projectId, expectedSubject))
+    const project =
+      preloadedProject ?? (await this.ctx.getProjectAccessRowOrThrow(projectId, expectedSubject))
     const hideWorking = shouldHideWorkingArea(project, expectedSubject)
     const [{ rows }, verCountsRes] = await Promise.all([
       this.ctx.pool.query(
@@ -108,9 +109,10 @@ export class TreeCrudDomain {
   async listProjectFolders(
     projectId: string,
     expectedSubject?: string | ProjectAccessContext,
-    preloadedProject?: Project,
+    preloadedProject?: Pick<Project, 'id' | 'deliveryReleaseMode'>,
   ): Promise<ProjectFolder[]> {
-    const project = preloadedProject ?? (await this.ctx.getProjectOrThrow(projectId, expectedSubject))
+    const project =
+      preloadedProject ?? (await this.ctx.getProjectAccessRowOrThrow(projectId, expectedSubject))
     const hideWorking = shouldHideWorkingArea(project, expectedSubject)
     const { rows } = await this.ctx.pool.query(
       hideWorking

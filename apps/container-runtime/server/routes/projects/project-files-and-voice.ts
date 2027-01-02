@@ -72,7 +72,7 @@ export async function tryRouteProjectFilesAndVoice(
   const { isExplicitOperator, access } = customer
 
   if (method === 'GET' && rest === '/files') {
-    const project = await store.getProjectOrThrow(projectId, access)
+    const project = await store.getProjectAccessRowOrThrow(projectId, access)
     const hideWorking = shouldHideWorkingArea(project, access)
     const [rawFiles, folders, externalRefs, { trashCount }] = await Promise.all([
       store.treeCrud.listProjectFilesWithTreeMeta(projectId, access, project),
