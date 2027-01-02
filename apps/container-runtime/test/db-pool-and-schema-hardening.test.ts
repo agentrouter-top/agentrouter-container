@@ -61,22 +61,22 @@ describe('server/db.ts pool error guard & schema bootstrap hardening', () => {
     expect(spreadMatches).toHaveLength(1)
   })
 
-  it('preserves original migration error when ROLLBACK fails on a broken connection in bootstrapSchema()', async () => {
+  it('preserves original migration error when pg_advisory_unlock fails on a broken connection in bootstrapSchema()', async () => {
     const originalErr = new Error('original_migration_failure: relation syntax boom')
     let released = false
-    let rollbackAttempted = false
+    let unlockAttempted = false
 
     const fakeClient = {
       query: async (sql: string) => {
         const trimmed = sql.trim().toUpperCase()
-        if (trimmed === 'BEGIN') return { rows: [], rowCount: 0 }
-        if (trimmed.startsWith('SELECT PG_ADVISORY_XACT_LOCK')) return { rows: [], rowCount: 0 }
-        if (trimmed.startsWith('SELECT TABLE_NAME, COLUMN_NAME')) return { rows: [], rowCount: 0 }
-        if (trimmed.startsWith('SELECT C.RELNAME')) return { rows: [], rowCount: 0 }
-        if (trimmed === 'ROLLBACK') {
-          rollbackAttempted = true
-          throw new Error('rollback_socket_dead_ECONNRESET')
+        if (trimmed.startsWith('SELECT PG_ADVISORY_LOCK')) return { rows: [], rowCount: 0 }
+        if (trimmed.startsWith('SELECT PG_ADVISORY_UNLOCK')) {
+          unlockAttempted = true
+          throw new Error('unlock_socket_dead_ECONNRESET')
         }
+        if (trimmed.startsWith('SELECT TABLE_NAME')) return { rows: [], rowCount: 0 }
+        if (trimmed.startsWith('SELECT INDEXNAME')) return { rows: [], rowCount: 0 }
+        if (trimmed.startsWith('SELECT T.RELNAME')) return { rows: [], rowCount: 0 }
         // Fail on the first schema DDL statement
         throw originalErr
       },
@@ -92,7 +92,7 @@ describe('server/db.ts pool error guard & schema bootstrap hardening', () => {
     await expect(bootstrapSchema(fakePool)).rejects.toThrow(
       'original_migration_failure: relation syntax boom',
     )
-    expect(rollbackAttempted).toBe(true)
+    expect(unlockAttempted).toBe(true)
     expect(released).toBe(true)
   })
 })

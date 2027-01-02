@@ -93,14 +93,17 @@ function createSpyPool(
 
                   if (
                     options.simulateMissingAdvisoryLock &&
-                    /pg_advisory_xact_lock/i.test(sql)
+                    /pg_advisory_(?:xact_)?lock/i.test(sql)
                   ) {
-                    const err = new Error('function pg_advisory_xact_lock(integer, integer) does not exist') as Error & { code: string }
+                    const err = new Error('function pg_advisory_lock(integer, integer) does not exist') as Error & { code: string }
                     err.code = '42883'
                     throw err
                   }
 
-                  if (options.inspectLocksBeforeCommit && /^\s*COMMIT\s*;?\s*$/i.test(sql)) {
+                  if (
+                    options.inspectLocksBeforeCommit &&
+                    (/^\s*COMMIT\s*;?\s*$/i.test(sql) || /pg_advisory_unlock/i.test(sql))
+                  ) {
                     const lockRes = (await origQuery(
                       `SELECT c.relname, l.mode
                        FROM pg_locks l
@@ -135,19 +138,21 @@ function createSpyPool(
 }
 
 describe('P0 #1: Boot-Time DDL Advisory Lock & Zero-Lock Steady-State Bootstrap', () => {
-  it('acquires pg_advisory_xact_lock, executes ZERO ALTER TABLE and acquires ZERO AccessExclusiveLock on 2nd boot, and still upgrades legacy constraints', async () => {
+  it('acquires session pg_advisory_lock/unlock, executes ZERO ALTER TABLE and acquires ZERO AccessExclusiveLock on 2nd boot, and still upgrades legacy constraints', async () => {
     const db = await createPglitePool()
     cleanups.push(db.close)
 
-    // 1. First boot creates schema cleanly with advisory lock
+    // 1. First boot creates schema cleanly with session advisory lock
     const spy1 = createSpyPool(db.pool)
     await bootstrapSchema(spy1.pool)
-    expect(spy1.executedSql.some((s) => /pg_advisory_xact_lock/i.test(s))).toBe(true)
+    expect(spy1.executedSql.some((s) => /pg_advisory_lock/i.test(s))).toBe(true)
+    expect(spy1.executedSql.some((s) => /pg_advisory_unlock/i.test(s))).toBe(true)
 
     // 2. Second (steady-state) boot: ZERO ALTER TABLE statements and ZERO AccessExclusiveLock on user tables!
     const spy2 = createSpyPool(db.pool, { inspectLocksBeforeCommit: true })
     await bootstrapSchema(spy2.pool)
-    expect(spy2.executedSql.some((s) => /pg_advisory_xact_lock/i.test(s))).toBe(true)
+    expect(spy2.executedSql.some((s) => /pg_advisory_lock/i.test(s))).toBe(true)
+    expect(spy2.executedSql.some((s) => /pg_advisory_unlock/i.test(s))).toBe(true)
     const alterStatementsOnSecondBoot = spy2.executedSql.filter((s) => /^\s*ALTER\s+TABLE\b/i.test(s))
     expect(alterStatementsOnSecondBoot).toEqual([])
     expect(spy2.getAccessExclusiveLocksBeforeCommit()).toEqual([])

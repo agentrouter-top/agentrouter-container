@@ -46,15 +46,28 @@ export async function tryRouteProjectEarlyEndpoints(
   if (method === 'GET' && rest === '') {
     const project = await store.getProjectOrThrow(projectId, access)
     const hideWorking = shouldHideWorkingArea(project, access)
-    const files = (await store.treeCrud.listProjectFilesWithTreeMeta(projectId, access)).map(withPreviewKind)
-    const folders = await store.treeCrud.listProjectFolders(projectId, access)
-    const externalRefs = await store.externalRefs.listExternalRefs(projectId, access)
-    const { trashCount } = await store.treeTrash.getTrashSummaryCounts(
-      projectId, hideWorking, resolveTrashRetentionDays(process.env),
-    )
-    const hydration = await store.getHydrationEvents(projectId, { limit: 250, expectedSubject: access })
-    const { annotations } = await store.listAnnotations(projectId, {}, access)
-    const artifactListing = await store.artifacts.listArtifacts(projectId, {}, access)
+    const [
+      rawFiles,
+      folders,
+      externalRefs,
+      { trashCount },
+      hydration,
+      { annotations },
+      artifactListing,
+    ] = await Promise.all([
+      store.treeCrud.listProjectFilesWithTreeMeta(projectId, access, project),
+      store.treeCrud.listProjectFolders(projectId, access, project),
+      store.externalRefs.listExternalRefs(projectId, access, project),
+      store.treeTrash.getTrashSummaryCounts(
+        projectId,
+        hideWorking,
+        resolveTrashRetentionDays(process.env),
+      ),
+      store.getHydrationEvents(projectId, { limit: 250, expectedSubject: access, project }),
+      store.listAnnotations(projectId, {}, access, project),
+      store.artifacts.listArtifacts(projectId, {}, access, project),
+    ])
+    const files = rawFiles.map(withPreviewKind)
     const freshness = await getProjectFreshnessSnapshot(store.pool, project, {
       onlineTtlMs: config.executorOnlineTtlMs,
       hideWorking,

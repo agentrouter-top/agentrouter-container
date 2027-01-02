@@ -99,44 +99,56 @@ export async function tryRoutePublicAuth(
           !identity.subject.startsWith('gst_') &&
           config.operatorSubjects.includes(identity.subject),
       )
-      const aiAccess = await accessGate.evaluateAccess({
-        subject: identity?.subject ?? null,
-        isGuest,
-        isOperator: isExplicitOperator,
-      })
-      const entitlements = await store.resolveAccountEntitlements({
-        subject: identity?.subject ?? null,
-        isGuest,
-        isExplicitOperator,
-      })
-      const runtimeEntitlements = identity?.subject
-        ? await store.resolveRuntimeEntitlementsForSubject({
-            subject: identity.subject,
-            isGuest,
-            isExplicitOperator,
-          })
-        : {
-            planId: entitlements.planId,
-            planName: entitlements.planName,
-            collaborationModes: [
-              'single',
-              ...(Array.isArray(entitlements.values.collaborationModes)
-                ? entitlements.values.collaborationModes.map(String)
-                : ['teamwork']),
-            ],
-            liveTeamBoard: entitlements.values.liveTeamBoard === true,
-            swarmUpgradePlanName:
-              entitlements.upgradeTargets.collaborationModes?.byValue?.swarm?.planName ??
-              entitlements.upgradeTargets.collaborationModes?.planName ??
-              null,
-            reserveEffortLevel: store.resolveLaneQuotaPolicy().policy.reserveEffortLevel ?? 'medium',
-            reserveEffortApplyStrategy:
-              store.resolveLaneQuotaPolicy().policy.reserveEffortApplyStrategy ??
-              'prompt_only_no_respawn',
-          }
-      const dbAutoRelease = identity?.subject
-        ? await loadSubjectAutoReleaseOverride(store.pool, identity.subject)
-        : null
+      const [
+        aiAccess,
+        entitlements,
+        subjectRuntimeEntitlements,
+        dbAutoRelease,
+        wechatBindEligible,
+        executorLiveness,
+      ] = await Promise.all([
+        accessGate.evaluateAccess({
+          subject: identity?.subject ?? null,
+          isGuest,
+          isOperator: isExplicitOperator,
+        }),
+        store.resolveAccountEntitlements({
+          subject: identity?.subject ?? null,
+          isGuest,
+          isExplicitOperator,
+        }),
+        identity?.subject
+          ? store.resolveRuntimeEntitlementsForSubject({
+              subject: identity.subject,
+              isGuest,
+              isExplicitOperator,
+            })
+          : Promise.resolve(null),
+        identity?.subject
+          ? loadSubjectAutoReleaseOverride(store.pool, identity.subject)
+          : Promise.resolve(null),
+        isSubjectWechatBindEligible(ctx, identity, isGuest),
+        getExecutorLivenessSnapshot(store.pool, config.executorOnlineTtlMs),
+      ])
+      const runtimeEntitlements = subjectRuntimeEntitlements ?? {
+        planId: entitlements.planId,
+        planName: entitlements.planName,
+        collaborationModes: [
+          'single',
+          ...(Array.isArray(entitlements.values.collaborationModes)
+            ? entitlements.values.collaborationModes.map(String)
+            : ['teamwork']),
+        ],
+        liveTeamBoard: entitlements.values.liveTeamBoard === true,
+        swarmUpgradePlanName:
+          entitlements.upgradeTargets.collaborationModes?.byValue?.swarm?.planName ??
+          entitlements.upgradeTargets.collaborationModes?.planName ??
+          null,
+        reserveEffortLevel: store.resolveLaneQuotaPolicy().policy.reserveEffortLevel ?? 'medium',
+        reserveEffortApplyStrategy:
+          store.resolveLaneQuotaPolicy().policy.reserveEffortApplyStrategy ??
+          'prompt_only_no_respawn',
+      }
       const effectiveDeliveryReleaseMode = identity?.subject
         ? resolveSubjectEffectiveReleaseModeWithOverride({
             dbAutoRelease,
@@ -145,12 +157,7 @@ export async function tryRoutePublicAuth(
             subject: identity.subject,
           })
         : resolveEffectiveReleaseMode(config, identity?.subject)
-      const wechatBindEligible = await isSubjectWechatBindEligible(ctx, identity, isGuest)
       const wechatVaultConfigured = resolveWechatVaultConfigured(ctx)
-      const executorLiveness = await getExecutorLivenessSnapshot(
-        store.pool,
-        config.executorOnlineTtlMs,
-      )
       sendJson(res, 200, {
         authenticated: Boolean(identity),
         subject: identity?.subject ?? null,

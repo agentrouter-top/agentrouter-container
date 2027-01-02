@@ -65,6 +65,8 @@ const TRANSIENT_DB_CODES = new Set([
   'ENOTFOUND',
   'EPIPE',
   'EAI_AGAIN',
+  '40P01',
+  '55P03',
   '57P01',
   '57P02',
   '57P03',

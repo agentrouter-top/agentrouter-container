@@ -7,6 +7,7 @@ import {
   ResolveAnnotationsRequestSchema,
   UpdateAnnotationRequestSchema,
   type ArtifactAnchor,
+  type Project,
   type ProjectAnnotation,
   type ProjectEvent,
   type ProjectUsageSummary,
@@ -82,8 +83,9 @@ export class AnnotationsDomain {
     projectId: string,
     rawQuery: unknown,
     expectedSubject?: string | ProjectAccessContext,
+    preloadedProject?: Project,
   ): Promise<{ projectId: string; annotations: ProjectAnnotation[] }> {
-    const project = await this.ctx.getProjectOrThrow(projectId, expectedSubject)
+    const project = preloadedProject ?? (await this.ctx.getProjectOrThrow(projectId, expectedSubject))
     const query = ListAnnotationsQuerySchema.parse(rawQuery)
 
     const conditions = ['project_id = $1']
