@@ -469,10 +469,10 @@ export async function executeFrontdeskOrSingleTurn(
             assetLockSha256: prepared.assetLockSha256,
             cliStreamProfile: streamProfile,
             collaborationMode,
-            leaseEpoch: claimed.leaseEpoch ?? ctx.leaseManager.getLeaseEpoch?.(project.id),
-            leaseToken: claimed.leaseToken ?? ctx.leaseManager.getLeaseToken?.(project.id),
+            leaseEpoch: ctx.leaseManager.getLeaseEpoch?.(project.id) ?? claimed.leaseEpoch,
+            leaseToken: ctx.leaseManager.getLeaseToken?.(project.id) ?? claimed.leaseToken,
             leaseTokenExpiresAt:
-              claimed.leaseTokenExpiresAt ?? ctx.leaseManager.getLeaseTokenExpiresAt?.(project.id),
+              ctx.leaseManager.getLeaseTokenExpiresAt?.(project.id) ?? claimed.leaseTokenExpiresAt,
             workerId: ctx.executorId,
             newCustomerEvents,
             lastEventSeq: targetSeq,
