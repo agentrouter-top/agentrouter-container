@@ -79,10 +79,45 @@ export type OperatorActivityDigestFrictionHint = z.infer<
   typeof OperatorActivityDigestFrictionHintSchema
 >
 
+export const OperatorActivityDigestExternalActivitySchema = z.object({
+  batchesInWindow: z.number().int().nonnegative(),
+  itemsInWindow: z.number().int().nonnegative(),
+  failedBatches: z.number().int().nonnegative(),
+  lastIngestAt: z.string().optional(),
+  meshDeliveriesInWindow: z.number().int().nonnegative(),
+  meshDeliveredCount: z.number().int().nonnegative(),
+  meshAckedCount: z.number().int().nonnegative(),
+  meshFailedCount: z.number().int().nonnegative(),
+  latestMeshErrorCode: z.string().optional(),
+  lastMeshAt: z.string().optional(),
+  ownerSpaceFilesInWindow: z.number().int().nonnegative(),
+  ownerUnpinnedBatchesInWindow: z.number().int().nonnegative(),
+  ownerUnpinnedItemsInWindow: z.number().int().nonnegative(),
+  ownerUnpinnedMeshDeliveriesInWindow: z.number().int().nonnegative(),
+})
+
+export const OperatorActivityDigestUsageSchema = z.object({
+  runsInWindow: z.number().int().nonnegative(),
+  totalBillableTokens: z.number().nonnegative(),
+  models: z.array(z.string()),
+  lastRunAt: z.string().optional(),
+})
+
+export const OperatorActivityDigestWatchWorkersSchema = z.object({
+  online: z.number().int().nonnegative(),
+  draining: z.number().int().nonnegative(),
+  cooldown: z.number().int().nonnegative(),
+  offline: z.number().int().nonnegative(),
+  stale: z.number().int().nonnegative(),
+  totalActiveRuns: z.number().int().nonnegative(),
+  totalMaxConcurrency: z.number().int().nonnegative(),
+})
+
 export const OperatorActivityDigestProjectSchema = z.object({
   projectId: z.string().min(1),
   title: z.string(),
   subject: z.string(),
+  accountName: z.string().optional(),
   status: z.string(),
   collaborationMode: z.enum(['chat_first', 'autonomous']),
   updatedAt: z.string(),
@@ -93,6 +128,7 @@ export const OperatorActivityDigestProjectSchema = z.object({
       createdAt: z.string(),
       preview: z.string(),
       hasAttachment: z.boolean(),
+      turnKind: z.enum(['text', 'card_response', 'ui_interaction']).optional(),
     }),
   ),
   deliverables: z.object({
@@ -106,6 +142,8 @@ export const OperatorActivityDigestProjectSchema = z.object({
       }),
     ),
   }),
+  externalActivity: OperatorActivityDigestExternalActivitySchema.optional(),
+  usage: OperatorActivityDigestUsageSchema.optional(),
   feedbackAndFriction: z.object({
     ratings: z.array(
       z.object({
@@ -165,7 +203,17 @@ export const OperatorActivityDigestResponseSchema = z.object({
     pendingFeedbackCount: z.number().int().nonnegative(),
     projectsWithDocCi: z.number().int().nonnegative(),
     projectsInChatFirst: z.number().int().nonnegative(),
+    externalIngestBatches: z.number().int().nonnegative().optional(),
+    externalIngestItems: z.number().int().nonnegative().optional(),
+    meshDeliveriesTotal: z.number().int().nonnegative().optional(),
+    meshDeliveriesDelivered: z.number().int().nonnegative().optional(),
+    meshDeliveriesAcked: z.number().int().nonnegative().optional(),
+    meshDeliveriesFailed: z.number().int().nonnegative().optional(),
+    spaceFilesInWindow: z.number().int().nonnegative().optional(),
+    totalRunsInWindow: z.number().int().nonnegative().optional(),
+    totalBillableTokensInWindow: z.number().nonnegative().optional(),
   }),
+  watchWorkers: OperatorActivityDigestWatchWorkersSchema.optional(),
   projects: z.array(OperatorActivityDigestProjectSchema),
 })
 export type OperatorActivityDigestResponse = z.infer<typeof OperatorActivityDigestResponseSchema>

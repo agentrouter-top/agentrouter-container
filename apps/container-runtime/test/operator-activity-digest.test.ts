@@ -86,6 +86,49 @@ describe('Operator Activity Digest API & CLI (`GET /api/operator/v1/activity/dig
     expect(turn!.hasAttachment).toBe(true)
     expect(turn!.preview.length).toBeLessThanOrEqual(240)
     expect(turn!.preview.endsWith('...')).toBe(true)
+
+    // Blindspot 2: card_response & ui_interaction must be extracted cleanly (never dropped!)
+    const cardAccept = extractCustomerTurnFromPayload(9, now, {
+      kind: 'card_response',
+      cardId: 'crd_1',
+      cardType: 'deliverable_bundle',
+      action: 'accept',
+    })
+    expect(cardAccept).toMatchObject({
+      seq: 9,
+      preview: '[card: accept]',
+      hasAttachment: false,
+      turnKind: 'card_response',
+    })
+
+    const cardWithComment = extractCustomerTurnFromPayload(10, now, {
+      kind: 'card_response',
+      cardId: 'crd_2',
+      cardType: 'approval_gate',
+      action: 'request_changes',
+      comment: '请把第3章单价改为含税口径',
+      attachmentFileIds: ['fil_att_1'],
+    })
+    expect(cardWithComment).toMatchObject({
+      seq: 10,
+      preview: '[card: request_changes] 请把第3章单价改为含税口径',
+      hasAttachment: true,
+      turnKind: 'card_response',
+    })
+
+    const uiInteract = extractCustomerTurnFromPayload(11, now, {
+      kind: 'ui_interaction',
+      componentId: 'cmp_1',
+      componentType: 'choice',
+      action: 'approve',
+      comment: '同意方案B',
+    })
+    expect(uiInteract).toMatchObject({
+      seq: 11,
+      preview: '[ui: approve] 同意方案B',
+      hasAttachment: false,
+      turnKind: 'ui_interaction',
+    })
   })
 
   it('enforces hard operator auth invariants (403 for non-operator/BRIDGE_TOKEN/guest, 405/400 hygiene) and tolerates uninitialized platform_feedback', async () => {
@@ -442,5 +485,228 @@ describe('Operator Activity Digest API & CLI (`GET /api/operator/v1/activity/dig
     expect(parsedJsonOut.projects).toHaveLength(1)
     expect(parsedJsonOut.projects[0]!.projectId).toBe('prj_hot')
     expect(jsonEntrypoint.output).not.toContain(operatorToken)
+  })
+
+  it('closes all 4 activity digest blindspots: accountName, card/ui turns, WeChat/external-only active projects & space_files, usage runs, and lightweight watchWorkers', async () => {
+    const db = await createTestDb()
+    cleanups.push(db.close)
+    const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-digest-blindspots-'))
+    cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+    const operatorToken = 'ar_op_blindspot_test_tok_777'
+    const runtime = await startContainerRuntime({
+      PORT: '0',
+      HOST: '127.0.0.1',
+      DATABASE_URL: db.databaseUrl,
+      STORAGE_DIR: storageDir,
+      BRIDGE_TOKEN: 'ar_brg_blindspot_tok',
+      OPERATOR_TOKEN: operatorToken,
+      AUTH_MODE: 'dev_header',
+      TELEMETRY_FLUSH_INTERVAL_MS: '0',
+      BUSINESS_SYNC_INTERVAL_MS: '0',
+    })
+    cleanups.push(() => runtime.close())
+
+    const pool = runtime.store.pool
+    const nowMs = Date.now()
+    const isoAgo = (minutes: number) => new Date(nowMs - minutes * 60_000).toISOString()
+    const containerId = runtime.config.container.id
+    const sha = 'b'.repeat(64)
+
+    // 1. Seed billing_accounts & customer_accounts for readable accountName
+    await pool.query(
+      `INSERT INTO billing_accounts (id, type, name, owner_subject, wallet_subject)
+       VALUES
+         ('bac_luo',  'personal', '罗宜超（个人账户）', 'ar3-prod-legacy-user-4', 'ar3-prod-legacy-user-4'),
+         ('bac_chen', 'personal', '陈总（个人账户）',   'usr_chen_local',         'usr_chen_local')`,
+    )
+    await pool.query(
+      `INSERT INTO customer_accounts (subject, username, display_name, password_hash)
+       VALUES ('usr_chen_local', 'chen', '陈明远', 'scrypt:dummyhash')`,
+    )
+
+    // 2. Seed 3 projects:
+    // - prj_wx_only: updated 72h ago, ZERO project_events in window, ONLY WeChat external_ingest_batches + mesh_deliveries in window!
+    // - prj_wx_unpinned: updated 72h ago, ZERO project_events in window, ONLY owner-level unpinned WeChat batch (target_project_id NULL) + space_files!
+    // - prj_card_usage: active with card_response + ui_interaction + regular project_usage_reports
+    await pool.query(
+      `INSERT INTO projects (id, container_id, subject, title, status, collaboration_mode, created_at, updated_at)
+       VALUES
+         ('prj_wx_only',     $1, 'ar3-prod-legacy-user-4', 'III区数据中心项目', 'delivered',   'autonomous', $2, $2),
+         ('prj_wx_unpinned', $1, 'usr_unpinned_wx',        '丽江项目',         'in_progress', 'autonomous', $2, $2),
+         ('prj_card_usage',  $1, 'usr_chen_local',         '标书审批空间',     'in_progress', 'chat_first', $3, $4)`,
+      [containerId, isoAgo(72 * 60), isoAgo(120), isoAgo(20)],
+    )
+
+    // 3. Seed card_response + ui_interaction on prj_card_usage
+    await pool.query(
+      `INSERT INTO project_events (id, project_id, actor_role, actor_id, payload, created_at)
+       VALUES
+         ('ev_cr_1', 'prj_card_usage', 'customer', 'usr_chen_local', $1::jsonb, $2),
+         ('ev_ui_1', 'prj_card_usage', 'customer', 'usr_chen_local', $3::jsonb, $4)`,
+      [
+        JSON.stringify({ kind: 'card_response', cardId: 'crd_deliv_9', cardType: 'deliverable_bundle', action: 'accept' }),
+        isoAgo(18),
+        JSON.stringify({ kind: 'ui_interaction', componentId: 'cmp_choice_2', componentType: 'choice', action: 'approve', comment: '按B方案推进' }),
+        isoAgo(15),
+      ],
+    )
+
+    // 4. Seed external_endpoints, external_ingest_batches, platform_signals + mesh_deliveries, and space_files
+    await pool.query(
+      `INSERT INTO external_endpoints (id, owner_subject, kind, display_name, status, wakeup_policy)
+       VALUES
+         ('eep_luo',      'ar3-prod-legacy-user-4', 'wechat_ilink', '微信助手', 'active', 'when_idle'),
+         ('eep_unpinned', 'usr_unpinned_wx',        'wechat_ilink', '微信助手', 'active', 'when_idle')`,
+    )
+    await pool.query(
+      `INSERT INTO external_ingest_batches (id, endpoint_id, owner_subject, target_project_id, batch_key, status, item_count, flush_after_at, created_at, updated_at)
+       VALUES
+         ('eib_luo_1',      'eep_luo',      'ar3-prod-legacy-user-4', 'prj_wx_only', NULLIF('k1',''), 'completed', 3, $1, $1, $1),
+         ('eib_luo_2',      'eep_luo',      'ar3-prod-legacy-user-4', 'prj_wx_only', NULLIF('k2',''), 'failed',    1, $2, $2, $2),
+         ('eib_unpinned_1', 'eep_unpinned', 'usr_unpinned_wx',        NULL,          NULLIF('k3',''), 'completed', 2, $3, $3, $3)`,
+      [isoAgo(10), isoAgo(8), isoAgo(6)],
+    )
+    await pool.query(
+      `INSERT INTO platform_signals (id, topic, severity, status, source, project_id, subject, actor_role, title, summary, created_at)
+       VALUES
+         ('sig_mesh_1', 'external.ingest_batch', 'info', 'acked',   'wechat_ilink', NULL, 'ar3-prod-legacy-user-4', 'system', 'WeChat batch 1', '3 items', $1),
+         ('sig_mesh_2', 'external.ingest_batch', 'info', 'pending', 'wechat_ilink', NULL, 'ar3-prod-legacy-user-4', 'system', 'WeChat batch 2', '1 item',  $2),
+         ('sig_mesh_3', 'external.ingest_batch', 'info', 'pending', 'wechat_ilink', NULL, 'usr_unpinned_wx',        'system', 'Unpinned batch', '2 items', $3)`,
+      [isoAgo(10), isoAgo(8), isoAgo(6)],
+    )
+    await pool.query(
+      `INSERT INTO mesh_deliveries (id, signal_id, signal_seq, trace_id, from_uri, to_uri, target_project_id, owner_subject, status, delivered_at, acked_at, error_code, created_at, updated_at)
+       VALUES
+         ('md_1', 'sig_mesh_1', 1, 'tr_1', 'source://luo/wechat_ilink/eep_luo', 'agent://project/prj_wx_only/frontdesk', 'prj_wx_only', 'ar3-prod-legacy-user-4', 'acked',     $1, $1, NULL,           $1, $1),
+         ('md_2', 'sig_mesh_2', 2, 'tr_2', 'source://luo/wechat_ilink/eep_luo', 'agent://project/prj_wx_only/frontdesk', 'prj_wx_only', 'ar3-prod-legacy-user-4', 'dropped',   NULL, NULL, 'quota_exceeded', $2, $2),
+         ('md_3', 'sig_mesh_3', 3, 'tr_3', 'source://unp/wechat_ilink/eep_unp', 'human://usr_unpinned_wx/web',           NULL,          'usr_unpinned_wx',        'delivered', $3, NULL, NULL,           $3, $3)`,
+      [isoAgo(10), isoAgo(7), isoAgo(6)],
+    )
+    await pool.query(
+      `INSERT INTO space_files (id, scope, owner_subject, path, filename, mime_type, size_bytes, sha256, storage_rel_path, uploaded_by, created_at, updated_at)
+       VALUES
+         ('spf_1', 'shared_customer', 'usr_unpinned_wx', '外部收件箱/2027-01-02/01_doc.pdf', '01_doc.pdf', 'application/pdf', 1024, $1, 'space/1', 'customer', $2, $2),
+         ('spf_2', 'shared_customer', 'ar3-prod-legacy-user-4', '外部收件箱/2027-01-02/02_note.txt', '02_note.txt', 'text/plain', 256, $1, 'space/2', 'customer', $3, $3)`,
+      [sha, isoAgo(5), isoAgo(9)],
+    )
+
+    // 5. Seed regular project_usage_reports on prj_card_usage (2 runs, 2 models)
+    await pool.query(
+      `INSERT INTO project_usage_reports (id, project_id, subject, agent_id, idempotency_key, lane, runner, model, billable_tokens, turn_count, quota_status_after, created_at)
+       VALUES
+         ('ur_1', 'prj_card_usage', 'usr_chen_local', 'watch-1', 'idem_ur_1', 'frontdesk', 'agy', 'Gemini Neon (High)',   12000, 1, 'normal', $1),
+         ('ur_2', 'prj_card_usage', 'usr_chen_local', 'watch-1', 'idem_ur_2', 'worker',    'agy', 'Gemini Carbon (High)', 38000, 1, 'normal', $2)`,
+      [isoAgo(16), isoAgo(12)],
+    )
+
+    // 6. Seed watch_workers (1 fresh online, 1 stale online -> offline/stale, 1 draining)
+    await pool.query(
+      `INSERT INTO watch_workers (worker_id, agent_id, status, draining, active_runs, max_concurrency, max_concurrent, last_heartbeat_at, updated_at)
+       VALUES
+         ('wk_online',   'prod-desk', 'online',   FALSE, 2, 6, 6, NOW(), NOW()),
+         ('wk_draining', 'prod-desk', 'draining', TRUE,  1, 4, 4, NOW(), NOW()),
+         ('wk_stale',    'prod-desk', 'online',   FALSE, 0, 3, 3, $1,    $1)`,
+      [isoAgo(10)],
+    )
+
+    const client = new OperatorControlPlaneClient({
+      baseUrl: runtime.baseUrl,
+      operatorToken,
+      actor: 'ops-blindspot-test',
+    })
+    const digest = await client.getActivityDigest({ hours: 24 })
+
+    // All 3 projects must be included (including BOTH WeChat-only projects whose updated_at was 72h ago!)
+    expect(digest.projects.map((p) => p.projectId).sort()).toEqual([
+      'prj_card_usage',
+      'prj_wx_only',
+      'prj_wx_unpinned',
+    ])
+
+    // Readable accountName assertions
+    const wxOnly = digest.projects.find((p) => p.projectId === 'prj_wx_only')!
+    const cardProj = digest.projects.find((p) => p.projectId === 'prj_card_usage')!
+    const unpinnedProj = digest.projects.find((p) => p.projectId === 'prj_wx_unpinned')!
+    expect(wxOnly.accountName).toBe('罗宜超')
+    expect(cardProj.accountName).toBe('陈明远') // customer_accounts.display_name takes precedence over billing_accounts.name
+    expect(unpinnedProj.accountName).toBeUndefined()
+
+    // Card & UI interactions included in customerTurns
+    expect(cardProj.customerTurns).toHaveLength(2)
+    expect(cardProj.customerTurns[0]).toMatchObject({ preview: '[card: accept]', turnKind: 'card_response' })
+    expect(cardProj.customerTurns[1]).toMatchObject({ preview: '[ui: approve] 按B方案推进', turnKind: 'ui_interaction' })
+
+    // WeChat / external channel full pipeline on prj_wx_only
+    expect(wxOnly.externalActivity).toMatchObject({
+      batchesInWindow: 2,
+      itemsInWindow: 4,
+      failedBatches: 1,
+      meshDeliveriesInWindow: 2,
+      meshAckedCount: 1,
+      meshDeliveredCount: 0,
+      meshFailedCount: 1,
+      latestMeshErrorCode: 'quota_exceeded',
+      ownerSpaceFilesInWindow: 1,
+    })
+    expect(wxOnly.externalActivity?.lastIngestAt).toBeTruthy()
+    expect(wxOnly.externalActivity?.lastMeshAt).toBeTruthy()
+
+    // Unpinned WeChat owner activity surfaced cleanly
+    expect(unpinnedProj.externalActivity).toMatchObject({
+      batchesInWindow: 0,
+      ownerUnpinnedBatchesInWindow: 1,
+      ownerUnpinnedItemsInWindow: 2,
+      ownerUnpinnedMeshDeliveriesInWindow: 1,
+      ownerSpaceFilesInWindow: 1,
+    })
+
+    // Regular execution runs usage summary
+    expect(cardProj.usage).toMatchObject({
+      runsInWindow: 2,
+      totalBillableTokens: 50000,
+    })
+    expect(cardProj.usage?.models.sort()).toEqual(['Gemini Carbon (High)', 'Gemini Neon (High)'])
+    expect(cardProj.usage?.lastRunAt).toBeTruthy()
+
+    // Top-level summary aggregates
+    expect(digest.summary).toMatchObject({
+      activeProjectCount: 3,
+      totalCustomerTurns: 2,
+      externalIngestBatches: 3,
+      externalIngestItems: 6,
+      meshDeliveriesTotal: 3,
+      meshDeliveriesAcked: 1,
+      meshDeliveriesDelivered: 1,
+      meshDeliveriesFailed: 1,
+      spaceFilesInWindow: 2,
+      totalRunsInWindow: 2,
+      totalBillableTokensInWindow: 50000,
+    })
+
+    // Lightweight watchWorkers summary
+    expect(digest.watchWorkers).toMatchObject({
+      online: 1,
+      draining: 1,
+      cooldown: 0,
+      offline: 1,
+      stale: 1,
+      totalActiveRuns: 3,
+      totalMaxConcurrency: 6,
+    })
+
+    // CLI human formatter displays accountName, external activity, usage, and watchWorkers cleanly
+    const cliRes = await executeOperatorCli(
+      parseOperatorCliArgs('digest', ['--hours', '24'], {
+        AR_OPERATOR_URL: runtime.baseUrl,
+        AR_OPERATOR_TOKEN: operatorToken,
+      }),
+    )
+    expect(cliRes.output).toContain('罗宜超')
+    expect(cliRes.output).toContain('陈明远')
+    expect(cliRes.output).toContain('[card: accept]')
+    expect(cliRes.output).toContain('quota_exceeded')
+    expect(cliRes.output).toContain('runs=2')
+    expect(cliRes.output).toContain('workers=1 online')
   })
 })

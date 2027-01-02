@@ -177,13 +177,17 @@ export async function tryRouteOperatorControlPlane(
       const subject = url.searchParams.get('subject')?.trim() || undefined
       const limit = parseOptionalIntQuery(url, 'limit', 1, 100)
       const maxMessagesPerProject = parseOptionalIntQuery(url, 'maxMessagesPerProject', 1, 50)
-      const body = await buildOperatorActivityDigest(ctx.store.pool, envCtx, {
-        hours,
-        projectId,
-        subject,
-        limit,
-        maxMessagesPerProject,
-      })
+      const body = await buildOperatorActivityDigest(
+        ctx.store.pool,
+        { ...envCtx, executorOnlineTtlMs: ctx.config.executorOnlineTtlMs },
+        {
+          hours,
+          projectId,
+          subject,
+          limit,
+          maxMessagesPerProject,
+        },
+      )
       sendJson(res, 200, body, { ...OPERATOR_BASE_HEADERS })
       return true
     }
