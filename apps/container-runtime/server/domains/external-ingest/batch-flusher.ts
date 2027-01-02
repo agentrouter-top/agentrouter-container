@@ -34,6 +34,7 @@ import {
   buildTargetEndpointUri,
 } from './ingest-router.ts'
 import { mapExternalEndpointRecord } from './lease-manager.ts'
+import { appendWechatTimelineEvent } from './wechat-timeline-sync.ts'
 
 export interface FlushBatchResult {
   batchId: string
@@ -164,6 +165,7 @@ export async function executeClaimedBatchFlush(
   let routingFallbackReason: string | null = null
   let itemWakeupOverride: 'passive_index' | 'when_idle' | null = null
   let batchSenderUri: string | null = null
+  const textExcerpts: string[] = []
 
   try {
     for (let i = 0; i < itemsRes.rows.length; i += 1) {
@@ -188,6 +190,10 @@ export async function executeClaimedBatchFlush(
       }
 
       const data = await storage.readStoredFile(stagingKey, sha256)
+      if (contentKind === 'text' && textExcerpts.length < 3 && data.byteLength <= 64 * 1024) {
+        const rawText = Buffer.from(data).toString('utf8').trim()
+        if (rawText) textExcerpts.push(rawText.slice(0, 600))
+      }
       const { relativePath, filename } = buildArchiveFilePath({
         folderPath,
         indexOneBased: i + 1,
@@ -449,6 +455,54 @@ export async function executeClaimedBatchFlush(
        WHERE id = $1`,
       [batchId, JSON.stringify(archivedPaths), meshSignalId, deps.nowFn().toISOString()],
     )
+
+    // WeChat <-> Web timeline consistency: record an idempotent, v2-allowlisted customer summary
+    // event into `project_events` (`meta.channel = 'wechat'`, `noAutoWake: true`) whenever an
+    // inbound WeChat batch targets a Space directly.
+    if (endpoint.kind === 'wechat_ilink' && targetProjectId && archivedItems.length > 0) {
+      try {
+        const kindSummaryParts = (Object.entries(kindCounts) as Array<[ExternalIngestContentKind, number]>)
+          .filter(([, count]) => count > 0)
+          .map(([k, count]) => `${count} 项${CONTENT_KIND_LABELS[k] ?? k}`)
+        const excerptText = textExcerpts.join('\n').trim()
+        const body = excerptText
+          ? archivedItems.length > textExcerpts.length
+            ? `${excerptText}\n\n（同时附带 ${archivedItems.length - textExcerpts.length} 项材料，已归档至 ${folderPath}）`
+            : excerptText
+          : `通过微信发送了 ${kindSummaryParts.join('、') || `${archivedItems.length} 项材料`}，已归档至 ${folderPath}`
+        await appendWechatTimelineEvent({
+          pool,
+          eventsBus: store.eventsBus,
+          projectId: targetProjectId,
+          actor: { role: 'customer', id: ownerSubject },
+          body,
+          attachments: archivedItems.slice(0, 12).map((it) => ({
+            fileId: it.fileId,
+            filename: it.filename,
+            mimeType: it.mimeType,
+            bytes: it.bytes,
+            kind:
+              it.contentKind === 'image'
+                ? 'image'
+                : it.contentKind === 'voice'
+                  ? 'voice'
+                  : 'file',
+          })),
+          meta: {
+            channel: 'wechat',
+            direction: 'inbound',
+            endpointId: endpoint.id,
+            batchId,
+            archivedFolder: folderPath,
+            itemCount: archivedItems.length,
+            noAutoWake: true,
+          },
+          idempotencyKey: `wechat_in:${batchId}`,
+        })
+      } catch {
+        // Timeline sync must never fail or roll back completed WeChat archival
+      }
+    }
 
     // Suppress redundant hardcoded auto-receipt when waking an active non-deferred Agent so
     // the Agent's natural conversational reply is the clean single response in WeChat.

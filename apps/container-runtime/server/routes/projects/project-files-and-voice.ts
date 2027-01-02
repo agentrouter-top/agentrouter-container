@@ -5,7 +5,10 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import { SandboxAreaSchema } from '@agentrouter-top/container-protocol'
-import { isActiveOrScriptableDownload } from '../../domains/artifacts/html-sandbox.ts'
+import {
+  isActiveOrScriptableDownload,
+  prepareHtmlSandboxDocument,
+} from '../../domains/artifacts/html-sandbox.ts'
 import { withPreviewKind } from '../../domains/personal-space/index.ts'
 import { shouldHideWorkingArea } from '../../domains/shared/types.ts'
 import { resolveTrashRetentionDays } from '../../domains/spaces/trash-reaper.ts'
@@ -255,6 +258,29 @@ export async function tryRouteProjectFilesAndVoice(
       (outBytes) =>
         outBytes > 0 ? store.recordProjectTrafficAsync(projectId, { fileBytesOut: outBytes }) : Promise.resolve(),
     )
+    return true
+  }
+
+  const fileHtmlPreviewMatch = rest.match(/^\/files\/([^/]+)\/html-preview$/)
+  if ((method === 'GET' || method === 'HEAD') && fileHtmlPreviewMatch) {
+    const fileId = decodePathParam(fileHtmlPreviewMatch[1]!)
+    const artifactCfg = store.artifacts.getConfig()
+    if (!artifactCfg.htmlSandboxPolicy.enabled) {
+      throw new HttpError(403, 'html_sandbox_disabled', '当前应用未启用 HTML 交互稿预览')
+    }
+    const wantBridge = url.searchParams.get('bridge') === '1'
+    const { meta, bytes } = await store.getFileForDownload(projectId, fileId, access)
+    const prepared = prepareHtmlSandboxDocument({
+      filename: meta.filename,
+      bytes,
+      maxHtmlBytes: artifactCfg.htmlSandboxPolicy.maxHtmlBytes,
+      injectBridgeShim: wantBridge && artifactCfg.htmlSandboxPolicy.allowSelectionBridge,
+    })
+    if (method !== 'HEAD' && prepared.body.byteLength > 0) {
+      await store.recordProjectTrafficAsync(projectId, { fileBytesOut: prepared.body.byteLength })
+    }
+    res.writeHead(200, prepared.headers)
+    res.end(method === 'HEAD' ? undefined : prepared.body)
     return true
   }
 

@@ -118,6 +118,7 @@ export async function listProjectsForBridge(
             AND (
               (pe_in.actor_role = 'customer'
                 AND COALESCE(pe_in.payload->>'kind', '') <> 'annotation'
+                AND COALESCE((pe_in.payload->'meta'->>'noAutoWake')::boolean, FALSE) = FALSE
                 AND NOT (pe_in.payload @> '{"kind":"ui_interaction","action":"dismiss"}'::jsonb))
               OR (pe_in.actor_role = 'system' AND pe_in.payload->>'kind' = 'signal_received')
             )

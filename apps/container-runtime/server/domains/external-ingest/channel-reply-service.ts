@@ -4,7 +4,7 @@
 // - Per-endpoint sliding-window rate limits (`10/min`, `100/day` -> `429`) + 5-min idempotency deduplication
 // - PR #98 read-only `live_head` deliverable share-link auto-minting/reuse for `shareArtifactIds` & `shareFileIds`
 // - Markdown noise stripping & secret/token scrubbing prior to `wechat-ilink-protocol.ts` `sendMessage`
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
 import {
   classifyArtifactPreviewKind,
@@ -51,6 +51,7 @@ import {
   splitWechatOutboundText,
   type WechatTextChunkOptions,
 } from './wechat-text-chunker.ts'
+import { appendWechatTimelineEvent } from './wechat-timeline-sync.ts'
 
 export {
   ChannelReplyRateLimiter,
@@ -812,6 +813,53 @@ export class ChannelReplyService {
       const finalizedAttachments = attachmentResults.filter(
         (entry): entry is ExternalChannelAttachmentResult => entry !== null,
       )
+
+      // WeChat <-> Web timeline consistency: record an idempotent, v2-allowlisted agent summary
+      // event into `project_events` (`meta.channel = 'wechat'`) so Web Space timeline & L2 handoff
+      // memory retain outbound WeChat replies seamlessly.
+      if (endpoint.kind === 'wechat_ilink') {
+        try {
+          const sentAttachments = finalizedAttachments.filter((a) => a.mode === 'native_attachment')
+          const timelineBody =
+            finalMessageText.trim() ||
+            (sentAttachments.length > 0
+              ? `已通过微信发送 ${sentAttachments.length} 个文件：${sentAttachments.map((a) => a.filename).join('、')}`
+              : allSharedLinks.length > 0
+                ? `已通过微信分享 ${allSharedLinks.length} 个预览链接`
+                : '')
+          if (timelineBody) {
+            await appendWechatTimelineEvent({
+              pool: this.pool,
+              eventsBus: this.store.eventsBus,
+              projectId: project.id,
+              actor: { role: 'agent', id: 'wechat-concierge', name: '助理（微信回复）' },
+              body: timelineBody,
+              attachments: validatedAttachments
+                .filter((t) => sentAttachments.some((s) => s.fileId === t.fileId))
+                .slice(0, 12)
+                .map((t) => ({
+                  fileId: t.fileId,
+                  filename: t.filename,
+                  mimeType: t.mimeType,
+                  bytes: t.bytes,
+                  kind: t.mimeType.startsWith('image/') ? 'image' : 'file',
+                })),
+              meta: {
+                channel: 'wechat',
+                direction: 'outbound',
+                endpointId: endpoint.id,
+                sharedLinkCount: allSharedLinks.length,
+                attachmentCount: sentAttachments.length,
+              },
+              idempotencyKey: idemHash
+                ? `wechat_out:${idemHash}`
+                : `wechat_out:${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+            })
+          }
+        } catch {
+          // Timeline sync must never fail a successfully delivered WeChat reply
+        }
+      }
 
       const response = ExternalChannelReplyResponseSchema.parse({
         ok: true,

@@ -239,6 +239,63 @@ export async function downloadExternalRefFile(
   }
 }
 
+export async function downloadMeshAttachmentFile(
+  transport: BridgeClientTransport,
+  projectId: string,
+  fileId: string,
+  options: { deliveryId?: string; expectedSha256?: string } = {},
+): Promise<{
+  bytes: Uint8Array
+  sha256: string
+  contentType: string
+  readOnly: true
+  refId: string | null
+  sourceProjectId: string | null
+  deliveryId: string | null
+  filename: string | null
+}> {
+  const qs = options.deliveryId ? `?deliveryId=${encodeURIComponent(options.deliveryId)}` : ''
+  const url = `${transport.baseUrl}/api/bridge/v1/projects/${encodeURIComponent(projectId)}/mesh/attachments/${encodeURIComponent(fileId)}/content${qs}`
+  const response = await transport.fetchImpl(url, {
+    method: 'GET',
+    headers: transport.headers(),
+  })
+  if (!response.ok) {
+    await transport.throwHttpError(response)
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  transport.recordTraffic(projectId, bytes.byteLength, 0)
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  if (options.expectedSha256 && sha256 !== options.expectedSha256.toLowerCase()) {
+    throw new Error(
+      `SHA-256 mismatch for mesh attachment ${fileId}: expected ${options.expectedSha256}, got ${sha256}`,
+    )
+  }
+  const disp = response.headers.get('content-disposition') ?? ''
+  const utf8Match = disp.match(/filename\*=UTF-8''([^;]+)/i)
+  const asciiMatch = disp.match(/filename="([^"]+)"/i)
+  let filename: string | null = null
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1].trim())
+    } catch {
+      filename = utf8Match[1].trim()
+    }
+  } else if (asciiMatch?.[1]) {
+    filename = asciiMatch[1].trim()
+  }
+  return {
+    bytes,
+    sha256,
+    contentType: response.headers.get('content-type') ?? 'application/octet-stream',
+    readOnly: true,
+    refId: response.headers.get('x-external-ref-id'),
+    sourceProjectId: response.headers.get('x-source-project-id'),
+    deliveryId: response.headers.get('x-mesh-delivery-id'),
+    filename,
+  }
+}
+
 export async function uploadFile(
   transport: BridgeClientTransport,
   projectId: string,

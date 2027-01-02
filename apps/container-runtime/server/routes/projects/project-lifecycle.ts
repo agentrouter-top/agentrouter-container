@@ -2,6 +2,7 @@
 // archive/unarchive, master-doc, usage, and purge routes.
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { resolveSpacePreviewSurface } from '../../domains/artifacts/space-preview-surface.ts'
 import { streamZipPackToHttpResponse } from '../../domains/artifacts/zip-pack.ts'
 import {
   diffProjectRepoVersion,
@@ -68,11 +69,21 @@ export async function tryRouteProjectEarlyEndpoints(
       store.artifacts.listArtifacts(projectId, {}, access, project),
     ])
     const files = rawFiles.map(withPreviewKind)
-    const freshness = await getProjectFreshnessSnapshot(store.pool, project, {
-      onlineTtlMs: config.executorOnlineTtlMs,
-      hideWorking,
-      visibleEvents: hydration.events,
-    })
+    const [freshness, previewSurface] = await Promise.all([
+      getProjectFreshnessSnapshot(store.pool, project, {
+        onlineTtlMs: config.executorOnlineTtlMs,
+        hideWorking,
+        visibleEvents: hydration.events,
+      }),
+      resolveSpacePreviewSurface({
+        pool: store.pool,
+        storage: store.storage,
+        projectId: project.id,
+        files,
+        artifacts: artifactListing.artifacts,
+        hideWorking,
+      }),
+    ])
     sendJson(res, 200, {
       project,
       executorOnlineCount: freshness.executorOnlineCount,
@@ -84,6 +95,10 @@ export async function tryRouteProjectEarlyEndpoints(
       artifacts: artifactListing.artifacts,
       artifactCounts: artifactListing.counts,
       artifactConfig: artifactListing.config,
+      webPreviews: previewSurface.webPreviews,
+      latestHtmlPreview: previewSurface.latestHtmlPreview,
+      htmlPreviewCandidates: previewSurface.htmlPreviewCandidates,
+      previewFeedbackSummary: previewSurface.previewFeedbackSummary,
       events: parseEventsFormatParam(url) === 'v2'
         ? projectEventsForV2Stream(hydration.events)
         : hydration.events.filter((evt) => evt.payload.kind !== 'turn_status'),

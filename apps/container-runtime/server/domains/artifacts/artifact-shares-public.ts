@@ -109,6 +109,7 @@ export function mapShareLinkSummary(
 export interface ResolvedPublicShareRecord {
   shareId: string
   projectId: string
+  subject: string
   projectTitle: string
   tokenHash: string
   scope: ArtifactShareScope
@@ -157,7 +158,7 @@ export async function lookupShareIdByRawTokenForCookieQuery(
   return String(row.id)
 }
 
-async function resolveActivePublicShareByToken(
+export async function resolveActivePublicShareByToken(
   ctx: StoreDomainContext,
   rawToken: string,
 ): Promise<ResolvedPublicShareRecord> {
@@ -192,6 +193,7 @@ async function resolveActivePublicShareByToken(
   return {
     shareId: String(row.id),
     projectId: project.id,
+    subject: project.subject,
     projectTitle: project.title,
     tokenHash,
     scope: String(row.scope) as ArtifactShareScope,
@@ -207,7 +209,7 @@ async function resolveActivePublicShareByToken(
   }
 }
 
-function isShareUnlocked(
+export function isShareUnlocked(
   share: ResolvedPublicShareRecord,
   accessToken: string | null | undefined,
   sessionSecret: string,
@@ -216,7 +218,7 @@ function isShareUnlocked(
   return verifyShareAccessToken(accessToken, share.shareId, share.tokenHash, sessionSecret)
 }
 
-async function resolvePublicEntries(
+export async function resolvePublicEntries(
   ctx: StoreDomainContext,
   config: ArtifactSubstrateConfig,
   share: ResolvedPublicShareRecord,

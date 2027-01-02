@@ -650,6 +650,7 @@ export function isActionableIntakeEvent(evt: ProjectEvent): boolean {
     // Dismissing a component also records a decision without starting another AI turn.
     if (evt.payload.kind === 'annotation') return false
     if (evt.payload.kind === 'ui_interaction' && evt.payload.action === 'dismiss') return false
+    if (evt.payload.kind === 'text' && evt.payload.meta?.noAutoWake === true) return false
     return true
   }
   if (evt.actor.role === 'system' && evt.payload.kind === 'signal_received') return true

@@ -40,6 +40,20 @@ import {
   unlockPublicShareQuery,
   type ResolvedPublicShareRecord,
 } from './artifact-shares-public.ts'
+import type {
+  CreatePublicShareCommentResponse,
+  ProjectShareComment,
+  ProjectShareCommentsListResponse,
+  PublicShareCommentsListResponse,
+  ShareCommentWakeupPolicy,
+} from '@agentrouter-top/container-protocol'
+import {
+  createPublicShareCommentQuery,
+  listProjectShareCommentsQuery,
+  listPublicShareCommentsQuery,
+  updateProjectShareCommentSettingsQuery,
+  updateProjectShareCommentStatusQuery,
+} from './share-comments-repo.ts'
 import type { ArtifactsDomain, ResolvedArtifactRevision } from './artifacts-repo.ts'
 import type { ZipPackPolicyLimits, ZipPackSourceEntry } from './zip-pack.ts'
 
@@ -551,5 +565,59 @@ export class ArtifactSharesDomain {
     limits: ZipPackPolicyLimits
   }> {
     return resolvePublicSharePackEntriesQuery(this.ctx, this.artifacts, rawToken, options)
+  }
+
+  // ---- Preview/Share Public Feedback Inbox Delegation ---------------------------------------------------
+
+  async listPublicShareComments(
+    rawToken: string,
+    options: { accessToken?: string | null; sessionSecret: string },
+  ): Promise<PublicShareCommentsListResponse> {
+    return listPublicShareCommentsQuery(this.ctx, rawToken, options)
+  }
+
+  async createPublicShareComment(
+    rawToken: string,
+    rawBody: unknown,
+    options: {
+      clientIp: string
+      accessToken?: string | null
+      sessionSecret: string
+      perIpShareLimit?: number
+      perShareLimit?: number
+    },
+  ): Promise<CreatePublicShareCommentResponse> {
+    return createPublicShareCommentQuery(this.ctx, this.artifacts, rawToken, rawBody, options)
+  }
+
+  async listProjectShareComments(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+    query: { status?: string | null; shareId?: string | null } = {},
+  ): Promise<ProjectShareCommentsListResponse> {
+    return listProjectShareCommentsQuery(this.ctx, projectId, expectedAccess, query)
+  }
+
+  async updateProjectShareCommentSettings(
+    projectId: string,
+    expectedAccess: string | ProjectAccessContext,
+    rawBody: unknown,
+  ): Promise<{ projectId: string; wakeupPolicy: ShareCommentWakeupPolicy }> {
+    return updateProjectShareCommentSettingsQuery(this.ctx, projectId, expectedAccess, rawBody)
+  }
+
+  async updateProjectShareCommentStatus(
+    projectId: string,
+    commentId: string,
+    expectedAccess: string | ProjectAccessContext,
+    rawBody: unknown,
+  ): Promise<{ comment: ProjectShareComment }> {
+    return updateProjectShareCommentStatusQuery(
+      this.ctx,
+      projectId,
+      commentId,
+      expectedAccess,
+      rawBody,
+    )
   }
 }

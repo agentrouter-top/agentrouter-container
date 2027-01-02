@@ -109,11 +109,48 @@ export async function tryRouteProjectArtifacts(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
-  if (rest !== '/artifacts' && !rest.startsWith('/artifacts/')) {
+  const isArtifactsRoute = rest === '/artifacts' || rest.startsWith('/artifacts/')
+  const isShareCommentsRoute = rest === '/share-comments' || rest.startsWith('/share-comments/')
+  if (!isArtifactsRoute && !isShareCommentsRoute) {
     return false
   }
   const { store } = ctx
   const { access } = customer
+
+  if (isShareCommentsRoute) {
+    if (method === 'GET' && rest === '/share-comments') {
+      const result = await store.artifactShares.listProjectShareComments(projectId, access, {
+        status: url.searchParams.get('status'),
+        shareId: url.searchParams.get('shareId'),
+      })
+      sendJson(res, 200, result)
+      return true
+    }
+    if (method === 'PATCH' && rest === '/share-comments/settings') {
+      const rawBody = await readJsonBody(req, 16 * 1024)
+      const result = await store.artifactShares.updateProjectShareCommentSettings(
+        projectId,
+        access,
+        rawBody,
+      )
+      sendJson(res, 200, result)
+      return true
+    }
+    const commentIdMatch = rest.match(/^\/share-comments\/([^/]+)$/)
+    if (method === 'PATCH' && commentIdMatch) {
+      const commentId = decodePathParam(commentIdMatch[1]!)
+      const rawBody = await readJsonBody(req, 16 * 1024)
+      const result = await store.artifactShares.updateProjectShareCommentStatus(
+        projectId,
+        commentId,
+        access,
+        rawBody,
+      )
+      sendJson(res, 200, result)
+      return true
+    }
+    return false
+  }
 
   if (method === 'GET' && rest === '/artifacts') {
     const result = await store.artifacts.listArtifacts(
@@ -567,6 +604,31 @@ export async function tryRoutePublicArtifactShares(
       null,
     )
     return true
+  }
+
+  const commentsMatch = subpath.match(/^\/([^/]+)\/comments$/)
+  if (commentsMatch) {
+    const rawToken = decodePathParam(commentsMatch[1]!)
+    const accessToken = await extractArtifactShareAccessToken(ctx, req, url, rawToken)
+    if (method === 'GET') {
+      const list = await ctx.store.artifactShares.listPublicShareComments(rawToken, {
+        accessToken,
+        sessionSecret: ctx.config.sessionSecret,
+      })
+      sendJson(res, 200, list, { ...PUBLIC_SHARE_SECURITY_HEADERS })
+      return true
+    }
+    if (method === 'POST') {
+      const rawBody = await readJsonBody(req, 16 * 1024)
+      const created = await ctx.store.artifactShares.createPublicShareComment(rawToken, rawBody, {
+        clientIp: resolveClientIp(req),
+        accessToken,
+        sessionSecret: ctx.config.sessionSecret,
+      })
+      sendJson(res, 201, created, { ...PUBLIC_SHARE_SECURITY_HEADERS })
+      return true
+    }
+    throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
   }
 
   const viewMatch = subpath.match(/^\/([^/]+)$/)
