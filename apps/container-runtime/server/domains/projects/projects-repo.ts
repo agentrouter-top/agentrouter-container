@@ -12,13 +12,13 @@ import type {
 } from '@agentrouter-top/container-protocol'
 import { EntitlementsService } from '../billing/entitlements-service.ts'
 import type { ProjectAccessContext, ProjectAccessRow, StoreDomainContext } from '../shared/types.ts'
+import { getProjectAccessRowOrThrow } from './repo/access-row.ts'
 import { claimProject } from './repo/claim-project.ts'
 import { createProject } from './repo/create-and-seed.ts'
 import { heartbeatProject, releaseProject } from './repo/heartbeat-release.ts'
 import { archiveProject, unarchiveProject } from './repo/lifecycle.ts'
 import { ensureMainAssistant, promoteProjectToSpace } from './repo/main-and-promote.ts'
 import {
-  getProjectAccessRowOrThrow,
   getProjectOrThrow,
   listCustomerPendingDecisions,
   listProjectsBySubject,
