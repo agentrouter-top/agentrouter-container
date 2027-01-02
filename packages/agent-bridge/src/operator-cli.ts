@@ -561,8 +561,23 @@ export function parseOperatorDigestArgs(
 
 export function formatActivityDigestSummary(d: OperatorActivityDigestResponse): string {
   const s = d.summary
+  const extParts: string[] = []
+  if ((s.externalIngestBatches ?? 0) > 0 || (s.meshDeliveriesTotal ?? 0) > 0 || (s.spaceFilesInWindow ?? 0) > 0) {
+    extParts.push(
+      `extBatches=${s.externalIngestBatches ?? 0}(${s.externalIngestItems ?? 0}items) mesh=${s.meshDeliveriesAcked ?? 0}ack/${s.meshDeliveriesDelivered ?? 0}deliv/${s.meshDeliveriesFailed ?? 0}fail spaceFiles=${s.spaceFilesInWindow ?? 0}`,
+    )
+  }
+  if ((s.totalRunsInWindow ?? 0) > 0) {
+    extParts.push(`runs=${s.totalRunsInWindow ?? 0}(${s.totalBillableTokensInWindow ?? 0}tok)`)
+  }
+  if (d.watchWorkers) {
+    const w = d.watchWorkers
+    extParts.push(
+      `workers=${w.online} online/${w.draining} draining/${w.offline} offline (${w.totalActiveRuns}/${w.totalMaxConcurrency} runs)`,
+    )
+  }
   const lines: string[] = [
-    `[op-digest] app=${d.appId} window=${d.windowHours}h active=${s.activeProjectCount} turns=${s.totalCustomerTurns} deliv=${s.totalDeliverablesPublished} lowRatings=${s.lowRatingCount} pendingFb=${s.pendingFeedbackCount} docCi=${s.projectsWithDocCi} chatFirst=${s.projectsInChatFirst}`,
+    `[op-digest] app=${d.appId} window=${d.windowHours}h active=${s.activeProjectCount} turns=${s.totalCustomerTurns} deliv=${s.totalDeliverablesPublished} lowRatings=${s.lowRatingCount} pendingFb=${s.pendingFeedbackCount} docCi=${s.projectsWithDocCi} chatFirst=${s.projectsInChatFirst}${extParts.length > 0 ? ` | ${extParts.join(' | ')}` : ''}`,
   ]
   if (d.projects.length === 0) {
     lines.push(`  (no active projects in the last ${d.windowHours}h)`)
@@ -571,8 +586,9 @@ export function formatActivityDigestSummary(d: OperatorActivityDigestResponse): 
   for (const prj of d.projects) {
     const hints = prj.feedbackAndFriction.frictionHints
     const hintTag = hints.length > 0 ? ` friction=[${hints.join(',')}]` : ''
+    const who = prj.accountName ? `${prj.accountName} (${prj.subject})` : prj.subject
     lines.push(
-      `  - ${prj.projectId} | ${prj.subject} | ${prj.status}/${prj.collaborationMode} | last=${prj.lastActivityAt}${hintTag} | "${prj.title.slice(0, 48)}"`,
+      `  - ${prj.projectId} | ${who} | ${prj.status}/${prj.collaborationMode} | last=${prj.lastActivityAt}${hintTag} | "${prj.title.slice(0, 48)}"`,
     )
     const m = prj.methodologyAdoption
     const methFlags = [
@@ -581,9 +597,28 @@ export function formatActivityDigestSummary(d: OperatorActivityDigestResponse): 
       m.hasVaultLinks ? 'vault' : null,
       m.hasFactsLedger ? 'facts' : null,
     ].filter(Boolean)
+    const usageTag =
+      prj.usage && prj.usage.runsInWindow > 0
+        ? ` | runs=${prj.usage.runsInWindow} (${prj.usage.totalBillableTokens}tok${prj.usage.models.length > 0 ? ` [${prj.usage.models.join(',')}]` : ''})`
+        : ''
     lines.push(
-      `      deliv=${prj.deliverables.countInWindow}${prj.deliverables.latestVersionLabel ? ` (${prj.deliverables.latestVersionLabel})` : ''} files=${prj.deliverables.latestFiles.length} | method=[${methFlags.join(',') || 'none'}] personas=${m.boundPersonaCount} verify=${m.officeVerifyCountInWindow}`,
+      `      deliv=${prj.deliverables.countInWindow}${prj.deliverables.latestVersionLabel ? ` (${prj.deliverables.latestVersionLabel})` : ''} files=${prj.deliverables.latestFiles.length} | method=[${methFlags.join(',') || 'none'}] personas=${m.boundPersonaCount} verify=${m.officeVerifyCountInWindow}${usageTag}`,
     )
+    if (prj.externalActivity) {
+      const ex = prj.externalActivity
+      const hasAnyExt =
+        ex.batchesInWindow > 0 ||
+        ex.meshDeliveriesInWindow > 0 ||
+        ex.ownerSpaceFilesInWindow > 0 ||
+        ex.ownerUnpinnedBatchesInWindow > 0 ||
+        ex.ownerUnpinnedMeshDeliveriesInWindow > 0
+      if (hasAnyExt) {
+        const errTag = ex.latestMeshErrorCode ? ` err=${ex.latestMeshErrorCode}` : ''
+        lines.push(
+          `      external: batches=${ex.batchesInWindow}(${ex.itemsInWindow}items,fail=${ex.failedBatches}) mesh=${ex.meshAckedCount}ack/${ex.meshDeliveredCount}deliv/${ex.meshFailedCount}fail${errTag} | ownerSpaceFiles=${ex.ownerSpaceFilesInWindow} unpinned=${ex.ownerUnpinnedBatchesInWindow}b/${ex.ownerUnpinnedItemsInWindow}i`,
+        )
+      }
+    }
     if (prj.feedbackAndFriction.ratings.length > 0 || prj.feedbackAndFriction.openSignals.length > 0) {
       const ratingSummary = prj.feedbackAndFriction.ratings
         .map((r) => `${r.rating}★(${r.category})${r.isLowRating ? '!' : ''}`)
