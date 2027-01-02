@@ -141,6 +141,7 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
   if (
     parsed.mode === 'op-pulse' ||
     parsed.mode === 'op-fleet' ||
+    parsed.mode === 'op-digest' ||
     parsed.mode === 'op-audit' ||
     parsed.mode === 'op-grant' ||
     parsed.mode === 'op-override' ||

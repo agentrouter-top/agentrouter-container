@@ -1,7 +1,11 @@
 // Top-level CLI argument dispatcher for `agentrouter-bridge`.
 import os from 'node:os'
 import path from 'node:path'
-import { isOperatorCliSubcommand, parseOperatorCliArgs } from '../operator-cli.ts'
+import {
+  isOperatorCliSubcommand,
+  isOperatorDigestSubcommand,
+  parseOperatorCliArgs,
+} from '../operator-cli.ts'
 import { resolveToolProfile } from '../tool-profiles.ts'
 import { DEFAULT_DRAIN_MAX_WAIT_MS } from '../watch.ts'
 import { parseDocSubcommandArgs } from './parse-doc-args.ts'
@@ -21,11 +25,21 @@ export function parseCliArgs(
   argv: string[],
   env: Record<string, string | undefined> = process.env,
 ): ParsedCliArgs {
-  if (isOperatorCliSubcommand(argv[0])) {
+  if (
+    argv[0] === 'operator' &&
+    (isOperatorCliSubcommand(argv[1]) || isOperatorDigestSubcommand(argv[1]))
+  ) {
+    const rest = argv.slice(2)
+    if (rest.includes('--help') || rest.includes('-h')) return { mode: 'help' }
+    if (rest.includes('--version') || rest.includes('-v')) return { mode: 'version' }
+    return parseOperatorCliArgs(argv[1] as Parameters<typeof parseOperatorCliArgs>[0], rest, env)
+  }
+
+  if (isOperatorCliSubcommand(argv[0]) || isOperatorDigestSubcommand(argv[0])) {
     const rest = argv.slice(1)
     if (rest.includes('--help') || rest.includes('-h')) return { mode: 'help' }
     if (rest.includes('--version') || rest.includes('-v')) return { mode: 'version' }
-    return parseOperatorCliArgs(argv[0], rest, env)
+    return parseOperatorCliArgs(argv[0] as Parameters<typeof parseOperatorCliArgs>[0], rest, env)
   }
 
   if (argv[0] === 'doc-assemble' || argv[0] === 'doc-ci' || argv[0] === 'doc-diagram') {
