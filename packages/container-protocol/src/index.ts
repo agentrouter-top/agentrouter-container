@@ -26,4 +26,9 @@ export * from './personas.ts'
 export * from './cognitive-assets.ts'
 export * from './doc-ci/index.ts'
 export * from './recipes/index.ts'
+export {
+  createGeneralWorkspaceRecipe,
+  type GeneralWorkspaceBrandOverrides,
+} from './recipes/general-workspace-v1.ts'
+export * from './showcase.ts'
 export * from './devops-targets.ts'

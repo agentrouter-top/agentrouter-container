@@ -49,6 +49,7 @@ import { tryRouteBridgeAssets } from './routes/assets.ts'
 import { tryRoutePersonalSpaceAndAliases } from './routes/personal-space.ts'
 import { tryRouteCustomerProjects } from './routes/projects.ts'
 import { tryRouteBridgeReleases, tryRouteChangelogApi } from './routes/releases.ts'
+import { tryRouteCustomerShowcase, tryRoutePublicShowcase } from './routes/showcase.ts'
 import { tryRouteBridgeSignals, tryRoutePlatformThreads } from './routes/signal-bus.ts'
 import { tryRouteAdminTelemetry, tryRoutePublicSignals } from './routes/signals.ts'
 import { tryRouteAdminSpaces, tryRouteCustomerSpacesAndVault } from './routes/spaces.ts'
@@ -535,6 +536,7 @@ export function createContainerRuntimeServer(options: {
     res: ServerResponse,
   ): Promise<void> {
     if (await tryRoutePublicSignals(ctx, method, pathname, req, res)) return
+    if (await tryRoutePublicShowcase(ctx, method, pathname, url, res)) return
     if (await tryRoutePublicAuth(ctx, method, pathname, url, req, res)) return
     if (await tryRoutePreAuthBilling(ctx, method, pathname, url, req, res)) return
     if (await tryRouteAdminSpaces(ctx, method, pathname, req, res)) return
@@ -572,6 +574,7 @@ export function createContainerRuntimeServer(options: {
       return
     }
     if (await tryRouteCustomerSpacesAndVault(ctx, customer, method, pathname, url, req, res)) return
+    if (await tryRouteCustomerShowcase(ctx, customer, method, pathname, req, res)) return
     if (await tryRouteCustomerProjects(ctx, customer, method, pathname, url, req, res)) return
 
     throw new HttpError(404, 'not_found', `Route not found: ${method} ${pathname}`)

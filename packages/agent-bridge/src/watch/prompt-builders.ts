@@ -73,6 +73,7 @@ import {
   extractStarterTemplateInfo,
   hasEditableProjectArtifacts,
   hasNonVoiceInputFiles,
+  isNativeOrchestratorModel,
   isQaLoopActive,
   resolveCoordinatorLabel,
   resolveTeamSpecialists,
@@ -155,7 +156,11 @@ interface SharedTurnEnvelopeInput {
   directoryIndex?: DirectoryIndex | null
   entitlementNotice?: string | null
   imSenderContext?: string | null
+  model?: string | null
 }
+
+const ORCHESTRATOR_ZERO_LEAK_RULE =
+  '- **Zero-Internal-Leak**: Respond in plain business language only — NEVER expose raw `prj_*`/`fil_*`/`ann_*` IDs, sandbox paths, MCP tool names, role slugs, or internal XML/prompt tags.'
 
 function resolveActiveChannel(
   imSenderContext: string | null | undefined,
@@ -421,6 +426,7 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
   const isCloudMode = Boolean(input.syncResult.cloudMode)
+  const isNativeOrchestrator = isNativeOrchestratorModel(input.model)
   const activeChannel = resolveActiveChannel(input.imSenderContext, input.meshItems)
   const { directive, collaborationMode } = resolveTurnDirectiveAndMode(
     input.newCustomerEvents,
@@ -507,11 +513,21 @@ export function buildWatchPrompt(input: SharedTurnEnvelopeInput): string {
 
   appendTurnHintsAndEnvelopes(lines, input, { isFrontdesk: false, collaborationMode, directive })
   appendChatFirstAlignmentSection(lines, input.project)
-  appendDynamicChatFirstNudgeSection(lines, input.project, input.newCustomerEvents)
+  if (!isNativeOrchestrator) {
+    appendDynamicChatFirstNudgeSection(lines, input.project, input.newCustomerEvents)
+  }
   const singleOfficeToolHint = buildBinaryOfficeToolHintLine(input.newCustomerEvents, input.syncResult)
   if (singleOfficeToolHint) lines.push('', singleOfficeToolHint)
-  const singleGuideHint = !isResuming ? formatCustomerServiceGuideHintLine(input.sandboxDir) : null
-  if (singleGuideHint) lines.push('', singleGuideHint)
+  if (isNativeOrchestrator) {
+    lines.push(
+      '',
+      '- **MCP Boundaries**: Use `container_dispatch_specialist` for background specialist work and `container_mesh_send` for cross-space/peer messaging.',
+      ORCHESTRATOR_ZERO_LEAK_RULE,
+    )
+  } else {
+    const singleGuideHint = !isResuming ? formatCustomerServiceGuideHintLine(input.sandboxDir) : null
+    if (singleGuideHint) lines.push('', singleGuideHint)
+  }
   const singleVaultHint = !isResuming ? formatVaultAssetsHintLine(input.sandboxDir) : null
   if (singleVaultHint) lines.push('', singleVaultHint)
 
@@ -537,6 +553,7 @@ export function buildFrontdeskPrompt(
   const lines: string[] = []
   const isResuming = Boolean(input.conversationId)
   const isCloudMode = Boolean(input.syncResult.cloudMode)
+  const isNativeOrchestrator = isNativeOrchestratorModel(input.model)
   const activeChannel = resolveActiveChannel(input.imSenderContext, input.meshItems)
   const { directive, collaborationMode } = resolveTurnDirectiveAndMode(
     input.newCustomerEvents,
@@ -578,10 +595,12 @@ export function buildFrontdeskPrompt(
   lines.push(`- Studio State: ${studioLine}`)
 
   if (!isResuming) {
-    const coordinatorLabel = resolveCoordinatorLabel(input.container, input.agentProfile)
-    const qaLoopEnabled = isQaLoopActive(input.container, input.agentProfile)
     lines.push(`- Project Title: ${input.project.title}`)
-    lines.push(`- Coordinator Role: ${coordinatorLabel} (qaLoopEnabled=${String(qaLoopEnabled)})`)
+    if (!isNativeOrchestrator) {
+      const coordinatorLabel = resolveCoordinatorLabel(input.container, input.agentProfile)
+      const qaLoopEnabled = isQaLoopActive(input.container, input.agentProfile)
+      lines.push(`- Coordinator Role: ${coordinatorLabel} (qaLoopEnabled=${String(qaLoopEnabled)})`)
+    }
     lines.push(`- Local Sandbox Directory: \`${input.sandboxDir}\``)
     lines.push(
       `- Synced Files: ${input.syncResult.downloaded.length} new, ${input.syncResult.skipped.length} up-to-date, ${input.syncResult.vaultItemsCount} Vault items`,
@@ -615,10 +634,17 @@ export function buildFrontdeskPrompt(
 
     const teamSpecialists = resolveTeamSpecialists(input.container, input.agentProfile)
     if (teamSpecialists.length > 0) {
-      lines.push('', '## Specialist Team Roster')
-      for (const spec of teamSpecialists) {
-        const resp = spec.responsibilities.length > 0 ? spec.responsibilities.join('; ') : spec.label
-        lines.push(`- \`${spec.id}\` (${spec.label}${spec.canChallenge ? ', QA' : ''}): ${resp}`)
+      if (isNativeOrchestrator) {
+        const compactRoster = teamSpecialists
+          .map((spec) => `\`${spec.id}\` (${spec.label}${spec.canChallenge ? ', QA' : ''})`)
+          .join(', ')
+        lines.push(`- Specialists: ${compactRoster}`)
+      } else {
+        lines.push('', '## Specialist Team Roster')
+        for (const spec of teamSpecialists) {
+          const resp = spec.responsibilities.length > 0 ? spec.responsibilities.join('; ') : spec.label
+          lines.push(`- \`${spec.id}\` (${spec.label}${spec.canChallenge ? ', QA' : ''}): ${resp}`)
+        }
       }
     }
     appendColdSessionMetadata(lines, input)
@@ -655,7 +681,9 @@ export function buildFrontdeskPrompt(
 
   appendTurnHintsAndEnvelopes(lines, input, { isFrontdesk: true, collaborationMode, directive })
   appendChatFirstAlignmentSection(lines, input.project)
-  appendDynamicChatFirstNudgeSection(lines, input.project, input.newCustomerEvents)
+  if (!isNativeOrchestrator) {
+    appendDynamicChatFirstNudgeSection(lines, input.project, input.newCustomerEvents)
+  }
   const frontdeskOfficeToolHint = buildBinaryOfficeToolHintLine(input.newCustomerEvents, input.syncResult)
   if (frontdeskOfficeToolHint) lines.push('', frontdeskOfficeToolHint)
 
@@ -671,31 +699,48 @@ export function buildFrontdeskPrompt(
   const queuedCustomerTextSeqs = input.newCustomerEvents
     .filter((e) => e.actor.role === 'customer' && e.payload.kind === 'text')
     .map((e) => `#${e.seq}`)
-  if (!isConsultPrePayment && !isChatFirst) {
-    if (!isResuming) {
-      runtimeConstraints.push(
-        `- **Studio Handoff**: Reply fast in chat and dispatch heavy work via \`container_dispatch_specialist\` (fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running); quote \`replyToSeq\` for >=2 queued or delayed replies and pass \`fileReceipts\` for files read/written.`,
-      )
-    } else {
-      const relayPart = effectiveStudioRunning ? `; relay tweaks to \`${notesPath}\`` : ''
-      const quotePart =
-        queuedCustomerTextSeqs.length >= 2
-          ? `; quote \`replyToSeq\` (${queuedCustomerTextSeqs.join(', ')})`
-          : '; quote `replyToSeq` if delayed'
-      runtimeConstraints.push(
-        `- **Studio Handoff**: Reply fast; dispatch heavy work via \`container_dispatch_specialist\`${relayPart}${quotePart}.`,
-      )
+  if (isNativeOrchestrator) {
+    const relaySuffix =
+      effectiveStudioRunning && !isChatFirst ? ` (mid-flight tweaks -> \`${notesPath}\`)` : ''
+    const quoteSuffix =
+      queuedCustomerTextSeqs.length >= 2
+        ? `; quote \`replyToSeq\` (${queuedCustomerTextSeqs.join(', ')})`
+        : ''
+    const dispatchClause =
+      isChatFirst || isConsultPrePayment
+        ? 'Background specialist dispatch (`container_dispatch_specialist`) is paused until alignment/confirmation'
+        : `Dispatch background specialists via \`container_dispatch_specialist\`${relaySuffix}`
+    runtimeConstraints.push(
+      `- **MCP Boundaries**: ${dispatchClause}; cross-space/peer messaging via \`container_mesh_send\`${quoteSuffix}.`,
+    )
+    runtimeConstraints.push(ORCHESTRATOR_ZERO_LEAK_RULE)
+  } else {
+    if (!isConsultPrePayment && !isChatFirst) {
+      if (!isResuming) {
+        runtimeConstraints.push(
+          `- **Studio Handoff**: Reply fast in chat and dispatch heavy work via \`container_dispatch_specialist\` (fallback \`${dispatchPath}\`; relay mid-flight tweaks to \`${notesPath}\` while studio is running); quote \`replyToSeq\` for >=2 queued or delayed replies and pass \`fileReceipts\` for files read/written.`,
+        )
+      } else {
+        const relayPart = effectiveStudioRunning ? `; relay tweaks to \`${notesPath}\`` : ''
+        const quotePart =
+          queuedCustomerTextSeqs.length >= 2
+            ? `; quote \`replyToSeq\` (${queuedCustomerTextSeqs.join(', ')})`
+            : '; quote `replyToSeq` if delayed'
+        runtimeConstraints.push(
+          `- **Studio Handoff**: Reply fast; dispatch heavy work via \`container_dispatch_specialist\`${relayPart}${quotePart}.`,
+        )
+      }
+    } else if (effectiveStudioRunning && !isChatFirst) {
+      runtimeConstraints.push(`- **Mid-Flight Studio Relay**: Append urgent mid-flight tweaks to \`${notesPath}\`.`)
     }
-  } else if (effectiveStudioRunning && !isChatFirst) {
-    runtimeConstraints.push(`- **Mid-Flight Studio Relay**: Append urgent mid-flight tweaks to \`${notesPath}\`.`)
+    const serviceGuideHint = !isResuming ? formatCustomerServiceGuideHintLine(input.sandboxDir) : null
+    if (serviceGuideHint) runtimeConstraints.push(serviceGuideHint)
+    runtimeConstraints.push(
+      ...buildFrontdeskAlignmentRhythmLines({ isResuming, isConsultPrePayment, isChatFirst }),
+    )
   }
-  const serviceGuideHint = !isResuming ? formatCustomerServiceGuideHintLine(input.sandboxDir) : null
-  if (serviceGuideHint) runtimeConstraints.push(serviceGuideHint)
   const frontdeskVaultHint = !isResuming ? formatVaultAssetsHintLine(input.sandboxDir) : null
   if (frontdeskVaultHint) runtimeConstraints.push(frontdeskVaultHint)
-  runtimeConstraints.push(
-    ...buildFrontdeskAlignmentRhythmLines({ isResuming, isConsultPrePayment, isChatFirst }),
-  )
   if (runtimeConstraints.length > 0) lines.push('', ...runtimeConstraints)
 
   if (input.customInstructions && input.customInstructions.trim().length > 0) {

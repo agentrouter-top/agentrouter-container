@@ -567,6 +567,7 @@ export async function prepareFrontdeskPromptAndContext(
       directoryIndex: directoryIndexForPrompt,
       entitlementNotice,
       imSenderContext: imContextEval?.block ?? null,
+      model: effectiveModel,
     })
     promptFile = path.join(syncResult.sandboxDir, FRONTDESK_PROMPT_FILENAME)
   } else {
@@ -593,6 +594,7 @@ export async function prepareFrontdeskPromptAndContext(
       directoryIndex: directoryIndexForPrompt,
       entitlementNotice,
       imSenderContext: imContextEval?.block ?? null,
+      model: effectiveModel,
     })
     promptFile = path.join(syncResult.sandboxDir, WATCH_PROMPT_FILENAME)
   }

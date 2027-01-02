@@ -495,6 +495,20 @@ export interface ParsedRunnerJsonOutput {
 export const DEFAULT_FRONTDESK_AGY_MODEL = 'Gemini Helium (High)'
 export const DEFAULT_WORKER_AGY_MODEL = 'Gemini Neon (High)'
 
+const NATIVE_ORCHESTRATOR_MODEL_RE =
+  /(?:^|[\s/(-])orchestrator(?:\s*\([^)]*\))?(?:$|[\s/)_-])|^gemini-pro-orchestrator(?:[._-].*)?$/i
+
+/**
+ * Detect native Orchestrator models (`Orchestrator (Neon)`, `gemini-pro-orchestrator*`) whose
+ * system instructions already cover coordinator discipline so Watch can omit verbose coaching
+ * boilerplate while preserving thin project context, MCP boundaries, USER_MEMORY, and leak guards.
+ */
+export function isNativeOrchestratorModel(model: string | null | undefined): boolean {
+  const trimmed = typeof model === 'string' ? model.trim() : ''
+  if (!trimmed) return false
+  return NATIVE_ORCHESTRATOR_MODEL_RE.test(trimmed)
+}
+
 export const STUDIO_DISPATCH_FILENAME = '.ar-studio-dispatch.json'
 export const STUDIO_DISPATCHES_DIR = '.ar-studio-dispatches'
 export const STUDIO_DISPATCHES_INFLIGHT_DIR = '.ar-studio-dispatches-inflight'

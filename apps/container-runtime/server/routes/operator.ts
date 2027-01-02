@@ -35,8 +35,13 @@ export async function tryRouteOperator(
 
   if (method === 'GET' && pathname === '/api/container/v1/operator/projects') {
     const rawLimit = Number(url.searchParams.get('limit') ?? '100')
+    const containerIdFilter =
+      url.searchParams.get('recipe')?.trim() ||
+      url.searchParams.get('containerId')?.trim() ||
+      null
     const projects = await store.listProjectsForOperator(
       Number.isFinite(rawLimit) ? rawLimit : 100,
+      containerIdFilter ? { containerId: containerIdFilter } : undefined,
     )
     sendJson(res, 200, { projects })
     return true
