@@ -857,37 +857,71 @@ const ADD_CHECK_CONSTRAINT_RE =
   /^\s*ALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+ADD\s+CONSTRAINT\s+([a-z_][a-z0-9_]*)\s+CHECK\s*\(([\s\S]+)\)\s*;?\s*$/i
 const CREATE_TABLE_IF_NOT_EXISTS_RE =
   /^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/i
+const CREATE_INDEX_IF_NOT_EXISTS_RE =
+  /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/i
 
 interface BootstrapCatalogSnapshot {
+  tables: Set<string>
+  indexes: Set<string>
   columns: Set<string>
   columnDefaults: Map<string, string>
   constraints: Map<string, string>
 }
 
-async function acquireSchemaBootstrapAdvisoryLock(client: PoolClient): Promise<void> {
+async function acquireSchemaBootstrapAdvisoryLock(client: PoolClient): Promise<boolean> {
   try {
-    await client.query('SAVEPOINT sp_schema_advisory_lock')
-    await client.query('SELECT pg_advisory_xact_lock($1, $2)', [
+    await client.query('SELECT pg_advisory_lock($1, $2)', [
       SCHEMA_BOOTSTRAP_LOCK_KEY_1,
       SCHEMA_BOOTSTRAP_LOCK_KEY_2,
     ])
-    await client.query('RELEASE SAVEPOINT sp_schema_advisory_lock')
+    return true
   } catch (err) {
     const pgCode = (err as { code?: string } | null)?.code
     const msg = err instanceof Error ? err.message : String(err)
-    if (pgCode === '42883' || /pg_advisory_xact_lock/i.test(msg)) {
-      await client.query('ROLLBACK TO SAVEPOINT sp_schema_advisory_lock').catch(() => {})
-      await client.query('RELEASE SAVEPOINT sp_schema_advisory_lock').catch(() => {})
-      return
+    if (pgCode === '42883' || /pg_advisory_lock/i.test(msg)) {
+      return false
     }
     throw err
   }
 }
 
+async function releaseSchemaBootstrapAdvisoryLock(client: PoolClient): Promise<void> {
+  await client
+    .query('SELECT pg_advisory_unlock($1, $2)', [
+      SCHEMA_BOOTSTRAP_LOCK_KEY_1,
+      SCHEMA_BOOTSTRAP_LOCK_KEY_2,
+    ])
+    .catch(() => {})
+}
+
 async function loadBootstrapCatalogSnapshot(client: PoolClient): Promise<BootstrapCatalogSnapshot> {
+  const tables = new Set<string>()
+  const indexes = new Set<string>()
   const columns = new Set<string>()
   const columnDefaults = new Map<string, string>()
   const constraints = new Map<string, string>()
+
+  const tblRes = await client.query(
+    `SELECT table_name
+     FROM information_schema.tables
+     WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'`,
+  )
+  for (const row of tblRes.rows) {
+    if (row.table_name) {
+      tables.add(String(row.table_name).toLowerCase())
+    }
+  }
+
+  const idxRes = await client.query(
+    `SELECT indexname
+     FROM pg_indexes
+     WHERE schemaname = current_schema()`,
+  )
+  for (const row of idxRes.rows) {
+    if (row.indexname) {
+      indexes.add(String(row.indexname).toLowerCase())
+    }
+  }
 
   const colRes = await client.query(
     `SELECT table_name, column_name, column_default
@@ -922,7 +956,7 @@ async function loadBootstrapCatalogSnapshot(client: PoolClient): Promise<Bootstr
     }
   }
 
-  return { columns, columnDefaults, constraints }
+  return { tables, indexes, columns, columnDefaults, constraints }
 }
 
 async function refreshTableCatalogSnapshot(
@@ -931,6 +965,7 @@ async function refreshTableCatalogSnapshot(
   tableName: string,
 ): Promise<void> {
   const normTable = tableName.toLowerCase()
+  snapshot.tables.add(normTable)
   const colRes = await client.query(
     `SELECT column_name, column_default
      FROM information_schema.columns
@@ -990,9 +1025,13 @@ function checkConstraintSatisfiesExpr(existingDef: string, targetExpr: string): 
 
 export async function bootstrapSchema(pool: Pool): Promise<void> {
   const client = await pool.connect()
+  let advisoryLockAcquired = false
   try {
-    await client.query('BEGIN')
-    await acquireSchemaBootstrapAdvisoryLock(client)
+    // Use a session-level Postgres advisory lock on this dedicated client instead of wrapping
+    // all ~200 DDL statements inside one giant transaction. That still strictly serializes
+    // concurrent pod bootstraps, while releasing each individual DDL table lock immediately
+    // on auto-commit so rolling-update pods cannot deadlock against live queries on old pods.
+    advisoryLockAcquired = await acquireSchemaBootstrapAdvisoryLock(client)
     const catalog = await loadBootstrapCatalogSnapshot(client)
     const statements = [
       ...SCHEMA_STATEMENTS,
@@ -1009,13 +1048,42 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
     for (let i = 0; i < statements.length; i += 1) {
       const sql = statements[i]!
 
-      // Guard `ALTER TABLE <tbl> ADD COLUMN IF NOT EXISTS <col>` so steady-state restarts
-      // acquire ZERO ACCESS EXCLUSIVE locks when the column already exists.
+      // Guard `CREATE TABLE IF NOT EXISTS <tbl>` so steady-state restarts skip already-created
+      // tables without acquiring unnecessary DDL locks.
+      const createTblMatch = CREATE_TABLE_IF_NOT_EXISTS_RE.exec(sql)
+      if (createTblMatch) {
+        const tbl = createTblMatch[1]!.toLowerCase()
+        if (catalog.tables.has(tbl)) {
+          continue
+        }
+        await client.query(sql)
+        await refreshTableCatalogSnapshot(client, catalog, tbl)
+        continue
+      }
+
+      // Guard `CREATE [UNIQUE] INDEX IF NOT EXISTS <idx>` so steady-state restarts acquire ZERO
+      // SHARE locks on hot runtime tables when the index already exists.
+      const createIdxMatch = CREATE_INDEX_IF_NOT_EXISTS_RE.exec(sql)
+      if (createIdxMatch) {
+        const idx = createIdxMatch[1]!.toLowerCase()
+        if (catalog.indexes.has(idx)) {
+          continue
+        }
+        await client.query(sql)
+        catalog.indexes.add(idx)
+        continue
+      }
+
+      // Guard `ALTER TABLE <tbl> ADD COLUMN IF NOT EXISTS <col>` (including multi-column
+      // `ADD COLUMN IF NOT EXISTS` statements) so steady-state restarts acquire ZERO
+      // ACCESS EXCLUSIVE locks once ALL listed columns already exist.
       const addColMatch = ADD_COLUMN_IF_NOT_EXISTS_RE.exec(sql)
       if (addColMatch) {
         const tbl = addColMatch[1]!.toLowerCase()
-        const col = addColMatch[2]!.toLowerCase()
-        if (catalog.columns.has(`${tbl}.${col}`)) {
+        const allCols = [...sql.matchAll(/\bADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\b/gi)].map(
+          (m) => m[1]!.toLowerCase(),
+        )
+        if (allCols.length > 0 && allCols.every((col) => catalog.columns.has(`${tbl}.${col}`))) {
           continue
         }
         await client.query(sql)
@@ -1059,8 +1127,16 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
             i += 1
             continue
           }
-          await client.query(sql)
-          await client.query(nextSql!)
+          // Keep paired DROP+ADD on the same single table atomic without locking other tables.
+          await client.query('BEGIN')
+          try {
+            await client.query(sql)
+            await client.query(nextSql!)
+            await client.query('COMMIT')
+          } catch (pairErr) {
+            await client.query('ROLLBACK').catch(() => {})
+            throw pairErr
+          }
           await refreshTableCatalogSnapshot(client, catalog, tbl)
           i += 1
           continue
@@ -1075,20 +1151,14 @@ export async function bootstrapSchema(pool: Pool): Promise<void> {
       }
 
       await client.query(sql)
-
-      const createTblMatch = CREATE_TABLE_IF_NOT_EXISTS_RE.exec(sql)
-      if (createTblMatch) {
-        await refreshTableCatalogSnapshot(client, catalog, createTblMatch[1]!)
-      }
     }
     await seedDay1ReleasesWithQueryable(client)
     await seedPlatformPersonasWithQueryable(client)
-    await client.query('COMMIT')
     seededReleasePools.add(pool)
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw err
   } finally {
+    if (advisoryLockAcquired) {
+      await releaseSchemaBootstrapAdvisoryLock(client)
+    }
     client.release()
   }
 }

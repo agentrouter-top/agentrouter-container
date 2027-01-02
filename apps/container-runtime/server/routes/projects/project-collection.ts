@@ -64,13 +64,12 @@ export async function tryRouteProjectCollection(
 
   if (method === 'GET' && pathname === '/api/container/v1/projects') {
     const kinds = parseKindFilterParam(routeOptions.url)
-    const rawProjects = await store.listProjectsForAccess(access, kinds ? { kinds } : undefined)
-    const projectQuota = await store.getProjectQuotaForAccess(access)
+    const [rawProjects, projectQuota, executorLiveness] = await Promise.all([
+      store.listProjectsForAccess(access, kinds ? { kinds } : undefined),
+      store.getProjectQuotaForAccess(access),
+      getExecutorLivenessSnapshot(store.pool, ctx.config.executorOnlineTtlMs),
+    ])
     const projects = await enrichProjectsForList(store, rawProjects, access)
-    const executorLiveness = await getExecutorLivenessSnapshot(
-      store.pool,
-      ctx.config.executorOnlineTtlMs,
-    )
     sendJson(res, 200, {
       projects,
       projectQuota,
