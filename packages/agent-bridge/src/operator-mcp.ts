@@ -37,6 +37,16 @@ const FleetLiveToolInputSchema = z
   })
   .strict()
 
+const ActivityDigestToolInputSchema = z
+  .object({
+    hours: z.number().int().min(1).max(168).optional(),
+    projectId: z.string().trim().min(1).max(128).optional(),
+    subject: z.string().trim().min(1).max(128).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+    maxMessagesPerProject: z.number().int().min(1).max(50).optional(),
+  })
+  .strict()
+
 const AuditListToolInputSchema = z
   .object({
     limit: z.number().int().min(1).max(200).optional(),
@@ -102,6 +112,17 @@ export function createOperatorTools(client: OperatorControlPlaneClient): BridgeT
       execute: async (raw) => {
         const parsed = FleetLiveToolInputSchema.parse(raw ?? {})
         return client.getFleetLive(parsed)
+      },
+    },
+    {
+      name: 'operator_activity_digest',
+      description:
+        'Single-call customer activity digest over a time window (1..168h): readable accountName, noise-filtered customer turns & card/UI interactions, deliverables, WeChat/external ingest & mesh delivery status, usage runs/tokens, watchWorkers liveness, and friction hints. Read-only.',
+      inputSchema: ActivityDigestToolInputSchema,
+      jsonSchema: toToolJsonSchema(ActivityDigestToolInputSchema),
+      execute: async (raw) => {
+        const parsed = ActivityDigestToolInputSchema.parse(raw ?? {})
+        return client.getActivityDigest(parsed)
       },
     },
     {

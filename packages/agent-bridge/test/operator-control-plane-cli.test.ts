@@ -304,9 +304,61 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
 
     const mcpParsed = parseCliArgs(['op-mcp'], env)
     expect(mcpParsed.mode).toBe('op-mcp')
+
+    // Digest subcommands (`op-digest`, `digest`, `operator digest`) & `operator op-fleet` dispatch cleanly (never fall through to MCP)
+    for (const argv of [
+      ['op-digest', '--hours', '12', '--subject', 'alice'],
+      ['digest', '--hours', '12', '--subject', 'alice'],
+      ['operator', 'digest', '--hours', '12', '--subject', 'alice'],
+      ['operator', 'op-digest', '--hours', '12', '--subject', 'alice'],
+    ]) {
+      const digestParsed = parseCliArgs(argv, env)
+      expect(digestParsed.mode).toBe('op-digest')
+      if (digestParsed.mode === 'op-digest') {
+        expect(digestParsed.query.hours).toBe(12)
+        expect(digestParsed.query.subject).toBe('alice')
+      }
+    }
+    expect(parseCliArgs(['operator', 'op-fleet', '--json'], env).mode).toBe('op-fleet')
   })
 
   it('executes CLI round-trips with exact protocol headers & runs isolated op-mcp JSON-RPC server', async () => {
+    const sampleDigest = {
+      ...ENVELOPE,
+      windowHours: 24,
+      since: '2026-12-27T00:00:00.000Z',
+      filters: { projectId: null, subject: null, limit: 20, maxMessagesPerProject: 15 },
+      summary: {
+        windowHours: 24,
+        activeProjectCount: 1,
+        totalCustomerTurns: 1,
+        totalDeliverablesPublished: 0,
+        lowRatingCount: 0,
+        pendingFeedbackCount: 0,
+        projectsWithDocCi: 0,
+        projectsInChatFirst: 0,
+        externalIngestBatches: 1,
+        externalIngestItems: 2,
+        meshDeliveriesTotal: 1,
+        meshDeliveriesDelivered: 0,
+        meshDeliveriesAcked: 1,
+        meshDeliveriesFailed: 0,
+        spaceFilesInWindow: 1,
+        totalRunsInWindow: 1,
+        totalBillableTokensInWindow: 12000,
+      },
+      watchWorkers: {
+        online: 1,
+        draining: 0,
+        cooldown: 0,
+        offline: 0,
+        stale: 0,
+        totalActiveRuns: 0,
+        totalMaxConcurrency: 6,
+      },
+      projects: [],
+    }
+
     const seenRequests: Array<{ url: string; method: string; headers: Record<string, string> }> = []
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString()
@@ -319,6 +371,9 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
       }
       if (url.includes('/fleet/live')) {
         return new Response(JSON.stringify(SAMPLE_FLEET), { status: 200 })
+      }
+      if (url.includes('/activity/digest')) {
+        return new Response(JSON.stringify(sampleDigest), { status: 200 })
       }
       if (url.includes('/audit')) {
         return new Response(
@@ -354,6 +409,14 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
       expect(JSON.parse(res.output).executors.items[0].pid).toBe(12345)
     }
 
+    const digestCmd = parseCliArgs(['op-digest', '--hours', '24'], env)
+    expect(digestCmd.mode).toBe('op-digest')
+    if (digestCmd.mode === 'op-digest') {
+      const res = await executeOperatorCli(digestCmd, { fetchImpl: mockFetch })
+      expect(res.output).toContain('[op-digest]')
+      expect(res.output).toContain('workers=1 online')
+    }
+
     expect(seenRequests[0]?.headers.Authorization).toBe('Bearer ar_op_live_tok')
     expect(seenRequests[0]?.headers['X-Operator-Actor']).toBe('ops-cli')
     expect(seenRequests[0]?.headers[OPERATOR_PROTOCOL_VERSION_HEADER]).toBe(
@@ -369,6 +432,7 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
     })
     const opTools = createOperatorTools(opClient)
     expect(opTools.map((t) => t.name).sort()).toEqual([
+      'operator_activity_digest',
       'operator_audit_list',
       'operator_control_project',
       'operator_fleet_live',
@@ -388,6 +452,9 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
     input.write(
       `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'operator_fleet_live', arguments: {} } })}\n`,
     )
+    input.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'operator_activity_digest', arguments: { hours: 24 } } })}\n`,
+    )
     input.end()
     await runPromise
 
@@ -396,9 +463,10 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
       .trim()
       .split('\n')
       .map((l) => JSON.parse(l) as { id: number; result?: Record<string, unknown> })
-    expect(lines.length).toBe(2)
-    expect((lines[0]?.result?.tools as Array<{ name: string }>).length).toBe(6)
+    expect(lines.length).toBe(3)
+    expect((lines[0]?.result?.tools as Array<{ name: string }>).length).toBe(7)
     expect(lines[1]?.result?.isError).toBe(false)
+    expect(lines[2]?.result?.isError).toBe(false)
   })
 
   it('sends pid, bridgeVersion and X-Executor-Pid on AgentBridgeClient heartbeats', async () => {

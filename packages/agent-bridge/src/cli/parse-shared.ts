@@ -4,7 +4,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { DiagramPaletteName } from '../doc-diagram.ts'
 import type { DocCitationStyle } from '../doc-engineering-types.ts'
-import type { ParsedOperatorCliCommand } from '../operator-cli.ts'
+import type {
+  ParsedOperatorCliCommand,
+  ParsedOperatorDigestCommand,
+} from '../operator-cli.ts'
 import type {
   SidecarConfig,
   SignalAckConfig,
@@ -81,6 +84,7 @@ export type ParsedCliArgs =
   | { mode: 'doc-ci'; config: DocCiCliConfig }
   | { mode: 'doc-diagram'; config: DocDiagramCliConfig }
   | ParsedOperatorCliCommand
+  | ParsedOperatorDigestCommand
   | { mode: 'help' }
   | { mode: 'version' }
 
