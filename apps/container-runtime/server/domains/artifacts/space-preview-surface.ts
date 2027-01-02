@@ -6,9 +6,14 @@ import type { Pool } from 'pg'
 import type {
   ProjectArtifactView,
   SandboxFile,
+  ShowcasePreviewUrlValidationOptions,
   SpaceHtmlPreviewCandidate,
   SpacePreviewFeedbackSummary,
   SpaceWebPreviewItem,
+} from '@agentrouter-top/container-protocol'
+import {
+  validateShowcasePreviewUrl,
+  validateShowcasePreviewUrlStructure,
 } from '@agentrouter-top/container-protocol'
 import type { SandboxStorage } from '../../storage.ts'
 import { isHiddenProjectFile } from '../spaces/tree-taxonomy.ts'
@@ -171,6 +176,76 @@ async function resolveDevopsTargetWebPreviews(
   }
 }
 
+function resolveShowcaseIntakeWebPreviews(
+  intakeData: Record<string, unknown> | null | undefined,
+  projectUpdatedAt: string | null | undefined,
+  previewPolicy?: ShowcasePreviewUrlValidationOptions,
+): SpaceWebPreviewItem[] {
+  if (!intakeData || typeof intakeData !== 'object' || Array.isArray(intakeData)) return []
+
+  const items: SpaceWebPreviewItem[] = []
+  const validateUrl = (raw: unknown): string | null => {
+    if (!isSafeExternalWebPreviewUrl(raw)) return null
+    const check = previewPolicy
+      ? validateShowcasePreviewUrl(raw, previewPolicy)
+      : validateShowcasePreviewUrlStructure(raw)
+    return check.ok ? check.normalizedUrl : null
+  }
+
+  const rawList = Array.isArray(intakeData.webPreviews) ? intakeData.webPreviews : []
+  for (let i = 0; i < rawList.length; i += 1) {
+    const entry = rawList[i]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const obj = entry as Record<string, unknown>
+    const safeUrl = validateUrl(obj.url)
+    if (!safeUrl) continue
+    const label =
+      typeof obj.label === 'string' && obj.label.trim()
+        ? obj.label.trim().slice(0, 160)
+        : typeof intakeData.showcaseTitle === 'string' && intakeData.showcaseTitle.trim()
+          ? intakeData.showcaseTitle.trim().slice(0, 160)
+          : `作品预览 #${i + 1}`
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().slice(0, 120)
+        : `showcase:${i}:${safeUrl}`
+    items.push({
+      id,
+      label,
+      url: safeUrl,
+      source: 'showcase_fork',
+      version: typeof obj.version === 'string' && obj.version.trim() ? obj.version.trim().slice(0, 160) : 'remix',
+      status: typeof obj.status === 'string' && obj.status.trim() ? obj.status.trim().slice(0, 64) : 'ready',
+      updatedAt: normalizeIsoOrNull(obj.updatedAt) ?? normalizeIsoOrNull(projectUpdatedAt),
+    })
+  }
+
+  if (items.length === 0 && typeof intakeData.showcasePreviewUrl === 'string') {
+    const safeUrl = validateUrl(intakeData.showcasePreviewUrl)
+    if (safeUrl) {
+      const slug =
+        typeof intakeData.forkedFromSlug === 'string' && intakeData.forkedFromSlug.trim()
+          ? intakeData.forkedFromSlug.trim()
+          : 'item'
+      const label =
+        typeof intakeData.showcaseTitle === 'string' && intakeData.showcaseTitle.trim()
+          ? intakeData.showcaseTitle.trim().slice(0, 160)
+          : '在线作品预览'
+      items.push({
+        id: `showcase:${slug}`,
+        label,
+        url: safeUrl,
+        source: 'showcase_fork',
+        version: 'remix',
+        status: 'ready',
+        updatedAt: normalizeIsoOrNull(projectUpdatedAt),
+      })
+    }
+  }
+
+  return items
+}
+
 export async function resolveSpacePreviewSurface(input: {
   pool: Pool
   storage: SandboxStorage
@@ -178,13 +253,26 @@ export async function resolveSpacePreviewSurface(input: {
   files: readonly SandboxFile[]
   artifacts: readonly ProjectArtifactView[]
   hideWorking: boolean
+  intakeData?: Record<string, unknown> | null
+  projectUpdatedAt?: string | null
+  previewPolicy?: ShowcasePreviewUrlValidationOptions
 }): Promise<{
   webPreviews: SpaceWebPreviewItem[]
   latestHtmlPreview: SpaceHtmlPreviewCandidate | null
   htmlPreviewCandidates: SpaceHtmlPreviewCandidate[]
   previewFeedbackSummary: SpacePreviewFeedbackSummary
 }> {
-  const { pool, storage, projectId, files, artifacts, hideWorking } = input
+  const {
+    pool,
+    storage,
+    projectId,
+    files,
+    artifacts,
+    hideWorking,
+    intakeData,
+    projectUpdatedAt,
+    previewPolicy,
+  } = input
 
   const artifactIdByFileId = new Map<string, string>()
   for (const art of artifacts) {
@@ -230,10 +318,16 @@ export async function resolveSpacePreviewSurface(input: {
     getProjectShareCommentsSummaryQuery(pool, projectId),
   ])
 
-  // Deduplicate webPreviews by URL preserving ops-decision metadata first
+  const showcaseWebPreviews = resolveShowcaseIntakeWebPreviews(
+    intakeData,
+    projectUpdatedAt,
+    previewPolicy,
+  )
+
+  // Deduplicate webPreviews by URL preserving ops-decision & deployed targets ahead of initial showcase preview
   const seenUrls = new Set<string>()
   const webPreviews: SpaceWebPreviewItem[] = []
-  for (const item of [...opsWebPreviews, ...devopsWebPreviews]) {
+  for (const item of [...opsWebPreviews, ...devopsWebPreviews, ...showcaseWebPreviews]) {
     const key = item.url.replace(/\/+$/, '').toLowerCase()
     if (seenUrls.has(key)) continue
     seenUrls.add(key)

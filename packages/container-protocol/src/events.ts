@@ -132,6 +132,7 @@ export const UI_COMPONENT_TYPES = [
   'vault_proposal',
   'report',
   'space_entry',
+  'remix_welcome',
 ] as const
 export const UiComponentTypeSchema = z.enum(UI_COMPONENT_TYPES)
 export type UiComponentType = z.infer<typeof UiComponentTypeSchema>

@@ -24,6 +24,8 @@ export const SHOWCASE_SCHEMA_STATEMENTS: readonly string[] = [
     preview_markdown TEXT,
     starter_prompt TEXT NOT NULL CHECK (length(btrim(starter_prompt)) BETWEEN 1 AND 2000),
     starter_files_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    quick_prompts_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    owner_subject TEXT,
     author_label TEXT NOT NULL DEFAULT '官方精选',
     featured BOOLEAN NOT NULL DEFAULT FALSE,
     sort_order INTEGER NOT NULL DEFAULT 100,
@@ -32,6 +34,8 @@ export const SHOWCASE_SCHEMA_STATEMENTS: readonly string[] = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE showcase_items ADD COLUMN IF NOT EXISTS quick_prompts_json JSONB NOT NULL DEFAULT '[]'::jsonb`,
+  `ALTER TABLE showcase_items ADD COLUMN IF NOT EXISTS owner_subject TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_showcase_items_published_order
      ON showcase_items (published, featured DESC, sort_order ASC, updated_at DESC)`,
 ]
@@ -59,11 +63,25 @@ export function ensureShowcaseSchema(pool: Pool): Promise<void> {
   if (!promise) {
     promise = withTransaction(pool, async (client) => {
       await acquireShowcaseBootstrapXactLock(client)
-      const existsRes = await client.query<{ tbl: string | null; idx: string | null }>(
+      const existsRes = await client.query<{
+        tbl: string | null
+        idx: string | null
+        has_quick_prompts: boolean
+        has_owner_subject: boolean
+      }>(
         `SELECT to_regclass('showcase_items')::text AS tbl,
-                to_regclass('idx_showcase_items_published_order')::text AS idx`,
+                to_regclass('idx_showcase_items_published_order')::text AS idx,
+                EXISTS (
+                  SELECT 1 FROM information_schema.columns
+                  WHERE table_name = 'showcase_items' AND column_name = 'quick_prompts_json'
+                ) AS has_quick_prompts,
+                EXISTS (
+                  SELECT 1 FROM information_schema.columns
+                  WHERE table_name = 'showcase_items' AND column_name = 'owner_subject'
+                ) AS has_owner_subject`,
       )
-      if (!existsRes.rows[0]?.tbl || !existsRes.rows[0]?.idx) {
+      const row = existsRes.rows[0]
+      if (!row?.tbl || !row?.idx || !row?.has_quick_prompts || !row?.has_owner_subject) {
         for (const sql of SHOWCASE_SCHEMA_STATEMENTS) {
           await client.query(sql)
         }

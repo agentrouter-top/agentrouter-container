@@ -1,13 +1,15 @@
-// Public Showcase Gallery read routes (NO auth required) & authenticated Fork/Remix route.
-// - GET  /api/container/v1/showcase          (public list, optional ?category=game|app|tool|deck|all)
-// - GET  /api/container/v1/showcase/:slug    (public detail + starterFiles metadata)
-// - POST /api/container/v1/showcase/:slug/fork (customer auth required -> new space + seeded files)
+// Public Showcase Gallery read routes (NO auth required) & authenticated Fork/Publish routes.
+// - GET  /api/container/v1/showcase                     (public list, optional ?category=game|app|tool|deck|all)
+// - GET  /api/container/v1/showcase/:slug               (public detail + snapshot metadata)
+// - POST /api/container/v1/showcase/:slug/fork          (customer auth required -> new space + cloned files + remix_welcome)
+// - POST /api/container/v1/projects/:id/showcase/publish (space owner/operator -> sanitized snapshot + catalog upsert)
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ShowcaseListQuerySchema } from '@agentrouter-top/container-protocol'
 import {
   forkShowcaseItem,
   getPublishedShowcaseItem,
   listPublishedShowcaseItems,
+  publishProjectToShowcase,
   resolveShowcasePreviewPolicy,
 } from '../domains/showcase/showcase-repo.ts'
 import { HttpError } from '../errors.ts'
@@ -28,7 +30,7 @@ const PUBLIC_SHOWCASE_HEADERS: Readonly<Record<string, string>> = Object.freeze(
 
 /**
  * Pre-auth public Showcase read routes (`GET /api/container/v1/showcase` & `GET /api/container/v1/showcase/:slug`).
- * Intentionally does NOT match `POST .../fork` so fork always goes through customer auth.
+ * Intentionally does NOT match `POST .../fork` or `.../publish` so mutations always require customer auth.
  */
 export async function tryRoutePublicShowcase(
   ctx: RouteContext,
@@ -55,7 +57,10 @@ export async function tryRoutePublicShowcase(
   if (detailMatch) {
     const slug = decodePathParam(detailMatch[1]!)
     const previewPolicy = resolveShowcasePreviewPolicy(ctx.config)
-    const result = await getPublishedShowcaseItem(ctx.store.pool, slug, { previewPolicy })
+    const result = await getPublishedShowcaseItem(ctx.store.pool, slug, {
+      previewPolicy,
+      sandboxRoot: ctx.store.storage.baseDir,
+    })
     sendJson(res, 200, result, PUBLIC_SHOWCASE_HEADERS)
     return true
   }
@@ -64,7 +69,9 @@ export async function tryRoutePublicShowcase(
 }
 
 /**
- * Authenticated customer Showcase Fork/Remix route (`POST /api/container/v1/showcase/:slug/fork`).
+ * Authenticated customer Showcase Fork/Remix & Space Publish routes:
+ * - POST /api/container/v1/showcase/:slug/fork
+ * - POST /api/container/v1/projects/:id/showcase/publish
  */
 export async function tryRouteCustomerShowcase(
   ctx: RouteContext,
@@ -74,6 +81,26 @@ export async function tryRouteCustomerShowcase(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
+  const publishMatch = pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/showcase\/publish$/)
+  if (publishMatch) {
+    if (method !== 'POST') {
+      throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+    }
+    const projectId = decodePathParam(publishMatch[1]!)
+    const rawBody = await readJsonBody(req, 128 * 1024)
+    const previewPolicy = resolveShowcasePreviewPolicy(ctx.config)
+    const result = await publishProjectToShowcase(
+      ctx.store,
+      customer.access,
+      customer.identity.name,
+      projectId,
+      rawBody,
+      { previewPolicy },
+    )
+    sendJson(res, 201, result)
+    return true
+  }
+
   const forkMatch = pathname.match(/^\/api\/container\/v1\/showcase\/([^/]+)\/fork$/)
   if (!forkMatch) return false
   if (method !== 'POST') {

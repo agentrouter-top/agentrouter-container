@@ -121,7 +121,7 @@ export const SpaceWebPreviewItemSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1).max(160),
   url: z.string().url(),
-  source: z.enum(['devops_target', 'ops_decision']),
+  source: z.enum(['devops_target', 'ops_decision', 'showcase_fork']),
   version: z.string().max(160).nullable().default(null),
   status: z.string().max(64).nullable().default(null),
   updatedAt: z.string().datetime().nullable().default(null),

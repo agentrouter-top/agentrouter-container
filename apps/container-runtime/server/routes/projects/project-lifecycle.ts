@@ -3,6 +3,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { resolveSpacePreviewSurface } from '../../domains/artifacts/space-preview-surface.ts'
+import { resolveShowcasePreviewPolicy } from '../../domains/showcase/showcase-repo.ts'
 import { streamZipPackToHttpResponse } from '../../domains/artifacts/zip-pack.ts'
 import {
   diffProjectRepoVersion,
@@ -82,6 +83,9 @@ export async function tryRouteProjectEarlyEndpoints(
         files,
         artifacts: artifactListing.artifacts,
         hideWorking,
+        intakeData: project.intakeData,
+        projectUpdatedAt: project.updatedAt,
+        previewPolicy: resolveShowcasePreviewPolicy(config),
       }),
     ])
     sendJson(res, 200, {

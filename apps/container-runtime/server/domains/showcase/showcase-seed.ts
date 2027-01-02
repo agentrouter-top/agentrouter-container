@@ -1,12 +1,18 @@
 // Built-in Official Curated Showcase Catalog Seeds (sanitized public templates only).
 // ZERO private user spaces, chats, credentials, or secrets.
 // Playable external preview URLs strictly target isolated external HTTPS sandbox origins.
+// Seeds 2, 3, 4 ship genuine interactive zero-trust `deliverables/preview.html` + clean editable source files.
 import type { Pool, PoolClient } from 'pg'
 import type {
   SandboxArea,
   ShowcaseCategory,
   ShowcasePreviewMode,
 } from '@agentrouter-top/container-protocol'
+import {
+  DATA_OPS_TOOLBOX_PREVIEW_HTML,
+  EXECUTIVE_STRATEGY_DECK_PREVIEW_HTML,
+  PRODUCT_LAUNCH_HUB_PREVIEW_HTML,
+} from './showcase-seed-html.ts'
 
 export interface ShowcaseSeedStarterFile {
   path: string
@@ -28,6 +34,7 @@ export interface ShowcaseSeedItem {
   previewMode: ShowcasePreviewMode
   previewMarkdown: string | null
   starterPrompt: string
+  quickPrompts: readonly string[]
   starterFiles: readonly ShowcaseSeedStarterFile[]
   authorLabel: string
   featured: boolean
@@ -52,10 +59,15 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
       '',
       '- **在线试玩地址**：独立沙盒预览环境，支持鼠标左键框选与右键移动/攻击/采集',
       '- **核心循环**：采集资源（木材 / 粮食 / 青铜）→ 建造兵营与靶场 → 训练军团 → 时代升级与攻城推进',
-      '- **克隆可改**：直接调整 `config/units-and-tech.json` 的兵种攻防与造价，或让 AI 扩展双人遭遇战地图与战车工坊',
+      '- **克隆可改**：直接调整兵种攻防与造价源码，或让 AI 扩展双人遭遇战地图与战车工坊',
     ].join('\n'),
     starterPrompt:
-      '基于「青铜帝国」RTS 原型继续扩展：帮我新增一个“战车工坊”建筑和轻型战车兵种，先给出与现有青铜步兵/弓箭手的克制关系与数值平衡表，再更新配置与设计文档。',
+      '基于「青铜帝国」RTS 原型继续扩展：帮我新增一个“战车工坊”建筑和轻型战车兵种，先给出与现有青铜步兵/弓箭手的克制关系与数值平衡表，再更新配置与源码。',
+    quickPrompts: [
+      '新增「战车工坊」建筑和轻型战车兵种，给出克制关系后直接更新代码',
+      '调整商朝/罗马/埃及三文明的特色加成与前期经济平衡',
+      '新增一张双河道渡口遭遇战地图，并强化 AI 中期兵营推进',
+    ],
     starterFiles: [
       {
         path: 'README.md',
@@ -95,11 +107,6 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
           '- 长矛兵克制骑乘/战车单位，惧怕远程弓箭手集中火力',
           '- 弓箭手具备射程优势，但近身护甲薄弱，需要步兵前排掩护',
           '- 剑士综合属性均衡，适合中后期正面推进与拆毁建筑',
-          '',
-          '## 3. 时代演进节奏',
-          '- **石器开局 (0–3 分钟)**：双线采集与侦察',
-          '- **青铜时代 (3–8 分钟)**：兵营成型、争夺地图中立青铜矿',
-          '- **铁器决战 (8 分钟+)**：高阶兵种配合攻城器械推平敌方主基地',
           '',
         ].join('\n'),
       },
@@ -174,29 +181,38 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
   {
     slug: 'interactive-product-launch-hub',
     title: '互动产品发布页与定价计算器',
-    tagline: '响应式单页 Web 应用模板，内置实时套餐计算器、功能对比与留资表单',
+    tagline: '可运行的响应式单页 Web 应用，内置实时套餐计算器、能力对比矩阵与留资表单',
     description:
-      '面向 SaaS、AI 工具与独立开发者的产品上线启动包：涵盖首屏价值主张、交互式按量/席位定价计算器、竞品能力对比表与移动端适配规范。克隆后可一键替换为你自己的产品定位与计费公式。',
+      '面向 SaaS、AI 工具与独立开发者的可运行产品上线启动包：克隆后即刻在「预览」Tab 体验实时席位/用量定价计算器、年付省额联动、三档能力对比表与留资校验状态机，一键改造为你自己的上线官网。',
     category: 'app',
-    tags: ['交互应用', '定价计算器', '响应式落地页'],
+    tags: ['交互应用', '定价计算器', '可运行预览', '响应式落地页'],
     coverImageUrl: null,
     previewUrl: null,
     previewMode: 'markdown',
     previewMarkdown: [
       '# 互动产品发布页与定价计算器',
       '',
-      '## 核心页面模块',
-      '1. **首屏 Hero 区**：一句话价值定位 + 主/次 CTA 按钮 + 动态产品演示槽位',
-      '2. **实时定价计算器**：滑块切换团队人数与月度调用量，即时算出最优套餐与年付节省比例',
-      '3. **能力对比矩阵**：清晰呈现 Free / Pro / Team 三档核心权益差异',
-      '4. **常见问题与预约演示**：折叠 FAQ + 极简联系表单',
-      '',
-      '## 适用场景',
-      '- AI 工具上线官网、内测预约页、SaaS 套餐对比与自助报价器',
+      '## 克隆即可实时交互体验',
+      '1. **首屏价值定位 + 动态试算快照**：随参数实时联动推荐最优档位',
+      '2. **实时定价计算器**：按月 / 按年（省20%）切换 + 团队席位与月度额度双滑块联动',
+      '3. **能力对比矩阵与折叠 FAQ**：三档权益清晰对照，桌面与移动端自适应',
+      '4. **留资预约状态机**：邮箱格式校验、预选套餐透传与回执反馈',
     ].join('\n'),
     starterPrompt:
-      '基于这个交互式产品发布页原型，帮我改成面向“AI 播客剪辑与多语种配音工具”的上线官网，包含按分钟计费的实时定价计算器和亮/暗双主题设计规范。',
+      '基于这个可运行的交互式产品发布页原型，帮我改成面向“AI 播客剪辑与多语种配音工具”的上线官网，更新 `deliverables/preview.html` 与 `data/pricing-tiers.json` 为按分钟计费的实时定价计算器。',
+    quickPrompts: [
+      '改成面向「AI 播客剪辑工具」的上线官网与按分钟定价计算器',
+      '新增亮/暗双主题切换，并把主色系升级为深海蓝渐变风格',
+      '在对比表下方补充 3 组客户评价卡片与预约演示回执增强',
+    ],
     starterFiles: [
+      {
+        path: 'preview.html',
+        area: 'deliverables',
+        mimeType: 'text/html; charset=utf-8',
+        summary: '完整可运行的互动产品发布页与实时定价计算器（零信任沙盒直接预览）',
+        content: PRODUCT_LAUNCH_HUB_PREVIEW_HTML,
+      },
       {
         path: 'README.md',
         area: 'inputs',
@@ -205,10 +221,11 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
         content: [
           '# 互动产品发布页与定价计算器',
           '',
-          '本空间包含产品发布页信息架构与结构化套餐计费配置，可直接让 AI 调整文案、视觉风格并输出可运行前端原型。',
+          '本空间已内置完整可运行的 `deliverables/preview.html` 互动原型与结构化计费数据源，切换到顶部「预览」Tab 即可直接操作体验。',
           '',
           '## 包含文件',
-          '- `specs/product-architecture.md`：页面模块、响应式断点与交互状态说明',
+          '- `deliverables/preview.html`：完整单页互动产品发布页 + 实时定价计算器',
+          '- `specs/product-architecture.md`：页面模块、响应式断点与交互状态规范',
           '- `data/pricing-tiers.json`：套餐档位、按量单价与年付折扣配置',
           '',
         ].join('\n'),
@@ -222,13 +239,13 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
           '# 产品发布页信息架构',
           '',
           '## 1. 桌面端 (1440px) 与移动端 (390px) 布局',
-          '- 导航栏：品牌标识 + 核心锚点（特性 / 定价 / 常见问题）+ 登录与立即试用 CTA',
-          '- 首屏：单列聚焦或 6:4 非对称双栏，确保首屏 3 秒内看懂产品价值',
+          '- 导航栏：品牌标识 + 核心锚点（定价 / 对比 / 常见问题）+ 预约演示 CTA',
+          '- 首屏：6:4 非对称双栏，右侧实时展示当前参数下的最优套餐与年省金额',
           '- 定价计算器：支持「按月 / 按年（8折）」切换 + 团队席位与月度用量双滑块联动',
           '',
           '## 2. 状态覆盖要求',
           '- 套餐推荐高亮（自动标注当前用量下最具性价比的档位）',
-          '- 表单提交中 / 成功回执 / 邮箱格式校验错误态完整呈现',
+          '- 邮箱格式校验错误态与成功回执完整呈现',
           '',
         ].join('\n'),
       },
@@ -282,28 +299,37 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
   {
     slug: 'data-ops-toolbox',
     title: '多维数据清洗与指标看板工具',
-    tagline: 'CSV/Excel 自动清洗、口径校验、异常检测与交互式周报汇总效率工具',
+    tagline: '可运行的 CSV 自动清洗、口径校验、环比异常检测与交互式周报汇总效率工具',
     description:
-      '开箱即用的运营与业务数据分析工具模板：内置指标口径定义 Schema、样例渠道转化 CSV 与异常波动排查规则。上传你的原始数据表即可自动完成去重清洗、留存对比与管理层摘要输出。',
+      '开箱即用的运营与业务数据分析工具：克隆后立即在「预览」Tab 粘贴或编辑 CSV，实时体验去重清洗、负值拦截、异常跌幅阈值调节、分渠道对比与一键周报摘要生成。',
     category: 'tool',
-    tags: ['效率工具', '数据清洗', 'KPI 看板', 'CSV/Excel'],
+    tags: ['效率工具', '数据清洗', 'KPI 看板', '可运行预览'],
     coverImageUrl: null,
     previewUrl: null,
     previewMode: 'markdown',
     previewMarkdown: [
       '# 多维数据清洗与指标看板工具',
       '',
-      '## 内置能力流程',
-      '1. **口径校验**：检查日期格式、负值/空值字段、渠道命名归一化与重复主键',
-      '2. **异常波动告警**：自动标记转化率或次日留存环比下跌超过 `15%` 的渠道与日期',
-      '3. **多维汇总输出**：一键生成分渠道 ROI 汇总表、趋势结论与可执行优化建议',
-      '',
-      '## 样例指标字段',
-      '`date`, `channel`, `visits`, `signups`, `paid_orders`, `revenue_cny`, `d7_retained`',
+      '## 克隆即可实时运行',
+      '1. **口径校验与脏行清洗**：一键注入重复行/负值行，实时验证去重与异常清洗日志',
+      '2. **可调阈值异常告警**：自由调节环比下跌告警阈值（默认 `15%`），即时高亮异常渠道',
+      '3. **多维汇总与周报输出**：分渠道筛选、KPI 汇总卡片与 Markdown 管理层摘要自动生成',
     ].join('\n'),
     starterPrompt:
-      '使用这套指标工具模板，帮我分析空间里的样例渠道转化 CSV：清洗异常行、计算各渠道注册转化率/客单价/7日留存，并标出最需要优先排查的波动渠道与优化建议。',
+      '使用这套可运行的指标工具，帮我升级 `deliverables/preview.html`：新增渠道 ROI 投入产出比计算列，并支持把清洗后的干净 CSV 与周报摘要分别一键复制导出。',
+    quickPrompts: [
+      '分析样例渠道 CSV，标出转化下滑超 15% 的异常渠道并给出排查建议',
+      '在看板中新增留存漏斗视图与渠道 ROI 投入产出模拟器',
+      '增加一键导出清洗后 CSV 文本和周报 Markdown 摘要功能',
+    ],
     starterFiles: [
+      {
+        path: 'preview.html',
+        area: 'deliverables',
+        mimeType: 'text/html; charset=utf-8',
+        summary: '完整可运行的 CSV 清洗、KPI 计算与异常监测交互看板',
+        content: DATA_OPS_TOOLBOX_PREVIEW_HTML,
+      },
       {
         path: 'README.md',
         area: 'inputs',
@@ -312,9 +338,10 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
         content: [
           '# 多维数据清洗与指标看板工具',
           '',
-          '本空间预置了一套结构化渠道指标口径与样例数据，支持直接替换为你的 CSV / Excel 文件进行自动化清洗与复盘。',
+          '本空间已内置完整可运行的 `deliverables/preview.html` CSV 清洗与 KPI 分析工具，以及标准指标口径配置与样例数据。',
           '',
           '## 包含文件',
+          '- `deliverables/preview.html`：零依赖交互式 CSV 清洗与 KPI 异常看板',
           '- `config/metrics-schema.json`：指标公式、字段类型校验与异常阈值规则',
           '- `samples/weekly-kpi-sample.csv`：一周多渠道转化与留存样例数据',
           '',
@@ -381,29 +408,40 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
   {
     slug: 'executive-strategy-deck',
     title: '季度经营复盘与战略汇报 Deck',
-    tagline: '结构化高管汇报框架，含核心 KPI 拆解、竞争格局矩阵、路线图与行动清单',
+    tagline: '可交互演示的多页高管汇报 Deck，内置 KPI 复盘、2×2 竞争矩阵与预算 ROI 模拟器',
     description:
-      '基于金字塔原理打造的高管汇报与季度复盘模板：分离核心经营指标 JSON 与 10 页结论先行大纲，确保汇报摘要、图表数据与行动路线图全口径一致，适合董事会汇报、季度 OKR 复盘与新业务立项。',
+      '基于金字塔原理打造的可交互高管汇报 Deck：克隆后即刻在「预览」Tab 翻页演示 6 页结论先行汇报（含演讲备注、可点选 2×2 竞品矩阵、实时预算 ROI 模拟器与拍板确认清单），并分离数据源便于一键改写。',
     category: 'deck',
-    tags: ['方案汇报', '战略复盘', '金字塔结构', '高管 Deck'],
+    tags: ['方案汇报', '战略复盘', '可运行演示', '高管 Deck'],
     coverImageUrl: null,
     previewUrl: null,
     previewMode: 'markdown',
     previewMarkdown: [
       '# 季度经营复盘与战略汇报 Deck',
       '',
-      '## 10 页标准高管叙事骨架',
-      '- **P01 执行摘要**：一句话核心结论 + 3 个最关键经营指标 + 本季最大胜负手',
-      '- **P02 目标达成复盘**：收入 / 活跃用户 / 留存 / 利润率红绿灯总览',
-      '- **P03–P04 增长引擎与瓶颈归因**：按产品线与渠道拆解增量来源与损耗环节',
-      '- **P05 竞争格局与差异化壁垒**：2×2 能力矩阵与用户核心选择理由',
-      '- **P06–P08 下季度三大战略战役**：目标、关键里程碑、资源投入与 ROI 测算',
-      '- **P09 风险预案与决策需求**：需要管理层拍板的 3 个资源/优先级取舍',
-      '- **P10 90 天行动路线图**：负责人、时间节点与周度检验口径',
+      '## 6 页可交互高管叙事演示',
+      '- **P01 执行摘要**：一句话行动标题 + 3 枚北极星 KPI 大字卡片 + 本季核心结论',
+      '- **P02 目标达成红绿灯**：4 项关键指标 Target vs Actual 达成进度可视化',
+      '- **P03 增长引擎归因**：自然口碑 / 作品分享 / 社区 / 付费渠道贡献与留存拆解',
+      '- **P04 交互式 2×2 竞争矩阵**：点击任意竞品节点切换差异化壁垒解读',
+      '- **P05 预算与 ROI 实时模拟器**：现场拖动三战役预算滑块联动计算增量 ARR',
+      '- **P06 90 天行动与拍板清单**：支持现场勾选决策确认与展开演讲备注',
     ].join('\n'),
     starterPrompt:
-      '基于这份高管汇报框架，帮我把重点改写为“Q2 增长与新产品出海方案”，控制在 10 页以内，并在第 6 页补上一份投入产出测算表与风险应对矩阵。',
+      '基于这套可交互高管汇报 Deck，帮我改写为“Q2 增长与新产品出海方案”，同步更新 `deliverables/preview.html` 与 `data/quarter-kpis.json`，并补充海外首站投入产出测算。',
+    quickPrompts: [
+      '把整套 6 页 Deck 改写为「Q2 出海增长战略」汇报并更新预算 ROI 模型',
+      '新增第 7 页风险应对矩阵与分月度里程碑甘特视图',
+      '强化执行摘要页 KPI 卡片，并生成 5 分钟高管口播逐字稿',
+    ],
     starterFiles: [
+      {
+        path: 'preview.html',
+        area: 'deliverables',
+        mimeType: 'text/html; charset=utf-8',
+        summary: '6 页可交互高管战略汇报演示 Deck（含演讲备注与预算模拟器）',
+        content: EXECUTIVE_STRATEGY_DECK_PREVIEW_HTML,
+      },
       {
         path: 'README.md',
         area: 'inputs',
@@ -412,10 +450,11 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
         content: [
           '# 季度经营复盘与战略汇报 Deck',
           '',
-          '本空间将 **核心经营指标数据源** 与 **汇报页面大纲** 分离管理，修改任何一项 KPI 或目标口径后均可让 AI 自动联动更新整套汇报文案与表格。',
+          '本空间包含可直接交互翻页的 `deliverables/preview.html` 6 页高管汇报 Deck，并将核心 KPI 数据源与大纲分离管理。',
           '',
           '## 包含文件',
-          '- `outline/executive-deck.md`：10 页结论先行汇报骨架与每页图表布局建议',
+          '- `deliverables/preview.html`：6 页可交互高管汇报演示（支持键盘 ←/→ 翻页、演讲备注与 ROI 模拟）',
+          '- `outline/executive-deck.md`：结论先行汇报骨架与每页图表布局指引',
           '- `data/quarter-kpis.json`：季度经营核心指标、目标达成率与投入预算样例',
           '',
         ].join('\n'),
@@ -424,26 +463,28 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
         path: 'outline/executive-deck.md',
         area: 'inputs',
         mimeType: 'text/markdown; charset=utf-8',
-        summary: '10 页结论先行汇报骨架与版式指引',
+        summary: '结论先行汇报骨架与版式指引',
         content: [
-          '# 季度经营复盘与战略汇报大纲（10 页）',
+          '# 季度经营复盘与战略汇报大纲（6 页核心版）',
           '',
           '## Slide 1 · 执行摘要（Executive Summary）',
-          '- **行动标题**：核心收入环比增长 24%，自助转化成为第一增长引擎，Q2 聚焦海外扩张与留存提效',
-          '- **版式建议**：顶部 3 枚 KPI 大字卡片 + 下方 3 条关键决策建议',
+          '- **行动标题**：核心收入环比增长 24%，自助转化成为第一增长引擎，下季聚焦海外验证与留存提效',
+          '- **版式建议**：顶部 3 枚 KPI 大字卡片 + 下方 3 条关键决策结论',
           '',
           '## Slide 2 · 季度核心目标达成总览',
           '- **行动标题**：4 项北极星指标中 3 项超额达成，付费转化率成为下季度首要突破口',
-          '- **版式建议**：目标 vs 实际达成率对照表（附红/黄/绿状态徽章）',
           '',
           '## Slide 3 · 增长驱动拆解与瓶颈定位',
           '- **行动标题**：自然口碑与产品内分享贡献 68% 新增，付费投放需收窄高价值细分受众',
           '',
-          '## Slide 4 · 下季度三大核心战役与资源投入',
-          '- **行动标题**：以“产品体验升级 + 自助增长漏斗 + 海外首站验证”构筑 Q2 增量闭环',
+          '## Slide 4 · 竞争格局 2×2 能力矩阵',
+          '- **行动标题**：以“可运行交付 + 一键克隆”占据右上角高地',
           '',
-          '## Slide 5 · 风险清单与需拍板事项',
-          '- **行动标题**：明确预算上限、关键岗位补齐节奏与 4 周阶段性止损阈值',
+          '## Slide 5 · 下季度三大战略战役与预算模拟',
+          '- **行动标题**：产品研发 ¥180万 + 作品增长 ¥95万 + 海外试点 ¥65万',
+          '',
+          '## Slide 6 · 90 天行动路线图与需拍板事项',
+          '- **行动标题**：明确预算上限、关键里程碑与 4 周阶段性止损阈值',
           '',
         ].join('\n'),
       },
@@ -480,6 +521,10 @@ export const OFFICIAL_SHOWCASE_SEEDS: readonly ShowcaseSeedItem[] = [
   },
 ]
 
+export const OFFICIAL_SHOWCASE_SLUGS: ReadonlySet<string> = new Set(
+  OFFICIAL_SHOWCASE_SEEDS.map((s) => s.slug),
+)
+
 /**
  * Idempotently upsert the curated official showcase catalog into `showcase_items`.
  * Preserves live `fork_count` and any operator `published = FALSE` overrides.
@@ -495,9 +540,9 @@ export async function seedOfficialShowcaseItemsWithQueryable(
   const params: unknown[] = []
   for (let i = 0; i < seeds.length; i += 1) {
     const item = seeds[i]!
-    const b = i * 15
+    const b = i * 16
     valuesClauses.push(
-      `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}::jsonb, $${b + 7}, $${b + 8}, $${b + 9}, $${b + 10}, $${b + 11}, $${b + 12}::jsonb, $${b + 13}, $${b + 14}, $${b + 15}, TRUE, 0, NOW(), NOW())`,
+      `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}::jsonb, $${b + 7}, $${b + 8}, $${b + 9}, $${b + 10}, $${b + 11}, $${b + 12}::jsonb, $${b + 13}::jsonb, $${b + 14}, $${b + 15}, $${b + 16}, TRUE, 0, NOW(), NOW())`,
     )
     params.push(
       item.slug,
@@ -512,6 +557,7 @@ export async function seedOfficialShowcaseItemsWithQueryable(
       item.previewMarkdown,
       item.starterPrompt,
       JSON.stringify(item.starterFiles),
+      JSON.stringify(item.quickPrompts),
       item.authorLabel,
       item.featured,
       item.sortOrder,
@@ -522,7 +568,7 @@ export async function seedOfficialShowcaseItemsWithQueryable(
     `INSERT INTO showcase_items (
        slug, title, tagline, description, category, tags_json,
        cover_image_url, preview_url, preview_mode, preview_markdown,
-       starter_prompt, starter_files_json, author_label, featured, sort_order,
+       starter_prompt, starter_files_json, quick_prompts_json, author_label, featured, sort_order,
        published, fork_count, created_at, updated_at
      ) VALUES ${valuesClauses.join(', ')}
      ON CONFLICT (slug) DO UPDATE SET
@@ -537,6 +583,7 @@ export async function seedOfficialShowcaseItemsWithQueryable(
        preview_markdown = EXCLUDED.preview_markdown,
        starter_prompt = EXCLUDED.starter_prompt,
        starter_files_json = EXCLUDED.starter_files_json,
+       quick_prompts_json = EXCLUDED.quick_prompts_json,
        author_label = EXCLUDED.author_label,
        featured = EXCLUDED.featured,
        sort_order = EXCLUDED.sort_order,
@@ -554,6 +601,7 @@ export async function seedOfficialShowcaseItemsWithQueryable(
          OR showcase_items.preview_markdown IS DISTINCT FROM EXCLUDED.preview_markdown
          OR showcase_items.starter_prompt IS DISTINCT FROM EXCLUDED.starter_prompt
          OR showcase_items.starter_files_json IS DISTINCT FROM EXCLUDED.starter_files_json
+         OR showcase_items.quick_prompts_json IS DISTINCT FROM EXCLUDED.quick_prompts_json
          OR showcase_items.author_label IS DISTINCT FROM EXCLUDED.author_label
          OR showcase_items.featured IS DISTINCT FROM EXCLUDED.featured
          OR showcase_items.sort_order IS DISTINCT FROM EXCLUDED.sort_order
