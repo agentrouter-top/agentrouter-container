@@ -1,6 +1,7 @@
 export * from './actors.ts'
 export * from './annotations.ts'
 export * from './artifacts.ts'
+export * from './share-comments.ts'
 export * from './lane-quota.ts'
 export * from './model-tiers.ts'
 export * from './billing-authority.ts'

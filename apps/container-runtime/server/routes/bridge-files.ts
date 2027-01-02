@@ -4,6 +4,7 @@ import {
   SandboxAreaSchema,
 } from '@agentrouter-top/container-protocol'
 import { refreshAdvisoryDocCiOnDeliverableWrite } from '../domains/projects/doc-governance-publish-hook.ts'
+import { resolveVerifiedMeshAttachmentForProject } from '../domains/signals/mesh-attachment-resolver.ts'
 import { buildSpacesIndexForProject } from '../domains/spaces/spaces-index.ts'
 import {
   normalizeSafeUploadRelativePath,
@@ -178,6 +179,30 @@ export async function tryRouteBridgeProjectFiles(
       unchanged: result.unchanged,
     })
     sendJson(res, 200, result)
+    return true
+  }
+
+  const meshAttachmentMatch = rest.match(/^\/mesh\/attachments\/([^/]+)\/content$/)
+  if (method === 'GET' && meshAttachmentMatch) {
+    const fileId = decodePathParam(meshAttachmentMatch[1]!)
+    const deliveryId = url.searchParams.get('deliveryId')?.trim() || undefined
+    const resolved = await resolveVerifiedMeshAttachmentForProject(
+      { pool: store.pool, storage: store.storage },
+      { targetProjectId: projectId, fileId, deliveryId },
+    )
+    await store.recordProjectTrafficAsync(projectId, { fileBytesOut: resolved.bytes.byteLength })
+    res.writeHead(200, {
+      'Content-Type': resolved.meta.mimeType,
+      'Content-Length': String(resolved.bytes.byteLength),
+      'X-Content-Sha256': resolved.meta.sha256,
+      'X-External-Ref-ReadOnly': '1',
+      'X-External-Ref-Id': resolved.refId,
+      'X-Source-Project-Id': resolved.sourceProjectId,
+      'X-Mesh-Delivery-Id': resolved.deliveryId,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': contentDisposition(resolved.meta.filename),
+    })
+    res.end(Buffer.from(resolved.bytes))
     return true
   }
 

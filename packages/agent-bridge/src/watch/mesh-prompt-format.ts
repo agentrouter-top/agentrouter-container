@@ -173,10 +173,17 @@ export function formatMeshInboxPromptSection(
         `- Summary: ${safeSummary || '[EMPTY]'}`,
       )
       if (item.attachments.length > 0) {
-        const refParts = item.attachments.map(
-          (a) =>
-            `[fileId="${sanitizeXmlAttr(a.fileId ?? a.artifactId ?? '')}", filename="${sanitizeXmlAttr(sanitizeMeshPromptText(a.filename))}", mimeType="${sanitizeXmlAttr(a.mimeType)}", bytes=${Math.max(0, Math.floor(a.bytes))}]`,
-        )
+        const refParts = item.attachments.map((a) => {
+          const attrs = [
+            `kind="${sanitizeXmlAttr(a.kind)}"`,
+            `fileId="${sanitizeXmlAttr(a.fileId ?? a.artifactId ?? '')}"`,
+            ...(a.projectId ? [`sourceProjectId="${sanitizeXmlAttr(a.projectId)}"`] : []),
+            `filename="${sanitizeXmlAttr(sanitizeMeshPromptText(a.filename))}"`,
+            `mimeType="${sanitizeXmlAttr(a.mimeType)}"`,
+            `bytes=${Math.max(0, Math.floor(a.bytes))}`,
+          ]
+          return `[${attrs.join(', ')}]`
+        })
         lines.push(`- Attachments: ${refParts.join(', ')}`)
       }
       lines.push('</agent_mesh_message>')

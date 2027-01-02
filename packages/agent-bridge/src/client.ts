@@ -174,6 +174,13 @@ export class AgentBridgeClient {
   downloadExternalRefFile(projectId: string, refId: string, fileId: string, expectedSha256?: string) {
     return spacesOps.downloadExternalRefFile(this.transport, projectId, refId, fileId, expectedSha256)
   }
+  downloadMeshAttachmentFile(
+    projectId: string,
+    fileId: string,
+    options?: { deliveryId?: string; expectedSha256?: string },
+  ) {
+    return spacesOps.downloadMeshAttachmentFile(this.transport, projectId, fileId, options)
+  }
   uploadFile(projectId: string, input: UploadFileInput) {
     return spacesOps.uploadFile(this.transport, projectId, input)
   }

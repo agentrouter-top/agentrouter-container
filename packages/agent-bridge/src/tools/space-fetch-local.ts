@@ -72,13 +72,16 @@ export function createSpaceFetchLocalTools(rt: BridgeToolRuntime): BridgeToolDef
   return [
     defineTool(
       'container_space_fetch_local',
-      'Selective local fetch for binary documents (DOCX, XLSX, PDF, images, media): supports single fileId OR batch fileIds (1–25 files fetched concurrently at concurrency 4), including read-only external_ref mounts (explicit scope or auto-detected by fileId), backed by a bounded content-addressed SHA-256 disk cache deduplicated across projects and copied safely into the disposable per-turn temp folder. Prefer container_space_read for text/Markdown/JSON/CSV.',
+      'Selective local fetch for binary documents (DOCX, XLSX, PDF, images, media): supports single fileId OR batch fileIds (1–25 files fetched concurrently at concurrency 4), including read-only external_ref mounts and verified same-tenant sibling deliverables/ attachments referenced in `<agent_mesh_message>` (explicit `scope="mesh_attachment"` / `deliveryId` or auto-detected on miss, auto-mounting read-only `project_external_refs`), backed by a bounded content-addressed SHA-256 disk cache deduplicated across projects and copied safely into the disposable per-turn temp folder. Prefer container_space_read for text/Markdown/JSON/CSV.',
       z
         .object({
           projectId: z.string().min(1),
           fileId: z.string().min(1).optional(),
           fileIds: z.array(z.string().min(1)).min(1).max(25).optional(),
-          scope: z.enum(['project', 'shared_customer', 'shared_studio', 'external_ref']).default('project'),
+          scope: z
+            .enum(['project', 'shared_customer', 'shared_studio', 'external_ref', 'mesh_attachment'])
+            .default('project'),
+          deliveryId: z.string().trim().min(1).max(128).optional(),
           filename: z.string().trim().min(1).max(260).optional(),
         })
         .refine((v) => Boolean(v.fileId || (v.fileIds && v.fileIds.length > 0)), {
@@ -99,27 +102,29 @@ export function createSpaceFetchLocalTools(rt: BridgeToolRuntime): BridgeToolDef
         const externalRefByFileId = new Map<string, BridgeExternalRefFileDescriptor>()
 
         try {
-          const spaces = await ctx.client.getProjectSpaces(args.projectId)
-          if (args.scope === 'project') {
-            for (const f of spaces.projectFiles) {
-              metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
-            }
-            for (const ref of spaces.externalRefs ?? []) {
-              if (!externalRefByFileId.has(ref.sourceFileId)) {
-                externalRefByFileId.set(ref.sourceFileId, ref)
+          if (args.scope !== 'mesh_attachment') {
+            const spaces = await ctx.client.getProjectSpaces(args.projectId)
+            if (args.scope === 'project') {
+              for (const f of spaces.projectFiles) {
+                metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
               }
-            }
-          } else if (args.scope === 'external_ref') {
-            for (const ref of spaces.externalRefs ?? []) {
-              if (!externalRefByFileId.has(ref.sourceFileId)) {
-                externalRefByFileId.set(ref.sourceFileId, ref)
+              for (const ref of spaces.externalRefs ?? []) {
+                if (!externalRefByFileId.has(ref.sourceFileId)) {
+                  externalRefByFileId.set(ref.sourceFileId, ref)
+                }
               }
-            }
-          } else {
-            const pool =
-              args.scope === 'shared_studio' ? spaces.sharedStudio : spaces.sharedCustomer
-            for (const f of pool) {
-              metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
+            } else if (args.scope === 'external_ref') {
+              for (const ref of spaces.externalRefs ?? []) {
+                if (!externalRefByFileId.has(ref.sourceFileId)) {
+                  externalRefByFileId.set(ref.sourceFileId, ref)
+                }
+              }
+            } else {
+              const pool =
+                args.scope === 'shared_studio' ? spaces.sharedStudio : spaces.sharedCustomer
+              for (const f of pool) {
+                metaById.set(f.id, { filename: f.filename, sha256: f.sha256, mimeType: f.mimeType })
+              }
             }
           }
         } catch (err) {
@@ -149,9 +154,11 @@ export function createSpaceFetchLocalTools(rt: BridgeToolRuntime): BridgeToolDef
 
         interface FetchedLocalFile {
           fileId: string
-          scope: 'project' | 'shared_customer' | 'shared_studio' | 'external_ref'
+          scope: 'project' | 'shared_customer' | 'shared_studio' | 'external_ref' | 'mesh_attachment'
           readOnly?: true
           refId?: string
+          sourceProjectId?: string
+          deliveryId?: string
           filename: string
           mimeType: string
           bytes: number
@@ -165,11 +172,15 @@ export function createSpaceFetchLocalTools(rt: BridgeToolRuntime): BridgeToolDef
           fileId: string,
           overrideFilename?: string,
         ): Promise<FetchedLocalFile> => {
-          let effectiveScope: 'project' | 'shared_customer' | 'shared_studio' | 'external_ref' =
-            args.scope
+          let effectiveScope:
+            | 'project'
+            | 'shared_customer'
+            | 'shared_studio'
+            | 'external_ref'
+            | 'mesh_attachment' = args.deliveryId && args.scope === 'project' ? 'mesh_attachment' : args.scope
           let extRef: BridgeExternalRefFileDescriptor | undefined
 
-          if (args.scope === 'external_ref') {
+          if (effectiveScope === 'external_ref') {
             extRef = externalRefByFileId.get(fileId)
             if (!extRef) {
               throw new BridgeHttpError(
@@ -179,7 +190,7 @@ export function createSpaceFetchLocalTools(rt: BridgeToolRuntime): BridgeToolDef
               )
             }
           } else if (
-            args.scope === 'project' &&
+            effectiveScope === 'project' &&
             !metaById.has(fileId) &&
             externalRefByFileId.has(fileId)
           ) {
@@ -190,19 +201,30 @@ export function createSpaceFetchLocalTools(rt: BridgeToolRuntime): BridgeToolDef
           const meta =
             effectiveScope === 'external_ref' && extRef
               ? { filename: extRef.filename, sha256: extRef.sha256, mimeType: extRef.mimeType }
-              : metaById.get(fileId)
-          const rawSafeName = sanitizeSegment(overrideFilename || meta?.filename || `${fileId}.bin`)
-          const safeName = rawSafeName.startsWith('..') ? rawSafeName.replace(/^\.+/, '_') : rawSafeName
+              : effectiveScope === 'mesh_attachment'
+                ? undefined
+                : metaById.get(fileId)
           const rawSafeFileDir = sanitizeSegment(fileId)
           const safeFileDir = rawSafeFileDir.startsWith('..')
             ? rawSafeFileDir.replace(/^\.+/, '_')
             : rawSafeFileDir
-          const localPath = resolveSafeSandboxPath(turnTempBase, safeFileDir, safeName)
+          const buildLocalPath = (name: string) => {
+            const rawSafeName = sanitizeSegment(name)
+            const safeName = rawSafeName.startsWith('..')
+              ? rawSafeName.replace(/^\.+/, '_')
+              : rawSafeName
+            return {
+              safeName,
+              localPath: resolveSafeSandboxPath(turnTempBase, safeFileDir, safeName),
+            }
+          }
+
+          const initialTarget = buildLocalPath(overrideFilename || meta?.filename || `${fileId}.bin`)
 
           const expectedSha =
             meta && isValidSha256Hex(meta.sha256) ? meta.sha256.toLowerCase() : undefined
           if (expectedSha) {
-            const cached = await fetchCache.materializeIfValid(expectedSha, localPath)
+            const cached = await fetchCache.materializeIfValid(expectedSha, initialTarget.localPath)
             if (cached.hit) {
               return {
                 fileId,
@@ -210,30 +232,69 @@ export function createSpaceFetchLocalTools(rt: BridgeToolRuntime): BridgeToolDef
                 ...(effectiveScope === 'external_ref' && extRef
                   ? { readOnly: true as const, refId: extRef.refId }
                   : {}),
-                filename: safeName,
-                mimeType: meta?.mimeType || inferMimeType(safeName),
+                filename: initialTarget.safeName,
+                mimeType: meta?.mimeType || inferMimeType(initialTarget.safeName),
                 bytes: cached.bytes ?? 0,
                 sha256: expectedSha,
-                localPath,
+                localPath: initialTarget.localPath,
                 disposableDir: turnTempBase,
                 cacheHit: true,
               }
             }
           }
 
-          const dl =
-            effectiveScope === 'external_ref' && extRef
-              ? await ctx.client.downloadExternalRefFile(
-                  args.projectId,
-                  extRef.refId,
-                  extRef.sourceFileId,
-                  expectedSha,
-                )
-              : effectiveScope === 'project'
-                ? await ctx.client.downloadFile(args.projectId, fileId, expectedSha)
-                : await ctx.client.downloadSpaceFile(fileId, expectedSha)
+          let meshMeta: {
+            refId: string | null
+            sourceProjectId: string | null
+            deliveryId: string | null
+            filename: string | null
+          } | null = null
 
-          await writeFileAtomicSimple(localPath, dl.bytes)
+          let dl: { bytes: Uint8Array; sha256: string; contentType: string }
+          if (effectiveScope === 'mesh_attachment') {
+            const meshDl = await ctx.client.downloadMeshAttachmentFile(args.projectId, fileId, {
+              deliveryId: args.deliveryId,
+              expectedSha256: expectedSha,
+            })
+            dl = meshDl
+            meshMeta = meshDl
+          } else if (effectiveScope === 'external_ref' && extRef) {
+            dl = await ctx.client.downloadExternalRefFile(
+              args.projectId,
+              extRef.refId,
+              extRef.sourceFileId,
+              expectedSha,
+            )
+          } else if (effectiveScope === 'project') {
+            try {
+              dl = await ctx.client.downloadFile(args.projectId, fileId, expectedSha)
+            } catch (err) {
+              if (
+                err instanceof BridgeHttpError &&
+                err.status === 404 &&
+                !metaById.has(fileId) &&
+                typeof ctx.client.downloadMeshAttachmentFile === 'function'
+              ) {
+                const meshDl = await ctx.client.downloadMeshAttachmentFile(args.projectId, fileId, {
+                  deliveryId: args.deliveryId,
+                })
+                dl = meshDl
+                meshMeta = meshDl
+                effectiveScope = 'external_ref'
+              } else {
+                throw err
+              }
+            }
+          } else {
+            dl = await ctx.client.downloadSpaceFile(fileId, expectedSha)
+          }
+
+          const finalTarget =
+            meshMeta?.filename && !overrideFilename
+              ? buildLocalPath(meshMeta.filename)
+              : initialTarget
+
+          await writeFileAtomicSimple(finalTarget.localPath, dl.bytes)
           await fetchCache.put(dl.sha256, dl.bytes).catch(() => {
             // Cache write failure is non-fatal; local turn copy is already safely written.
           })
@@ -243,12 +304,19 @@ export function createSpaceFetchLocalTools(rt: BridgeToolRuntime): BridgeToolDef
             scope: effectiveScope,
             ...(effectiveScope === 'external_ref' && extRef
               ? { readOnly: true as const, refId: extRef.refId }
-              : {}),
-            filename: safeName,
-            mimeType: dl.contentType || meta?.mimeType || inferMimeType(safeName),
+              : meshMeta
+                ? {
+                    readOnly: true as const,
+                    ...(meshMeta.refId ? { refId: meshMeta.refId } : {}),
+                    ...(meshMeta.sourceProjectId ? { sourceProjectId: meshMeta.sourceProjectId } : {}),
+                    ...(meshMeta.deliveryId ? { deliveryId: meshMeta.deliveryId } : {}),
+                  }
+                : {}),
+            filename: finalTarget.safeName,
+            mimeType: dl.contentType || meta?.mimeType || inferMimeType(finalTarget.safeName),
             bytes: dl.bytes.byteLength,
             sha256: dl.sha256,
-            localPath,
+            localPath: finalTarget.localPath,
             disposableDir: turnTempBase,
             cacheHit: false,
           }
