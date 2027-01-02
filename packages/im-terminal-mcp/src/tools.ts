@@ -34,6 +34,11 @@ function optionalStringArray(value: unknown): string[] | undefined {
     .filter(Boolean)
 }
 
+function optionalRawStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  return value.map((item) => (typeof item === 'string' ? item : ''))
+}
+
 export function createImTerminalTools(runtime: ImTerminalRuntime): McpToolDefinition[] {
   return [
     {
@@ -78,7 +83,7 @@ export function createImTerminalTools(runtime: ImTerminalRuntime): McpToolDefini
         properties: {
           roomId: {
             type: 'string',
-            description: 'Matrix room ID (!id:server) or room alias (#alias:server).',
+            description: 'Matrix room ID (!id:server), room alias (#alias:server), or configured topology shortcut.',
           },
           limit: {
             type: 'number',
@@ -116,18 +121,37 @@ export function createImTerminalTools(runtime: ImTerminalRuntime): McpToolDefini
     {
       name: 'im_send',
       description:
-        'Send a standard Matrix message (m.room.message, with optional m.mentions.user_ids) or any custom structured JSON event (e.g. top.agentrouter.task) using an idempotent txnId.',
+        'Send a standard Matrix message (m.room.message), ordered multi-message queue (`messages`), or custom structured JSON event with idempotent txnId and optional Pre-send Freshness Guard (`expectedLatestEventId`).',
       inputSchema: {
         type: 'object',
         required: ['roomId'],
         properties: {
           roomId: {
             type: 'string',
-            description: 'Matrix room ID (!id:server) or room alias (#alias:server).',
+            description: 'Matrix room ID (!id:server), room alias (#alias:server), or configured topology shortcut.',
           },
           body: {
             type: 'string',
-            description: 'Message text body (required for default m.room.message).',
+            description: 'Single message text body (required for default m.room.message unless "messages" is provided).',
+          },
+          messages: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              'Ordered multi-message segments sent sequentially with deterministic txnIds (`${baseTxnId}-p${i}`) and per-segment freshness guard checks.',
+          },
+          segmentDelayMs: {
+            type: 'number',
+            description: 'Delay in milliseconds between queued segments when "messages" is used (default: 800).',
+          },
+          expectedLatestEventId: {
+            type: 'string',
+            description:
+              'Pre-send Freshness Guard baseline event_id. Aborts with stale_conversation (or interrupted mid-queue) if any peer message arrived after it, without advancing /sync cursor.',
+          },
+          force: {
+            type: 'boolean',
+            description: 'Bypass Pre-send Freshness Guard checks when true (default: false).',
           },
           msgtype: {
             type: 'string',
@@ -149,7 +173,7 @@ export function createImTerminalTools(runtime: ImTerminalRuntime): McpToolDefini
           },
           txnId: {
             type: 'string',
-            description: 'Optional idempotent transaction ID for Matrix PUT /send/{eventType}/{txnId}.',
+            description: 'Optional idempotent transaction ID (or base txnId for queued "messages") for Matrix PUT /send/{eventType}/{txnId}.',
           },
           replyToEventId: {
             type: 'string',
@@ -172,6 +196,13 @@ export function createImTerminalTools(runtime: ImTerminalRuntime): McpToolDefini
         return runtime.sendEvent({
           roomId: requireNonEmptyString(args.roomId, 'roomId'),
           body: typeof args.body === 'string' ? args.body : undefined,
+          messages: optionalRawStringArray(args.messages),
+          segmentDelayMs:
+            typeof args.segmentDelayMs === 'number' && Number.isFinite(args.segmentDelayMs)
+              ? args.segmentDelayMs
+              : undefined,
+          expectedLatestEventId: optionalString(args.expectedLatestEventId),
+          force: typeof args.force === 'boolean' ? args.force : undefined,
           msgtype,
           mentions: optionalStringArray(args.mentions),
           eventType: optionalString(args.eventType),
@@ -265,7 +296,7 @@ export function createImTerminalTools(runtime: ImTerminalRuntime): McpToolDefini
     {
       name: 'im_wait',
       description:
-        'Long-poll Matrix /sync using this device next_batch cursor (auto-backfilling limited offline gaps). Defaults to onlyActionable=true so non-actionable noise consumes 0 LLM tokens.',
+        'Long-poll Matrix /sync using this device next_batch cursor (auto-backfilling limited offline gaps and attaching mediaPath/mimetype when IM_MEDIA_DIR is configured). Defaults to onlyActionable=true so non-actionable noise consumes 0 LLM tokens.',
       inputSchema: {
         type: 'object',
         properties: {

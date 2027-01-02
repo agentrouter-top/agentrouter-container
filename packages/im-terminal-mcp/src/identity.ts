@@ -1,12 +1,13 @@
-// Explicit terminal identity and credential loader.
+// Explicit terminal identity, credential, and optional topology loader.
 // Never falls back to global/shared credential files or implicit default accounts.
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import type { PublicTerminalIdentity, TerminalConfig, TerminalConfigResult } from './types.ts'
+import type { PublicTerminalIdentity, RoomMeta, TerminalConfig, TerminalConfigResult } from './types.ts'
 
 export const DEFAULT_ALERT_TYPES = ['top.agentrouter.alert']
 export const DEFAULT_TASK_TYPES = ['top.agentrouter.task']
 export const DEFAULT_RESULT_TYPES = ['top.agentrouter.result']
+export const DEFAULT_WAKING_ALERT_SEVERITIES = ['CRITICAL', 'HIGH']
 
 export interface TerminalCliOverrides {
   envFile?: string
@@ -16,10 +17,16 @@ export interface TerminalCliOverrides {
   deviceId?: string
   stateFile?: string
   stateDir?: string
+  mediaDir?: string
+  lockFile?: string
+  topologyFile?: string
   subscribedAlertTypes?: string[]
   taskEventTypes?: string[]
   resultEventTypes?: string[]
   authorizedTaskSenders?: string[]
+  ignoreRecoveredAlerts?: boolean
+  ignoreDevAlerts?: boolean
+  wakingAlertSeverities?: string[] | null
 }
 
 /**
@@ -59,6 +66,18 @@ function pickFirst(
   return undefined
 }
 
+function pickFirstDefined(
+  sources: Array<Record<string, string | undefined>>,
+  keys: string[],
+): string | undefined {
+  for (const src of sources) {
+    for (const key of keys) {
+      if (src[key] !== undefined) return src[key]
+    }
+  }
+  return undefined
+}
+
 function parseCsvList(raw: string | undefined): string[] | undefined {
   if (raw === undefined) return undefined
   const items = raw
@@ -66,6 +85,32 @@ function parseCsvList(raw: string | undefined): string[] | undefined {
     .map((s) => s.trim())
     .filter(Boolean)
   return items.length > 0 ? items : []
+}
+
+function parseBooleanFlag(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined) return fallback
+  const norm = raw.trim().toLowerCase()
+  if (!norm) return fallback
+  if (norm === '0' || norm === 'false' || norm === 'no' || norm === 'off') return false
+  if (norm === '1' || norm === 'true' || norm === 'yes' || norm === 'on') return true
+  return fallback
+}
+
+/**
+ * Parse `IM_WAKING_ALERT_SEVERITIES` (`"CRITICAL,HIGH"` -> `['CRITICAL', 'HIGH']`;
+ * `"*"` / `"all"` / `""` -> `null`, disabling severity filtering).
+ */
+export function parseAlertSeverities(raw: string | undefined): string[] | null | undefined {
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed === '*' || trimmed.toLowerCase() === 'all') {
+    return null
+  }
+  const items = trimmed
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean)
+  return items.length > 0 ? [...new Set(items)] : null
 }
 
 function normalizeHomeserver(raw: string): string {
@@ -178,29 +223,36 @@ export function loadTerminalConfig(
   const userId = overrides.userId?.trim() || pickFirst(identitySources, userIdKeys)
   const deviceId = overrides.deviceId?.trim() || pickFirst(identitySources, deviceIdKeys)
 
-  const stateFileRaw =
-    overrides.stateFile?.trim() ||
-    pickFirst(envSources, ['IM_STATE_FILE']) ||
-    pickFirst(fileSources, ['IM_STATE_FILE', 'MATRIX_STATE_FILE', 'STATE_FILE'])
+  const resolveOptionalPath = (
+    overrideVal: string | undefined,
+    envKey: string,
+    fileKeys: string[],
+  ): string | undefined => {
+    const fromOverride = overrideVal?.trim()
+    if (fromOverride) return resolveFilePath(fromOverride)
+    const fromEnv = pickFirst(envSources, [envKey])
+    if (fromEnv) return resolveFilePath(fromEnv)
+    const fromFile = pickFirst(fileSources, fileKeys)
+    if (fromFile) return resolveFilePath(fromFile, envFileDir)
+    return undefined
+  }
 
-  const stateDirRaw =
-    overrides.stateDir?.trim() ||
-    pickFirst(envSources, ['IM_STATE_DIR']) ||
-    pickFirst(fileSources, ['IM_STATE_DIR', 'MATRIX_STATE_DIR', 'STATE_DIR'])
-
-  const stateFile = stateFileRaw
-    ? resolveFilePath(
-        stateFileRaw,
-        overrides.stateFile || pickFirst(envSources, ['IM_STATE_FILE']) ? undefined : envFileDir,
-      )
-    : undefined
-
-  const stateDir = stateDirRaw
-    ? resolveFilePath(
-        stateDirRaw,
-        overrides.stateDir || pickFirst(envSources, ['IM_STATE_DIR']) ? undefined : envFileDir,
-      )
-    : undefined
+  const stateFile = resolveOptionalPath(overrides.stateFile, 'IM_STATE_FILE', [
+    'IM_STATE_FILE',
+    'MATRIX_STATE_FILE',
+    'STATE_FILE',
+  ])
+  const stateDir = resolveOptionalPath(overrides.stateDir, 'IM_STATE_DIR', [
+    'IM_STATE_DIR',
+    'MATRIX_STATE_DIR',
+    'STATE_DIR',
+  ])
+  const mediaDir = resolveOptionalPath(overrides.mediaDir, 'IM_MEDIA_DIR', ['IM_MEDIA_DIR', 'MEDIA_DIR'])
+  const lockFile = resolveOptionalPath(overrides.lockFile, 'IM_LOCK_FILE', ['IM_LOCK_FILE', 'LOCK_FILE'])
+  const topologyFile = resolveOptionalPath(overrides.topologyFile, 'IM_TOPOLOGY_FILE', [
+    'IM_TOPOLOGY_FILE',
+    'TOPOLOGY_FILE',
+  ])
 
   const subscribedAlertTypes =
     overrides.subscribedAlertTypes ??
@@ -227,6 +279,36 @@ export function loadTerminalConfig(
       pickFirst(envSources, ['IM_TASK_SENDERS']) ?? pickFirst(fileSources, ['IM_TASK_SENDERS', 'TASK_SENDERS']),
     )
 
+  const ignoreRecoveredAlerts =
+    overrides.ignoreRecoveredAlerts ??
+    parseBooleanFlag(
+      pickFirstDefined(envSources, ['IM_IGNORE_RECOVERED_ALERTS']) ??
+        pickFirstDefined(fileSources, ['IM_IGNORE_RECOVERED_ALERTS']),
+      true,
+    )
+
+  const ignoreDevAlerts =
+    overrides.ignoreDevAlerts ??
+    parseBooleanFlag(
+      pickFirstDefined(envSources, ['IM_IGNORE_DEV_ALERTS']) ??
+        pickFirstDefined(fileSources, ['IM_IGNORE_DEV_ALERTS']),
+      true,
+    )
+
+  const parsedSeverities =
+    overrides.wakingAlertSeverities !== undefined
+      ? overrides.wakingAlertSeverities
+      : parseAlertSeverities(
+          pickFirstDefined(envSources, ['IM_WAKING_ALERT_SEVERITIES']) ??
+            pickFirstDefined(fileSources, ['IM_WAKING_ALERT_SEVERITIES']),
+        )
+  const wakingAlertSeverities =
+    parsedSeverities === undefined
+      ? [...DEFAULT_WAKING_ALERT_SEVERITIES]
+      : parsedSeverities === null
+        ? null
+        : parsedSeverities.map((s) => s.trim().toUpperCase()).filter(Boolean)
+
   const config: TerminalConfig = {
     homeserver,
     accessToken,
@@ -234,11 +316,18 @@ export function loadTerminalConfig(
     deviceId,
     stateFile,
     stateDir,
+    mediaDir,
+    lockFile,
+    topologyFile,
     subscribedAlertTypes,
     taskEventTypes,
     resultEventTypes,
     authorizedTaskSenders:
       authorizedTaskSenders && authorizedTaskSenders.length > 0 ? authorizedTaskSenders : undefined,
+    ignoreRecoveredAlerts,
+    ignoreDevAlerts,
+    wakingAlertSeverities:
+      wakingAlertSeverities && wakingAlertSeverities.length > 0 ? wakingAlertSeverities : null,
     source: envFilePath ? `env-file:${path.basename(envFilePath)}` : 'env',
   }
 
@@ -259,6 +348,77 @@ export function resolveStateFilePath(
     const safeUser = userId.replace(/[^A-Za-z0-9._-]/g, '_')
     const safeDevice = deviceId.replace(/[^A-Za-z0-9._-]/g, '_')
     return path.join(config.stateDir, `${safeUser}__${safeDevice}.json`)
+  }
+  return null
+}
+
+/**
+ * Load an optional room topology JSON file (contains room IDs & aliases only, never secrets).
+ */
+export function loadTopologyFile(filePath?: string): Record<string, unknown> {
+  if (!filePath) return {}
+  const resolved = path.resolve(filePath)
+  if (!existsSync(resolved)) {
+    throw new Error(`Topology file not found: ${resolved}`)
+  }
+  const parsed: unknown = JSON.parse(readFileSync(resolved, 'utf8'))
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {}
+}
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : null
+}
+
+function nonEmptyStr(val: unknown): string | null {
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null
+}
+
+/**
+ * Build a roomId -> RoomMeta lookup map from an optional topology JSON object.
+ */
+export function buildRoomMetaMap(topology: Record<string, unknown> = {}): Map<string, RoomMeta> {
+  const map = new Map<string, RoomMeta>()
+  const entries: Array<[string, string, string, string | null]> = [
+    ['dm', 'dm_room', 'dm_room_id', null],
+    ['supply', 'supply_room', 'supply_room_id', 'supply_room_alias'],
+    ['feedback', 'feedback_room', 'feedback_room_id', 'feedback_room_alias'],
+    ['infra', 'infra_room', 'infra_room_id', 'infra_room_alias'],
+    ['ops', 'ops_room', 'ops_room_id', 'ops_room_alias'],
+  ]
+  for (const [domain, nestedKey, flatIdKey, flatAliasKey] of entries) {
+    const nested = asRecord(topology[nestedKey])
+    const roomId = nonEmptyStr(nested?.room_id) ?? nonEmptyStr(topology[flatIdKey])
+    if (!roomId) continue
+    map.set(roomId, {
+      domain,
+      roomId,
+      roomName: nonEmptyStr(nested?.name) ?? domain,
+      roomAlias: nonEmptyStr(nested?.alias) ?? (flatAliasKey ? nonEmptyStr(topology[flatAliasKey]) : null),
+      isDirect: Boolean(nested?.is_direct || domain === 'dm'),
+    })
+  }
+  return map
+}
+
+/**
+ * Resolve a room shortcut (`dm`, `supply`, `feedback`, `infra`, `ops`) or alias from topology JSON.
+ * Returns `null` when `target` is not in the topology map.
+ */
+export function resolveTopologyRoomTarget(
+  target: string,
+  topology: Record<string, unknown> = {},
+): string | null {
+  const raw = target.trim()
+  if (!raw || raw.startsWith('!')) return null
+  const lower = raw.toLowerCase()
+  const metaMap = buildRoomMetaMap(topology)
+  for (const meta of metaMap.values()) {
+    if (meta.domain === lower) return meta.roomId
+    if (meta.roomAlias && (meta.roomAlias === raw || meta.roomAlias.startsWith(`${raw}:`))) {
+      return meta.roomId
+    }
   }
   return null
 }

@@ -7,10 +7,16 @@ export interface TerminalConfig {
   deviceId?: string
   stateFile?: string
   stateDir?: string
+  mediaDir?: string
+  lockFile?: string
+  topologyFile?: string
   subscribedAlertTypes: string[]
   taskEventTypes: string[]
   resultEventTypes: string[]
   authorizedTaskSenders?: string[]
+  ignoreRecoveredAlerts: boolean
+  ignoreDevAlerts: boolean
+  wakingAlertSeverities: string[] | null
   source: string
 }
 
@@ -105,6 +111,19 @@ export interface MatrixJoinedMembersResponse {
   joined: Record<string, { display_name?: string | null; avatar_url?: string | null }>
 }
 
+export interface MatrixDownloadedMedia {
+  bytes: Buffer
+  contentType: string | null
+  contentLength: number | null
+  endpoint: string
+}
+
+export interface DownloadedMediaResult {
+  mediaPath: string
+  mimetype: string
+  size: number
+}
+
 export type WakeupReason =
   | 'self_sender'
   | 'already_handled'
@@ -114,6 +133,9 @@ export type WakeupReason =
   | 'unauthorized_task_sender'
   | 'subscribed_alert'
   | 'alert_for_other'
+  | 'alert_recovered'
+  | 'alert_dev_env'
+  | 'alert_non_waking_severity'
   | 'explicit_mention'
   | 'direct_message'
   | 'non_actionable_event'
@@ -122,6 +144,14 @@ export interface WakeupDecision {
   actionable: boolean
   reason: WakeupReason
   alreadyHandled: boolean
+}
+
+export interface RoomMeta {
+  domain: string | null
+  roomId: string
+  roomName: string | null
+  roomAlias: string | null
+  isDirect: boolean
 }
 
 export interface SanitizedRoomEvent {
@@ -133,6 +163,12 @@ export interface SanitizedRoomEvent {
   content: Record<string, unknown>
   untrusted: true
   wakeup: WakeupDecision
+  mediaPath?: string
+  mimetype?: string
+  mediaDownloadError?: string
+  domain?: string | null
+  roomName?: string | null
+  roomAlias?: string | null
 }
 
 export interface RoomInviteSummary {
@@ -163,6 +199,63 @@ export interface BackfilledRoomInfo {
   roomId: string
   backfilledCount: number
 }
+
+export interface SentSegmentInfo {
+  index: number
+  eventId: string
+  txnId: string
+  body: string
+}
+
+export interface SendSingleSuccessResult {
+  ok: true
+  roomId: string
+  eventId: string
+  eventType: string
+  txnId: string
+  ackedEventId: string | null
+}
+
+export interface SendQueuedSuccessResult {
+  ok: true
+  status: 'sent'
+  roomId: string
+  eventType: string
+  sentCount: number
+  sentEvents: SentSegmentInfo[]
+  eventId: string
+  txnId: string
+  ackedEventId: string | null
+}
+
+export interface SendStaleConversationResult {
+  ok: false
+  status: 'stale_conversation'
+  roomId: string
+  expectedLatestEventId: string
+  actualLatestEventId: string | null
+  newEvents: SanitizedRoomEvent[]
+  hint: string
+}
+
+export interface SendInterruptedResult {
+  ok: false
+  status: 'interrupted'
+  roomId: string
+  sentCount: number
+  sentEvents: SentSegmentInfo[]
+  unsentSegments: string[]
+  expectedLatestEventId: string
+  actualLatestEventId: string | null
+  newEvents: SanitizedRoomEvent[]
+  hint: string
+}
+
+export type SendEventResult =
+  | SendSingleSuccessResult
+  | SendQueuedSuccessResult
+  | SendStaleConversationResult
+  | SendInterruptedResult
 
 export interface McpToolDefinition {
   name: string

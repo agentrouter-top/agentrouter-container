@@ -26,6 +26,12 @@ interface SyncWaiter {
   timer: ReturnType<typeof setTimeout>
 }
 
+interface MockMediaEntry {
+  bytes: Buffer
+  contentType: string
+  omitContentLength?: boolean
+}
+
 export class MockMatrixServer {
   private server: Server | null = null
   private baseUrl = ''
@@ -36,7 +42,11 @@ export class MockMatrixServer {
   private readonly rooms = new Map<string, MockRoom>()
   private readonly aliases = new Map<string, string>()
   private readonly accountData = new Map<string, Map<string, { seq: number; content: Record<string, unknown> }>>()
+  private readonly media = new Map<string, MockMediaEntry>()
   private readonly waiters = new Set<SyncWaiter>()
+
+  /** Request audit log for verifying exact Matrix HTTP calls (e.g. 0 PUT /send on stale abort). */
+  readonly requestLog: Array<{ method: string; pathname: string; search: string; auth: string | null }> = []
 
   /** Configurable max events returned inline by /sync before setting timeline.limited=true. */
   syncTimelineLimit = 10
@@ -46,9 +56,24 @@ export class MockMatrixServer {
   failNextMessagesCount = 0
   /** Test hook: return an empty chunk with a valid advancing `end` token on next N /messages requests. */
   injectEmptyMessagesPageCount = 0
+  /** Test hook: return this status code (e.g. 404 or 405) on v1.11 media download to test v3 fallback. */
+  v1MediaErrorStatus: number | null = null
 
   registerToken(entry: MockUserToken): void {
     this.tokens.set(entry.accessToken, entry)
+  }
+
+  registerMedia(
+    serverName: string,
+    mediaId: string,
+    entry: { bytes: Buffer; contentType: string; omitContentLength?: boolean },
+  ): string {
+    this.media.set(`${serverName}/${mediaId}`, entry)
+    return `mxc://${serverName}/${mediaId}`
+  }
+
+  clearRequestLog(): void {
+    this.requestLog.length = 0
   }
 
   setAccountData(userId: string, eventType: string, content: Record<string, unknown>): void {
@@ -225,10 +250,63 @@ export class MockMatrixServer {
     const url = new URL(req.url ?? '/', this.baseUrl)
     const pathname = url.pathname
     const method = req.method ?? 'GET'
+    this.requestLog.push({
+      method,
+      pathname,
+      search: url.search,
+      auth: typeof req.headers.authorization === 'string' ? req.headers.authorization : null,
+    })
 
     const user = this.authenticate(req)
     if (!user) {
       this.sendJson(res, 401, { errcode: 'M_UNKNOWN_TOKEN', error: 'Invalid access token' })
+      return
+    }
+
+    // GET /_matrix/client/v1/media/download/:server/:mediaId (Matrix v1.11 authenticated media)
+    const v1MediaMatch = pathname.match(/^\/_matrix\/client\/v1\/media\/download\/([^/]+)\/([^/]+)$/)
+    if (method === 'GET' && v1MediaMatch) {
+      if (this.v1MediaErrorStatus !== null) {
+        this.sendJson(res, this.v1MediaErrorStatus, {
+          errcode: this.v1MediaErrorStatus === 405 ? 'M_UNRECOGNIZED' : 'M_NOT_FOUND',
+          error: `Simulated v1 media HTTP ${this.v1MediaErrorStatus}`,
+        })
+        return
+      }
+      const key = `${decodeURIComponent(v1MediaMatch[1]!)}/${decodeURIComponent(v1MediaMatch[2]!)}`
+      const entry = this.media.get(key)
+      if (!entry) {
+        this.sendJson(res, 404, { errcode: 'M_NOT_FOUND', error: 'Media not found' })
+        return
+      }
+      const headers: Record<string, string | number> = {
+        'Content-Type': entry.contentType,
+      }
+      if (!entry.omitContentLength) {
+        headers['Content-Length'] = entry.bytes.byteLength
+      }
+      res.writeHead(200, headers)
+      res.end(entry.bytes)
+      return
+    }
+
+    // GET /_matrix/media/v3/download/:server/:mediaId (legacy fallback media endpoint)
+    const v3MediaMatch = pathname.match(/^\/_matrix\/media\/v3\/download\/([^/]+)\/([^/]+)$/)
+    if (method === 'GET' && v3MediaMatch) {
+      const key = `${decodeURIComponent(v3MediaMatch[1]!)}/${decodeURIComponent(v3MediaMatch[2]!)}`
+      const entry = this.media.get(key)
+      if (!entry) {
+        this.sendJson(res, 404, { errcode: 'M_NOT_FOUND', error: 'Media not found' })
+        return
+      }
+      const headers: Record<string, string | number> = {
+        'Content-Type': entry.contentType,
+      }
+      if (!entry.omitContentLength) {
+        headers['Content-Length'] = entry.bytes.byteLength
+      }
+      res.writeHead(200, headers)
+      res.end(entry.bytes)
       return
     }
 
@@ -478,16 +556,18 @@ export class MockMatrixServer {
       }
       const content = await this.readBody(req)
       const eventId = this.nextEventId()
-      room.state = room.state.filter((e) => !(e.type === eventType && (e.state_key ?? '') === stateKey))
-      room.state.push({
+      const stateEvent: MatrixEvent = {
         event_id: eventId,
+        room_id: roomId,
         type: eventType,
         state_key: stateKey,
         sender: user.userId,
         origin_server_ts: Date.now(),
         content,
-      })
-      this.seq += 1
+      }
+      room.state = room.state.filter((e) => !(e.type === eventType && (e.state_key ?? '') === stateKey))
+      room.state.push(stateEvent)
+      this.appendTimelineEvent(room, stateEvent)
       this.sendJson(res, 200, { event_id: eventId })
       return
     }
