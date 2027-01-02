@@ -300,4 +300,165 @@ describe('Live Store Catalog + Unclaimed-Turn / Executor-Offline SLA Watchdog (#
     })
     expect(sweepResolved.stalledCount).toBe(0)
   })
+
+  it('suppresses 45s turn_stalled false alarms while Watch holds an active post-message lease (PR #294 slimming), yet alerts on stale pre-message leases, offline executors, or >300s hung runs', async () => {
+    const databaseUrl = await createTestDbUrl()
+    const storageDir = await mkdtemp(path.join(os.tmpdir(), 'ar-turn-sla-active-'))
+    cleanups.push(() => rm(storageDir, { recursive: true, force: true }))
+
+    const bridgeToken = 'ar_brg_sla_active_tok'
+    const rt = await startContainerRuntime({
+      HOST: '127.0.0.1',
+      PORT: '0',
+      DATABASE_URL: databaseUrl,
+      STORAGE_DIR: storageDir,
+      AUTH_MODE: 'dev_header',
+      BRIDGE_TOKEN: bridgeToken,
+      OPERATOR_TOKEN: 'ar_op_sla_active_tok',
+      SSE_POLL_INTERVAL_MS: '60000',
+    })
+    cleanups.push(() => rt.close())
+
+    // Create 2 projects: one actively claimed AFTER customer message, one with a stale lease claimed BEFORE customer message
+    const createActive = await fetch(`${rt.baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'alice' },
+      body: JSON.stringify({ title: 'Active 70s Multi-Step Turn' }),
+    })
+    expect(createActive.status).toBe(201)
+    const activeProjectId = ((await createActive.json()) as { project: { id: string } }).project.id
+
+    const createStale = await fetch(`${rt.baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'bob' },
+      body: JSON.stringify({ title: 'Stale Pre-Message Lease Turn' }),
+    })
+    expect(createStale.status).toBe(201)
+    const staleProjectId = ((await createStale.json()) as { project: { id: string } }).project.id
+
+    // Register an online Watch executor
+    await rt.store.pool.query(
+      `INSERT INTO bridge_executors (executor_id, last_seen_at, active_runs, max_concurrent, status, updated_at)
+       VALUES ('watch-prod-1', NOW(), 1, 6, 'online', NOW())`,
+    )
+
+    // Stale scenario: claimed 10s BEFORE customer message, then worker stopped renewing for this turn
+    await rt.store.pool.query(
+      `UPDATE projects
+       SET claimed_by = 'old-worker',
+           lease_expires_at = NOW() + INTERVAL '5 minutes',
+           last_executor_seen_at = NOW() - INTERVAL '10 seconds'
+       WHERE id = $1`,
+      [staleProjectId],
+    )
+
+    // Customers send messages on both projects
+    const msgActive = await fetch(`${rt.baseUrl}/api/projects/${activeProjectId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'alice' },
+      body: JSON.stringify({ body: '请帮我分析整套标书并重构章节结构' }),
+    })
+    expect(msgActive.status).toBe(201)
+
+    const msgStale = await fetch(`${rt.baseUrl}/api/projects/${staleProjectId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'bob' },
+      body: JSON.stringify({ body: '有人在吗？' }),
+    })
+    expect(msgStale.status).toBe(201)
+    const staleMsgSeq = ((await msgStale.json()) as { event: { seq: number } }).event.seq
+
+    // Watch claims activeProjectId right AFTER customer message (writes ZERO intermediate project_events!)
+    const claimRes = await fetch(`${rt.baseUrl}/api/bridge/v1/projects/${activeProjectId}/claim`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+      },
+      body: JSON.stringify({
+        agentId: 'prod-desk-team',
+        workerId: 'watch-prod-1',
+        leaseTtlSeconds: 600,
+        activeRuns: 1,
+        maxConcurrent: 6,
+      }),
+    })
+    expect(claimRes.status).toBe(200)
+
+    const livePushed: Array<Record<string, unknown>> = []
+    rt.store.eventsBus.on('platform_signal', (sig: Record<string, unknown>) => livePushed.push(sig))
+
+    // Sweep at +65s (simulating 65s cold-start/multi-step inference after PR #294):
+    // - activeProjectId MUST NOT fire a false turn_stalled alert!
+    // - staleProjectId MUST STILL fire turn_stalled (its last_executor_seen_at predates customer_at)!
+    const t65 = new Date(Date.now() + 65_000)
+    const sweep65 = await runTurnSlaSweepOnce({
+      pool: rt.store.pool,
+      eventsBus: rt.store.eventsBus,
+      stalledThresholdMs: 45_000,
+      activeRunStalledThresholdMs: 300_000,
+      now: t65,
+    })
+    expect(sweep65.executorOnlineCount).toBe(1)
+    expect(sweep65.stalledCount).toBe(1)
+    expect(sweep65.emittedCount).toBe(1)
+    expect(livePushed).toHaveLength(1)
+    expect(livePushed[0]).toMatchObject({
+      projectId: staleProjectId,
+      severity: 'high',
+      idempotencyKey: `turn_stalled:${staleProjectId}:${staleMsgSeq}`,
+    })
+
+    // Sweep at +310s (genuinely hung inference even with active lease still held):
+    // - activeProjectId MUST now alert with activelyClaimed=true!
+    const t310 = new Date(Date.now() + 310_000)
+    const sweep310 = await runTurnSlaSweepOnce({
+      pool: rt.store.pool,
+      eventsBus: rt.store.eventsBus,
+      stalledThresholdMs: 45_000,
+      activeRunStalledThresholdMs: 300_000,
+      now: t310,
+    })
+    expect(sweep310.stalledCount).toBe(2)
+    expect(sweep310.emittedCount).toBe(1)
+    const hungAlert = livePushed.find((s) => s.projectId === activeProjectId)
+    expect(hungAlert).toBeTruthy()
+    expect(hungAlert?.severity).toBe('high')
+    expect((hungAlert?.payload as Record<string, unknown>)?.activelyClaimed).toBe(true)
+
+    // Offline executor check: when online executors drop to 0, even a fresh claimed turn alerts at +60s as critical executor_offline
+    const createOffline = await fetch(`${rt.baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'carol' },
+      body: JSON.stringify({ title: 'Offline Executor Turn' }),
+    })
+    const offlineProjectId = ((await createOffline.json()) as { project: { id: string } }).project.id
+    await fetch(`${rt.baseUrl}/api/projects/${offlineProjectId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'carol' },
+      body: JSON.stringify({ body: '请处理这份文件' }),
+    })
+    await rt.store.pool.query(
+      `UPDATE projects
+       SET claimed_by = 'prod-desk-team',
+           lease_expires_at = NOW() + INTERVAL '5 minutes',
+           last_executor_seen_at = NOW() + INTERVAL '1 second'
+       WHERE id = $1`,
+      [offlineProjectId],
+    )
+    await rt.store.pool.query(`UPDATE bridge_executors SET status = 'offline'`)
+    await rt.store.pool.query(`UPDATE watch_workers SET status = 'offline'`)
+
+    const sweepOffline = await runTurnSlaSweepOnce({
+      pool: rt.store.pool,
+      eventsBus: rt.store.eventsBus,
+      stalledThresholdMs: 45_000,
+      activeRunStalledThresholdMs: 300_000,
+      now: new Date(Date.now() + 65_000),
+    })
+    const offlineAlert = livePushed.find((s) => s.projectId === offlineProjectId)
+    expect(sweepOffline.executorOnlineCount).toBe(0)
+    expect(offlineAlert?.severity).toBe('critical')
+    expect((offlineAlert?.payload as Record<string, unknown>)?.kind).toBe('executor_offline')
+  })
 })
