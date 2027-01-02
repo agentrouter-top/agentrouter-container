@@ -285,19 +285,14 @@ export async function getPersonalizationView(
   ownerSubject: string,
   options?: { projectId?: string; expectedAccess?: string | ProjectAccessContext },
 ): Promise<PersonalizationView> {
-  const global = await getGlobalPersonalization(store, ownerSubject)
-  const followers = await listPersonalizationFollowers(store, ownerSubject)
-  if (!options?.projectId) {
-    return {
-      global,
-      space: null,
-      effective: resolveEffectivePersonalization(global, null, '主助理'),
-      followers,
-    }
-  }
-
-  const project = await store.getProjectOrThrow(options.projectId, options.expectedAccess)
-  if (project.kind === 'main') {
+  const [global, followers, project] = await Promise.all([
+    getGlobalPersonalization(store, ownerSubject),
+    listPersonalizationFollowers(store, ownerSubject),
+    options?.projectId
+      ? store.getProjectAccessRowOrThrow(options.projectId, options.expectedAccess)
+      : Promise.resolve(null),
+  ])
+  if (!project || project.kind === 'main') {
     return {
       global,
       space: null,

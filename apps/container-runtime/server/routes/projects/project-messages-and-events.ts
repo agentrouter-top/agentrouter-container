@@ -89,6 +89,7 @@ export async function tryRouteProjectMessagesAndEvents(
     if (Number.isFinite(parsedBeforeSeq) && parsedBeforeSeq > 0) {
       const page = await store.getHydrationEvents(projectId, {
         beforeSeq: Math.floor(parsedBeforeSeq), limit, expectedSubject: access,
+        ...(normalizeForV2 ? { hideLiveTeamBoard: true } : {}),
       })
       sendJson(res, 200, {
         projectId,
@@ -96,14 +97,14 @@ export async function tryRouteProjectMessagesAndEvents(
           ? projectEventsForV2Stream(page.events)
           : page.events.filter((evt) => evt.payload.kind !== 'turn_status'),
         lastSeq: page.events.length > 0 ? page.events[page.events.length - 1]!.seq : 0,
-        lastEventSeq: page.lastEventSeq,
-        hasMore: page.hasOlderEvents,
-        hasOlderEvents: page.hasOlderEvents,
-        oldestLoadedSeq: page.oldestLoadedSeq,
+        lastEventSeq: page.lastEventSeq, hasMore: page.hasOlderEvents,
+        hasOlderEvents: page.hasOlderEvents, oldestLoadedSeq: page.oldestLoadedSeq,
       })
       return true
     }
-    const page = await store.getEvents(projectId, { afterSeq, limit, expectedSubject: access })
+    const page = await store.getEvents(projectId, {
+      afterSeq, limit, expectedSubject: access, skipLiveTeamBoardCheck: normalizeForV2,
+    })
     sendJson(
       res,
       200,
@@ -255,19 +256,32 @@ export async function tryRouteProjectMessagesAndEvents(
   }
 
   if (method === 'GET' && rest === '/events/stream') {
-    const existingProj = await store.getProjectOrThrow(projectId, access)
+    const normalizeForV2 = parseEventsFormatParam(url) === 'v2'
+    const existingProj = typeof store.getProjectAccessRowOrThrow === 'function'
+      ? await store.getProjectAccessRowOrThrow(projectId, access)
+      : await store.getProjectOrThrow(projectId, access)
     const afterSeq = parseCursor(url, req)
-    const liveTeamBoardEntitled =
-      isExplicitOperator || existingProj.runtimeEntitlements?.liveTeamBoard === true
     const hideWorking = shouldHideWorkingArea(existingProj, access)
-    const initialFreshness = await getProjectFreshnessSnapshot(store.pool, existingProj, {
-      onlineTtlMs: ctx.config.executorOnlineTtlMs,
-      hideWorking,
-    })
+    const resolveLiveBoard = async (): Promise<boolean> => {
+      if (isExplicitOperator) return true
+      if (normalizeForV2) return false
+      if (typeof store.resolveRuntimeEntitlementsForSubject === 'function') {
+        const ent = await store.resolveRuntimeEntitlementsForSubject({
+          subject: existingProj.subject, isGuest: existingProj.subject.startsWith('gst_'),
+          isExplicitOperator: false, billingAccountId: existingProj.billingAccountId ?? null,
+        })
+        return ent.liveTeamBoard === true
+      }
+      return 'runtimeEntitlements' in existingProj && existingProj.runtimeEntitlements?.liveTeamBoard === true
+    }
+    const [initialFreshness, liveTeamBoardEntitled] = await Promise.all([
+      getProjectFreshnessSnapshot(store.pool, existingProj, { onlineTtlMs: ctx.config.executorOnlineTtlMs, hideWorking }),
+      resolveLiveBoard(),
+    ])
     openSseStream(
       ctx, projectId, afterSeq, req, res, access,
       existingProj.deliveryReleaseMode ?? 'auto', existingProj.subject, liveTeamBoardEntitled,
-      initialFreshness, { normalizeForV2: parseEventsFormatParam(url) === 'v2' },
+      initialFreshness, { normalizeForV2 },
     )
     return true
   }

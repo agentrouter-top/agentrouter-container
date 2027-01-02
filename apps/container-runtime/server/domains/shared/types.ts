@@ -67,6 +67,21 @@ export interface ProjectAccessContext {
   isExplicitOperator?: boolean
 }
 
+export interface ProjectAccessRow {
+  id: string
+  containerId: string
+  subject: string
+  billingAccountId: string | null
+  title: string
+  kind: import('@agentrouter-top/container-protocol').ProjectKind
+  status: import('@agentrouter-top/container-protocol').ProjectStatus
+  deliveryReleaseMode: DeliveryReleaseMode
+  studioStatus: StudioStatusSummary | null
+  intakeData: Record<string, unknown>
+  lastEventSeq: number
+  purgedAt: string | null
+}
+
 export const MANUAL_RELEASE_HIDDEN_EVENT_KINDS = new Set<string>([
   'team_activity',
   'agent_challenge',
@@ -388,6 +403,10 @@ export interface StoreDomainContext {
     projectId: string,
     expectedSubject?: string | ProjectAccessContext,
   ): Promise<Project>
+  getProjectAccessRowOrThrow(
+    projectId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<ProjectAccessRow>
   listProjectFiles(
     projectId: string,
     expectedSubject?: string | ProjectAccessContext,

@@ -324,11 +324,14 @@ export function createHydrationCompactor(options: { historicalPage?: boolean } =
 
 export async function queryCompactedHydrationEvents(
   pool: Pool,
-  project: Project,
+  project: Pick<Project, 'id' | 'deliveryReleaseMode' | 'lastEventSeq'> & {
+    runtimeEntitlements?: Project['runtimeEntitlements']
+  },
   options: {
     limit?: number
     beforeSeq?: number
     expectedSubject?: string | ProjectAccessContext
+    hideLiveTeamBoard?: boolean
   } = {},
 ): Promise<{
   projectId: string
@@ -349,7 +352,10 @@ export async function queryCompactedHydrationEvents(
       ? Math.floor(options.beforeSeq)
       : null
   const hideWorking = shouldHideWorkingArea(project, options.expectedSubject)
-  const hideLiveTeamBoard = shouldHideLiveTeamBoardEvents(project, options.expectedSubject)
+  const hideLiveTeamBoard =
+    options.hideLiveTeamBoard !== undefined
+      ? options.hideLiveTeamBoard
+      : shouldHideLiveTeamBoardEvents(project, options.expectedSubject)
   const isVisible = hideWorking ? await buildManualReleaseEventFilter(pool, projectId) : null
 
   const compactor = createHydrationCompactor({ historicalPage: beforeSeq !== null })

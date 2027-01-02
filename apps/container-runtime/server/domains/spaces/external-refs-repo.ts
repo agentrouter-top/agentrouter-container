@@ -310,9 +310,10 @@ export class ExternalRefsDomain {
   async listExternalRefs(
     projectId: string,
     expectedAccess?: string | ProjectAccessContext,
-    preloadedProject?: Project,
+    preloadedProject?: Pick<Project, 'id' | 'subject'>,
   ): Promise<ProjectExternalRef[]> {
-    const project = preloadedProject ?? (await this.ctx.getProjectOrThrow(projectId, expectedAccess))
+    const project =
+      preloadedProject ?? (await this.ctx.getProjectAccessRowOrThrow(projectId, expectedAccess))
     const { rows } = await this.ctx.pool.query(
       `SELECT * FROM project_external_refs
        WHERE project_id = $1 AND owner_subject = $2

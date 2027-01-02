@@ -11,7 +11,8 @@ import type {
   SandboxFile,
 } from '@agentrouter-top/container-protocol'
 import { EntitlementsService } from '../billing/entitlements-service.ts'
-import type { ProjectAccessContext, StoreDomainContext } from '../shared/types.ts'
+import type { ProjectAccessContext, ProjectAccessRow, StoreDomainContext } from '../shared/types.ts'
+import { getProjectAccessRowOrThrow } from './repo/access-row.ts'
 import { claimProject } from './repo/claim-project.ts'
 import { createProject } from './repo/create-and-seed.ts'
 import { heartbeatProject, releaseProject } from './repo/heartbeat-release.ts'
@@ -133,6 +134,13 @@ export class ProjectsDomain {
     expectedSubject?: string | ProjectAccessContext,
   ): Promise<Project> {
     return getProjectOrThrow(this.ctx, projectId, expectedSubject)
+  }
+
+  async getProjectAccessRowOrThrow(
+    projectId: string,
+    expectedSubject?: string | ProjectAccessContext,
+  ): Promise<ProjectAccessRow> {
+    return getProjectAccessRowOrThrow(this.ctx, projectId, expectedSubject)
   }
 
   async createProject(

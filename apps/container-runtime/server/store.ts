@@ -320,6 +320,8 @@ export class ContainerStore {
 
       getProjectOrThrow: (projectId, expectedSubject) =>
         this.projectsDomain.getProjectOrThrow(projectId, expectedSubject),
+      getProjectAccessRowOrThrow: (projectId, expectedSubject) =>
+        this.projectsDomain.getProjectAccessRowOrThrow(projectId, expectedSubject),
       listProjectFiles: (projectId, expectedSubject) =>
         this.sandboxFilesDomain.listProjectFiles(projectId, expectedSubject),
       getFileForDownload: (projectId, fileId, expectedSubject) =>
@@ -717,6 +719,7 @@ export class ContainerStore {
   listProjectsForOperator: OperatorReleaseDomain['listProjectsForOperator'] = (...a) => this.operatorReleaseDomain.listProjectsForOperator(...a)
   listProjectsForBridge: ProjectsDomain['listProjectsForBridge'] = (...a) => this.projectsDomain.listProjectsForBridge(...a)
   getProjectOrThrow: ProjectsDomain['getProjectOrThrow'] = (...a) => this.projectsDomain.getProjectOrThrow(...a)
+  getProjectAccessRowOrThrow: ProjectsDomain['getProjectAccessRowOrThrow'] = (...a) => this.projectsDomain.getProjectAccessRowOrThrow(...a)
   createProject: ProjectsDomain['createProject'] = (...a) => {
     const subj = typeof a[0] === 'string' ? a[0] : a[0].subject
     return this.billingAuthority.runWithPrefetchedSubjectSnapshot(subj, null, () => this.projectsDomain.createProject(...a))

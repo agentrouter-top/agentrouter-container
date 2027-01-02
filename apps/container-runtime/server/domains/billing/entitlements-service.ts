@@ -155,33 +155,34 @@ export class EntitlementsService {
   }): Promise<ResolvedAccountEntitlementsSnapshot> {
     const queryable = input.queryable ?? this.pool
     const isOperator = this.isSubjectOperator(input.subject, input.isGuest, input.isExplicitOperator)
-    const ov =
-      input.activePlanOverride !== undefined
-        ? input.activePlanOverride
-        : input.subject && this.activePlanResolver
-          ? await this.activePlanResolver({
-              subject: input.subject,
-              isGuest: input.isGuest,
-              isExplicitOperator: input.isExplicitOperator,
-              billingAccountId: input.billingAccountId,
-              queryable,
-            })
-          : undefined
-    const activePlanRec =
-      ov !== undefined
-        ? ov
-          ? buildActivePlanRecordFromOverride(ov)
-          : null
-        : input.subject
-          ? await findActivePlanRecord(queryable, input.subject, input.billingAccountId)
-          : null
+    const [activePlanRec, hotMaxProjects] = await Promise.all([
+      (async () => {
+        const ov =
+          input.activePlanOverride !== undefined
+            ? input.activePlanOverride
+            : input.subject && this.activePlanResolver
+              ? await this.activePlanResolver({
+                  subject: input.subject,
+                  isGuest: input.isGuest,
+                  isExplicitOperator: input.isExplicitOperator,
+                  billingAccountId: input.billingAccountId,
+                  queryable,
+                })
+              : undefined
+        return ov !== undefined
+          ? ov
+            ? buildActivePlanRecordFromOverride(ov)
+            : null
+          : input.subject
+            ? await findActivePlanRecord(queryable, input.subject, input.billingAccountId)
+            : null
+      })(),
+      input.subject ? findTenantOperatorMaxActiveProjects(queryable, input.subject) : Promise.resolve(null),
+    ])
 
     let subjectOverrides = this.getSubjectOverride(input.subject)
-    if (input.subject) {
-      const hotMaxProjects = await findTenantOperatorMaxActiveProjects(queryable, input.subject)
-      if (hotMaxProjects !== null) {
-        subjectOverrides = { ...(subjectOverrides ?? {}), maxActiveProjects: hotMaxProjects }
-      }
+    if (hotMaxProjects !== null) {
+      subjectOverrides = { ...(subjectOverrides ?? {}), maxActiveProjects: hotMaxProjects }
     }
 
     const { upgradePlans, effectivePlansForResolve, recomputeUpgradePathsAgainstVisible } =
