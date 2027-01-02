@@ -1,13 +1,17 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  RemixWelcomeComponentPropsSchema,
   ShowcaseDetailResponseSchema,
   ShowcaseForkResponseSchema,
   ShowcaseListResponseSchema,
+  ShowcasePublishResponseSchema,
+  ShowcaseSnapshotManifestSchema,
 } from '@agentrouter-top/container-protocol'
 import { AuthService } from '../server/auth.ts'
 import { loadRuntimeConfig } from '../server/config.ts'
@@ -20,6 +24,7 @@ import { ContainerStore } from '../server/store.ts'
 interface TestHarness {
   baseUrl: string
   bridgeToken: string
+  storageDir: string
   store: ContainerStore
   cleanup: () => Promise<void>
 }
@@ -82,6 +87,7 @@ async function createRuntimeHarness(envOverrides: Record<string, string> = {}): 
   const harness: TestHarness = {
     baseUrl,
     bridgeToken,
+    storageDir,
     store,
     cleanup: async () => {
       await srv.stop({ maxDrainMs: 200 }).catch(() => {})
@@ -314,10 +320,11 @@ describe('Showcase Gallery public read, security isolation & authenticated Fork/
     expect(unpubRes.status).toBe(404)
   })
 
-  it('requires auth for fork, creates real kind=space project with inputs/ starter files + materials_landed event (visible even in manual_release), and increments forkCount', async () => {
-    // Use AUTH_MODE=local + DELIVERY_RELEASE_MODE=manual_release to prove:
+  it('requires auth for fork, creates real kind=space project with compact remix_welcome event + immediate preview hydration (visible even in manual_release), and increments forkCount', async () => {
+    // Use AUTH_MODE=local_account + DELIVERY_RELEASE_MODE=manual_release to prove:
     // (a) unauthenticated POST .../fork returns 401
-    // (b) authenticated POST .../fork succeeds and starter files in `inputs/` stay visible even in manual_release mode!
+    // (b) authenticated POST .../fork succeeds, emits ONE compact remix_welcome ui_component (< 4 KB, zero materials_landed dump),
+    //     and exposes webPreviews immediately on both fork response and GET /projects/:id!
     const h = await createRuntimeHarness({
       AUTH_MODE: 'local_account',
       DELIVERY_RELEASE_MODE: 'manual_release',
@@ -331,7 +338,7 @@ describe('Showcase Gallery public read, security isolation & authenticated Fork/
     })
     expect(unauthFork.status).toBe(401)
 
-    // Public read STILL works with AUTH_MODE=local and zero cookies!
+    // Public read STILL works with AUTH_MODE=local_account and zero cookies!
     const publicRead = await fetch(`${h.baseUrl}/api/container/v1/showcase/bronze-empire-rts`)
     expect(publicRead.status).toBe(200)
 
@@ -350,7 +357,7 @@ describe('Showcase Gallery public read, security isolation & authenticated Fork/
     expect(setCookie).toBeTruthy()
     const cookieHeader = setCookie!.split(';')[0]!
 
-    // 3. Authenticated fork creates a real kind='space' project + seeds starter files into inputs/ + emits materials_landed
+    // 3. Authenticated fork creates a real kind='space' project + emits compact remix_welcome + seeds webPreviews
     const forkRes = await fetch(`${h.baseUrl}/api/container/v1/showcase/bronze-empire-rts/fork`, {
       method: 'POST',
       headers: {
@@ -369,6 +376,10 @@ describe('Showcase Gallery public read, security isolation & authenticated Fork/
     expect(forkData.forkCount).toBe(1)
     expect(forkData.seededFiles.length).toBeGreaterThanOrEqual(3)
     expect(forkData.seededFiles.every((f) => f.area === 'inputs')).toBe(true)
+    expect(forkData.webPreviews.length).toBe(1)
+    expect(forkData.webPreviews[0]!.url).toBe('https://dev-app-ad-aoe.agentrouter.art/')
+    expect(forkData.webPreviews[0]!.source).toBe('showcase_fork')
+    expect(forkData.welcomeEvent?.payload.kind).toBe('ui_component')
 
     // 4. Even under manual_release mode, caller sees ALL seeded starter files and can download real content
     const filesRes = await fetch(
@@ -395,18 +406,43 @@ describe('Showcase Gallery public read, security isolation & authenticated Fork/
     const unitsJson = JSON.parse(await dlRes.text()) as { units: Array<{ id: string }> }
     expect(unitsJson.units.map((u) => u.id)).toContain('bronze_spearman')
 
-    // 5. Event timeline contains the emitted `materials_landed` event (format=v2 allowlist compatible!)
+    // 5. Event timeline contains ONE compact `remix_welcome` ui_component (format=v2 compatible, ZERO materials_landed dump!)
     const eventsRes = await fetch(
       `${h.baseUrl}/api/container/v1/projects/${forkData.project.id}/events?format=v2`,
       { headers: { Cookie: cookieHeader } },
     )
     expect(eventsRes.status).toBe(200)
     const eventsJson = (await eventsRes.json()) as {
-      events: Array<{ payload: { kind: string; fileCount?: number; files?: Array<{ relativePath?: string }> } }>
+      events: Array<{ payload: Record<string, unknown> }>
     }
-    const landed = eventsJson.events.find((e) => e.payload.kind === 'materials_landed')
-    expect(landed, 'fork must emit a customer-visible materials_landed event').toBeTruthy()
-    expect(landed!.payload.fileCount).toBe(forkData.seededFiles.length)
+    expect(eventsJson.events).toHaveLength(1)
+    expect(eventsJson.events.some((e) => e.payload.kind === 'materials_landed')).toBe(false)
+    const welcome = eventsJson.events[0]!
+    expect(welcome.payload.kind).toBe('ui_component')
+    expect(welcome.payload.componentType).toBe('remix_welcome')
+    expect(welcome.payload.interactive).toBe(false)
+    expect(welcome.payload.requiresBell).toBe(false)
+    const parsedProps = RemixWelcomeComponentPropsSchema.parse(welcome.payload.props)
+    expect(parsedProps.slug).toBe('bronze-empire-rts')
+    expect(parsedProps.hasPreview).toBe(true)
+    expect(parsedProps.previewUrl).toBe('https://dev-app-ad-aoe.agentrouter.art/')
+    expect(parsedProps.fileCount).toBe(forkData.seededFiles.length)
+    expect(parsedProps.quickPrompts.length).toBeGreaterThanOrEqual(2)
+    expect(Buffer.byteLength(JSON.stringify(welcome), 'utf8')).toBeLessThan(4096)
+
+    // 5b. GET /projects/:id immediately exposes seeded external preview in webPreviews
+    const projRes = await fetch(
+      `${h.baseUrl}/api/container/v1/projects/${forkData.project.id}?format=v2`,
+      { headers: { Cookie: cookieHeader } },
+    )
+    expect(projRes.status).toBe(200)
+    const projJson = (await projRes.json()) as {
+      webPreviews: Array<{ url: string; source: string }>
+      events: Array<{ payload: Record<string, unknown> }>
+    }
+    expect(projJson.webPreviews.map((p) => p.url)).toContain('https://dev-app-ad-aoe.agentrouter.art/')
+    expect(projJson.webPreviews[0]?.source).toBe('showcase_fork')
+    expect(projJson.events.map((e) => e.payload.componentType)).toEqual(['remix_welcome'])
 
     // 6. Fork count persisted and increments atomically across forks
     const afterDetailRes = await fetch(`${h.baseUrl}/api/container/v1/showcase/bronze-empire-rts`)
@@ -425,6 +461,374 @@ describe('Showcase Gallery public read, security isolation & authenticated Fork/
     const fork2Data = ShowcaseForkResponseSchema.parse(await fork2Res.json())
     expect(fork2Data.forkCount).toBe(2)
     expect(fork2Data.project.id).not.toBe(forkData.project.id)
+  })
+
+  it('publishes a Space into a sanitized read-only filesystem snapshot excluding private inputs/, chat logs, .git/, node_modules/, and .env/secret files', async () => {
+    const h = await createRuntimeHarness({ DELIVERY_RELEASE_MODE: 'auto' })
+    const owner = 'usr_publisher_alpha'
+
+    const createRes = await fetch(`${h.baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': owner },
+      body: JSON.stringify({ title: '自研交互数据工作台', kind: 'space' }),
+    })
+    expect(createRes.status).toBe(201)
+    const { project } = (await createRes.json()) as { project: { id: string } }
+
+    // Post private customer chat message that MUST NEVER appear in snapshot or showcase API
+    const chatRes = await fetch(`${h.baseUrl}/api/container/v1/projects/${project.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': owner },
+      body: JSON.stringify({ body: 'TOP_SECRET_CUSTOMER_CHAT_TOKEN_998877' }),
+    })
+    expect(chatRes.status).toBe(201)
+
+    const uploadFile = async (area: 'inputs' | 'working' | 'deliverables', relPath: string, content: string, mime = 'text/plain; charset=utf-8') => {
+      const filename = relPath.split('/').pop()!
+      const res = await fetch(
+        `${h.baseUrl}/api/bridge/v1/projects/${encodeURIComponent(project.id)}/sandbox/files`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${h.bridgeToken}`,
+            'X-Agent-Id': 'agent_pub_test',
+            'X-Sandbox-Area': area,
+            'X-Sandbox-Path': encodeURIComponent(relPath),
+            'X-Sandbox-Filename': encodeURIComponent(filename),
+            'X-Sandbox-Mime-Type': mime,
+          },
+          body: content,
+        },
+      )
+      expect([200, 201], `upload ${area}/${relPath}`).toContain(res.status)
+    }
+
+    // Real publishable files (deliverables + working)
+    await uploadFile('deliverables', 'preview.html', '<!doctype html><html><body><h1>Live Publish Preview</h1></body></html>', 'text/html; charset=utf-8')
+    await uploadFile('deliverables', 'README.md', '# Published Demo\nSafe public readme.\n', 'text/markdown; charset=utf-8')
+    await uploadFile('working', 'src/engine.ts', 'export const VERSION = 1\n', 'text/typescript; charset=utf-8')
+    await uploadFile('working', 'assets/icon.webp', 'RIFF_FAKE_WEBP_BYTES', 'image/webp')
+
+    // Strictly forbidden / private / secret files across ALL areas!
+    await uploadFile('inputs', 'private-contract.txt', 'CONFIDENTIAL_CLIENT_NDA_ONLY_FOR_OWNER')
+    await uploadFile('working', '.git/config', '[core]\nrepositoryformatversion = 0\n')
+    await uploadFile('working', 'node_modules/evil/index.js', 'module.exports = 1\n')
+    await uploadFile('working', '.env', 'DATABASE_PASSWORD=super_secret_pw')
+    await uploadFile('deliverables', '.env.production', 'API_KEY=sk-live-secret')
+    await uploadFile('working', 'config/secrets.json', '{"token":"secret"}')
+    await uploadFile('deliverables', 'keys/server.key', '-----BEGIN PRIVATE KEY-----')
+    await uploadFile('working', 'chat-log-export.txt', 'private chat log dump')
+    // Also insert a pre-existing `.ar-*` internal metadata row directly (bridge blocks uploading `.ar-lease-context.json`)
+    const arStored = await h.store.storage.writeProjectFile({
+      subject: owner,
+      projectId: project.id,
+      area: 'working',
+      fileId: 'fil_ar_internal_1',
+      relativePath: '.ar-internal-meta.json',
+      data: Buffer.from('{"leaseToken":"secret"}', 'utf8'),
+      contentType: 'application/json',
+    })
+    await h.store.pool.query(
+      `INSERT INTO sandbox_files (
+         id, project_id, subject, area, path, filename, mime_type,
+         bytes, sha256, version, uploaded_by, storage_rel_path, created_at, updated_at
+       ) VALUES (
+         'fil_ar_internal_1', $1, $2, 'working', '.ar-internal-meta.json', '.ar-internal-meta.json',
+         'application/json', $3, $4, 'v0.1', 'agent', $5, NOW(), NOW()
+       )`,
+      [project.id, owner, arStored.bytes, arStored.sha256, arStored.storageRelPath],
+    )
+
+    // Unsafe external previewUrl MUST be rejected with 400
+    const badPreviewRes = await fetch(
+      `${h.baseUrl}/api/container/v1/projects/${project.id}/showcase/publish`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': owner },
+        body: JSON.stringify({
+          slug: 'bad-preview-pub',
+          tagline: '非法预览域测试',
+          description: '应被拒绝',
+          category: 'app',
+          previewUrl: 'https://desk.agentrouter.top/steal.html',
+          starterPrompt: '继续扩展',
+        }),
+      },
+    )
+    expect(badPreviewRes.status).toBe(400)
+
+    // Non-operator MUST NOT overwrite official slug (`bronze-empire-rts`)
+    const hijackOfficialRes = await fetch(
+      `${h.baseUrl}/api/container/v1/projects/${project.id}/showcase/publish`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': owner },
+        body: JSON.stringify({
+          slug: 'bronze-empire-rts',
+          tagline: '劫持测试',
+          description: '非管理员不可覆盖官方作品',
+          category: 'game',
+          starterPrompt: 'hijack',
+        }),
+      },
+    )
+    expect(hijackOfficialRes.status).toBe(403)
+
+    // Valid publish succeeds and sanitizes snapshot cleanly
+    const pubRes = await fetch(
+      `${h.baseUrl}/api/container/v1/projects/${project.id}/showcase/publish`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': owner },
+        body: JSON.stringify({
+          slug: 'custom-published-workbench',
+          tagline: '社区发布的实时预览与源码工作台',
+          description: '包含 deliverables/preview.html 与 working/src 源码，已剔除所有敏感与私有输入文件。',
+          category: 'app',
+          tags: ['社区发布', '实时预览'],
+          previewUrl: 'https://dev-app-ad-workbench.agentrouter.art/',
+          starterPrompt: '基于这个工作台继续扩展新功能模块',
+        }),
+      },
+    )
+    expect(pubRes.status).toBe(201)
+    const pubData = ShowcasePublishResponseSchema.parse(await pubRes.json())
+    expect(pubData.snapshot.slug).toBe('custom-published-workbench')
+    expect(pubData.snapshot.fileCount).toBe(4)
+    expect(pubData.snapshot.excludedCount).toBe(9)
+
+    // Verify on-disk manifest contains ONLY the 4 allowed files & ZERO secrets/private data
+    const manifestPath = path.join(h.storageDir, 'showcase-snapshots', 'custom-published-workbench', 'manifest.json')
+    const rawManifest = await readFile(manifestPath, 'utf8')
+    expect(rawManifest).not.toContain('private-contract.txt')
+    expect(rawManifest).not.toContain('.git')
+    expect(rawManifest).not.toContain('node_modules')
+    expect(rawManifest).not.toContain('.env')
+    expect(rawManifest).not.toContain('secrets.json')
+    expect(rawManifest).not.toContain('server.key')
+    expect(rawManifest).not.toContain('chat-log')
+    expect(rawManifest).not.toContain('.ar-internal')
+    expect(rawManifest).not.toContain('.ar-lease')
+    expect(rawManifest).not.toContain('TOP_SECRET_CUSTOMER_CHAT_TOKEN_998877')
+
+    const manifest = ShowcaseSnapshotManifestSchema.parse(JSON.parse(rawManifest))
+    expect(manifest.files.map((f) => `${f.area}/${f.path}`).sort()).toEqual([
+      'deliverables/README.md',
+      'deliverables/preview.html',
+      'working/assets/icon.webp',
+      'working/src/engine.ts',
+    ])
+
+    // Another user cannot overwrite owner's published slug
+    const otherCreate = await fetch(`${h.baseUrl}/api/container/v1/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Subject': 'usr_other_attacker' },
+      body: JSON.stringify({ title: 'Attacker Space', kind: 'space' }),
+    })
+    const { project: attackerProj } = (await otherCreate.json()) as { project: { id: string } }
+    const hijackUserRes = await fetch(
+      `${h.baseUrl}/api/container/v1/projects/${attackerProj.id}/showcase/publish`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'usr_other_attacker' },
+        body: JSON.stringify({
+          slug: 'custom-published-workbench',
+          tagline: 'overwrite',
+          description: 'overwrite',
+          category: 'app',
+          starterPrompt: 'overwrite',
+        }),
+      },
+    )
+    expect(hijackUserRes.status).toBe(403)
+
+    // Forking the newly published snapshot clones all 4 files (preserving area) + immediate webPreviews & latestHtmlPreview!
+    const forkRes = await fetch(
+      `${h.baseUrl}/api/container/v1/showcase/custom-published-workbench/fork`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'usr_remixer_beta' },
+        body: JSON.stringify({}),
+      },
+    )
+    expect(forkRes.status).toBe(201)
+    const forkData = ShowcaseForkResponseSchema.parse(await forkRes.json())
+    expect(forkData.seededFiles.map((f) => `${f.area}/${f.path}`).sort()).toEqual([
+      'deliverables/README.md',
+      'deliverables/preview.html',
+      'working/assets/icon.webp',
+      'working/src/engine.ts',
+    ])
+    expect(forkData.webPreviews[0]?.url).toBe('https://dev-app-ad-workbench.agentrouter.art/')
+    expect(forkData.latestHtmlPreview?.filename).toBe('preview.html')
+  })
+
+  it('batch-clones a 120-file real filesystem snapshot packed via scripts/pack-showcase-snapshot.mjs while emitting ONE compact (< 4 KB) remix_welcome event and exposing preview immediately', async () => {
+    const h = await createRuntimeHarness({ DELIVERY_RELEASE_MODE: 'auto' })
+    const fixtureDir = await mkdtemp(path.join(os.tmpdir(), 'ar-120-fixture-'))
+
+    try {
+      // Build a real 120-file source project + forbidden files (.git, node_modules, dist, deploy, .env)
+      await mkdir(path.join(fixtureDir, 'src', 'core'), { recursive: true })
+      await mkdir(path.join(fixtureDir, 'public', 'assets'), { recursive: true })
+      await mkdir(path.join(fixtureDir, 'tests'), { recursive: true })
+      await mkdir(path.join(fixtureDir, 'scripts'), { recursive: true })
+      await mkdir(path.join(fixtureDir, '.git'), { recursive: true })
+      await mkdir(path.join(fixtureDir, 'node_modules', 'dep'), { recursive: true })
+      await mkdir(path.join(fixtureDir, 'dist'), { recursive: true })
+      await mkdir(path.join(fixtureDir, 'deploy'), { recursive: true })
+
+      await writeFile(path.join(fixtureDir, 'preview.html'), '<!doctype html><html><body><h1>120-file Game</h1></body></html>', 'utf8')
+      await writeFile(path.join(fixtureDir, 'README.md'), '# Bronze Empire 120-File Snapshot\n', 'utf8')
+      for (let i = 1; i <= 58; i += 1) {
+        await writeFile(path.join(fixtureDir, 'src', 'core', `module-${String(i).padStart(3, '0')}.ts`), `export const m${i} = ${i}\n`, 'utf8')
+      }
+      for (let i = 1; i <= 35; i += 1) {
+        await writeFile(path.join(fixtureDir, 'public', 'assets', `sprite-${String(i).padStart(3, '0')}.webp`), Buffer.from(`WEBP_DATA_${i}`))
+      }
+      for (let i = 1; i <= 15; i += 1) {
+        await writeFile(path.join(fixtureDir, 'scripts', `tool-${String(i).padStart(2, '0')}.mjs`), `console.log(${i})\n`, 'utf8')
+      }
+      for (let i = 1; i <= 10; i += 1) {
+        await writeFile(path.join(fixtureDir, 'tests', `spec-${String(i).padStart(2, '0')}.test.ts`), `export const t${i} = true\n`, 'utf8')
+      }
+      // Forbidden junk & secrets that pack-showcase-snapshot.mjs MUST exclude
+      await writeFile(path.join(fixtureDir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+      await writeFile(path.join(fixtureDir, 'node_modules', 'dep', 'index.js'), 'module.exports = 1\n', 'utf8')
+      await writeFile(path.join(fixtureDir, 'dist', 'bundle.js'), 'console.log("dist")\n', 'utf8')
+      await writeFile(path.join(fixtureDir, 'deploy', 'deploy-secret.ps1'), '$TOKEN="secret"\n', 'utf8')
+      await writeFile(path.join(fixtureDir, '.env'), 'SECRET=12345\n', 'utf8')
+
+      const packScript = path.resolve(process.cwd(), '..', '..', 'scripts', 'pack-showcase-snapshot.mjs')
+      const outRaw = execFileSync(
+        process.execPath,
+        [packScript, '--source', fixtureDir, '--slug', 'bronze-empire-rts', '--sandbox-root', h.storageDir, '--area', 'deliverables'],
+        { encoding: 'utf8' },
+      )
+      const packSummary = JSON.parse(outRaw) as { ok: boolean; fileCount: number }
+      expect(packSummary.ok).toBe(true)
+      expect(packSummary.fileCount).toBe(120)
+
+      // Public detail reflects real 120-file snapshot count while staying capped <= 50 starterFiles
+      const detailRes = await fetch(`${h.baseUrl}/api/container/v1/showcase/bronze-empire-rts`)
+      expect(detailRes.status).toBe(200)
+      const detailData = ShowcaseDetailResponseSchema.parse(await detailRes.json())
+      expect(detailData.item.snapshotFileCount).toBe(120)
+      expect(detailData.item.starterFiles.length).toBeLessThanOrEqual(50)
+
+      // Fork clones ALL 120 files into the new Space!
+      const forkRes = await fetch(`${h.baseUrl}/api/container/v1/showcase/bronze-empire-rts/fork`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': 'usr_heavy_forker' },
+        body: JSON.stringify({ title: '我的 120 文件青铜帝国' }),
+      })
+      expect(forkRes.status).toBe(201)
+      const forkData = ShowcaseForkResponseSchema.parse(await forkRes.json())
+      expect(forkData.seededFiles).toHaveLength(120)
+      expect(forkData.webPreviews[0]?.url).toBe('https://dev-app-ad-aoe.agentrouter.art/')
+      expect(forkData.latestHtmlPreview?.filename).toBe('preview.html')
+
+      // Verify ALL 120 files persisted and downloadable in the new Space
+      const projRes = await fetch(
+        `${h.baseUrl}/api/container/v1/projects/${forkData.project.id}?format=v2`,
+        { headers: { 'X-Subject': 'usr_heavy_forker' } },
+      )
+      expect(projRes.status).toBe(200)
+      const projJson = (await projRes.json()) as {
+        files: Array<{ id: string; path: string; area: string }>
+        events: Array<{ payload: Record<string, unknown> }>
+        webPreviews: Array<{ url: string; source: string }>
+        latestHtmlPreview: { filename: string; htmlPreviewUrl: string } | null
+      }
+      expect(projJson.files).toHaveLength(120)
+      expect(projJson.files.some((f) => f.path === 'src/core/module-058.ts')).toBe(true)
+      expect(projJson.files.some((f) => f.path === 'public/assets/sprite-035.webp')).toBe(true)
+      expect(projJson.files.some((f) => f.path.includes('.env') || f.path.includes('node_modules'))).toBe(false)
+
+      // Immediate preview hydration on GET /projects/:id
+      expect(projJson.webPreviews[0]?.url).toBe('https://dev-app-ad-aoe.agentrouter.art/')
+      expect(projJson.webPreviews[0]?.source).toBe('showcase_fork')
+      expect(projJson.latestHtmlPreview?.filename).toBe('preview.html')
+
+      // EXACTLY ONE compact `remix_welcome` event (< 4 KB, zero filename array dump, zero materials_landed!)
+      expect(projJson.events).toHaveLength(1)
+      const evt = projJson.events[0]!
+      const evtJson = JSON.stringify(evt)
+      expect(Buffer.byteLength(evtJson, 'utf8')).toBeLessThan(4096)
+      expect(evt.payload.kind).toBe('ui_component')
+      expect(evt.payload.componentType).toBe('remix_welcome')
+      expect(evtJson).not.toContain('module-058.ts')
+      expect(evtJson).not.toContain('sprite-035.webp')
+      const props = RemixWelcomeComponentPropsSchema.parse(evt.payload.props)
+      expect(props.fileCount).toBe(120)
+      expect(props.hasPreview).toBe(true)
+      expect(props.categorySummary.length).toBeGreaterThanOrEqual(4)
+      expect(props.quickPrompts.length).toBe(3)
+
+      // Spot-check real file content download integrity
+      const sampleFile = projJson.files.find((f) => f.path === 'src/core/module-042.ts')!
+      const dlRes = await fetch(
+        `${h.baseUrl}/api/container/v1/projects/${forkData.project.id}/files/${sampleFile.id}/download`,
+        { headers: { 'X-Subject': 'usr_heavy_forker' } },
+      )
+      expect(dlRes.status).toBe(200)
+      expect(await dlRes.text()).toBe('export const m42 = 42\n')
+    } finally {
+      await rm(fixtureDir, { recursive: true, force: true }).catch(() => {})
+    }
+  })
+
+  it('ships real interactive deliverables/preview.html for official seeds 2, 3, and 4 that render immediately in zero-trust HTML sandbox on fork', async () => {
+    const h = await createRuntimeHarness({ DELIVERY_RELEASE_MODE: 'manual_release' })
+    const runnableSlugs = [
+      'interactive-product-launch-hub',
+      'data-ops-toolbox',
+      'executive-strategy-deck',
+    ] as const
+
+    for (const slug of runnableSlugs) {
+      const forkRes = await fetch(`${h.baseUrl}/api/container/v1/showcase/${slug}/fork`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Subject': `usr_seed_${slug}` },
+        body: JSON.stringify({}),
+      })
+      expect(forkRes.status, `fork ${slug}`).toBe(201)
+      const forkData = ShowcaseForkResponseSchema.parse(await forkRes.json())
+      expect(forkData.latestHtmlPreview, `${slug} must have latestHtmlPreview`).toBeTruthy()
+      expect(forkData.latestHtmlPreview!.filename).toBe('preview.html')
+      expect(forkData.latestHtmlPreview!.area).toBe('deliverables')
+
+      const props = RemixWelcomeComponentPropsSchema.parse(
+        (forkData.welcomeEvent?.payload as { props?: unknown } | undefined)?.props,
+      )
+      expect(props.hasPreview).toBe(true)
+      expect(props.previewUrl).toBeNull()
+      expect(props.quickPrompts.length).toBeGreaterThanOrEqual(2)
+      expect(Buffer.byteLength(JSON.stringify(forkData.welcomeEvent), 'utf8')).toBeLessThan(4096)
+
+      // GET /projects/:id immediately exposes latestHtmlPreview even under manual_release
+      const projRes = await fetch(
+        `${h.baseUrl}/api/container/v1/projects/${forkData.project.id}?format=v2`,
+        { headers: { 'X-Subject': `usr_seed_${slug}` } },
+      )
+      expect(projRes.status).toBe(200)
+      const projJson = (await projRes.json()) as {
+        latestHtmlPreview: { fileId: string; filename: string; htmlPreviewUrl: string } | null
+      }
+      expect(projJson.latestHtmlPreview?.filename).toBe('preview.html')
+
+      // Zero-trust /html-preview endpoint serves real interactive self-contained HTML with strict CSP
+      const htmlRes = await fetch(`${h.baseUrl}${projJson.latestHtmlPreview!.htmlPreviewUrl}`, {
+        headers: { 'X-Subject': `usr_seed_${slug}` },
+      })
+      expect(htmlRes.status).toBe(200)
+      expect(htmlRes.headers.get('content-security-policy')).toContain("sandbox allow-scripts; default-src 'none'")
+      const htmlText = await htmlRes.text()
+      expect(htmlText).toContain('<!doctype html>')
+      expect(htmlText).toContain('<script>')
+      expect(htmlText).not.toMatch(/https?:\/\//i)
+      expect(htmlText.length).toBeGreaterThan(4000)
+    }
   })
 
   it('honors custom SHOWCASE_ALLOWED_PREVIEW_ORIGINS end-to-end across list, detail, and fork while still blocking unlisted/forbidden origins', async () => {
