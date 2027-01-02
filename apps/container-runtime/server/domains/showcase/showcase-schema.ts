@@ -1,7 +1,14 @@
 // Isolated PostgreSQL 15+ / PGlite schema & one-shot boot-seed for Showcase Gallery (`showcase_items`).
-// Intentionally self-contained (zero edits to `server/db.ts`) using per-pool WeakMap memoization.
-import type { Pool } from 'pg'
+// Intentionally self-contained (zero edits to `server/db.ts`) using per-pool WeakMap memoization
+// and a transaction-scoped Postgres advisory lock (`pg_advisory_xact_lock`) so concurrent multi-pod
+// cold boots serialize DDL + seed without `pg_type_typname_nsp_index` races or deadlocks.
+import type { Pool, PoolClient } from 'pg'
+import { withTransaction } from '../../db.ts'
 import { seedOfficialShowcaseItemsWithQueryable } from './showcase-seed.ts'
+
+// Stable 2x int32 advisory lock keys ('arsc', 'show') dedicated to showcase schema bootstrap.
+const SHOWCASE_BOOTSTRAP_LOCK_KEY_1 = 0x61727363
+const SHOWCASE_BOOTSTRAP_LOCK_KEY_2 = 0x73686f77
 
 export const SHOWCASE_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS showcase_items (
@@ -29,17 +36,40 @@ export const SHOWCASE_SCHEMA_STATEMENTS: readonly string[] = [
      ON showcase_items (published, featured DESC, sort_order ASC, updated_at DESC)`,
 ]
 
+async function acquireShowcaseBootstrapXactLock(client: PoolClient): Promise<void> {
+  try {
+    await client.query(`SELECT pg_advisory_xact_lock($1::int, $2::int)`, [
+      SHOWCASE_BOOTSTRAP_LOCK_KEY_1,
+      SHOWCASE_BOOTSTRAP_LOCK_KEY_2,
+    ])
+  } catch (err) {
+    const pgCode = (err as { code?: string } | null)?.code
+    const msg = err instanceof Error ? err.message : String(err)
+    if (pgCode === '42883' || /pg_advisory_xact_lock/i.test(msg)) {
+      return
+    }
+    throw err
+  }
+}
+
 const bootstrappedShowcasePools = new WeakMap<Pool, Promise<void>>()
 
 export function ensureShowcaseSchema(pool: Pool): Promise<void> {
   let promise = bootstrappedShowcasePools.get(pool)
   if (!promise) {
-    promise = (async () => {
-      for (const sql of SHOWCASE_SCHEMA_STATEMENTS) {
-        await pool.query(sql)
+    promise = withTransaction(pool, async (client) => {
+      await acquireShowcaseBootstrapXactLock(client)
+      const existsRes = await client.query<{ tbl: string | null; idx: string | null }>(
+        `SELECT to_regclass('showcase_items')::text AS tbl,
+                to_regclass('idx_showcase_items_published_order')::text AS idx`,
+      )
+      if (!existsRes.rows[0]?.tbl || !existsRes.rows[0]?.idx) {
+        for (const sql of SHOWCASE_SCHEMA_STATEMENTS) {
+          await client.query(sql)
+        }
       }
-      await seedOfficialShowcaseItemsWithQueryable(pool)
-    })().catch((err) => {
+      await seedOfficialShowcaseItemsWithQueryable(client)
+    }).catch((err) => {
       bootstrappedShowcasePools.delete(pool)
       throw err
     })

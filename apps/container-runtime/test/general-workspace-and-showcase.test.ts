@@ -12,6 +12,7 @@ import {
 import { AuthService } from '../server/auth.ts'
 import { loadRuntimeConfig } from '../server/config.ts'
 import { bootstrapSchema, createDatabasePool } from '../server/db.ts'
+import { ensureShowcaseSchema } from '../server/domains/showcase/showcase-schema.ts'
 import { createContainerRuntimeServer } from '../server/http.ts'
 import { SandboxStorage } from '../server/storage.ts'
 import { ContainerStore } from '../server/store.ts'
@@ -424,5 +425,95 @@ describe('Showcase Gallery public read, security isolation & authenticated Fork/
     const fork2Data = ShowcaseForkResponseSchema.parse(await fork2Res.json())
     expect(fork2Data.forkCount).toBe(2)
     expect(fork2Data.project.id).not.toBe(forkData.project.id)
+  })
+
+  it('honors custom SHOWCASE_ALLOWED_PREVIEW_ORIGINS end-to-end across list, detail, and fork while still blocking unlisted/forbidden origins', async () => {
+    const prevAllowed = process.env.SHOWCASE_ALLOWED_PREVIEW_ORIGINS
+    process.env.SHOWCASE_ALLOWED_PREVIEW_ORIGINS =
+      'https://play.partner-sandbox.example,https://desk.agentrouter.top'
+    try {
+      const h = await createRuntimeHarness()
+      // Prime schema via public read first
+      const initRes = await fetch(`${h.baseUrl}/api/container/v1/showcase`)
+      expect(initRes.status).toBe(200)
+
+      // Insert 3 test showcase rows:
+      // 1) custom allowlisted HTTPS origin -> MUST be served & forkable!
+      // 2) unlisted external HTTPS origin -> MUST be omitted from list & 403 on detail/fork!
+      // 3) forbidden primary desk origin even though listed in env -> MUST STILL be blocked!
+      await h.store.pool.query(
+        `INSERT INTO showcase_items (
+           slug, title, tagline, description, category, tags_json,
+           preview_url, preview_mode, starter_prompt, starter_files_json, published
+         ) VALUES
+           (
+             'partner-sandbox-game', '伙伴沙盒演示', '外部受信任预览域', '自定义白名单预览测试', 'game', '["Sandbox"]'::jsonb,
+             'https://play.partner-sandbox.example/demo/', 'iframe_sandbox', '继续优化伙伴沙盒演示',
+             '[{"path":"README.md","area":"inputs","mimeType":"text/markdown; charset=utf-8","summary":"说明","content":"# Partner Demo\\n"}]'::jsonb,
+             TRUE
+           ),
+           (
+             'unlisted-origin-game', '未加白外部域', '未授权域', '应被拦截', 'game', '[]'::jsonb,
+             'https://unlisted.other-domain.example/demo/', 'iframe_sandbox', 'hi', '[]'::jsonb, TRUE
+           ),
+           (
+             'forbidden-desk-even-in-env', '禁止主站回环', '禁止主站', '即使加入环境变量也必须拦截', 'game', '[]'::jsonb,
+             'https://desk.agentrouter.top/game.html', 'iframe_sandbox', 'hi', '[]'::jsonb, TRUE
+           )`,
+      )
+
+      const listRes = await fetch(`${h.baseUrl}/api/container/v1/showcase?category=game`)
+      expect(listRes.status).toBe(200)
+      const listData = ShowcaseListResponseSchema.parse(await listRes.json())
+      const gameSlugs = listData.items.map((i) => i.slug)
+      expect(gameSlugs).toContain('bronze-empire-rts')
+      expect(gameSlugs).toContain('partner-sandbox-game')
+      expect(gameSlugs).not.toContain('unlisted-origin-game')
+      expect(gameSlugs).not.toContain('forbidden-desk-even-in-env')
+
+      const customDetailRes = await fetch(
+        `${h.baseUrl}/api/container/v1/showcase/partner-sandbox-game`,
+      )
+      expect(customDetailRes.status).toBe(200)
+      const customDetail = ShowcaseDetailResponseSchema.parse(await customDetailRes.json())
+      expect(customDetail.item.previewUrl).toBe('https://play.partner-sandbox.example/demo/')
+
+      const customForkRes = await fetch(
+        `${h.baseUrl}/api/container/v1/showcase/partner-sandbox-game/fork`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Subject': 'usr_partner_tester' },
+          body: JSON.stringify({}),
+        },
+      )
+      expect(customForkRes.status).toBe(201)
+      const customFork = ShowcaseForkResponseSchema.parse(await customForkRes.json())
+      expect(customFork.forkedFromSlug).toBe('partner-sandbox-game')
+      expect(customFork.seededFiles).toHaveLength(1)
+
+      // Unlisted & forbidden desk origin MUST stay blocked (403)
+      const unlistedDetail = await fetch(
+        `${h.baseUrl}/api/container/v1/showcase/unlisted-origin-game`,
+      )
+      expect(unlistedDetail.status).toBe(403)
+      const forbiddenDetail = await fetch(
+        `${h.baseUrl}/api/container/v1/showcase/forbidden-desk-even-in-env`,
+      )
+      expect(forbiddenDetail.status).toBe(403)
+
+      // Idempotent cold-boot advisory-locked bootstrap on an already-seeded DB preserves fork_count
+      await expect(ensureShowcaseSchema(h.store.pool)).resolves.toBeUndefined()
+      const verifyCountRes = await fetch(
+        `${h.baseUrl}/api/container/v1/showcase/partner-sandbox-game`,
+      )
+      const verifyCount = ShowcaseDetailResponseSchema.parse(await verifyCountRes.json())
+      expect(verifyCount.item.forkCount).toBe(1)
+    } finally {
+      if (prevAllowed === undefined) {
+        delete process.env.SHOWCASE_ALLOWED_PREVIEW_ORIGINS
+      } else {
+        process.env.SHOWCASE_ALLOWED_PREVIEW_ORIGINS = prevAllowed
+      }
+    }
   })
 })

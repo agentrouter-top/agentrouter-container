@@ -78,13 +78,14 @@ function isPrivateOrLocalHostname(hostname: string): boolean {
 }
 
 /**
- * Strictly validate an external showcase `previewUrl`.
- * Enforces `https:` only, zero credentials, non-local host, never the primary desk/runtime origin,
- * and membership in the isolated external preview allowlist.
+ * Strictly validate the structural security invariants of an external showcase `previewUrl`:
+ * `https:` only, zero control chars/whitespace, zero credentials, non-local public hostname,
+ * and never a forbidden primary workspace origin (`desk.agentrouter.top`, `dev-app-ad-doc.agentrouter.art`,
+ * or runtime self-origin).
  */
-export function validateShowcasePreviewUrl(
+export function validateShowcasePreviewUrlStructure(
   rawUrl: string,
-  options: ShowcasePreviewUrlValidationOptions = {},
+  options: Pick<ShowcasePreviewUrlValidationOptions, 'forbiddenHosts'> = {},
 ): ShowcasePreviewUrlValidationResult {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
   if (!trimmed) {
@@ -128,6 +129,32 @@ export function validateShowcasePreviewUrl(
     }
   }
 
+  return {
+    ok: true,
+    normalizedUrl: parsed.toString(),
+    origin: parsed.origin,
+    hostname,
+  }
+}
+
+/**
+ * Strictly validate an external showcase `previewUrl` against both structural security invariants
+ * and the isolated external preview origin allowlist (`*.agentrouter.art` sandbox hosts or explicit
+ * `allowedOrigins` configured via `SHOWCASE_ALLOWED_PREVIEW_ORIGINS`).
+ */
+export function validateShowcasePreviewUrl(
+  rawUrl: string,
+  options: ShowcasePreviewUrlValidationOptions = {},
+): ShowcasePreviewUrlValidationResult {
+  const structural = validateShowcasePreviewUrlStructure(rawUrl, options)
+  if (!structural.ok) return structural
+
+  const forbidden = new Set<string>(DEFAULT_SHOWCASE_FORBIDDEN_PREVIEW_HOSTS)
+  for (const extra of options.forbiddenHosts ?? []) {
+    const norm = normalizeHostname(extra)
+    if (norm) forbidden.add(norm)
+  }
+
   const explicitOrigins = (options.allowedOrigins ?? [])
     .map((o) => {
       try {
@@ -141,24 +168,20 @@ export function validateShowcasePreviewUrl(
     })
     .filter((o): o is string => Boolean(o))
 
-  const originLower = parsed.origin.toLowerCase()
+  const originLower = structural.origin.toLowerCase()
   const isDefaultIsolatedHost =
-    ISOLATED_AGENTROUTER_PREVIEW_HOST_RE.test(hostname) && !forbidden.has(hostname)
+    ISOLATED_AGENTROUTER_PREVIEW_HOST_RE.test(structural.hostname) &&
+    !forbidden.has(structural.hostname)
   const isExplicitlyAllowed = explicitOrigins.includes(originLower)
 
   if (!isDefaultIsolatedHost && !isExplicitlyAllowed) {
     return {
       ok: false,
-      reason: `Preview URL origin "${parsed.origin}" is not in the isolated external preview allowlist`,
+      reason: `Preview URL origin "${structural.origin}" is not in the isolated external preview allowlist`,
     }
   }
 
-  return {
-    ok: true,
-    normalizedUrl: parsed.toString(),
-    origin: parsed.origin,
-    hostname,
-  }
+  return structural
 }
 
 export function validateShowcaseCoverImageUrl(rawUrl: string): boolean {
@@ -227,7 +250,7 @@ function refineShowcasePreviewInvariants(
     })
     return
   }
-  const check = validateShowcasePreviewUrl(val.previewUrl)
+  const check = validateShowcasePreviewUrlStructure(val.previewUrl)
   if (!check.ok) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
