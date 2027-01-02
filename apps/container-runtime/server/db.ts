@@ -41,7 +41,11 @@ export function createDatabasePool(
   options?: { onPoolError?: (sanitizedMessage: string, err: Error) => void },
 ): Pool {
   const envMax = Number(process.env.PG_POOL_MAX)
-  const max = Number.isInteger(envMax) && envMax > 0 ? envMax : 16
+  // PGLiteSocketServer (used across Vitest suites) accepts a single concurrent TCP connection;
+  // default to 1 under Vitest unless PG_POOL_MAX is explicitly provided, while production/dev
+  // keeps 16 concurrent connections so Promise.all read-only queries run in full parallel.
+  const defaultMax = process.env.VITEST === 'true' ? 1 : 16
+  const max = Number.isInteger(envMax) && envMax > 0 ? envMax : defaultMax
   const pool = new Pool({
     connectionString: databaseUrl,
     max,
