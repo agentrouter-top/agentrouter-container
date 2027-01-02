@@ -19,11 +19,16 @@ Subcommands:
                                        Render declarative JSON diagram spec (flowchart/gantt/matrix/org_roadmap) to SVG + Mermaid
   op-pulse <subject>                   Operator v1: single-call tenant pulse (AR_OPERATOR_TOKEN required)
   op-fleet                             Operator v1: single-call live fleet health, executors & errors
+  op-digest                            Operator v1: 1-call customer activity digest (alias: digest)
   op-audit                             Operator v1: reverse-chronological immutable audit ledger
+  op-users [--q <text>] [--limit <n>]  Operator v1: discover users/subjects by name, username, or subject
+  op-projects [--subject <s>] [--status <csv>]
+                                       Operator v1: list projects/spaces across tenants
   op-grant <subject>                   Operator v1: audited credit grant/debit (--credits, --reason)
   op-override <subject>                Operator v1: hot-tune tenant caps/laneQuotaOverride (--reason)
   op-control <projectId>               Operator v1: release-mode / lifecycle / stale-lease recovery (alias: op-project-control)
   op-mcp                               Operator v1: isolated Operator MCP stdio server (NEVER uses AR_BRIDGE_TOKEN)
+                                       All operator subcommands accept --env-file <path> (preferred over --operator-token on argv)
 
 Core environment variables (or CLI flags):
   AR_BRIDGE_URL   / --url <url>        Base URL of the Business Container (required)

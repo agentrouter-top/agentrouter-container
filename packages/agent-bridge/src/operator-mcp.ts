@@ -5,11 +5,21 @@
 import type { Readable, Writable } from 'node:stream'
 import { z } from 'zod'
 import {
+  AckPlatformSignalRequestSchema,
+  MAX_A2A_AUTO_HOPS,
   OPERATOR_AUDIT_ACTIONS,
   OPERATOR_AUDIT_TARGET_TYPES,
   OperatorGrantCreditsRequestSchema,
   OperatorPatchProjectControlRequestSchema,
   OperatorPatchUserOverridesRequestSchema,
+  OperatorProjectFilterStatusSchema,
+  PlatformMessageAudienceSchema,
+  PlatformNotifyCustomerPolicySchema,
+  PlatformSignalSeveritySchema,
+  PlatformSignalStatusSchema,
+  PlatformSignalTopicSchema,
+  PlatformThreadStatusSchema,
+  ReplyPlatformSignalRequestSchema,
 } from '@agentrouter-top/container-protocol'
 import { McpStdioServer } from './mcp-server.ts'
 import type { OperatorControlPlaneClient } from './operator-client.ts'
@@ -86,6 +96,68 @@ const ControlProjectToolInputSchema = z
     releaseStaleLease: z.literal(true).optional(),
     reason: z.string().trim().min(3).max(500),
     idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict()
+
+const UsersListToolInputSchema = z
+  .object({
+    q: z.string().trim().min(1).max(128).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  })
+  .strict()
+
+const ProjectsListToolInputSchema = z
+  .object({
+    subject: z.string().trim().min(1).max(128).optional(),
+    status: z
+      .union([
+        OperatorProjectFilterStatusSchema,
+        z.array(OperatorProjectFilterStatusSchema).min(1).max(16),
+      ])
+      .optional(),
+    q: z.string().trim().min(1).max(128).optional(),
+    includeArchived: z.boolean().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  })
+  .strict()
+
+const SignalListToolInputSchema = z
+  .object({
+    afterSeq: z.number().int().min(0).optional(),
+    topics: z.array(PlatformSignalTopicSchema).min(1).max(32).optional(),
+    status: z
+      .union([PlatformSignalStatusSchema, z.array(PlatformSignalStatusSchema).min(1).max(3)])
+      .optional(),
+    severity: z
+      .union([PlatformSignalSeveritySchema, z.array(PlatformSignalSeveritySchema).min(1).max(5)])
+      .optional(),
+    projectId: z.string().trim().min(1).max(128).optional(),
+    threadId: z.string().trim().min(1).max(64).optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  })
+  .strict()
+
+const SignalReplyToolInputSchema = z
+  .object({
+    signalId: z.string().trim().min(1).max(64),
+    message: z.string().trim().min(1).max(4000),
+    audience: PlatformMessageAudienceSchema.optional(),
+    notifyCustomer: PlatformNotifyCustomerPolicySchema.optional(),
+    expectAgentReply: z.boolean().optional(),
+    maxAutoHops: z.number().int().min(1).max(MAX_A2A_AUTO_HOPS).optional(),
+    status: z.enum(['acked', 'resolved']).optional(),
+    threadStatus: PlatformThreadStatusSchema.optional(),
+    actorRole: z.enum(['operator', 'platform_agent']).optional(),
+    authorName: z.string().trim().min(1).max(128).optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict()
+
+const SignalAckToolInputSchema = z
+  .object({
+    signalId: z.string().trim().min(1).max(64),
+    status: z.enum(['acked', 'resolved']).optional(),
+    note: z.string().trim().max(500).optional(),
   })
   .strict()
 
@@ -172,6 +244,63 @@ export function createOperatorTools(client: OperatorControlPlaneClient): BridgeT
         return client.controlProject(projectId, OperatorPatchProjectControlRequestSchema.parse(payload))
       },
     },
+    {
+      name: 'operator_users_list',
+      description:
+        'Discover customer accounts/subjects by optional substring search (`q` matches subject, username, displayName, or billing account name) with wallet credits and project counts. Read-only.',
+      inputSchema: UsersListToolInputSchema,
+      jsonSchema: toToolJsonSchema(UsersListToolInputSchema),
+      execute: async (raw) => {
+        const parsed = UsersListToolInputSchema.parse(raw ?? {})
+        return client.listUsers(parsed)
+      },
+    },
+    {
+      name: 'operator_projects_list',
+      description:
+        'List projects/spaces across tenants with optional `subject`, `status` (single or list), `q`, `includeArchived`, and `limit` filters for rapid triage without SSH/psql. Read-only.',
+      inputSchema: ProjectsListToolInputSchema,
+      jsonSchema: toToolJsonSchema(ProjectsListToolInputSchema),
+      execute: async (raw) => {
+        const parsed = ProjectsListToolInputSchema.parse(raw ?? {})
+        return client.listProjects(parsed)
+      },
+    },
+    {
+      name: 'operator_signal_list',
+      description:
+        'List platform signals across the container with optional `afterSeq`, `topics`, `status`, `severity`, `projectId`, `threadId`, and `limit` filters. Read-only.',
+      inputSchema: SignalListToolInputSchema,
+      jsonSchema: toToolJsonSchema(SignalListToolInputSchema),
+      execute: async (raw) => {
+        const parsed = SignalListToolInputSchema.parse(raw ?? {})
+        return client.listSignals(parsed)
+      },
+    },
+    {
+      name: 'operator_signal_reply',
+      description:
+        'Post an operator/platform_agent reply to a platform signal (`POST /api/bridge/v1/signals/:id/reply`) and optionally deliver `<platform_ops_reply>` to the project Frontdesk.',
+      inputSchema: SignalReplyToolInputSchema,
+      jsonSchema: toToolJsonSchema(SignalReplyToolInputSchema),
+      execute: async (raw) => {
+        const parsed = SignalReplyToolInputSchema.parse(raw ?? {})
+        const { signalId, ...payload } = parsed
+        return client.replySignal(signalId, ReplyPlatformSignalRequestSchema.parse(payload))
+      },
+    },
+    {
+      name: 'operator_signal_ack',
+      description:
+        'Acknowledge or resolve a platform signal (`POST /api/bridge/v1/signals/:id/ack`) with optional status (`acked`|`resolved`) and triage note.',
+      inputSchema: SignalAckToolInputSchema,
+      jsonSchema: toToolJsonSchema(SignalAckToolInputSchema),
+      execute: async (raw) => {
+        const parsed = SignalAckToolInputSchema.parse(raw ?? {})
+        const { signalId, ...payload } = parsed
+        return client.ackSignal(signalId, AckPlatformSignalRequestSchema.parse(payload))
+      },
+    },
   ]
 }
 
@@ -184,7 +313,7 @@ export function createOperatorMcpServer(options: {
     name: 'agentrouter-operator-control-plane',
     version: '0.1.0',
     instructions:
-      'Isolated Substrate Operator Control Plane v1 MCP server. Speaks /api/operator/v1/* with AR_OPERATOR_TOKEN. Every mutating tool requires a concise audit reason. For A2A platform signal replies, use signal-reply / signal-ack.',
+      'Isolated Substrate Operator Control Plane v1 MCP server. Speaks /api/operator/v1/* and /api/bridge/v1/signals/* with AR_OPERATOR_TOKEN. Includes user/project discovery (operator_users_list, operator_projects_list) and native A2A signal triage (operator_signal_list, operator_signal_reply, operator_signal_ack). Every mutating control tool requires a concise audit reason.',
     tools: createOperatorTools(options.client),
     input: options.input,
     output: options.output,

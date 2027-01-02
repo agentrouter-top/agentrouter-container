@@ -13,8 +13,10 @@ import {
   OPERATOR_AUDIT_TARGET_TYPES,
   OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
   OPERATOR_PROTOCOL_VERSION_HEADER,
+  OperatorProjectFilterStatusSchema,
   type OperatorAuditAction,
   type OperatorAuditTargetType,
+  type OperatorProjectFilterStatus,
 } from '@agentrouter-top/container-protocol'
 import type { OperatorPrincipal } from '../auth.ts'
 import { buildOperatorActivityDigest } from '../domains/operator/activity-digest.ts'
@@ -233,6 +235,55 @@ export async function tryRouteOperatorControlPlane(
         targetId,
         since,
         until,
+      })
+      sendJson(res, 200, body, { ...OPERATOR_BASE_HEADERS })
+      return true
+    }
+
+    // 2b. GET /api/operator/v1/users?q=&limit=
+    if (pathname === '/api/operator/v1/users') {
+      if (method !== 'GET') {
+        throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+      }
+      const q = url.searchParams.get('q')?.trim() || undefined
+      const limit = parseOptionalIntQuery(url, 'limit', 1, 100)
+      const body = await ctx.store.operator.listUsers(envCtx, { q, limit })
+      sendJson(res, 200, body, { ...OPERATOR_BASE_HEADERS })
+      return true
+    }
+
+    // 2c. GET /api/operator/v1/projects?subject=&status=&q=&includeArchived=&limit=
+    if (pathname === '/api/operator/v1/projects') {
+      if (method !== 'GET') {
+        throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+      }
+      const subject = url.searchParams.get('subject')?.trim() || undefined
+      const q = url.searchParams.get('q')?.trim() || undefined
+      const includeArchived = parseOptionalBoolQuery(url, 'includeArchived')
+      const limit = parseOptionalIntQuery(url, 'limit', 1, 200)
+      const rawStatus = url.searchParams.get('status')?.trim()
+      let statuses: OperatorProjectFilterStatus[] | undefined
+      if (rawStatus) {
+        const parts = rawStatus
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const validated: OperatorProjectFilterStatus[] = []
+        for (const part of parts) {
+          const parsed = OperatorProjectFilterStatusSchema.safeParse(part)
+          if (!parsed.success) {
+            throw new HttpError(400, 'validation_error', `Invalid status filter: ${part}`)
+          }
+          validated.push(parsed.data)
+        }
+        if (validated.length > 0) statuses = validated
+      }
+      const body = await ctx.store.operator.listProjects(envCtx, {
+        subject,
+        statuses,
+        q,
+        includeArchived,
+        limit,
       })
       sendJson(res, 200, body, { ...OPERATOR_BASE_HEADERS })
       return true

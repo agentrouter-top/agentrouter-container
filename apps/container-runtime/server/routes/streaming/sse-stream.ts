@@ -4,11 +4,14 @@ import { mergeAutoReleaseSubjectsFromOverrides } from '../../domains/operator/op
 import { normalizeProjectEventForStream } from '../../domains/projects/event-normalizer.ts'
 import { getSseProjectHub, type SseProjectSubscriber } from '../../domains/projects/sse-project-hub.ts'
 import type { ProjectAccessContext } from '../../domains/shared/types.ts'
-import {
-  getExecutorLivenessSnapshot,
-  type ProjectFreshnessSnapshot,
-} from '../../domains/signals/turn-sla-watchdog.ts'
+import type { ProjectFreshnessSnapshot } from '../../domains/signals/turn-sla-watchdog.ts'
 import type { RouteContext, SseCleanupFn, SseCleanupOptions } from '../helpers.ts'
+import {
+  DEFAULT_SSE_EXECUTOR_LIVENESS_CACHE_TTL_MS,
+  getCachedExecutorLivenessSnapshot,
+} from './executor-liveness-cache.ts'
+
+export { DEFAULT_SSE_EXECUTOR_LIVENESS_CACHE_TTL_MS, getCachedExecutorLivenessSnapshot }
 
 // Drop stalled SSE subscribers whose socket write buffer exceeds 2 MiB to prevent unbounded RAM growth.
 export const MAX_SSE_BACKPRESSURE_BYTES = 2 * 1024 * 1024
@@ -260,7 +263,7 @@ export function openSseStream(
   const keepaliveTimer = setInterval(() => {
     if (!writeSseFrame(': keepalive\n\n', false)) return
     if (!initialFreshness) return
-    void getExecutorLivenessSnapshot(ctx.store.pool, ctx.config.executorOnlineTtlMs)
+    void getCachedExecutorLivenessSnapshot(ctx.store.pool, ctx.config.executorOnlineTtlMs)
       .then((snap) => {
         if (!closed) sendEvent('executor_status', { projectId, ...snap, lastTurnProgressAt }, false)
       })
