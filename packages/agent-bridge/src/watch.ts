@@ -184,6 +184,7 @@ export class AgentWatchDaemon {
     { controller: AbortController; promise: Promise<void> }
   >()
   private readonly secretsToRedact: string[]
+  private readonly baseSecretsCount: number
 
   private readonly rt: WatchDaemonMutableState
   private readonly processPid: number
@@ -210,6 +211,7 @@ export class AgentWatchDaemon {
       options.config.storeTelemetryToken ?? '',
       options.config.sandboxd?.tokenSecret ?? '',
     ].filter(Boolean)
+    this.baseSecretsCount = this.secretsToRedact.length
 
     this.rt = {
       containerCache: null,
@@ -335,6 +337,9 @@ export class AgentWatchDaemon {
     this.heartbeats =
       options.heartbeats ??
       new HeartbeatManager(this.client, {
+        onRenewed: (projectId, res) => {
+          void this.leaseManager.recordLeaseRenewal(projectId, res)
+        },
         onLeaseLost: (projectId, err) => {
           this.leaseManager.handleLeaseFenced(projectId, err, 'heartbeat_lease_lost')
         },
@@ -379,6 +384,9 @@ export class AgentWatchDaemon {
       }),
       onLeaseFenced: (projectId, reason) => {
         this.abortProjectRuns(projectId, reason)
+      },
+      onLeaseTokenIssued: (_projectId, leaseToken) => {
+        this.registerSecretToRedact(leaseToken)
       },
       log: (level, event, fields) => this.log(level, event, fields),
     })
@@ -516,6 +524,17 @@ export class AgentWatchDaemon {
       sendWorkerHeartbeatNow: (statusOverride) => this.sendWorkerHeartbeatNow(statusOverride),
       reportUpstreamRateLimit429: (retryAfterMs, source) =>
         this.reportUpstreamRateLimit429(retryAfterMs, source),
+    }
+  }
+
+  private registerSecretToRedact(secret: string): void {
+    const clean = secret.trim()
+    if (!clean || clean.length < 4) return
+    if (this.secretsToRedact.includes(clean)) return
+    this.secretsToRedact.push(clean)
+    const maxDynamicSecrets = 64
+    while (this.secretsToRedact.length > this.baseSecretsCount + maxDynamicSecrets) {
+      this.secretsToRedact.splice(this.baseSecretsCount, 1)
     }
   }
 

@@ -8,6 +8,7 @@
 //     POST /api/bridge/v1/projects/:projectId/im/friend-requests/respond
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { PoolClient } from 'pg'
+import type { BridgeAuthContext } from '../auth.ts'
 import { getAgentSelfProfile } from '../domains/im/im-contacts-repo.ts'
 import {
   mintFriendContactCard,
@@ -268,18 +269,28 @@ export async function tryRouteBridgeImFriends(
   pathname: string,
   req: IncomingMessage,
   res: ServerResponse,
-  enforceProjectScope: (req: IncomingMessage, projectId: string) => void,
+  enforceProjectScope: (
+    bridgeAuth: BridgeAuthContext,
+    req: IncomingMessage,
+    projectId: string,
+  ) => void,
 ): Promise<boolean> {
   const reqMatch = pathname.match(BRIDGE_IM_FRIEND_REQUESTS_RE)
   const respMatch = reqMatch ? null : pathname.match(BRIDGE_IM_FRIEND_RESPOND_RE)
   const match = reqMatch ?? respMatch
   if (!match) return false
 
-  ctx.auth.requireBridgeAuth(req)
+  const bridgeAuth = ctx.auth.requireBridgeAuth(req)
   const projectId = decodePathParam(match[1]!)
-  enforceProjectScope(req, projectId)
+  enforceProjectScope(bridgeAuth, req, projectId)
   if (method !== 'POST') {
     throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+  }
+  if (
+    bridgeAuth.kind === 'project_lease' &&
+    typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+  ) {
+    await ctx.store.assertLeaseEpochForMutation(projectId, bridgeAuth.leaseEpoch)
   }
 
   const project = await ctx.store.getProjectOrThrow(projectId)

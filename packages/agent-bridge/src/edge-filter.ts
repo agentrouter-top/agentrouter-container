@@ -40,7 +40,7 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
   out = out.replace(/\b(?:ar_brg|ar_op|ar_adm|art|nap|whsec)_[A-Za-z0-9._-]+\b/gi, '[REDACTED]')
   out = out.replace(/\bsk-[A-Za-z0-9._-]{8,}\b/gi, '[REDACTED]')
   out = out.replace(
-    /((?:AR_BRIDGE_TOKEN|AR_OPERATOR_TOKEN|AR_ADMIN_TOKEN|AR_STORE_TELEMETRY_TOKEN|OPERATOR_TOKEN|ADMIN_TOKEN|BRIDGE_TOKEN)\s*[:=]\s*)([^\s"',;]+)/gi,
+    /((?:AR_BRIDGE_TOKEN|AR_WATCH_BRIDGE_TOKEN|AR_LEASE_TOKEN|AR_OPERATOR_TOKEN|AR_ADMIN_TOKEN|AR_STORE_TELEMETRY_TOKEN|OPERATOR_TOKEN|ADMIN_TOKEN|BRIDGE_TOKEN)\s*[:=]\s*)([^\s"',;]+)/gi,
     '$1[REDACTED]',
   )
   return out

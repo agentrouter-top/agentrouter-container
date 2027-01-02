@@ -173,11 +173,14 @@ export function spawnCliRunner(
   buildOpts?: BuildRunnerCommandOptions,
 ): Promise<RunnerTurnResult> {
   const startedAt = Date.now()
+  const turnSecrets = req.leaseToken?.trim()
+    ? [...ctx.secretsToRedact, req.leaseToken.trim()]
+    : ctx.secretsToRedact
   let built: ReturnType<typeof buildRunnerCommand>
   try {
     built = buildRunnerCommand(ctx.config, req, buildOpts)
   } catch (err) {
-    const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), ctx.secretsToRedact)
+    const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), turnSecrets)
     return Promise.resolve({
       exitCode: 1,
       conversationId: req.conversationId,
@@ -284,9 +287,9 @@ export function spawnCliRunner(
       if (trailing) accumulator.feed(trailing)
       const durationMs = Date.now() - startedAt
       const parsed = accumulator.finalize()
-      const stderrSummary = redactSecrets(stderr.trim(), ctx.secretsToRedact).slice(0, 400)
+      const stderrSummary = redactSecrets(stderr.trim(), turnSecrets).slice(0, 400)
       const rawSummarySource = parsed.responseText?.trim() || parsed.rawStdoutTail.trim()
-      const stdoutSummary = redactSecrets(rawSummarySource, ctx.secretsToRedact).slice(0, 400)
+      const stdoutSummary = redactSecrets(rawSummarySource, turnSecrets).slice(0, 400)
 
       let errorMessage: string | undefined
       if (timedOutOrAborted) {

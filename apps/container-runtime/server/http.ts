@@ -392,8 +392,8 @@ export function createContainerRuntimeServer(options: {
       }
 
       if (pathname.startsWith('/api/bridge/v1')) {
-        auth.requireBridgeAuth(req)
-        await routeBridge(ctx, method, pathname, url, req, res)
+        const bridgeAuth = auth.requireBridgeAuth(req)
+        await routeBridge(ctx, method, pathname, url, req, res, bridgeAuth)
         return
       }
 

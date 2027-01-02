@@ -10,6 +10,7 @@ import {
   BridgePersonaUpsertRequestSchema,
   PersonaSafeRefIdSchema,
 } from '@agentrouter-top/container-protocol'
+import type { BridgeAuthContext } from '../auth.ts'
 import {
   bindPersonaService,
   getPersonaService,
@@ -28,8 +29,14 @@ import {
 
 const MAX_PERSONA_BRIDGE_JSON_BYTES = 128 * 1024
 
-function enforceBridgeProjectScope(req: IncomingMessage, projectId: string): void {
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+function enforceBridgeProjectScope(
+  ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
+  req: IncomingMessage,
+  projectId: string,
+): void {
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'personas')
+  ctx.auth.assertBridgeProjectScope(bridgeAuth, projectId, 'personas')
   if (scopedProjectId && scopedProjectId !== projectId) {
     throw new HttpError(
       403,
@@ -58,10 +65,19 @@ function parseIntParam(raw: string | null, name: string): number | undefined {
 
 async function resolveBridgeCaller(
   ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
   req: IncomingMessage,
   projectId: string,
+  options: { isMutation?: boolean } = {},
 ): Promise<{ subject: string; projectId: string; actorId: string }> {
-  enforceBridgeProjectScope(req, projectId)
+  enforceBridgeProjectScope(ctx, bridgeAuth, req, projectId)
+  if (
+    options.isMutation &&
+    bridgeAuth.kind === 'project_lease' &&
+    typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+  ) {
+    await ctx.store.assertLeaseEpochForMutation(projectId, bridgeAuth.leaseEpoch)
+  }
   const project = await ctx.store.getProjectOrThrow(projectId)
   const rawAgentId = headerStr(req, 'x-agent-id')?.trim()
   let actorId = 'bridge-agent'
@@ -91,7 +107,7 @@ export async function tryRouteBridgePersonas(
     return false
   }
 
-  ctx.auth.requireBridgeAuth(req)
+  const bridgeAuth = ctx.auth.requireBridgeAuth(req)
   const svc = { config: ctx.config, store: ctx.store }
 
   // 1. GET /api/bridge/v1/personas
@@ -108,7 +124,7 @@ export async function tryRouteBridgePersonas(
       includeArchived: parseBoolParam(url.searchParams.get('includeArchived')) ?? false,
       limit: parseIntParam(url.searchParams.get('limit'), 'limit') ?? 50,
     })
-    const caller = await resolveBridgeCaller(ctx, req, parsed.projectId)
+    const caller = await resolveBridgeCaller(ctx, bridgeAuth, req, parsed.projectId)
     const result = await listPersonasService(svc, caller, parsed)
     sendJson(res, 200, result)
     return true
@@ -126,7 +142,7 @@ export async function tryRouteBridgePersonas(
       relation: url.searchParams.get('relation') || undefined,
       includeBody: parseBoolParam(url.searchParams.get('includeBody')) ?? false,
     })
-    const caller = await resolveBridgeCaller(ctx, req, parsed.projectId)
+    const caller = await resolveBridgeCaller(ctx, bridgeAuth, req, parsed.projectId)
     const result = await listBindingsService(svc, caller, parsed)
     sendJson(res, 200, result)
     return true
@@ -139,7 +155,9 @@ export async function tryRouteBridgePersonas(
     }
     const rawBody = await readJsonBody(req, MAX_PERSONA_BRIDGE_JSON_BYTES)
     const parsed = BridgePersonaUpsertRequestSchema.parse(rawBody)
-    const caller = await resolveBridgeCaller(ctx, req, parsed.projectId)
+    const caller = await resolveBridgeCaller(ctx, bridgeAuth, req, parsed.projectId, {
+      isMutation: true,
+    })
     const result = await upsertPersonaService(svc, caller, parsed)
     const status = parsed.mode === 'create' || parsed.mode === 'propose' ? 201 : 200
     sendJson(res, status, result)
@@ -153,7 +171,9 @@ export async function tryRouteBridgePersonas(
     }
     const rawBody = await readJsonBody(req, 64 * 1024)
     const parsed = BridgePersonaBindRequestSchema.parse(rawBody)
-    const caller = await resolveBridgeCaller(ctx, req, parsed.projectId)
+    const caller = await resolveBridgeCaller(ctx, bridgeAuth, req, parsed.projectId, {
+      isMutation: true,
+    })
     const result = await bindPersonaService(svc, caller, parsed)
     sendJson(res, 200, result)
     return true
@@ -173,7 +193,7 @@ export async function tryRouteBridgePersonas(
       includeVersions: parseBoolParam(url.searchParams.get('includeVersions')) ?? false,
       diffFrom: parseIntParam(url.searchParams.get('diffFrom'), 'diffFrom'),
     })
-    const caller = await resolveBridgeCaller(ctx, req, parsed.projectId)
+    const caller = await resolveBridgeCaller(ctx, bridgeAuth, req, parsed.projectId)
     const result = await getPersonaService(svc, caller, parsed)
     sendJson(res, 200, result)
     return true

@@ -368,9 +368,11 @@ export async function tryRoutePersonalSpaceAndAliases(
       ? (pathname.match(/^\/api\/projects\/([^/]+)\/readme$/) ??
         pathname.match(/^\/api\/container\/v1\/projects\/([^/]+)\/readme$/))
       : null
-  if (readmePutMatch && auth.isBridgeRequest(req)) {
+  const bridgeAuthForReadme = readmePutMatch ? auth.resolveBridgeAuth(req) : null
+  if (readmePutMatch && bridgeAuthForReadme) {
     const projectId = decodePathParam(readmePutMatch[1]!)
-    const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+    const scopedProjectId = auth.resolveScopedProjectId(bridgeAuthForReadme, req, 'project README')
+    auth.assertBridgeProjectScope(bridgeAuthForReadme, projectId, 'project README')
     if (!scopedProjectId || scopedProjectId !== projectId) {
       throw new HttpError(
         403,
@@ -379,6 +381,12 @@ export async function tryRoutePersonalSpaceAndAliases(
           ? `Bridge caller scoped to ${scopedProjectId} cannot update README for project ${projectId}`
           : `Bridge caller must provide X-Bridge-Project-Id matching ${projectId} to update README`,
       )
+    }
+    if (
+      bridgeAuthForReadme.kind === 'project_lease' &&
+      typeof store?.assertLeaseEpochForMutation === 'function'
+    ) {
+      await store.assertLeaseEpochForMutation(projectId, bridgeAuthForReadme.leaseEpoch)
     }
     const rawBody = await readJsonBody(req, Math.max(2 * 1024 * 1024, Math.min(config.maxUploadBytes, 4 * 1024 * 1024)))
     const result = await writeProjectReadme(store, {

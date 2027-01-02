@@ -49,7 +49,14 @@ async function resolveCustomerAccess(ctx: RouteContext, req: IncomingMessage) {
 }
 
 async function requireFeedbackInboxAuth(ctx: RouteContext, req: IncomingMessage): Promise<void> {
-  // 1. Explicit Operator, Admin, or Bridge token immediately authorized
+  if (ctx.auth.resolveBridgeAuth(req)?.kind === 'project_lease') {
+    throw new HttpError(
+      403,
+      'bridge_daemon_token_required',
+      'Project-scoped lease token cannot read container-wide feedback inbox',
+    )
+  }
+  // 1. Explicit Operator, Admin, or daemon Bridge token immediately authorized
   if (ctx.auth.isOperatorOrAdminRequest(req) || ctx.auth.isAdminOrBridgeRequest(req)) {
     return
   }

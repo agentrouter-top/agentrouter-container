@@ -12,6 +12,7 @@ import {
   type AgentPulseSource,
   type AgentPulseStatus,
 } from '@agentrouter-top/container-protocol'
+import type { BridgeAuthContext } from '../auth.ts'
 import { loadAgentPulseConfig } from '../domains/pulse/pulse-config.ts'
 import {
   cancelBridgePulse,
@@ -25,7 +26,6 @@ import { startAgentPulseWorker, type AgentPulseWorker } from '../domains/pulse/p
 import { HttpError } from '../errors.ts'
 import {
   decodePathParam,
-  headerStr,
   readJsonBody,
   sendJson,
   type RouteContext,
@@ -42,8 +42,14 @@ const OPERATOR_BASE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   [OPERATOR_PROTOCOL_VERSION_HEADER]: OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
 })
 
-function enforceBridgeProjectScope(req: IncomingMessage, projectId: string): void {
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+function enforceBridgeProjectScope(
+  ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
+  req: IncomingMessage,
+  projectId: string,
+): void {
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'pulses')
+  ctx.auth.assertBridgeProjectScope(bridgeAuth, projectId, 'pulses')
   if (scopedProjectId && scopedProjectId !== projectId) {
     throw new HttpError(
       403,
@@ -93,9 +99,16 @@ export async function tryRouteBridgePulses(
   const itemMatch = colMatch ? null : pathname.match(BRIDGE_ITEM_RE)
   if (!colMatch && !itemMatch) return false
 
-  ctx.auth.requireBridgeAuth(req)
+  const bridgeAuth = ctx.auth.requireBridgeAuth(req)
   const projectId = decodePathParam((colMatch ?? itemMatch)![1]!)
-  enforceBridgeProjectScope(req, projectId)
+  enforceBridgeProjectScope(ctx, bridgeAuth, req, projectId)
+  if (
+    (method === 'POST' || method === 'DELETE') &&
+    bridgeAuth.kind === 'project_lease' &&
+    typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+  ) {
+    await ctx.store.assertLeaseEpochForMutation(projectId, bridgeAuth.leaseEpoch)
+  }
 
   const pulseConfig = ctx.agentPulseWorker?.pulseConfig ?? loadAgentPulseConfig(process.env)
 

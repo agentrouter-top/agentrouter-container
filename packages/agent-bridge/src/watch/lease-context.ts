@@ -24,6 +24,8 @@ export interface PersistedLeaseContext {
   workerId: string
   leaseEpoch: number
   leaseExpiresAt: string
+  leaseToken?: string
+  leaseTokenExpiresAt?: string
   updatedAt: string
 }
 
@@ -33,6 +35,8 @@ export interface HeldProjectLease {
   leaseEpoch: number
   leaseTtlSeconds: number
   leaseExpiresAt: string
+  leaseToken?: string
+  leaseTokenExpiresAt?: string
   acquiredAtMs: number
   stolenFromWorkerId?: string | null
 }
@@ -59,6 +63,7 @@ export interface WatchLeaseManagerOptions {
     maxConcurrent: number
   }
   onLeaseFenced: (projectId: string, reason: string) => void
+  onLeaseTokenIssued?: (projectId: string, leaseToken: string) => void
   log: WatchLogFn
   nowFn?: () => number
   stealBackoff?: LeaseStealBackoffOptions
@@ -108,7 +113,7 @@ export async function writeLeaseContextAtomic(
   await mkdir(sandboxDir, { recursive: true })
   const targetPath = path.join(sandboxDir, LEASE_CONTEXT_FILENAME)
   const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`
-  await writeFile(tmpPath, `${JSON.stringify(context)}\n`, 'utf8')
+  await writeFile(tmpPath, `${JSON.stringify(context)}\n`, { encoding: 'utf8', mode: 0o600 })
   await renameWithRetry(tmpPath, targetPath)
 }
 
@@ -125,11 +130,22 @@ export async function readLeaseContext(
       Number.isInteger(parsed.leaseEpoch) &&
       parsed.leaseEpoch >= 0
     ) {
+      const leaseToken =
+        typeof parsed.leaseToken === 'string' && parsed.leaseToken.trim().length > 0
+          ? parsed.leaseToken.trim()
+          : undefined
+      const leaseTokenExpiresAt =
+        typeof parsed.leaseTokenExpiresAt === 'string' &&
+        parsed.leaseTokenExpiresAt.trim().length > 0
+          ? parsed.leaseTokenExpiresAt.trim()
+          : undefined
       return {
         projectId: parsed.projectId,
         workerId: parsed.workerId,
         leaseEpoch: parsed.leaseEpoch,
         leaseExpiresAt: typeof parsed.leaseExpiresAt === 'string' ? parsed.leaseExpiresAt : '',
+        ...(leaseToken ? { leaseToken } : {}),
+        ...(leaseTokenExpiresAt ? { leaseTokenExpiresAt } : {}),
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
       }
     }

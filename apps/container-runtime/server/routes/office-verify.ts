@@ -8,6 +8,7 @@ import {
   OfficeVerifyJobStatusSchema,
   type OfficeVerifyJobStatus,
 } from '@agentrouter-top/container-protocol'
+import type { BridgeAuthContext } from '../auth.ts'
 import {
   createOfficeVerifyJob,
   getOfficeVerifyJob,
@@ -16,7 +17,6 @@ import {
 import { HttpError } from '../errors.ts'
 import {
   decodePathParam,
-  headerStr,
   readJsonBody,
   sendJson,
   type RouteContext,
@@ -25,8 +25,14 @@ import {
 const COLLECTION_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/office-verify$/
 const ITEM_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/office-verify\/([^/]+)$/
 
-function enforceBridgeProjectScope(req: IncomingMessage, projectId: string): void {
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+function enforceBridgeProjectScope(
+  ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
+  req: IncomingMessage,
+  projectId: string,
+): void {
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'office verification')
+  ctx.auth.assertBridgeProjectScope(bridgeAuth, projectId, 'office verification')
   if (scopedProjectId && scopedProjectId !== projectId) {
     throw new HttpError(
       403,
@@ -50,9 +56,16 @@ export async function tryRouteBridgeOfficeVerify(
     return false
   }
 
-  ctx.auth.requireBridgeAuth(req)
+  const bridgeAuth = ctx.auth.requireBridgeAuth(req)
   const projectId = decodePathParam((collectionMatch ?? itemMatch)![1]!)
-  enforceBridgeProjectScope(req, projectId)
+  enforceBridgeProjectScope(ctx, bridgeAuth, req, projectId)
+  if (
+    method === 'POST' &&
+    bridgeAuth.kind === 'project_lease' &&
+    typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+  ) {
+    await ctx.store.assertLeaseEpochForMutation(projectId, bridgeAuth.leaseEpoch)
+  }
 
   if (collectionMatch) {
     if (method === 'POST') {

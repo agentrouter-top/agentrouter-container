@@ -3,7 +3,7 @@
 //   2. Bidirectional User <-> Platform Threads (`/api/container/v1/threads`, `/api/container/v1/threads/:id/messages`)
 // Enforces hard privilege separation between OPERATOR_TOKEN/ADMIN_TOKEN and BRIDGE_TOKEN plus X-Bridge-Project-Id isolation.
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { isAuthorizedOperator } from '../auth.ts'
+import { isAuthorizedOperator, type BridgeAuthContext } from '../auth.ts'
 import {
   ackPlatformSignal,
   ensureSignalBusSchema,
@@ -46,7 +46,11 @@ const PROJECT_THREAD_DETAIL_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/threads
 const PROJECT_THREAD_REPLY_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/threads\/([^/]+)\/reply$/
 const THREAD_MESSAGES_RE = /^\/api\/container\/v1\/threads\/([^/]+)\/messages$/
 
-function resolveSignalCaller(ctx: RouteContext, req: IncomingMessage): 'admin' | 'bridge' {
+type SignalCallerResolution =
+  | { kind: 'admin' }
+  | { kind: 'bridge'; bridgeAuth: BridgeAuthContext }
+
+function resolveSignalCaller(ctx: RouteContext, req: IncomingMessage): SignalCallerResolution {
   const opEval = ctx.auth.isExplicitOperatorTokenRequest(req)
   if (opEval.isBridgeToken && opEval.hadExplicitTokenHeader) {
     throw new HttpError(
@@ -56,20 +60,24 @@ function resolveSignalCaller(ctx: RouteContext, req: IncomingMessage): 'admin' |
     )
   }
   if (opEval.matched && !opEval.isBridgeToken) {
-    return 'admin'
+    return { kind: 'admin' }
   }
-  if (ctx.auth.isBridgeRequest(req)) {
-    return 'bridge'
+  const bridgeAuth = ctx.auth.resolveBridgeAuth(req)
+  if (bridgeAuth) {
+    return { kind: 'bridge', bridgeAuth }
   }
   throw new HttpError(401, 'unauthorized', 'Operator, Admin, or Bridge token required')
 }
 
 function requireBridgeProjectScope(
+  ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
   req: IncomingMessage,
   projectId: string,
   resourceLabel: string,
 ): string {
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, resourceLabel)
+  ctx.auth.assertBridgeProjectScope(bridgeAuth, projectId, resourceLabel)
   if (!scopedProjectId || scopedProjectId !== projectId) {
     throw new HttpError(
       403,
@@ -83,10 +91,12 @@ function requireBridgeProjectScope(
 }
 
 function scopeBridgeSignalReadFilters(
+  ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
   req: IncomingMessage,
   query: ListPlatformSignalsQuery,
 ): ListPlatformSignalsQuery {
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'platform signals')
   if (!scopedProjectId) {
     throw new HttpError(
       403,
@@ -104,8 +114,13 @@ function scopeBridgeSignalReadFilters(
   return { ...query, projectId: scopedProjectId }
 }
 
-function applyBridgeSignalEmitScope(req: IncomingMessage, rawBody: unknown): { scopedProjectId: string; body: unknown } {
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+function applyBridgeSignalEmitScope(
+  ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
+  req: IncomingMessage,
+  rawBody: unknown,
+): { scopedProjectId: string; body: unknown } {
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'platform signals')
   if (!scopedProjectId) {
     throw new HttpError(403, 'bridge_project_scope_mismatch', 'Bridge caller must provide X-Bridge-Project-Id to emit platform signals')
   }
@@ -163,12 +178,16 @@ export async function tryRouteBridgeSignals(
     return false
   }
 
-  const callerAuth = resolveSignalCaller(ctx, req)
+  const callerResolution = resolveSignalCaller(ctx, req)
+  const callerAuth = callerResolution.kind
 
   if (isCollection) {
     if (method === 'GET') {
       const rawQuery = parseSignalFilterQuery(url)
-      const query = callerAuth === 'bridge' ? scopeBridgeSignalReadFilters(req, rawQuery) : rawQuery
+      const query =
+        callerResolution.kind === 'bridge'
+          ? scopeBridgeSignalReadFilters(ctx, callerResolution.bridgeAuth, req, rawQuery)
+          : rawQuery
       const result = await listPlatformSignals(ctx.store.pool, query)
       sendJson(res, 200, result)
       return true
@@ -176,8 +195,17 @@ export async function tryRouteBridgeSignals(
     if (method === 'POST') {
       const rawBody = await readJsonBody(req)
       let scopedBody = rawBody
-      if (callerAuth === 'bridge') {
-        const scoped = applyBridgeSignalEmitScope(req, rawBody)
+      if (callerResolution.kind === 'bridge') {
+        const scoped = applyBridgeSignalEmitScope(ctx, callerResolution.bridgeAuth, req, rawBody)
+        if (
+          callerResolution.bridgeAuth.kind === 'project_lease' &&
+          typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+        ) {
+          await ctx.store.assertLeaseEpochForMutation(
+            scoped.scopedProjectId,
+            callerResolution.bridgeAuth.leaseEpoch,
+          )
+        }
         await assertBridgeSignalThreadScope(ctx, scoped.scopedProjectId, scoped.body)
         scopedBody = scoped.body
       }
@@ -199,7 +227,9 @@ export async function tryRouteBridgeSignals(
     }
     const rawFilters = parseSignalFilterQuery(url)
     const filters =
-      callerAuth === 'bridge' ? scopeBridgeSignalReadFilters(req, rawFilters) : rawFilters
+      callerResolution.kind === 'bridge'
+        ? scopeBridgeSignalReadFilters(ctx, callerResolution.bridgeAuth, req, rawFilters)
+        : rawFilters
     const initialAfterSeq = parseCursor(url, req)
     openPlatformSignalsSseStream(ctx, initialAfterSeq, filters, req, res)
     return true
@@ -256,8 +286,8 @@ export async function tryRouteBridgeSignals(
       throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
     }
     const projectId = decodePathParam(projectThreadsMatch[1]!)
-    if (callerAuth === 'bridge') {
-      requireBridgeProjectScope(req, projectId, 'project threads')
+    if (callerResolution.kind === 'bridge') {
+      requireBridgeProjectScope(ctx, callerResolution.bridgeAuth, req, projectId, 'project threads')
     }
     const query = parseListPlatformThreadsQuery(url)
     const result = await listProjectPlatformThreads(ctx.store.pool, projectId, query)
@@ -271,8 +301,8 @@ export async function tryRouteBridgeSignals(
     }
     const projectId = decodePathParam(projectThreadDetailMatch[1]!)
     const threadId = decodePathParam(projectThreadDetailMatch[2]!)
-    if (callerAuth === 'bridge') {
-      requireBridgeProjectScope(req, projectId, 'project threads')
+    if (callerResolution.kind === 'bridge') {
+      requireBridgeProjectScope(ctx, callerResolution.bridgeAuth, req, projectId, 'project threads')
     }
     const query = parseGetPlatformThreadMessagesQuery(url)
     const result = await readProjectPlatformThread(ctx.store.pool, projectId, threadId, query)
@@ -286,8 +316,17 @@ export async function tryRouteBridgeSignals(
     }
     const projectId = decodePathParam(projectThreadReplyMatch[1]!)
     const threadId = decodePathParam(projectThreadReplyMatch[2]!)
-    if (callerAuth === 'bridge') {
-      requireBridgeProjectScope(req, projectId, 'project threads')
+    if (callerResolution.kind === 'bridge') {
+      requireBridgeProjectScope(ctx, callerResolution.bridgeAuth, req, projectId, 'project threads')
+      if (
+        callerResolution.bridgeAuth.kind === 'project_lease' &&
+        typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+      ) {
+        await ctx.store.assertLeaseEpochForMutation(
+          projectId,
+          callerResolution.bridgeAuth.leaseEpoch,
+        )
+      }
     }
     const rawBody = await readJsonBody(req)
     const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined

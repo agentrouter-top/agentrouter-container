@@ -421,6 +421,8 @@ export interface RunnerTurnRequest {
   collaborationMode?: CollaborationMode
   dispatch?: StudioDispatchRequest | null
   leaseEpoch?: number
+  leaseToken?: string
+  leaseTokenExpiresAt?: string
   workerId?: string
   newCustomerEvents: ProjectEvent[]
   lastEventSeq: number
