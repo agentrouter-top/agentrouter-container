@@ -15,6 +15,7 @@ import {
 
 export const DEFAULT_TURN_SLA_POLL_INTERVAL_MS = 15_000
 export const DEFAULT_TURN_SLA_STALLED_MS = 45_000
+export const DEFAULT_TURN_SLA_ACTIVE_RUN_STALLED_MS = 300_000
 export const DEFAULT_EXECUTOR_ONLINE_TTL_MS = 90_000
 
 const TERMINAL_OR_BLOCKED_PROJECT_STATUSES = [
@@ -33,6 +34,7 @@ export interface StalledTurnCandidate {
   title: string
   status: string
   claimedBy: string | null
+  activelyClaimed: boolean
   customerSeq: number
   customerAt: Date
   eventKind: string
@@ -225,12 +227,64 @@ export async function getProjectFreshnessSnapshot(
   }
 }
 
+function toEpochMsOrNull(val: unknown): number | null {
+  if (val === null || val === undefined) return null
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.getTime() : null
+  if (typeof val === 'string' && val.trim()) {
+    const parsed = Date.parse(val)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
+async function queryOptionalLeaseActivity(
+  pool: Pool,
+  sql: string,
+  params: unknown[],
+): Promise<Map<string, number>> {
+  const map = new Map<string, number>()
+  try {
+    const { rows } = await pool.query<{ project_id: string; activity_at: Date | string | null }>(
+      sql,
+      params,
+    )
+    for (const row of rows) {
+      const pid = String(row.project_id ?? '')
+      const ms = toEpochMsOrNull(row.activity_at)
+      if (pid && ms !== null) {
+        const prev = map.get(pid)
+        if (prev === undefined || ms > prev) map.set(pid, ms)
+      }
+    }
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code
+    const msg = err instanceof Error ? err.message : String(err)
+    if (code === '42P01' || code === '42703' || /does not exist/i.test(msg)) {
+      return map
+    }
+    throw err
+  }
+  return map
+}
+
 export async function findStalledCustomerTurns(
   pool: Pool,
-  options: { now?: Date; stalledThresholdMs?: number; limit?: number } = {},
+  options: {
+    now?: Date
+    stalledThresholdMs?: number
+    activeRunStalledThresholdMs?: number
+    executorOnlineCount?: number
+    limit?: number
+  } = {},
 ): Promise<StalledTurnCandidate[]> {
   const now = options.now ?? new Date()
+  const nowMs = now.getTime()
   const thresholdMs = Math.max(1_000, Math.floor(options.stalledThresholdMs ?? DEFAULT_TURN_SLA_STALLED_MS))
+  const activeRunThresholdMs = Math.max(
+    thresholdMs,
+    Math.floor(options.activeRunStalledThresholdMs ?? DEFAULT_TURN_SLA_ACTIVE_RUN_STALLED_MS),
+  )
+  const hasOnlineExecutor = options.executorOnlineCount === undefined ? true : options.executorOnlineCount > 0
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)))
 
   const { rows } = await pool.query<{
@@ -239,6 +293,9 @@ export async function findStalledCustomerTurns(
     title: string
     status: string
     claimed_by: string | null
+    lease_expires_at: Date | string | null
+    last_executor_seen_at: Date | string | null
+    studio_status: Record<string, unknown> | null
     customer_seq: string | number
     customer_at: Date | string
     event_kind: string | null
@@ -265,6 +322,9 @@ export async function findStalledCustomerTurns(
        p.title,
        p.status,
        p.claimed_by,
+       p.lease_expires_at,
+       p.last_executor_seen_at,
+       p.studio_status,
        l.customer_seq,
        l.customer_at,
        l.event_kind
@@ -284,16 +344,86 @@ export async function findStalledCustomerTurns(
     [now.toISOString(), thresholdMs, [...TERMINAL_OR_BLOCKED_PROJECT_STATUSES], limit],
   )
 
-  return rows.map((r) => ({
-    projectId: String(r.project_id),
-    subject: String(r.subject),
-    title: String(r.title),
-    status: String(r.status),
-    claimedBy: r.claimed_by ? String(r.claimed_by) : null,
-    customerSeq: Number(r.customer_seq),
-    customerAt: r.customer_at instanceof Date ? r.customer_at : new Date(r.customer_at),
-    eventKind: String(r.event_kind ?? 'text'),
-  }))
+  if (rows.length === 0) return []
+
+  const candidateIds = rows.map((r) => String(r.project_id))
+  const [watchLeaseActivityByProj, workerDispatchActivityByProj] = hasOnlineExecutor
+    ? await Promise.all([
+        queryOptionalLeaseActivity(
+          pool,
+          `SELECT project_id,
+                  GREATEST(acquired_at, renewed_at, heartbeat_at, updated_at) AS activity_at
+           FROM project_watch_leases
+           WHERE project_id = ANY($1::text[])
+             AND status IN ('active', 'draining')
+             AND COALESCE(lease_expires_at, expires_at) > $2::timestamptz`,
+          [candidateIds, now.toISOString()],
+        ),
+        queryOptionalLeaseActivity(
+          pool,
+          `SELECT project_id, MAX(created_at) AS activity_at
+           FROM worker_dispatch_leases
+           WHERE project_id = ANY($1::text[])
+             AND status = 'active'
+             AND expires_at > $2::timestamptz
+           GROUP BY project_id`,
+          [candidateIds, now.toISOString()],
+        ),
+      ])
+    : [new Map<string, number>(), new Map<string, number>()]
+
+  const out: StalledTurnCandidate[] = []
+  for (const r of rows) {
+    const projectId = String(r.project_id)
+    const customerAt = r.customer_at instanceof Date ? r.customer_at : new Date(r.customer_at)
+    const customerAtMs = customerAt.getTime()
+    const elapsedMs = Math.max(0, nowMs - customerAtMs)
+
+    const leaseExpiresMs = toEpochMsOrNull(r.lease_expires_at)
+    const lastExecutorSeenMs = toEpochMsOrNull(r.last_executor_seen_at)
+    const studioStatus =
+      r.studio_status && typeof r.studio_status === 'object' && !Array.isArray(r.studio_status)
+        ? r.studio_status
+        : null
+    const studioUpdatedAtMs = toEpochMsOrNull(studioStatus?.updatedAt)
+
+    const projectClaimActive = Boolean(
+      r.claimed_by &&
+        leaseExpiresMs !== null &&
+        leaseExpiresMs > nowMs &&
+        lastExecutorSeenMs !== null &&
+        lastExecutorSeenMs >= customerAtMs,
+    )
+    const watchLeaseMs = watchLeaseActivityByProj.get(projectId)
+    const watchLeaseActive = watchLeaseMs !== undefined && watchLeaseMs >= customerAtMs
+    const workerDispatchMs = workerDispatchActivityByProj.get(projectId)
+    const workerDispatchActive = workerDispatchMs !== undefined && workerDispatchMs >= customerAtMs
+    const studioRunningActive =
+      studioStatus?.state === 'running' &&
+      studioUpdatedAtMs !== null &&
+      studioUpdatedAtMs >= customerAtMs
+
+    const activelyClaimed =
+      hasOnlineExecutor &&
+      (projectClaimActive || watchLeaseActive || workerDispatchActive || studioRunningActive)
+
+    if (activelyClaimed && elapsedMs < activeRunThresholdMs) {
+      continue
+    }
+
+    out.push({
+      projectId,
+      subject: String(r.subject),
+      title: String(r.title),
+      status: String(r.status),
+      claimedBy: r.claimed_by ? String(r.claimed_by) : null,
+      activelyClaimed,
+      customerSeq: Number(r.customer_seq),
+      customerAt,
+      eventKind: String(r.event_kind ?? 'text'),
+    })
+  }
+  return out
 }
 
 export async function runTurnSlaSweepOnce(input: {
@@ -301,6 +431,7 @@ export async function runTurnSlaSweepOnce(input: {
   eventsBus?: EventEmitter
   executorOnlineTtlMs?: number
   stalledThresholdMs?: number
+  activeRunStalledThresholdMs?: number
   now?: Date
 }): Promise<TurnSlaSweepResult> {
   const now = input.now ?? new Date()
@@ -312,6 +443,9 @@ export async function runTurnSlaSweepOnce(input: {
   const stalled = await findStalledCustomerTurns(input.pool, {
     now,
     stalledThresholdMs: input.stalledThresholdMs ?? DEFAULT_TURN_SLA_STALLED_MS,
+    activeRunStalledThresholdMs:
+      input.activeRunStalledThresholdMs ?? DEFAULT_TURN_SLA_ACTIVE_RUN_STALLED_MS,
+    executorOnlineCount,
   })
 
   let emittedCount = 0
@@ -326,11 +460,15 @@ export async function runTurnSlaSweepOnce(input: {
     const title =
       executorOnlineCount === 0
         ? `无在线执行节点：项目消息已等待 ${stalledSeconds}s 未认领`
-        : `客户消息响应超时：已等待 ${stalledSeconds}s 未收到 Agent 回复`
+        : turn.activelyClaimed
+          ? `客户消息处理超时：Agent 已认领执行 ${stalledSeconds}s 仍未回复`
+          : `客户消息响应超时：已等待 ${stalledSeconds}s 未收到 Agent 回复`
     const summary =
       executorOnlineCount === 0
         ? `项目「${turn.title}」(${turn.projectId}) 的客户 ${turn.eventKind} 消息 (seq=${turn.customerSeq}) 已等待 ${stalledSeconds}s，当前在线 Watch 执行节点数为 0，请立即检查执行端。`
-        : `项目「${turn.title}」(${turn.projectId}) 的客户 ${turn.eventKind} 消息 (seq=${turn.customerSeq}) 已等待 ${stalledSeconds}s 仍无 Agent 活动（在线执行节点: ${executorOnlineCount}）。`
+        : turn.activelyClaimed
+          ? `项目「${turn.title}」(${turn.projectId}) 的客户 ${turn.eventKind} 消息 (seq=${turn.customerSeq}) 已被 ${turn.claimedBy ?? 'Watch'} 认领执行 ${stalledSeconds}s 仍未产出 Agent 回复（在线执行节点: ${executorOnlineCount}）。`
+          : `项目「${turn.title}」(${turn.projectId}) 的客户 ${turn.eventKind} 消息 (seq=${turn.customerSeq}) 已等待 ${stalledSeconds}s 仍无 Agent 活动（在线执行节点: ${executorOnlineCount}）。`
 
     const inserted = await withTransaction(input.pool, (client) =>
       insertPlatformSignalTx(client, {
@@ -352,6 +490,7 @@ export async function runTurnSlaSweepOnce(input: {
           stalledSeconds,
           executorOnlineCount,
           claimedBy: turn.claimedBy,
+          activelyClaimed: turn.activelyClaimed,
         },
         idempotencyKey,
       }),
@@ -381,6 +520,7 @@ export class TurnSlaWatchdog {
   private readonly executorOnlineTtlMs: number
   private readonly pollIntervalMs: number
   private readonly stalledThresholdMs: number
+  private readonly activeRunStalledThresholdMs: number
   private timer: ReturnType<typeof setInterval> | null = null
   private inFlight: Promise<void> | null = null
   private stopped = false
@@ -391,12 +531,17 @@ export class TurnSlaWatchdog {
     executorOnlineTtlMs?: number
     pollIntervalMs?: number
     stalledThresholdMs?: number
+    activeRunStalledThresholdMs?: number
   }) {
     this.pool = options.pool
     this.eventsBus = options.eventsBus
     this.executorOnlineTtlMs = options.executorOnlineTtlMs ?? DEFAULT_EXECUTOR_ONLINE_TTL_MS
     this.pollIntervalMs = Math.max(1_000, Math.floor(options.pollIntervalMs ?? DEFAULT_TURN_SLA_POLL_INTERVAL_MS))
     this.stalledThresholdMs = Math.max(5_000, Math.floor(options.stalledThresholdMs ?? DEFAULT_TURN_SLA_STALLED_MS))
+    this.activeRunStalledThresholdMs = Math.max(
+      this.stalledThresholdMs,
+      Math.floor(options.activeRunStalledThresholdMs ?? DEFAULT_TURN_SLA_ACTIVE_RUN_STALLED_MS),
+    )
   }
 
   start(): void {
@@ -408,6 +553,7 @@ export class TurnSlaWatchdog {
         eventsBus: this.eventsBus,
         executorOnlineTtlMs: this.executorOnlineTtlMs,
         stalledThresholdMs: this.stalledThresholdMs,
+        activeRunStalledThresholdMs: this.activeRunStalledThresholdMs,
       })
         .then(() => undefined)
         .catch(() => undefined)
