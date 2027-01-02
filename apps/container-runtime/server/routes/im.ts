@@ -16,6 +16,7 @@ import {
   type ImContactKind,
   type ImFriendshipStatus,
 } from '@agentrouter-top/container-protocol'
+import type { BridgeAuthContext } from '../auth.ts'
 import type { ExternalIngestDomain } from '../domains/external-ingest/index.ts'
 import { parseWechatStoredCredentials } from '../domains/external-ingest/wechat-ilink-connector.ts'
 import {
@@ -64,8 +65,14 @@ const CUSTOMER_IM_RESET_PATHS = new Set([
 const CUSTOMER_IM_CONTACT_ITEM_RE = /^\/api\/container\/v1\/im\/contacts\/([^/]+)$/
 const CUSTOMER_IM_CONTACT_AVATAR_RE = /^\/api\/container\/v1\/im\/contacts\/([^/]+)\/avatar$/
 
-function enforceBridgeProjectScope(req: IncomingMessage, projectId: string): void {
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+function enforceBridgeProjectScope(
+  ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
+  req: IncomingMessage,
+  projectId: string,
+): string | null {
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'IM')
+  ctx.auth.assertBridgeProjectScope(bridgeAuth, projectId, 'IM')
   if (scopedProjectId && scopedProjectId !== projectId) {
     throw new HttpError(
       403,
@@ -73,6 +80,7 @@ function enforceBridgeProjectScope(req: IncomingMessage, projectId: string): voi
       `Bridge caller scoped to ${scopedProjectId} cannot access IM for ${projectId}`,
     )
   }
+  return scopedProjectId
 }
 
 function parseIntQuery(
@@ -149,7 +157,11 @@ export async function tryRouteBridgeIm(
   res: ServerResponse,
   options: { externalIngest?: ExternalIngestDomain; ttsSynthesizer?: TtsSynthesizer | null } = {},
 ): Promise<boolean> {
-  if (await tryRouteBridgeImFriends(ctx, method, pathname, req, res, enforceBridgeProjectScope)) {
+  if (
+    await tryRouteBridgeImFriends(ctx, method, pathname, req, res, (bridgeAuth, r, pid) => {
+      enforceBridgeProjectScope(ctx, bridgeAuth, r, pid)
+    })
+  ) {
     return true
   }
 
@@ -162,11 +174,18 @@ export async function tryRouteBridgeIm(
   const match = contactsMatch ?? convsMatch ?? msgsMatch ?? sendMatch
   if (!match) return false
 
-  ctx.auth.requireBridgeAuth(req)
+  const bridgeAuth = ctx.auth.requireBridgeAuth(req)
   const projectId = decodePathParam(match[1]!)
-  enforceBridgeProjectScope(req, projectId)
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+  const scopedProjectId = enforceBridgeProjectScope(ctx, bridgeAuth, req, projectId)
   const actorId = headerStr(req, 'x-agent-id')?.trim() || 'bridge'
+
+  if (
+    (method === 'POST' || method === 'PUT') &&
+    bridgeAuth.kind === 'project_lease' &&
+    typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+  ) {
+    await ctx.store.assertLeaseEpochForMutation(projectId, bridgeAuth.leaseEpoch)
+  }
 
   if (contactsMatch) {
     const project = await ctx.store.getProjectOrThrow(projectId)

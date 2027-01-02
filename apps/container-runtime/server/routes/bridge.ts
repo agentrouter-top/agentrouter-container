@@ -10,6 +10,7 @@ import {
   tryRouteBridgeProjectFeedback,
   tryRouteBridgeTopFeedback,
 } from './bridge-feedback.ts'
+import type { BridgeAuthContext } from '../auth.ts'
 import { evaluateAndRefreshDocCiForPublish } from '../domains/projects/doc-governance-publish-hook.ts'
 import { createSpaceFromBridge } from '../domains/projects/repo/bridge-create-space.ts'
 import { HttpError } from '../errors.ts'
@@ -36,6 +37,29 @@ import {
 } from './helpers.ts'
 import { tryRouteBridgeDevopsTargets } from './projects/devops-targets.ts'
 
+const MIN_LEASE_TOKEN_TTL_SEC = 120
+const MAX_LEASE_TOKEN_TTL_SEC = 3600
+
+function computeLeaseTokenTtlSec(leaseTtlSeconds: number): number {
+  const base = Number.isFinite(leaseTtlSeconds) && leaseTtlSeconds > 0 ? Math.floor(leaseTtlSeconds) : 300
+  return Math.min(MAX_LEASE_TOKEN_TTL_SEC, Math.max(base + 60, MIN_LEASE_TOKEN_TTL_SEC))
+}
+
+async function resolveProjectOwnerSubject(
+  store: RouteContext['store'],
+  projectId: string,
+): Promise<string> {
+  if (typeof store.pool?.query === 'function') {
+    const { rows } = await store.pool.query<{ subject: string }>(
+      `SELECT subject FROM projects WHERE id = $1 LIMIT 1`,
+      [projectId],
+    )
+    if (rows[0]?.subject) return String(rows[0].subject)
+  }
+  const project = await store.getProjectOrThrow(projectId)
+  return project.subject
+}
+
 export async function routeBridge(
   ctx: RouteContext,
   method: string,
@@ -43,8 +67,14 @@ export async function routeBridge(
   url: URL,
   req: IncomingMessage,
   res: ServerResponse,
+  bridgeAuthArg?: BridgeAuthContext,
 ): Promise<void> {
   const { config, store, accessGate, businessSyncReporter } = ctx
+  const bridgeAuth = bridgeAuthArg ?? ctx.auth.requireBridgeAuth(req)
+  if (bridgeAuth.kind === 'project_lease') {
+    ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'bridge route')
+  }
+
     if (method === 'GET' && pathname === '/api/bridge/v1/catalog') {
       sendJson(res, 200, {
         protocolVersion: ABP_PROTOCOL_VERSION,
@@ -60,24 +90,28 @@ export async function routeBridge(
     }
 
     if (method === 'GET' && pathname === '/api/bridge/v1/telemetry') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const summary = await getTelemetrySummary(store.pool, config)
       sendJson(res, 200, summary)
       return
     }
 
     if (method === 'GET' && pathname === '/api/bridge/v1/telemetry/traffic') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const trafficSummary = await store.getProjectTrafficSummary(parseTrafficQuery(url))
       sendJson(res, 200, trafficSummary)
       return
     }
 
     if (method === 'POST' && pathname === '/api/bridge/v1/executors/heartbeat') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const result = await store.recordExecutorHeartbeat(await readJsonBody(req))
       sendJson(res, 200, result)
       return
     }
 
     if (method === 'POST' && pathname === '/api/bridge/v1/workers/heartbeat') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const agentId = headerStr(req, 'x-agent-id')?.trim() || undefined
       const result = await store.recordWorkerHeartbeat(await readJsonBody(req), agentId)
       sendJson(res, 200, result)
@@ -85,6 +119,7 @@ export async function routeBridge(
     }
 
     if (method === 'GET' && pathname === '/api/bridge/v1/workers') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const includeAll = url.searchParams.get('all') === '1' || url.searchParams.get('all') === 'true'
       const workers = await store.listWatchWorkers({ includeCoolingOrDraining: includeAll })
       const preferredWorker = workers.find(
@@ -98,9 +133,14 @@ export async function routeBridge(
       return
     }
 
-    if (await tryRouteBridgeTopFeedback(ctx, method, pathname, req, res)) return
+    if (pathname === '/api/bridge/v1/feedback') {
+      ctx.auth.requireDaemonBridgeAuth(req)
+      if (await tryRouteBridgeTopFeedback(ctx, method, pathname, req, res)) return
+      throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+    }
 
     if (method === 'GET' && pathname === '/api/bridge/v1/projects') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const execMeta = extractExecutorHeaders(req)
       if (execMeta.executorId) {
         await store.recordPassiveExecutorPresence({
@@ -137,7 +177,7 @@ export async function routeBridge(
       return
     }
 
-    if (await tryRouteBridgeSpaceFileDownload(ctx, method, pathname, res)) return
+    if (await tryRouteBridgeSpaceFileDownload(ctx, method, pathname, res, bridgeAuth)) return
 
     const match = pathname.match(/^\/api\/bridge\/v1\/projects\/([^/]+)(\/.*)?$/)
     if (!match) {
@@ -145,19 +185,10 @@ export async function routeBridge(
     }
     const projectId = decodePathParam(match[1]!)
     const rest = match[2] ?? ''
-
-    if (method === 'GET' && rest === '') {
-      const project = await store.getProjectOrThrow(projectId)
-      sendJson(res, 200, { project })
-      return
-    }
-
-    if (await tryRouteBridgeDevopsTargets(ctx, projectId, rest, method, url, req, res)) {
-      return
-    }
     const headerLeaseEpoch = extractLeaseEpochHeader(req)
 
     if (method === 'POST' && rest === '/claim') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const rawBody = (await readJsonBody(req)) as Record<string, unknown>
       const execMeta = extractExecutorHeaders(req)
       const payload =
@@ -171,11 +202,23 @@ export async function routeBridge(
             }
           : rawBody
       const result = await store.claimProject(projectId, payload)
-      sendJson(res, 200, result)
+      const minted = ctx.auth.createBridgeProjectLeaseToken({
+        projectId: result.project.id,
+        ownerSubject: result.project.subject,
+        leaseEpoch: result.leaseEpoch,
+        workerId: result.workerId,
+        ttlSec: computeLeaseTokenTtlSec(result.leaseTtlSeconds),
+      })
+      sendJson(res, 200, {
+        ...result,
+        leaseToken: minted.token,
+        leaseTokenExpiresAt: minted.expiresAt,
+      })
       return
     }
 
     if (method === 'POST' && rest === '/heartbeat') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const rawBody = (await readJsonBody(req)) as Record<string, unknown>
       const execMeta = extractExecutorHeaders(req)
       const payload =
@@ -190,29 +233,32 @@ export async function routeBridge(
             }
           : rawBody
       const result = await store.heartbeatProject(projectId, payload)
-      sendJson(res, 200, result)
-      return
-    }
-
-    if (method === 'GET' && rest === '/handoff-context') {
-      const handoffContext = await store.getHandoffContext(projectId)
-      await sendJsonAndMeter(res, 200, handoffContext, (outBytes) =>
-        store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesOut: outBytes }),
-      )
-      return
-    }
-
-    if (method === 'POST' && rest === '/handoff-summary') {
-      await store.assertLeaseEpochForMutation(projectId, headerLeaseEpoch)
-      const execMeta = extractExecutorHeaders(req)
-      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
-      const result = await store.updateHandoffSummary(projectId, execMeta.executorId, rawBody)
-      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
-      sendJson(res, 200, result)
+      const ownerSubject = await resolveProjectOwnerSubject(store, projectId)
+      const rawPayloadTtl =
+        payload && typeof payload === 'object' && !Array.isArray(payload)
+          ? Number((payload as Record<string, unknown>).leaseTtlSeconds)
+          : NaN
+      const leaseTtlSeconds =
+        Number.isFinite(rawPayloadTtl) && rawPayloadTtl > 0
+          ? rawPayloadTtl
+          : Math.max(15, Math.round((Date.parse(result.leaseExpiresAt) - Date.now()) / 1000))
+      const minted = ctx.auth.createBridgeProjectLeaseToken({
+        projectId: result.projectId,
+        ownerSubject,
+        leaseEpoch: result.leaseEpoch,
+        workerId: result.workerId,
+        ttlSec: computeLeaseTokenTtlSec(leaseTtlSeconds),
+      })
+      sendJson(res, 200, {
+        ...result,
+        leaseToken: minted.token,
+        leaseTokenExpiresAt: minted.expiresAt,
+      })
       return
     }
 
     if (method === 'POST' && rest === '/release') {
+      ctx.auth.requireDaemonBridgeAuth(req)
       const rawBody = (await readJsonBody(req)) as Record<string, unknown>
       const agentIdHeader = headerStr(req, 'x-agent-id')?.trim()
       const execMeta = extractExecutorHeaders(req)
@@ -235,8 +281,44 @@ export async function routeBridge(
       return
     }
 
-    // Mutating project bridge endpoints enforce monotonic X-Lease-Epoch fencing (409 stale_lease_epoch).
-    // Backwards-compatible when X-Lease-Epoch is omitted and AR_STRICT_LEASE_FENCING=false (default).
+    // All remaining /api/bridge/v1/projects/:id/* routes strictly enforce cryptographic project scope.
+    ctx.auth.assertBridgeProjectScope(bridgeAuth, projectId, 'project bridge endpoint')
+
+    // For project-scoped lease tokens, ALWAYS enforce the cryptographically signed leaseEpoch
+    // (cannot spoof a newer X-Lease-Epoch header).
+    const effectiveLeaseEpoch =
+      bridgeAuth.kind === 'project_lease' ? bridgeAuth.leaseEpoch : headerLeaseEpoch
+
+    if (method === 'GET' && rest === '') {
+      const project = await store.getProjectOrThrow(projectId)
+      sendJson(res, 200, { project })
+      return
+    }
+
+    if (await tryRouteBridgeDevopsTargets(ctx, projectId, rest, method, url, req, res)) {
+      return
+    }
+
+    if (method === 'GET' && rest === '/handoff-context') {
+      const handoffContext = await store.getHandoffContext(projectId)
+      await sendJsonAndMeter(res, 200, handoffContext, (outBytes) =>
+        store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesOut: outBytes }),
+      )
+      return
+    }
+
+    if (method === 'POST' && rest === '/handoff-summary') {
+      await store.assertLeaseEpochForMutation(projectId, effectiveLeaseEpoch)
+      const execMeta = extractExecutorHeaders(req)
+      const { body: rawBody, bytes: reqBytes } = await readJsonBodyWithBytes(req)
+      const result = await store.updateHandoffSummary(projectId, execMeta.executorId, rawBody)
+      await store.recordProjectTrafficAsync(projectId, { bridgeEventsBytesIn: reqBytes })
+      sendJson(res, 200, result)
+      return
+    }
+
+    // Mutating project bridge endpoints enforce monotonic lease-epoch fencing (409 stale_lease_epoch).
+    // For project-scoped lease tokens, effectiveLeaseEpoch is derived cryptographically from the token.
     // Accounting (`/usage`) and worker-lease release are exempt from strict-missing header rejections
     // so handover never drops already-consumed usage telemetry, while still rejecting explicitly stale epochs.
     if (method !== 'GET' && method !== 'HEAD') {
@@ -244,9 +326,34 @@ export async function routeBridge(
         rest === '/usage' || rest.startsWith('/worker-leases/')
       await store.assertLeaseEpochForMutation(
         projectId,
-        headerLeaseEpoch,
+        effectiveLeaseEpoch,
         isAccountingOrCleanup ? { strictOverride: false } : undefined,
       )
+    }
+
+    // Security boundary: project-scoped lease tokens may promote project files to their owner's
+    // `shared_customer` space, NEVER to container-wide `shared_studio` (prevents cross-tenant poisoning).
+    if (bridgeAuth.kind === 'project_lease' && method === 'POST' && rest === '/spaces/promote') {
+      const rawBody = await readJsonBody(req)
+      if (
+        rawBody &&
+        typeof rawBody === 'object' &&
+        !Array.isArray(rawBody) &&
+        (rawBody as Record<string, unknown>).scope === 'shared_studio'
+      ) {
+        throw new HttpError(
+          403,
+          'bridge_daemon_token_required',
+          'Project-scoped lease token cannot promote files into container-wide shared_studio space',
+        )
+      }
+      const result = await store.promoteProjectFileFromBridge(
+        projectId,
+        rawBody,
+        config.maxUploadBytes,
+      )
+      sendJson(res, result.deduplicated ? 200 : 201, result)
+      return
     }
 
     if (await tryRouteBridgeProjectFiles(ctx, projectId, method, rest, url, req, res)) return

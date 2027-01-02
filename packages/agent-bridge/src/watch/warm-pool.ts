@@ -64,6 +64,9 @@ interface WarmFrontdeskSession {
   isolationProfileId: string | undefined
   strictIsolation: boolean
   assetLockSha256: string | null
+  leaseEpoch: number | undefined
+  leaseToken: string | undefined
+  leaseTokenExpiresAt: string | undefined
   capabilityFingerprint: string
   child: ChildProcess
   conversationId: string | null
@@ -145,6 +148,17 @@ export class AgyWarmFrontdeskPool {
     const effectiveAssetLockSha256 = req.assetLockSha256 ?? null
     const effectiveCapabilityFingerprint = this.capabilityFingerprintResolver(req.sandboxDir)
     const existing = this.sessions.get(req.project.id)
+    const leaseEpochCompatible =
+      req.leaseEpoch === undefined ||
+      existing?.leaseEpoch === undefined ||
+      existing.leaseEpoch === req.leaseEpoch
+    const existingTokenExpMs = existing?.leaseTokenExpiresAt
+      ? Date.parse(existing.leaseTokenExpiresAt)
+      : NaN
+    const leaseTokenCompatible =
+      !req.leaseToken ||
+      (Boolean(existing?.leaseToken) &&
+        (!Number.isFinite(existingTokenExpMs) || existingTokenExpMs - Date.now() > 60_000))
     const coreCompatible =
       existing &&
       !existing.closed &&
@@ -155,6 +169,8 @@ export class AgyWarmFrontdeskPool {
       existing.isolationProfileId === effectiveProfile &&
       existing.strictIsolation === effectiveStrict &&
       existing.assetLockSha256 === effectiveAssetLockSha256 &&
+      leaseEpochCompatible &&
+      leaseTokenCompatible &&
       existing.child.exitCode === null &&
       !existing.child.killed &&
       Boolean(existing.child.stdin?.writable)
@@ -241,6 +257,9 @@ export class AgyWarmFrontdeskPool {
       isolationProfileId: req.isolationProfileId ?? this.config.isolationProfileId,
       strictIsolation: Boolean(req.strictIsolation ?? this.config.strictIsolation),
       assetLockSha256: req.assetLockSha256 ?? null,
+      leaseEpoch: req.leaseEpoch,
+      leaseToken: req.leaseToken?.trim() || undefined,
+      leaseTokenExpiresAt: req.leaseTokenExpiresAt?.trim() || undefined,
       capabilityFingerprint,
       child,
       conversationId: req.conversationId,
@@ -315,7 +334,10 @@ export class AgyWarmFrontdeskPool {
         const turn = session.activeTurn
         session.activeTurn = null
         turn.cleanup()
-        const stderrSummary = redactSecrets(session.stderrBuffer.trim(), this.secretsToRedact).slice(0, 400)
+        const sessionSecrets = session.leaseToken
+          ? [...this.secretsToRedact, session.leaseToken]
+          : this.secretsToRedact
+        const stderrSummary = redactSecrets(session.stderrBuffer.trim(), sessionSecrets).slice(0, 400)
         turn.resolve({
           exitCode: code ?? 1,
           conversationId: session.conversationId,
@@ -412,7 +434,10 @@ export class AgyWarmFrontdeskPool {
     const status = typeof resObj.status === 'string' ? resObj.status : 'SUCCESS'
     const responseText = typeof resObj.response === 'string' ? resObj.response : undefined
     const errText = typeof resObj.error === 'string' && resObj.error.trim() ? resObj.error.trim() : undefined
-    const stderrSummary = redactSecrets(session.stderrBuffer.trim(), this.secretsToRedact).slice(0, 400)
+    const sessionSecrets = session.leaseToken
+      ? [...this.secretsToRedact, session.leaseToken]
+      : this.secretsToRedact
+    const stderrSummary = redactSecrets(session.stderrBuffer.trim(), sessionSecrets).slice(0, 400)
     session.stderrBuffer = ''
 
     const failed = ['ERROR', 'FAILED', 'FAILURE'].includes(status.toUpperCase()) || Boolean(errText)
@@ -426,7 +451,7 @@ export class AgyWarmFrontdeskPool {
       responseText,
       usage,
       stdoutSummary: responseText
-        ? redactSecrets(responseText.trim(), this.secretsToRedact).slice(0, 400)
+        ? redactSecrets(responseText.trim(), sessionSecrets).slice(0, 400)
         : undefined,
       stderrSummary: stderrSummary || undefined,
       errorMessage: failed ? errText || stderrSummary || `Warm frontdesk reported status=${status}` : undefined,

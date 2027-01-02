@@ -1,5 +1,6 @@
 // Background project lease heartbeat manager.
 // Keeps claimed projects alive while the local Agent works; uses unref'd timers so Node exits cleanly.
+import type { HeartbeatResponse } from '@agentrouter-top/container-protocol'
 import { BridgeHttpError, type AgentBridgeClient } from './client.ts'
 
 export interface ActiveLease {
@@ -20,17 +21,20 @@ export class HeartbeatManager {
   private readonly client: AgentBridgeClient
   private readonly onError?: (projectId: string, error: unknown) => void
   private readonly onLeaseLost?: (projectId: string, error: unknown) => void
+  private readonly onRenewed?: (projectId: string, response: HeartbeatResponse) => void
 
   constructor(
     client: AgentBridgeClient,
     options: {
       onError?: (projectId: string, error: unknown) => void
       onLeaseLost?: (projectId: string, error: unknown) => void
+      onRenewed?: (projectId: string, response: HeartbeatResponse) => void
     } = {},
   ) {
     this.client = client
     this.onError = options.onError
     this.onLeaseLost = options.onLeaseLost
+    this.onRenewed = options.onRenewed
   }
 
   start(
@@ -72,6 +76,7 @@ export class HeartbeatManager {
         entry.leaseEpoch = res.leaseEpoch
       }
       entry.consecutiveFailures = 0
+      this.onRenewed?.(projectId, res)
     } catch (err) {
       entry.consecutiveFailures += 1
       if (err instanceof BridgeHttpError && err.status === 409) {

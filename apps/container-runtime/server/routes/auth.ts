@@ -359,9 +359,17 @@ export async function tryRoutePublicAuth(
     }
 
     if (method === 'POST' && pathname === '/api/container/v1/model-tokens') {
+      if (auth.resolveBridgeAuth(req)?.kind === 'project_lease') {
+        throw new HttpError(
+          403,
+          'bridge_daemon_token_required',
+          'Project-scoped lease token cannot retrieve shared model gateway credentials',
+        )
+      }
       const opEval = auth.isExplicitOperatorTokenRequest(req)
       const isOperatorToken = opEval.matched && !opEval.isBridgeToken
-      const isBridge = auth.isBridgeRequest(req) && !(opEval.isBridgeToken && opEval.hadExplicitTokenHeader)
+      const isBridge =
+        auth.isDaemonBridgeRequest(req) && !(opEval.isBridgeToken && opEval.hadExplicitTokenHeader)
       let identity: CustomerIdentity | null = null
       let isGuest = false
       let isExplicitOperator = false

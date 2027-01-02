@@ -41,6 +41,9 @@ export async function tryExecuteViaSandboxd(
   timeoutMs: number,
 ): Promise<RunnerTurnResult | null> {
   const startedAt = Date.now()
+  const turnSecrets = req.leaseToken?.trim()
+    ? [...ctx.secretsToRedact, req.leaseToken.trim()]
+    : ctx.secretsToRedact
   const sandboxdCfg = ctx.config.sandboxd!
   const client = ctx.sandboxdClient
   const strict = Boolean(sandboxdCfg.strict)
@@ -160,9 +163,9 @@ export async function tryExecuteViaSandboxd(
     }
     const parsed = accumulator.finalize()
     const combinedStderr = (stderrAcc || execResult.stderr || '').trim()
-    const stderrSummary = redactSecrets(combinedStderr, ctx.secretsToRedact).slice(0, 400)
+    const stderrSummary = redactSecrets(combinedStderr, turnSecrets).slice(0, 400)
     const rawSummarySource = parsed.responseText?.trim() || parsed.rawStdoutTail.trim()
-    const stdoutSummary = redactSecrets(rawSummarySource, ctx.secretsToRedact).slice(0, 400)
+    const stdoutSummary = redactSecrets(rawSummarySource, turnSecrets).slice(0, 400)
     const abortedOrTimedOut = execResult.timedOut || execResult.cancelled || req.signal.aborted
     const exitCode =
       execResult.exitCode !== null ? execResult.exitCode : abortedOrTimedOut ? 124 : 1
@@ -202,7 +205,7 @@ export async function tryExecuteViaSandboxd(
   } catch (err) {
     const safeMsg = redactSecrets(
       err instanceof Error ? err.message : String(err),
-      ctx.secretsToRedact,
+      turnSecrets,
     ).slice(0, 300)
     const isUnavailable =
       err instanceof SandboxdClientError &&

@@ -12,7 +12,8 @@ import {
 
 export class BridgeClientTransport {
   readonly baseUrl: string
-  readonly token: string
+  private readonly staticToken: string
+  private readonly tokenProvider?: () => string
   readonly agentId: string
   readonly fetchImpl: typeof fetch
   readonly requestTimeoutMs: number
@@ -26,13 +27,19 @@ export class BridgeClientTransport {
 
   constructor(options: AgentBridgeClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '')
-    this.token = options.token
+    this.staticToken = options.token
+    this.tokenProvider = options.tokenProvider
     this.agentId = options.agentId
     this.executorId = options.workerId?.trim() || options.executorId?.trim() || undefined
     this.getExecutorLoad = options.getExecutorLoad
     this.onStaleLeaseEpoch = options.onStaleLeaseEpoch
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
+  }
+
+  get token(): string {
+    const provided = this.tokenProvider?.()?.trim()
+    return provided || this.staticToken
   }
 
   setExecutorLoadProvider(

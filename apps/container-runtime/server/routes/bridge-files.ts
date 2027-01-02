@@ -3,6 +3,7 @@ import {
   DeliverableVersionModeSchema,
   SandboxAreaSchema,
 } from '@agentrouter-top/container-protocol'
+import type { BridgeAuthContext } from '../auth.ts'
 import { refreshAdvisoryDocCiOnDeliverableWrite } from '../domains/projects/doc-governance-publish-hook.ts'
 import { buildSpacesIndexForProject } from '../domains/spaces/spaces-index.ts'
 import {
@@ -28,13 +29,19 @@ export async function tryRouteBridgeSpaceFileDownload(
   method: string,
   pathname: string,
   res: ServerResponse,
+  bridgeAuth?: BridgeAuthContext,
 ): Promise<boolean> {
   const bridgeSpaceFileMatch = pathname.match(
     /^\/api\/bridge\/v1\/spaces\/files\/([^/]+)\/content$/,
   )
   if (method !== 'GET' || !bridgeSpaceFileMatch) return false
   const fileId = decodePathParam(bridgeSpaceFileMatch[1]!)
-  const { meta, bytes } = await ctx.store.getSpaceFileForBridge(fileId)
+  const { meta, bytes } = await ctx.store.getSpaceFileForBridge(
+    fileId,
+    bridgeAuth?.kind === 'project_lease'
+      ? { ownerSubject: bridgeAuth.ownerSubject }
+      : undefined,
+  )
   res.writeHead(200, {
     'Content-Type': meta.mimeType,
     'Content-Length': String(bytes.byteLength),

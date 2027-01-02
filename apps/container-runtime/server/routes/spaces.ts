@@ -29,6 +29,13 @@ export async function tryRouteAdminSpaces(
   const { config, store, auth } = ctx
     if (method === 'POST' && pathname === '/api/container/v1/spaces/studio/files') {
       if (!auth.isAdminOrBridgeRequest(req)) {
+        if (auth.resolveBridgeAuth(req)?.kind === 'project_lease') {
+          throw new HttpError(
+            403,
+            'bridge_daemon_token_required',
+            'Project-scoped lease token cannot modify studio shared space',
+          )
+        }
         const customer = await auth.resolveCustomerIdentity(req)
         if (customer) {
           throw new HttpError(403, 'forbidden', 'Studio shared space is read-only for customers')
@@ -56,6 +63,13 @@ export async function tryRouteAdminSpaces(
     const studioSpaceDeleteMatch = pathname.match(/^\/api\/container\/v1\/spaces\/studio\/files\/([^/]+)$/)
     if (method === 'DELETE' && studioSpaceDeleteMatch) {
       if (!auth.isAdminOrBridgeRequest(req)) {
+        if (auth.resolveBridgeAuth(req)?.kind === 'project_lease') {
+          throw new HttpError(
+            403,
+            'bridge_daemon_token_required',
+            'Project-scoped lease token cannot delete studio shared space files',
+          )
+        }
         const customer = await auth.resolveCustomerIdentity(req)
         if (customer) {
           throw new HttpError(403, 'forbidden', 'Studio shared space is read-only for customers')

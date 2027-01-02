@@ -8,6 +8,7 @@ import {
   AssetBlobsBatchRequestSchema,
   PersonaSafeRefIdSchema,
 } from '@agentrouter-top/container-protocol'
+import type { BridgeAuthContext } from '../auth.ts'
 import {
   fetchAssetBlobsBatchFromStore,
   getProjectAssetLockFromStore,
@@ -28,6 +29,7 @@ const ASSET_BLOBS_PATH_RE = /^\/api\/bridge\/v1\/projects\/([^/]+)\/assets\/blob
 
 async function resolveAuthoritativeCaller(
   ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
   req: IncomingMessage,
   rawProjectId: string,
 ): Promise<AssetLockProxyCaller> {
@@ -35,7 +37,8 @@ async function resolveAuthoritativeCaller(
   if (!projectId) {
     throw new HttpError(400, 'invalid_project_id', 'Project ID is required')
   }
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'cognitive assets')
+  ctx.auth.assertBridgeProjectScope(bridgeAuth, projectId, 'cognitive assets')
   if (scopedProjectId && scopedProjectId !== projectId) {
     throw new HttpError(
       403,
@@ -70,11 +73,11 @@ export async function tryRouteBridgeAssets(
 ): Promise<boolean> {
   const lockMatch = pathname.match(ASSET_LOCK_PATH_RE)
   if (lockMatch) {
-    ctx.auth.requireBridgeAuth(req)
+    const bridgeAuth = ctx.auth.requireBridgeAuth(req)
     if (method !== 'GET') {
       throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
     }
-    const caller = await resolveAuthoritativeCaller(ctx, req, lockMatch[1]!)
+    const caller = await resolveAuthoritativeCaller(ctx, bridgeAuth, req, lockMatch[1]!)
     const ifNoneMatch = headerStr(req, 'if-none-match')
     const result = await getProjectAssetLockFromStore(
       { config: ctx.config },
@@ -103,11 +106,11 @@ export async function tryRouteBridgeAssets(
 
   const blobsMatch = pathname.match(ASSET_BLOBS_PATH_RE)
   if (blobsMatch) {
-    ctx.auth.requireBridgeAuth(req)
+    const bridgeAuth = ctx.auth.requireBridgeAuth(req)
     if (method !== 'POST') {
       throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
     }
-    const caller = await resolveAuthoritativeCaller(ctx, req, blobsMatch[1]!)
+    const caller = await resolveAuthoritativeCaller(ctx, bridgeAuth, req, blobsMatch[1]!)
     const rawBody = await readJsonBody(req, MAX_BLOBS_BATCH_REQUEST_BYTES)
     const parsed = AssetBlobsBatchRequestSchema.parse(rawBody)
     const result = await fetchAssetBlobsBatchFromStore({ config: ctx.config }, caller, parsed.items)

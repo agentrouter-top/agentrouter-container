@@ -38,6 +38,7 @@ export interface ExecutorLoadSnapshot {
 export interface AgentBridgeClientOptions {
   baseUrl: string
   token: string
+  tokenProvider?: () => string
   agentId: string
   executorId?: string
   workerId?: string

@@ -3,6 +3,7 @@
 // `X-Lease-Epoch` fencing propagation (including child MCP bridge context), and clean 409 step-down.
 import type {
   ClaimProjectResponse,
+  HeartbeatResponse,
   Project,
   WatchWorkerHeartbeatRequest,
   WatchWorkerHeartbeatResponse,
@@ -61,6 +62,14 @@ export class WatchLeaseManager {
 
   getLeaseEpoch(projectId: string): number | undefined {
     return this.leases.get(projectId)?.leaseEpoch ?? this.opts.client.getProjectLeaseEpoch?.(projectId)
+  }
+
+  getLeaseToken(projectId: string): string | undefined {
+    return this.leases.get(projectId)?.leaseToken
+  }
+
+  getLeaseTokenExpiresAt(projectId: string): string | undefined {
+    return this.leases.get(projectId)?.leaseTokenExpiresAt
   }
 
   listHeldLeases(): HeldProjectLease[] {
@@ -225,6 +234,8 @@ export class WatchLeaseManager {
     this.stealBackoff.clear(project.id)
     const epoch = claimed.leaseEpoch ?? this.opts.client.getProjectLeaseEpoch?.(project.id) ?? 1
     const workerId = claimed.workerId ?? this.workerId
+    const leaseToken = claimed.leaseToken?.trim() || undefined
+    const leaseTokenExpiresAt = claimed.leaseTokenExpiresAt?.trim() || undefined
     const nowMs = this.nowFn()
 
     const held: HeldProjectLease = {
@@ -233,12 +244,17 @@ export class WatchLeaseManager {
       leaseEpoch: epoch,
       leaseTtlSeconds: claimed.leaseTtlSeconds,
       leaseExpiresAt: claimed.leaseExpiresAt,
+      ...(leaseToken ? { leaseToken } : {}),
+      ...(leaseTokenExpiresAt ? { leaseTokenExpiresAt } : {}),
       acquiredAtMs: nowMs,
       ...(stealEval.isSteal ? { stolenFromWorkerId: stealEval.previousHolder } : {}),
     }
     this.leases.set(project.id, held)
     this.opts.heldLeaseProjectIds.add(project.id)
     this.opts.client.setProjectLeaseEpoch?.(project.id, epoch)
+    if (leaseToken) {
+      this.opts.onLeaseTokenIssued?.(project.id, leaseToken)
+    }
 
     const sandboxDir = this.opts.resolveProjectSandboxDir(project.id)
     await writeLeaseContextAtomic(sandboxDir, {
@@ -246,6 +262,8 @@ export class WatchLeaseManager {
       workerId,
       leaseEpoch: epoch,
       leaseExpiresAt: claimed.leaseExpiresAt,
+      ...(leaseToken ? { leaseToken } : {}),
+      ...(leaseTokenExpiresAt ? { leaseTokenExpiresAt } : {}),
       updatedAt: new Date(nowMs).toISOString(),
     }).catch(() => {})
 
@@ -276,6 +294,54 @@ export class WatchLeaseManager {
   }
 
   /**
+   * Persist refreshed lease metadata & project-scoped `leaseToken` returned by a heartbeat response.
+   */
+  async recordLeaseRenewal(
+    projectId: string,
+    res: HeartbeatResponse,
+    leaseTtlSeconds?: number,
+  ): Promise<void> {
+    if (this.fencedOutProjects.has(projectId)) return
+    const prev = this.leases.get(projectId)
+    const nextEpoch = res.leaseEpoch ?? prev?.leaseEpoch ?? this.getLeaseEpoch(projectId) ?? 1
+    const nextWorkerId = res.workerId ?? prev?.workerId ?? this.workerId
+    const nextLeaseToken = res.leaseToken?.trim() || prev?.leaseToken
+    const nextLeaseTokenExpiresAt =
+      res.leaseTokenExpiresAt?.trim() || prev?.leaseTokenExpiresAt
+    const effectiveTtl = leaseTtlSeconds ?? prev?.leaseTtlSeconds ?? this.opts.config.leaseTtlSeconds
+
+    this.leases.set(projectId, {
+      projectId,
+      workerId: nextWorkerId,
+      leaseEpoch: nextEpoch,
+      leaseTtlSeconds: effectiveTtl,
+      leaseExpiresAt: res.leaseExpiresAt,
+      ...(nextLeaseToken ? { leaseToken: nextLeaseToken } : {}),
+      ...(nextLeaseTokenExpiresAt ? { leaseTokenExpiresAt: nextLeaseTokenExpiresAt } : {}),
+      acquiredAtMs: prev?.acquiredAtMs ?? this.nowFn(),
+      ...(prev?.stolenFromWorkerId !== undefined
+        ? { stolenFromWorkerId: prev.stolenFromWorkerId }
+        : {}),
+    })
+    this.opts.heldLeaseProjectIds.add(projectId)
+    this.opts.client.setProjectLeaseEpoch?.(projectId, nextEpoch)
+    if (res.leaseToken?.trim()) {
+      this.opts.onLeaseTokenIssued?.(projectId, res.leaseToken.trim())
+    }
+
+    const sandboxDir = this.opts.resolveProjectSandboxDir(projectId)
+    await writeLeaseContextAtomic(sandboxDir, {
+      projectId,
+      workerId: nextWorkerId,
+      leaseEpoch: nextEpoch,
+      leaseExpiresAt: res.leaseExpiresAt,
+      ...(nextLeaseToken ? { leaseToken: nextLeaseToken } : {}),
+      ...(nextLeaseTokenExpiresAt ? { leaseTokenExpiresAt: nextLeaseTokenExpiresAt } : {}),
+      updatedAt: new Date(this.nowFn()).toISOString(),
+    }).catch(() => {})
+  }
+
+  /**
    * Explicitly renew an active project lease (e.g. from periodic sweep or manual trigger).
    */
   async renewProjectLease(projectId: string, leaseTtlSeconds = this.opts.config.leaseTtlSeconds): Promise<void> {
@@ -287,26 +353,8 @@ export class WatchLeaseManager {
         currentEpoch !== undefined ? { leaseEpoch: currentEpoch } : undefined,
       )
       const nextEpoch = res.leaseEpoch ?? currentEpoch ?? 1
-      const prev = this.leases.get(projectId)
-      this.leases.set(projectId, {
-        projectId,
-        workerId: res.workerId ?? prev?.workerId ?? this.workerId,
-        leaseEpoch: nextEpoch,
-        leaseTtlSeconds,
-        leaseExpiresAt: res.leaseExpiresAt,
-        acquiredAtMs: prev?.acquiredAtMs ?? this.nowFn(),
-      })
-      this.opts.heldLeaseProjectIds.add(projectId)
+      await this.recordLeaseRenewal(projectId, res, leaseTtlSeconds)
       this.opts.heartbeats.start(projectId, leaseTtlSeconds, res.leaseExpiresAt, nextEpoch)
-
-      const sandboxDir = this.opts.resolveProjectSandboxDir(projectId)
-      await writeLeaseContextAtomic(sandboxDir, {
-        projectId,
-        workerId: res.workerId ?? this.workerId,
-        leaseEpoch: nextEpoch,
-        leaseExpiresAt: res.leaseExpiresAt,
-        updatedAt: new Date(this.nowFn()).toISOString(),
-      }).catch(() => {})
     } catch (err) {
       if (isLeaseFencedHttpError(err)) {
         this.handleLeaseFenced(projectId, err, 'renew_heartbeat')

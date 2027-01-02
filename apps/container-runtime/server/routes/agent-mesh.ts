@@ -30,19 +30,41 @@ import {
 const MESH_DELIVERY_ACK_RE = /^\/api\/bridge\/v1\/mesh\/deliveries\/([^/]+)\/ack$/
 const CUSTOMER_MESH_LINK_ITEM_RE = /^\/api\/container\/v1\/mesh\/links\/([^/]+)$/
 
-function resolveBridgeOrOperatorCaller(ctx: RouteContext, req: IncomingMessage): MeshCallerAuth {
+interface ResolvedMeshCaller {
+  caller: MeshCallerAuth
+  leaseEpoch?: number
+}
+
+function resolveBridgeOrOperatorCaller(
+  ctx: RouteContext,
+  req: IncomingMessage,
+): ResolvedMeshCaller {
   const opEval = ctx.auth.isExplicitOperatorTokenRequest(req)
+  if (opEval.isBridgeToken && opEval.hadExplicitTokenHeader) {
+    throw new HttpError(
+      403,
+      'operator_forbidden',
+      'BRIDGE_TOKEN cannot be presented via X-Admin-Token or X-Operator-Token headers',
+    )
+  }
   if (opEval.matched) {
     return {
-      kind: 'operator',
-      actorId: `token:${opEval.actorLabel}`,
+      caller: {
+        kind: 'operator',
+        actorId: `token:${opEval.actorLabel}`,
+      },
     }
   }
-  if (ctx.auth.isBridgeRequest(req)) {
+  const bridgeAuth = ctx.auth.resolveBridgeAuth(req)
+  if (bridgeAuth) {
+    const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'agent mesh')
     return {
-      kind: 'bridge',
-      actorId: headerStr(req, 'x-agent-id')?.trim() || 'bridge',
-      scopedProjectId: headerStr(req, 'x-bridge-project-id')?.trim() || null,
+      caller: {
+        kind: 'bridge',
+        actorId: headerStr(req, 'x-agent-id')?.trim() || 'bridge',
+        scopedProjectId,
+      },
+      ...(bridgeAuth.kind === 'project_lease' ? { leaseEpoch: bridgeAuth.leaseEpoch } : {}),
     }
   }
   throw new HttpError(401, 'unauthorized', 'Bridge or Operator token required')
@@ -125,11 +147,19 @@ export async function tryRouteBridgeMesh(
     return false
   }
 
-  const caller = resolveBridgeOrOperatorCaller(ctx, req)
+  const { caller, leaseEpoch } = resolveBridgeOrOperatorCaller(ctx, req)
 
   if (isSend) {
     if (method !== 'POST') {
       throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+    }
+    if (
+      caller.kind === 'bridge' &&
+      caller.scopedProjectId &&
+      leaseEpoch !== undefined &&
+      typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+    ) {
+      await ctx.store.assertLeaseEpochForMutation(caller.scopedProjectId, leaseEpoch)
     }
     const rawBody = await readJsonBody(req, 256 * 1024)
     const result = await sendMeshMessage(ctx.store.pool, rawBody, {
@@ -198,6 +228,14 @@ export async function tryRouteBridgeMesh(
   if (ackMatch) {
     if (method !== 'POST') {
       throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
+    }
+    if (
+      caller.kind === 'bridge' &&
+      caller.scopedProjectId &&
+      leaseEpoch !== undefined &&
+      typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+    ) {
+      await ctx.store.assertLeaseEpochForMutation(caller.scopedProjectId, leaseEpoch)
     }
     const deliveryId = decodePathParam(ackMatch[1]!)
     const rawBody = await readJsonBody(req)

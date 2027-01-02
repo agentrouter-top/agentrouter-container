@@ -416,7 +416,10 @@ export async function executeWorkerTurn(
           cliStreamProfile: streamProfile,
           collaborationMode,
           dispatch,
-          leaseEpoch: claimed.leaseEpoch ?? ctx.leaseManager.getLeaseEpoch(project.id),
+          leaseEpoch: claimed.leaseEpoch ?? ctx.leaseManager.getLeaseEpoch?.(project.id),
+          leaseToken: claimed.leaseToken ?? ctx.leaseManager.getLeaseToken?.(project.id),
+          leaseTokenExpiresAt:
+            claimed.leaseTokenExpiresAt ?? ctx.leaseManager.getLeaseTokenExpiresAt?.(project.id),
           workerId: ctx.executorId,
           newCustomerEvents: [],
           lastEventSeq: claimed.project.lastEventSeq,

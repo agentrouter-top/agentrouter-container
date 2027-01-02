@@ -11,6 +11,7 @@
 //   Strictly requires `requireBridgeAuth` + MANDATORY fail-closed `X-Bridge-Project-Id === projectId`.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { DevopsTargetKindSchema, type DevopsTargetKind } from '@agentrouter-top/container-protocol'
+import type { BridgeAuthContext } from '../../auth.ts'
 import { ExternalCredentialVault } from '../../domains/external-ingest/credential-vault.ts'
 import {
   deleteProjectDevopsTarget,
@@ -21,7 +22,6 @@ import {
 import { HttpError } from '../../errors.ts'
 import {
   decodePathParam,
-  headerStr,
   readJsonBody,
   sendJson,
   type CustomerRouteIdentity,
@@ -68,8 +68,14 @@ function parseOptionalKindQuery(url: URL): DevopsTargetKind | undefined {
   return parsed.data
 }
 
-function requireBridgeProjectScope(req: IncomingMessage, projectId: string): void {
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+function requireBridgeProjectScope(
+  ctx: RouteContext,
+  bridgeAuth: BridgeAuthContext,
+  req: IncomingMessage,
+  projectId: string,
+): void {
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(bridgeAuth, req, 'DevOps targets')
+  ctx.auth.assertBridgeProjectScope(bridgeAuth, projectId, 'DevOps targets')
   if (!scopedProjectId || scopedProjectId !== projectId) {
     throw new HttpError(
       403,
@@ -145,8 +151,8 @@ export async function tryRouteBridgeDevopsTargets(
   res: ServerResponse,
 ): Promise<boolean> {
   if (method === 'GET' && rest === '/devops-targets') {
-    ctx.auth.requireBridgeAuth(req)
-    requireBridgeProjectScope(req, projectId)
+    const bridgeAuth = ctx.auth.requireBridgeAuth(req)
+    requireBridgeProjectScope(ctx, bridgeAuth, req, projectId)
     await ctx.store.getProjectOrThrow(projectId)
     const kind = parseOptionalKindQuery(url)
     const targets = await listProjectDevopsTargets(ctx.store.pool, projectId, { kind })
@@ -156,8 +162,14 @@ export async function tryRouteBridgeDevopsTargets(
 
   const resolveMatch = rest.match(/^\/devops-targets\/([^/]+)\/resolve$/)
   if (method === 'POST' && resolveMatch) {
-    ctx.auth.requireBridgeAuth(req)
-    requireBridgeProjectScope(req, projectId)
+    const bridgeAuth = ctx.auth.requireBridgeAuth(req)
+    requireBridgeProjectScope(ctx, bridgeAuth, req, projectId)
+    if (
+      bridgeAuth.kind === 'project_lease' &&
+      typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+    ) {
+      await ctx.store.assertLeaseEpochForMutation(projectId, bridgeAuth.leaseEpoch)
+    }
     const targetId = decodePathParam(resolveMatch[1]!)
     const project = await ctx.store.getProjectOrThrow(projectId)
     const resolved = await resolveProjectDevopsTargetForBridge(

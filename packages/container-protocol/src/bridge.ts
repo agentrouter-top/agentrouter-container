@@ -146,6 +146,8 @@ export const ClaimProjectResponseSchema = z.object({
   leaseExpiresAt: z.string().datetime(),
   leaseEpoch: z.number().int().nonnegative().optional(),
   workerId: z.string().min(1).optional(),
+  leaseToken: z.string().min(1).optional(),
+  leaseTokenExpiresAt: z.string().datetime().optional(),
 })
 export type ClaimProjectResponse = z.infer<typeof ClaimProjectResponseSchema>
 
@@ -169,6 +171,8 @@ export const HeartbeatResponseSchema = z.object({
   leaseExpiresAt: z.string().datetime(),
   leaseEpoch: z.number().int().nonnegative().optional(),
   workerId: z.string().min(1).optional(),
+  leaseToken: z.string().min(1).optional(),
+  leaseTokenExpiresAt: z.string().datetime().optional(),
 })
 export type HeartbeatResponse = z.infer<typeof HeartbeatResponseSchema>
 

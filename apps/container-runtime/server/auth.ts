@@ -3,6 +3,7 @@ import type { JWTVerifyGetKey } from 'jose'
 import type { AuthMode, OidcConfig } from './config.ts'
 import { OidcClient } from './domains/auth/oidc-client.ts'
 import {
+  BRIDGE_PROJECT_LEASE_TOKEN_TYPE,
   DEFAULT_SESSION_TTL_SEC,
   RevokedSidStore,
   SESSION_COOKIE_NAME,
@@ -13,10 +14,13 @@ import {
   headerStr,
   isAuthorizedOperator,
   parseCookies,
+  signBridgeProjectLeaseToken,
   signToken,
   timingSafeTokenMatch,
+  verifyBridgeProjectLeaseToken,
   verifyPassword,
   verifyToken,
+  type BridgeProjectLeasePayload,
   type CustomerIdentity,
   type OperatorPrincipal,
   type SessionPayload,
@@ -32,9 +36,20 @@ export {
   parseCookies,
   timingSafeTokenMatch,
   verifyPassword,
+  type BridgeProjectLeasePayload,
   type CustomerIdentity,
   type OperatorPrincipal,
 }
+
+export type BridgeAuthContext =
+  | { kind: 'daemon' }
+  | {
+      kind: 'project_lease'
+      projectId: string
+      ownerSubject: string
+      leaseEpoch: number
+      workerId?: string
+    }
 
 const SAFE_OPERATOR_ACTOR_RE = /^[A-Za-z0-9._:@-]{1,64}$/
 
@@ -93,15 +108,100 @@ export class AuthService {
     })
   }
 
-  isBridgeRequest(req: IncomingMessage): boolean {
-    const token = extractBearerToken(req)
-    return Boolean(token && timingSafeTokenMatch(token, this.bridgeToken))
+  createBridgeProjectLeaseToken(input: {
+    projectId: string
+    ownerSubject: string
+    leaseEpoch: number
+    workerId?: string
+    ttlSec: number
+    nowSec?: number
+  }): { token: string; expiresAt: string; exp: number } {
+    return signBridgeProjectLeaseToken(input, this.sessionSecret)
   }
 
-  requireBridgeAuth(req: IncomingMessage): void {
-    if (!this.isBridgeRequest(req)) {
+  verifyBridgeProjectLeaseToken(raw: string | undefined): BridgeProjectLeasePayload | null {
+    return verifyBridgeProjectLeaseToken(raw, this.sessionSecret)
+  }
+
+  resolveBridgeTokenString(token: string | null | undefined): BridgeAuthContext | null {
+    if (!token) return null
+    if (timingSafeTokenMatch(token, this.bridgeToken)) {
+      return { kind: 'daemon' }
+    }
+    const lease = verifyBridgeProjectLeaseToken(token, this.sessionSecret)
+    if (!lease) return null
+    return {
+      kind: 'project_lease',
+      projectId: lease.sub,
+      ownerSubject: lease.ownerSubject,
+      leaseEpoch: lease.leaseEpoch,
+      ...(lease.workerId ? { workerId: lease.workerId } : {}),
+    }
+  }
+
+  resolveBridgeAuth(req: IncomingMessage): BridgeAuthContext | null {
+    return this.resolveBridgeTokenString(extractBearerToken(req))
+  }
+
+  isBridgeRequest(req: IncomingMessage): boolean {
+    return this.resolveBridgeAuth(req) !== null
+  }
+
+  isDaemonBridgeRequest(req: IncomingMessage): boolean {
+    return this.resolveBridgeAuth(req)?.kind === 'daemon'
+  }
+
+  requireBridgeAuth(req: IncomingMessage): BridgeAuthContext {
+    const auth = this.resolveBridgeAuth(req)
+    if (!auth) {
       throw new HttpError(401, 'unauthorized', 'Invalid or missing scoped Bearer token')
     }
+    return auth
+  }
+
+  requireDaemonBridgeAuth(req: IncomingMessage): { kind: 'daemon' } {
+    const auth = this.requireBridgeAuth(req)
+    if (auth.kind !== 'daemon') {
+      throw new HttpError(
+        403,
+        'bridge_daemon_token_required',
+        'Project-scoped lease token cannot access daemon-level bridge endpoint; global BRIDGE_TOKEN required',
+      )
+    }
+    return auth
+  }
+
+  assertBridgeProjectScope(
+    auth: BridgeAuthContext,
+    projectId: string,
+    label = 'project resource',
+  ): void {
+    if (auth.kind === 'project_lease' && auth.projectId !== projectId) {
+      throw new HttpError(
+        403,
+        'bridge_project_scope_mismatch',
+        `Bridge lease token scoped to ${auth.projectId} cannot access ${label} for ${projectId}`,
+      )
+    }
+  }
+
+  resolveScopedProjectId(
+    auth: BridgeAuthContext,
+    req: IncomingMessage,
+    label = 'bridge resource',
+  ): string | null {
+    const headerProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+    if (auth.kind === 'project_lease') {
+      if (headerProjectId && headerProjectId !== auth.projectId) {
+        throw new HttpError(
+          403,
+          'bridge_project_scope_mismatch',
+          `Bridge lease token scoped to ${auth.projectId} cannot spoof X-Bridge-Project-Id ${headerProjectId} on ${label}`,
+        )
+      }
+      return auth.projectId
+    }
+    return headerProjectId
   }
 
   isAdminRequest(req: IncomingMessage): boolean {
@@ -137,6 +237,13 @@ export class AuthService {
   }
 
   requireAdminOrBridgeAuth(req: IncomingMessage): void {
+    if (this.resolveBridgeAuth(req)?.kind === 'project_lease') {
+      throw new HttpError(
+        403,
+        'bridge_daemon_token_required',
+        'Project-scoped lease token cannot access admin or daemon-level endpoint',
+      )
+    }
     if (!this.isAdminOrBridgeRequest(req)) {
       throw new HttpError(401, 'unauthorized', 'Admin or Bridge token required')
     }
@@ -192,7 +299,10 @@ export class AuthService {
       req.headers['x-admin-token'] !== undefined
 
     for (const candidate of candidates) {
-      if (timingSafeTokenMatch(candidate, this.bridgeToken)) {
+      if (
+        timingSafeTokenMatch(candidate, this.bridgeToken) ||
+        verifyBridgeProjectLeaseToken(candidate, this.sessionSecret) !== null
+      ) {
         return { matched: false, isBridgeToken: true, hadExplicitTokenHeader, actorLabel }
       }
     }
@@ -295,7 +405,7 @@ export class AuthService {
     const bearer = extractBearerToken(req)
     if (
       bearer &&
-      (timingSafeTokenMatch(bearer, this.bridgeToken) ||
+      (this.resolveBridgeTokenString(bearer) !== null ||
         (this.operatorToken && timingSafeTokenMatch(bearer, this.operatorToken)) ||
         (this.adminToken && timingSafeTokenMatch(bearer, this.adminToken)))
     ) {
@@ -303,8 +413,12 @@ export class AuthService {
     }
 
     const token = bearer || parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME]
-    const session = verifyToken<SessionPayload>(token, this.sessionSecret)
-    if (session?.sub && (!session.sid || !this.isSidRevoked(session.sid))) {
+    const session = verifyToken<SessionPayload & { typ?: string }>(token, this.sessionSecret)
+    if (
+      session?.sub &&
+      session.typ !== BRIDGE_PROJECT_LEASE_TOKEN_TYPE &&
+      (!session.sid || !this.isSidRevoked(session.sid))
+    ) {
       return {
         subject: session.sub,
         name: session.name ?? session.sub,

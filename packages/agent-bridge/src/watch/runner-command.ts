@@ -101,15 +101,18 @@ export function buildRunnerEnv(
   req: RunnerTurnRequest,
   effectiveModel: string | undefined,
 ): NodeJS.ProcessEnv {
+  // Security boundary: NEVER leak global daemon `config.token` into child runner / MCP env
+  // whenever the server issued a project-scoped `req.leaseToken`.
+  const effectiveBridgeToken = req.leaseToken?.trim() || config.token
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     AR_BRIDGE_URL: config.url,
-    AR_BRIDGE_TOKEN: config.token,
+    AR_BRIDGE_TOKEN: effectiveBridgeToken,
     AR_AGENT_ID: config.agentId,
     AR_WORK_DIR: config.workDir,
     // Watch-authoritative MCP override keys immune to static AR_BRIDGE_* in global mcp_config.json
     AR_WATCH_BRIDGE_URL: config.url,
-    AR_WATCH_BRIDGE_TOKEN: config.token,
+    AR_WATCH_BRIDGE_TOKEN: effectiveBridgeToken,
     AR_WATCH_AGENT_ID: config.agentId,
     AR_WATCH_WORK_DIR: config.workDir,
     AR_WATCH_MCP_FORCE_ENV: '1',
@@ -138,6 +141,21 @@ export function buildRunnerEnv(
     AR_CLI_STREAM_PROFILE_JSON: JSON.stringify(
       req.cliStreamProfile ?? resolveCliStreamProfile(null),
     ),
+  }
+  // Hard privilege scrub: NEVER inherit parent operator, admin, daemon, or sandboxd secrets into project children.
+  delete env.AR_OPERATOR_TOKEN
+  delete env.AR_ADMIN_TOKEN
+  delete env.OPERATOR_TOKEN
+  delete env.ADMIN_TOKEN
+  delete env.BRIDGE_TOKEN
+  delete env.AR_STORE_TELEMETRY_TOKEN
+  delete env.AGENTROUTER_SANDBOXD_TOKEN_SECRET
+  delete env.SANDBOXD_TOKEN_SECRET
+
+  if (req.leaseTokenExpiresAt?.trim()) {
+    env.AR_LEASE_TOKEN_EXPIRES_AT = req.leaseTokenExpiresAt.trim()
+  } else {
+    delete env.AR_LEASE_TOKEN_EXPIRES_AT
   }
   const resolvedWorkerId = req.workerId?.trim() || resolveWatchWorkerId(config)
   if (resolvedWorkerId) {

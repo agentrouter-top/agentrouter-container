@@ -216,11 +216,25 @@ export class SharedSpacesDomain {
     return { meta, bytes }
   }
 
-  async getSpaceFileForBridge(fileId: string): Promise<{ meta: SpaceFile; bytes: Uint8Array }> {
+  async getSpaceFileForBridge(
+    fileId: string,
+    options?: { ownerSubject?: string },
+  ): Promise<{ meta: SpaceFile; bytes: Uint8Array }> {
     const { rows } = await this.ctx.pool.query(`SELECT * FROM space_files WHERE id = $1`, [fileId])
     const row = rows[0]
     if (!row) {
       throw new HttpError(404, 'space_file_not_found', `Shared space file not found: ${fileId}`)
+    }
+    if (
+      options?.ownerSubject &&
+      row.scope === 'shared_customer' &&
+      String(row.owner_subject) !== options.ownerSubject
+    ) {
+      throw new HttpError(
+        403,
+        'bridge_space_scope_mismatch',
+        `Bridge lease token is not authorized to access shared space file ${fileId}`,
+      )
     }
     const meta = mapSpaceFile(row)
     const bytes = await this.ctx.storage.readStoredFile(String(row.storage_rel_path), meta.sha256)

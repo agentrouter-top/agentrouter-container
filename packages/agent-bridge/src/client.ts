@@ -76,7 +76,6 @@ export {
 
 export class AgentBridgeClient {
   readonly baseUrl: string
-  readonly token: string
   readonly agentId: string
   // Preserved directly on the instance for standalone client-* helpers (client-assets/im/personas/pulse).
   private readonly fetchImpl: typeof fetch
@@ -86,10 +85,13 @@ export class AgentBridgeClient {
   constructor(options: AgentBridgeClientOptions) {
     this.transport = new BridgeClientTransport(options)
     this.baseUrl = this.transport.baseUrl
-    this.token = this.transport.token
     this.agentId = this.transport.agentId
     this.fetchImpl = this.transport.fetchImpl
     this.requestTimeoutMs = this.transport.requestTimeoutMs
+  }
+
+  get token(): string {
+    return this.transport.token
   }
 
   setExecutorLoadProvider(provider: (() => ExecutorLoadSnapshot) | undefined, executorId?: string): void {

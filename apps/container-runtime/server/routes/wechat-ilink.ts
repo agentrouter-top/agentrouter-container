@@ -247,7 +247,7 @@ export async function tryRouteBridgeExternalChannelReply(
   const match = pathname.match(BRIDGE_EXTERNAL_REPLY_RE)
   if (!match) return false
 
-  ctx.auth.requireBridgeAuth(req)
+  const bridgeAuth = ctx.auth.requireBridgeAuth(req)
   if (method !== 'POST') {
     throw new HttpError(405, 'method_not_allowed', `Method not allowed: ${method} ${pathname}`)
   }
@@ -255,7 +255,17 @@ export async function tryRouteBridgeExternalChannelReply(
   const domain = resolveDomain(ctx, options.domain)
   const endpointId = decodePathParam(match[1]!)
   const rawBody = await readJsonBody(req, 64 * 1024)
-  const scopedProjectId = headerStr(req, 'x-bridge-project-id')?.trim() || null
+  const scopedProjectId = ctx.auth.resolveScopedProjectId(
+    bridgeAuth,
+    req,
+    'external channel reply',
+  )
+  if (
+    bridgeAuth.kind === 'project_lease' &&
+    typeof ctx.store?.assertLeaseEpochForMutation === 'function'
+  ) {
+    await ctx.store.assertLeaseEpochForMutation(bridgeAuth.projectId, bridgeAuth.leaseEpoch)
+  }
 
   // Use authoritative PUBLIC_BASE_URL when configured; when unset (local dev/tests),
   // strictly validate X-Forwarded-Proto (http/https only) and derive host from req.headers.host
