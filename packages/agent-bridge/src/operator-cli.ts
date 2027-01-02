@@ -1,6 +1,7 @@
-// Thin Operator Control Plane v1 CLI (`op-pulse`, `op-fleet`, `op-audit`, `op-grant`,
-// `op-override`, `op-control` / `op-project-control`, `op-mcp`).
-// Strictly uses AR_OPERATOR_TOKEN / AR_ADMIN_TOKEN; NEVER accepts AR_BRIDGE_TOKEN.
+// Thin Operator Control Plane v1 CLI (`op-pulse`, `op-fleet`, `op-audit`, `op-users`,
+// `op-projects`, `op-grant`, `op-override`, `op-control` / `op-project-control`, `op-mcp`).
+// Strictly uses AR_OPERATOR_TOKEN / AR_ADMIN_TOKEN (via env or `--env-file <path>`); NEVER accepts AR_BRIDGE_TOKEN.
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -10,6 +11,7 @@ import {
   OperatorLaneQuotaOverrideInputSchema,
   OperatorPatchProjectControlRequestSchema,
   OperatorPatchUserOverridesRequestSchema,
+  OperatorProjectFilterStatusSchema,
   type OperatorAuditAction,
   type OperatorAuditListResponse,
   type OperatorAuditTargetType,
@@ -20,7 +22,10 @@ import {
   type OperatorPatchProjectControlResponse,
   type OperatorPatchUserOverridesRequest,
   type OperatorPatchUserOverridesResponse,
+  type OperatorProjectFilterStatus,
+  type OperatorProjectsListResponse,
   type OperatorUserPulseResponse,
+  type OperatorUsersListResponse,
 } from '@agentrouter-top/container-protocol'
 import {
   OperatorControlPlaneClient,
@@ -29,13 +34,17 @@ import {
   type OperatorFleetLiveQuery,
   type OperatorActivityDigestQuery,
   type OperatorActivityDigestResponse,
+  type OperatorProjectsListQuery,
   type OperatorUserPulseQuery,
+  type OperatorUsersListQuery,
 } from './operator-client.ts'
 
 export const OPERATOR_CLI_SUBCOMMANDS = [
   'op-pulse',
   'op-fleet',
   'op-audit',
+  'op-users',
+  'op-projects',
   'op-grant',
   'op-override',
   'op-control',
@@ -93,6 +102,18 @@ export type ParsedOperatorCliCommand =
       json: boolean
     }
   | {
+      mode: 'op-users'
+      connection: OperatorConnectionConfig
+      query: OperatorUsersListQuery
+      json: boolean
+    }
+  | {
+      mode: 'op-projects'
+      connection: OperatorConnectionConfig
+      query: OperatorProjectsListQuery
+      json: boolean
+    }
+  | {
       mode: 'op-grant'
       connection: OperatorConnectionConfig
       subject: string
@@ -134,6 +155,56 @@ function parseNullableBoolFlag(raw: string, flagName: string): boolean | null {
   throw new Error(`Invalid value for ${flagName}: "${raw}" (expected true|false|clear)`)
 }
 
+/**
+ * Parse a standard KEY=VALUE dotenv file without logging or echoing secret values.
+ * Supports optional leading `export `, single/double-quoted values, and `#` comments.
+ */
+export function parseOperatorEnvFileContent(content: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  const lines = content.split(/\r?\n/)
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const line = trimmed.startsWith('export ') ? trimmed.slice('export '.length).trim() : trimmed
+    const eqIdx = line.indexOf('=')
+    if (eqIdx <= 0) continue
+    const key = line.slice(0, eqIdx).trim()
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+    let val = line.slice(eqIdx + 1).trim()
+    if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+      val = val
+        .slice(1, -1)
+        .replace(/\\n/g, '\n')
+        .replace(/\\r/g, '\r')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\')
+    } else if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
+      val = val.slice(1, -1)
+    } else {
+      const commentIdx = val.search(/\s+#/)
+      if (commentIdx >= 0) {
+        val = val.slice(0, commentIdx).trim()
+      }
+    }
+    out[key] = val
+  }
+  return out
+}
+
+export function loadOperatorEnvFile(filePath: string): Record<string, string> {
+  const resolved = path.resolve(filePath)
+  let raw: string
+  try {
+    raw = readFileSync(resolved, 'utf8')
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code
+    throw new Error(
+      `Failed to read --env-file "${filePath}"${code ? ` (${code})` : ''}`,
+    )
+  }
+  return parseOperatorEnvFileContent(raw)
+}
+
 export function parseOperatorCliArgs(
   subcommand: OperatorCliSubcommand,
   args: string[],
@@ -152,6 +223,7 @@ export function parseOperatorCliArgs(
   let url: string | undefined
   let operatorToken: string | undefined
   let actor: string | undefined
+  let envFile: string | undefined
   let json = false
   const positionals: string[] = []
 
@@ -167,6 +239,8 @@ export function parseOperatorCliArgs(
   let digestProjectId: string | undefined
   let digestSubject: string | undefined
   let digestMaxMessages: number | undefined
+  let searchQuery: string | undefined
+  let projectListStatuses: OperatorProjectFilterStatus[] | undefined
 
   let auditActor: string | undefined
   let auditAction: OperatorAuditAction | undefined
@@ -214,6 +288,19 @@ export function parseOperatorCliArgs(
         throw new Error('Missing value for --operator-token')
       }
       operatorToken = val
+    } else if (arg.startsWith('--env-file=')) {
+      const val = arg.slice('--env-file='.length).trim()
+      if (!val) {
+        throw new Error('Missing value for --env-file')
+      }
+      envFile = val
+    } else if (arg === '--env-file') {
+      const val = nextVal(arg, i).trim()
+      if (!val) {
+        throw new Error('Missing value for --env-file')
+      }
+      envFile = val
+      i += 1
     } else if (arg === '--url') {
       url = nextVal(arg, i)
       i += 1
@@ -357,12 +444,31 @@ export function parseOperatorCliArgs(
       }
       releaseMode = val
       i += 1
+    } else if (arg === '--q' || arg === '--query') {
+      searchQuery = nextVal(arg, i).trim()
+      i += 1
     } else if (arg === '--status') {
       const val = nextVal(arg, i).trim()
-      if (val !== 'in_progress' && val !== 'archived') {
-        throw new Error(`Invalid --status "${val}" (expected in_progress|archived)`)
+      if (subcommand === 'op-projects') {
+        const parts = val
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const validated: OperatorProjectFilterStatus[] = []
+        for (const p of parts) {
+          const parsed = OperatorProjectFilterStatusSchema.safeParse(p)
+          if (!parsed.success) {
+            throw new Error(`Invalid --status value "${p}"`)
+          }
+          validated.push(parsed.data)
+        }
+        projectListStatuses = validated
+      } else {
+        if (val !== 'in_progress' && val !== 'archived') {
+          throw new Error(`Invalid --status "${val}" (expected in_progress|archived)`)
+        }
+        projectStatus = val
       }
-      projectStatus = val
       i += 1
     } else if (arg === '--release-stale-lease') {
       releaseStaleLease = true
@@ -374,10 +480,49 @@ export function parseOperatorCliArgs(
     }
   }
 
-  const connection = resolveOperatorClientConfig({ url, operatorToken, actor }, env)
+  const effectiveEnv: Record<string, string | undefined> = envFile
+    ? { ...env, ...loadOperatorEnvFile(envFile) }
+    : env
+  const connection = resolveOperatorClientConfig({ url, operatorToken, actor }, effectiveEnv)
 
   if (subcommand === 'op-mcp') {
     return { mode: 'op-mcp', connection }
+  }
+
+  if (subcommand === 'op-users') {
+    if (auditLimit !== undefined && (auditLimit < 1 || auditLimit > 100)) {
+      throw new Error(`Invalid --limit value "${auditLimit}" (expected integer 1..100)`)
+    }
+    const q = searchQuery ?? positionals[0]?.trim()
+    return {
+      mode: 'op-users',
+      connection,
+      query: {
+        ...(q ? { q } : {}),
+        ...(auditLimit !== undefined ? { limit: auditLimit } : {}),
+      },
+      json,
+    }
+  }
+
+  if (subcommand === 'op-projects') {
+    if (auditLimit !== undefined && (auditLimit < 1 || auditLimit > 200)) {
+      throw new Error(`Invalid --limit value "${auditLimit}" (expected integer 1..200)`)
+    }
+    return {
+      mode: 'op-projects',
+      connection,
+      query: {
+        ...(digestSubject ? { subject: digestSubject } : {}),
+        ...(projectListStatuses && projectListStatuses.length > 0
+          ? { status: projectListStatuses }
+          : {}),
+        ...(searchQuery ? { q: searchQuery } : {}),
+        ...(includeArchived !== undefined ? { includeArchived } : {}),
+        ...(auditLimit !== undefined ? { limit: auditLimit } : {}),
+      },
+      json,
+    }
   }
 
   if (subcommand === 'digest' || subcommand === 'op-digest') {
@@ -552,6 +697,32 @@ export function formatAuditSummary(a: OperatorAuditListResponse): string {
   return lines.join('\n')
 }
 
+export function formatUsersListSummary(u: OperatorUsersListResponse): string {
+  const lines: string[] = [
+    `[op-users] app=${u.appId} count=${u.items.length} hasMore=${u.pagination.hasMore}${u.filters.q ? ` q=${JSON.stringify(u.filters.q)}` : ''}`,
+  ]
+  for (const item of u.items) {
+    const label = item.accountName ? `${item.accountName} (${item.subject})` : item.subject
+    lines.push(
+      `  - ${label} | bal=${item.balanceCredits}cr held=${item.heldCredits}cr | projects=${item.activeProjectCount}act/${item.archivedProjectCount}arch | last=${item.lastActivityAt ?? '-'}`,
+    )
+  }
+  return lines.join('\n')
+}
+
+export function formatProjectsListSummary(p: OperatorProjectsListResponse): string {
+  const lines: string[] = [
+    `[op-projects] app=${p.appId} count=${p.items.length} hasMore=${p.pagination.hasMore}${p.filters.subject ? ` subject=${p.filters.subject}` : ''}`,
+  ]
+  for (const item of p.items) {
+    const who = item.accountName ? `${item.accountName} (${item.subject})` : item.subject
+    lines.push(
+      `  - ${item.projectId} [${item.status}/${item.deliveryReleaseMode}/${item.quotaStatus}] ${who} | lease=${item.claimedBy ?? '-'} studio=${item.studioState ?? 'idle'} seq=${item.lastEventSeq} "${item.title.slice(0, 48)}"`,
+    )
+  }
+  return lines.join('\n')
+}
+
 export function parseOperatorDigestArgs(
   args: string[],
   env: Record<string, string | undefined> = process.env,
@@ -644,6 +815,8 @@ export async function executeOperatorCli(
     | OperatorUserPulseResponse
     | OperatorFleetLiveResponse
     | OperatorAuditListResponse
+    | OperatorUsersListResponse
+    | OperatorProjectsListResponse
     | OperatorGrantCreditsResponse
     | OperatorPatchUserOverridesResponse
     | OperatorPatchProjectControlResponse
@@ -675,6 +848,20 @@ export async function executeOperatorCli(
     case 'op-audit': {
       const data = await client.listAuditLogs(command.query)
       return { output: command.json ? JSON.stringify(data, null, 2) : formatAuditSummary(data), data }
+    }
+    case 'op-users': {
+      const data = await client.listUsers(command.query)
+      return {
+        output: command.json ? JSON.stringify(data, null, 2) : formatUsersListSummary(data),
+        data,
+      }
+    }
+    case 'op-projects': {
+      const data = await client.listProjects(command.query)
+      return {
+        output: command.json ? JSON.stringify(data, null, 2) : formatProjectsListSummary(data),
+        data,
+      }
     }
     case 'op-grant': {
       const data = await client.grantOrAdjustCredits(command.subject, command.body)

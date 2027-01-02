@@ -35,8 +35,15 @@ export async function claimProject(
   claimMutexes.set(projectId, chained)
   await prev
 
+  let claimedTx: {
+    updatedRow: Record<string, unknown>
+    leaseTtlSeconds: number
+    leaseExpiresAt: string
+    leaseEpoch: number
+    workerId: string
+  }
   try {
-    return await withTransaction(ctx.pool, async (client) => {
+    claimedTx = await withTransaction(ctx.pool, async (client) => {
       const { rows } = await client.query(`SELECT * FROM projects WHERE id = $1 FOR UPDATE`, [
         projectId,
       ])
@@ -182,9 +189,8 @@ export async function claimProject(
          RETURNING *`,
         [projectId, body.agentId, leaseExpiresAt, nextStatus, claimingExecutorId, isExecutorFailover],
       )
-      const [enrichedProject] = await ctx.enrichProjectRows([updated.rows[0]!], client)
       return {
-        project: enrichedProject ?? ctx.mapProjectRow(updated.rows[0]!),
+        updatedRow: updated.rows[0]!,
         leaseTtlSeconds: body.leaseTtlSeconds,
         leaseExpiresAt,
         leaseEpoch: leaseRow?.leaseEpoch ?? 1,
@@ -196,5 +202,16 @@ export async function claimProject(
     if (claimMutexes.get(projectId) === chained) {
       claimMutexes.delete(projectId)
     }
+  }
+
+  // Enrich strictly AFTER the PG transaction commits and releases the FOR UPDATE row lock
+  // and pool connection (avoids holding DB locks/connections across remote Store HTTP calls).
+  const [enrichedProject] = await ctx.enrichProjectRows([claimedTx.updatedRow])
+  return {
+    project: enrichedProject ?? ctx.mapProjectRow(claimedTx.updatedRow),
+    leaseTtlSeconds: claimedTx.leaseTtlSeconds,
+    leaseExpiresAt: claimedTx.leaseExpiresAt,
+    leaseEpoch: claimedTx.leaseEpoch,
+    workerId: claimedTx.workerId,
   }
 }

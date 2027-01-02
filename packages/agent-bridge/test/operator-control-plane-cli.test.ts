@@ -1,5 +1,7 @@
 // Operator Control Plane v1 CLI, Client & Isolated Operator MCP Tests (RT-15a, RT-15b, R1 P1-1).
 import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { promisify } from 'node:util'
@@ -385,6 +387,214 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
           { status: 200 },
         )
       }
+      if (url.includes('/api/operator/v1/users') && !url.includes('/pulse')) {
+        return new Response(
+          JSON.stringify({
+            ...ENVELOPE,
+            filters: { q: 'alice', limit: 30 },
+            items: [
+              {
+                subject: 'usr_alice',
+                username: 'alice',
+                displayName: 'Alice',
+                accountName: 'Alice',
+                isGuest: false,
+                balanceCredits: 1200,
+                heldCredits: 0,
+                activeProjectCount: 1,
+                archivedProjectCount: 0,
+                totalProjectCount: 1,
+                lastActivityAt: '2026-12-26T19:50:00.000Z',
+                createdAt: '2026-12-01T00:00:00.000Z',
+              },
+            ],
+            pagination: { limit: 30, hasMore: false },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/api/operator/v1/projects') && !url.includes('/control')) {
+        return new Response(
+          JSON.stringify({
+            ...ENVELOPE,
+            filters: {
+              subject: 'usr_alice',
+              statuses: ['open'],
+              q: null,
+              includeArchived: true,
+              limit: 50,
+            },
+            items: [
+              {
+                projectId: 'prj_1',
+                subject: 'usr_alice',
+                accountName: 'Alice',
+                title: 'Main Workspace',
+                kind: 'space',
+                status: 'open',
+                deliveryReleaseMode: 'auto',
+                quotaStatus: 'normal',
+                archived: false,
+                archivedAt: null,
+                claimedBy: null,
+                leaseExpiresAt: null,
+                preferredExecutorId: null,
+                studioState: 'idle',
+                coordinatorStage: null,
+                lastEventSeq: 4,
+                createdAt: '2026-12-26T18:00:00.000Z',
+                updatedAt: '2026-12-26T19:50:00.000Z',
+              },
+            ],
+            pagination: { limit: 50, hasMore: false },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/api/bridge/v1/signals/sig_1/ack')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            changed: true,
+            signal: {
+              seq: 1,
+              id: 'sig_1',
+              topic: 'user.feedback',
+              severity: 'high',
+              status: 'resolved',
+              source: 'customer_ui',
+              projectId: 'prj_1',
+              threadId: null,
+              subject: 'usr_alice',
+              actorRole: 'customer',
+              actorId: 'usr_alice',
+              title: 'Needs help',
+              summary: 'Summary',
+              payload: {},
+              untrustedTelemetry: true,
+              scrubApplied: false,
+              idempotencyKey: null,
+              ackedBy: 'ops-mcp',
+              ackedAt: '2026-12-26T20:00:00.000Z',
+              resolvedBy: 'ops-mcp',
+              resolvedAt: '2026-12-26T20:00:00.000Z',
+              ackNote: 'Resolved',
+              createdAt: '2026-12-26T19:00:00.000Z',
+              updatedAt: '2026-12-26T20:00:00.000Z',
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/api/bridge/v1/signals/sig_1/reply')) {
+        const sigBase = {
+          seq: 1,
+          id: 'sig_1',
+          topic: 'user.feedback',
+          severity: 'high' as const,
+          status: 'acked' as const,
+          source: 'customer_ui' as const,
+          projectId: 'prj_1',
+          threadId: 'thr_1',
+          subject: 'usr_alice',
+          actorRole: 'customer' as const,
+          actorId: 'usr_alice',
+          title: 'Needs help',
+          summary: 'Summary',
+          payload: {},
+          untrustedTelemetry: true as const,
+          scrubApplied: false,
+          idempotencyKey: null,
+          ackedBy: 'ops-mcp',
+          ackedAt: '2026-12-26T20:00:00.000Z',
+          resolvedBy: null,
+          resolvedAt: null,
+          ackNote: null,
+          createdAt: '2026-12-26T19:00:00.000Z',
+          updatedAt: '2026-12-26T20:00:00.000Z',
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            sourceSignal: sigBase,
+            sourceSignalChanged: true,
+            thread: {
+              id: 'thr_1',
+              subject: 'usr_alice',
+              projectId: 'prj_1',
+              kind: 'feedback',
+              status: 'open',
+              title: 'Needs help',
+              priority: 'high',
+              unreadByUserCount: 0,
+              unreadByPlatformCount: 0,
+              lastMessageSeq: 1,
+              lastMessageAt: '2026-12-26T20:00:00.000Z',
+              metadata: {},
+              untrustedTelemetry: true,
+              createdAt: '2026-12-26T19:00:00.000Z',
+              updatedAt: '2026-12-26T20:00:00.000Z',
+            },
+            message: {
+              seq: 1,
+              id: 'tmg_1',
+              threadId: 'thr_1',
+              authorRole: 'operator',
+              authorId: 'ops-mcp',
+              authorName: null,
+              audience: 'agent_only',
+              body: 'Triaged',
+              richBlocks: [],
+              metadata: {},
+              signalId: 'sig_2',
+              untrustedTelemetry: true,
+              scrubApplied: false,
+              idempotencyKey: null,
+              createdAt: '2026-12-26T20:00:00.000Z',
+            },
+            replySignal: { ...sigBase, seq: 2, id: 'sig_2', topic: 'platform.agent_reply' },
+            deduplicated: false,
+          }),
+          { status: 201 },
+        )
+      }
+      if (url.includes('/api/bridge/v1/signals')) {
+        return new Response(
+          JSON.stringify({
+            signals: [
+              {
+                seq: 1,
+                id: 'sig_1',
+                topic: 'user.feedback',
+                severity: 'high',
+                status: 'pending',
+                source: 'customer_ui',
+                projectId: 'prj_1',
+                threadId: null,
+                subject: 'usr_alice',
+                actorRole: 'customer',
+                actorId: 'usr_alice',
+                title: 'Needs help',
+                summary: 'Summary',
+                payload: {},
+                untrustedTelemetry: true,
+                scrubApplied: false,
+                idempotencyKey: null,
+                ackedBy: null,
+                ackedAt: null,
+                resolvedBy: null,
+                resolvedAt: null,
+                ackNote: null,
+                createdAt: '2026-12-26T19:00:00.000Z',
+                updatedAt: '2026-12-26T19:00:00.000Z',
+              },
+            ],
+            lastSeq: 1,
+            hasMore: false,
+          }),
+          { status: 200 },
+        )
+      }
       return new Response(JSON.stringify({ ...ENVELOPE, error: { code: 'not_found', message: '404' } }), {
         status: 404,
       })
@@ -417,6 +627,25 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
       expect(res.output).toContain('workers=1 online')
     }
 
+    const usersCmd = parseCliArgs(['op-users', '--q', 'alice', '--limit', '10'], env)
+    expect(usersCmd.mode).toBe('op-users')
+    if (usersCmd.mode === 'op-users') {
+      const res = await executeOperatorCli(usersCmd, { fetchImpl: mockFetch })
+      expect(res.output).toContain('[op-users]')
+      expect(res.output).toContain('usr_alice')
+    }
+
+    const projectsCmd = parseCliArgs(
+      ['op-projects', '--subject', 'usr_alice', '--status', 'open,claimed'],
+      env,
+    )
+    expect(projectsCmd.mode).toBe('op-projects')
+    if (projectsCmd.mode === 'op-projects') {
+      const res = await executeOperatorCli(projectsCmd, { fetchImpl: mockFetch })
+      expect(res.output).toContain('[op-projects]')
+      expect(res.output).toContain('prj_1')
+    }
+
     expect(seenRequests[0]?.headers.Authorization).toBe('Bearer ar_op_live_tok')
     expect(seenRequests[0]?.headers['X-Operator-Actor']).toBe('ops-cli')
     expect(seenRequests[0]?.headers[OPERATOR_PROTOCOL_VERSION_HEADER]).toBe(
@@ -438,7 +667,12 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
       'operator_fleet_live',
       'operator_grant_credits',
       'operator_patch_user_overrides',
+      'operator_projects_list',
+      'operator_signal_ack',
+      'operator_signal_list',
+      'operator_signal_reply',
       'operator_user_pulse',
+      'operator_users_list',
     ])
 
     const input = new PassThrough()
@@ -455,6 +689,21 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
     input.write(
       `${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'operator_activity_digest', arguments: { hours: 24 } } })}\n`,
     )
+    input.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'operator_users_list', arguments: { q: 'alice' } } })}\n`,
+    )
+    input.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'operator_projects_list', arguments: { subject: 'usr_alice', status: 'open' } } })}\n`,
+    )
+    input.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'operator_signal_list', arguments: { status: 'pending' } } })}\n`,
+    )
+    input.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'operator_signal_reply', arguments: { signalId: 'sig_1', message: 'Triaged', status: 'acked' } } })}\n`,
+    )
+    input.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'operator_signal_ack', arguments: { signalId: 'sig_1', status: 'resolved', note: 'Resolved' } } })}\n`,
+    )
     input.end()
     await runPromise
 
@@ -463,10 +712,11 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
       .trim()
       .split('\n')
       .map((l) => JSON.parse(l) as { id: number; result?: Record<string, unknown> })
-    expect(lines.length).toBe(3)
-    expect((lines[0]?.result?.tools as Array<{ name: string }>).length).toBe(7)
-    expect(lines[1]?.result?.isError).toBe(false)
-    expect(lines[2]?.result?.isError).toBe(false)
+    expect(lines.length).toBe(8)
+    expect((lines[0]?.result?.tools as Array<{ name: string }>).length).toBe(12)
+    for (let idx = 1; idx < lines.length; idx += 1) {
+      expect(lines[idx]?.result?.isError).toBe(false)
+    }
   })
 
   it('sends pid, bridgeVersion and X-Executor-Pid on AgentBridgeClient heartbeats', async () => {
@@ -564,6 +814,65 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
       expect(exitCode).not.toBe(0)
       expect(stdout + stderr).not.toContain('ar_op_flag_leak_canary_777')
       expect(stdout + stderr).not.toContain('custom_unprefixed_secret_999')
+    }
+  })
+
+  it('loads --env-file <path> cleanly (quotes, export, comments, precedence) and still rejects bridge-only env files', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'ar-op-envfile-'))
+    try {
+      const validEnvPath = path.join(tmpDir, 'eu-dev-operator.env')
+      await writeFile(
+        validEnvPath,
+        [
+          '# EU-Dev operator profile',
+          'export AR_OPERATOR_URL="https://dev.desk.example.test/"',
+          "AR_OPERATOR_TOKEN='ar_op_from_env_file_secret'",
+          'AR_OPERATOR_ACTOR=ops-from-file # trailing comment',
+        ].join('\n'),
+        'utf8',
+      )
+
+      // Both `--env-file <path>` and `--env-file=<path>` work and override ambient process.env
+      const parsed1 = parseCliArgs(['op-fleet', '--env-file', validEnvPath], {
+        AR_OPERATOR_URL: 'https://ambient.should.lose',
+        AR_OPERATOR_TOKEN: 'ar_op_ambient_lose',
+      })
+      expect(parsed1.mode).toBe('op-fleet')
+      if (parsed1.mode === 'op-fleet') {
+        expect(parsed1.connection.baseUrl).toBe('https://dev.desk.example.test')
+        expect(parsed1.connection.operatorToken).toBe('ar_op_from_env_file_secret')
+        expect(parsed1.connection.actor).toBe('ops-from-file')
+      }
+
+      // Explicit CLI flags override --env-file
+      const parsed2 = parseCliArgs(
+        ['op-users', `--env-file=${validEnvPath}`, '--url', 'https://override.example.test', '--q', 'luo'],
+        {},
+      )
+      expect(parsed2.mode).toBe('op-users')
+      if (parsed2.mode === 'op-users') {
+        expect(parsed2.connection.baseUrl).toBe('https://override.example.test')
+        expect(parsed2.connection.operatorToken).toBe('ar_op_from_env_file_secret')
+        expect(parsed2.query.q).toBe('luo')
+      }
+
+      // Env file with ONLY AR_BRIDGE_TOKEN must still be rejected
+      const bridgeOnlyPath = path.join(tmpDir, 'bridge-only.env')
+      await writeFile(
+        bridgeOnlyPath,
+        'AR_BRIDGE_URL=https://dev.desk.example.test\nAR_BRIDGE_TOKEN=ar_brg_forbidden\n',
+        'utf8',
+      )
+      expect(() => parseCliArgs(['op-fleet', '--env-file', bridgeOnlyPath], {})).toThrow(
+        /AR_BRIDGE_TOKEN is strictly rejected/,
+      )
+
+      // Missing env file fails cleanly
+      expect(() =>
+        parseCliArgs(['op-fleet', '--env-file', path.join(tmpDir, 'does-not-exist.env')], {}),
+      ).toThrow(/Failed to read --env-file/)
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true })
     }
   })
 })

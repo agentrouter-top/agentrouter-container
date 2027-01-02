@@ -7,6 +7,7 @@ import {
   BillingAccountTypeSchema,
   CreditLedgerEntrySchema,
   DeliveryReleaseModeSchema,
+  ProjectKindSchema,
   ProjectQuotaStatusSchema,
   ProjectQuotaSummarySchema,
   ProjectStatusSchema,
@@ -662,3 +663,80 @@ export const OperatorPatchProjectControlResponseSchema = OperatorEnvelopeMetaSch
 export type OperatorPatchProjectControlResponse = z.infer<
   typeof OperatorPatchProjectControlResponseSchema
 >
+
+// ---- 7. GET /api/operator/v1/users?q=&limit= -------------------------------------------------------------
+
+export const OperatorUsersListItemSchema = z.object({
+  subject: z.string().min(1),
+  username: z.string().nullable(),
+  displayName: z.string().nullable(),
+  accountName: z.string().nullable(),
+  isGuest: z.boolean(),
+  balanceCredits: z.number().int().nonnegative(),
+  heldCredits: z.number().int().nonnegative(),
+  activeProjectCount: z.number().int().nonnegative(),
+  archivedProjectCount: z.number().int().nonnegative(),
+  totalProjectCount: z.number().int().nonnegative(),
+  lastActivityAt: z.string().datetime().nullable(),
+  createdAt: z.string().datetime().nullable(),
+})
+export type OperatorUsersListItem = z.infer<typeof OperatorUsersListItemSchema>
+
+export const OperatorUsersListResponseSchema = OperatorEnvelopeMetaSchema.extend({
+  filters: z.object({
+    q: z.string().nullable(),
+    limit: z.number().int().positive(),
+  }),
+  items: z.array(OperatorUsersListItemSchema),
+  pagination: z.object({
+    limit: z.number().int().positive(),
+    hasMore: z.boolean(),
+  }),
+})
+export type OperatorUsersListResponse = z.infer<typeof OperatorUsersListResponseSchema>
+
+// ---- 8. GET /api/operator/v1/projects?subject=&status=&q=&includeArchived=&limit= ------------------------
+
+export const OperatorProjectFilterStatusSchema = z.union([
+  ProjectStatusSchema,
+  z.literal('archived'),
+])
+export type OperatorProjectFilterStatus = z.infer<typeof OperatorProjectFilterStatusSchema>
+
+export const OperatorProjectsListItemSchema = z.object({
+  projectId: z.string().min(1),
+  subject: z.string().min(1),
+  accountName: z.string().nullable(),
+  title: z.string(),
+  kind: ProjectKindSchema,
+  status: ProjectStatusSchema,
+  deliveryReleaseMode: DeliveryReleaseModeSchema,
+  quotaStatus: ProjectQuotaStatusSchema,
+  archived: z.boolean(),
+  archivedAt: z.string().datetime().nullable(),
+  claimedBy: z.string().nullable(),
+  leaseExpiresAt: z.string().datetime().nullable(),
+  preferredExecutorId: z.string().nullable(),
+  studioState: z.enum(['idle', 'running']).nullable(),
+  coordinatorStage: z.string().nullable(),
+  lastEventSeq: z.number().int().nonnegative(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+})
+export type OperatorProjectsListItem = z.infer<typeof OperatorProjectsListItemSchema>
+
+export const OperatorProjectsListResponseSchema = OperatorEnvelopeMetaSchema.extend({
+  filters: z.object({
+    subject: z.string().nullable(),
+    statuses: z.array(OperatorProjectFilterStatusSchema).nullable(),
+    q: z.string().nullable(),
+    includeArchived: z.boolean(),
+    limit: z.number().int().positive(),
+  }),
+  items: z.array(OperatorProjectsListItemSchema),
+  pagination: z.object({
+    limit: z.number().int().positive(),
+    hasMore: z.boolean(),
+  }),
+})
+export type OperatorProjectsListResponse = z.infer<typeof OperatorProjectsListResponseSchema>

@@ -4,6 +4,8 @@
 import os from 'node:os'
 import { z } from 'zod'
 import {
+  AckPlatformSignalResponseSchema,
+  ListPlatformSignalsResponseSchema,
   OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
   OPERATOR_PROTOCOL_VERSION_HEADER,
   OperatorAuditListResponseSchema,
@@ -12,7 +14,13 @@ import {
   OperatorGrantCreditsResponseSchema,
   OperatorPatchProjectControlResponseSchema,
   OperatorPatchUserOverridesResponseSchema,
+  OperatorProjectsListResponseSchema,
   OperatorUserPulseResponseSchema,
+  OperatorUsersListResponseSchema,
+  ReplyPlatformSignalResponseSchema,
+  type AckPlatformSignalRequest,
+  type AckPlatformSignalResponse,
+  type ListPlatformSignalsResponse,
   type OperatorAuditAction,
   type OperatorAuditListResponse,
   type OperatorAuditTargetType,
@@ -23,7 +31,14 @@ import {
   type OperatorPatchProjectControlResponse,
   type OperatorPatchUserOverridesRequest,
   type OperatorPatchUserOverridesResponse,
+  type OperatorProjectFilterStatus,
+  type OperatorProjectsListResponse,
   type OperatorUserPulseResponse,
+  type OperatorUsersListResponse,
+  type PlatformSignalSeverity,
+  type PlatformSignalStatus,
+  type ReplyPlatformSignalRequest,
+  type ReplyPlatformSignalResponse,
 } from '@agentrouter-top/container-protocol'
 
 export class OperatorHttpError extends Error {
@@ -230,6 +245,29 @@ export interface OperatorAuditQuery {
   until?: string
 }
 
+export interface OperatorUsersListQuery {
+  q?: string
+  limit?: number
+}
+
+export interface OperatorProjectsListQuery {
+  subject?: string
+  status?: OperatorProjectFilterStatus | OperatorProjectFilterStatus[]
+  q?: string
+  includeArchived?: boolean
+  limit?: number
+}
+
+export interface OperatorSignalListQuery {
+  afterSeq?: number
+  topics?: string[]
+  status?: PlatformSignalStatus | PlatformSignalStatus[]
+  severity?: PlatformSignalSeverity | PlatformSignalSeverity[]
+  projectId?: string
+  threadId?: string
+  limit?: number
+}
+
 const SAFE_ACTOR_RE = /^[A-Za-z0-9._:@-]{1,64}$/
 
 export function sanitizeOperatorActor(raw: string | undefined): string {
@@ -329,6 +367,7 @@ export class OperatorControlPlaneClient {
         Accept: 'application/json',
         Authorization: `Bearer ${this.operatorToken}`,
         'X-Operator-Actor': this.actor,
+        'X-Agent-Id': this.actor,
         [OPERATOR_PROTOCOL_VERSION_HEADER]: OPERATOR_CONTROL_PLANE_SCHEMA_VERSION,
       }
       if (body !== undefined) {
@@ -490,6 +529,85 @@ export class OperatorControlPlaneClient {
       'PATCH',
       `/api/operator/v1/projects/${encodeURIComponent(projectId)}/control`,
       OperatorPatchProjectControlResponseSchema,
+      body,
+    )
+  }
+
+  async listUsers(query: OperatorUsersListQuery = {}): Promise<OperatorUsersListResponse> {
+    const params = new URLSearchParams()
+    if (query.q?.trim()) params.set('q', query.q.trim())
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/operator/v1/users${qs ? `?${qs}` : ''}`,
+      OperatorUsersListResponseSchema,
+    )
+  }
+
+  async listProjects(query: OperatorProjectsListQuery = {}): Promise<OperatorProjectsListResponse> {
+    const params = new URLSearchParams()
+    if (query.subject?.trim()) params.set('subject', query.subject.trim())
+    if (query.status) {
+      const statuses = Array.isArray(query.status) ? query.status : [query.status]
+      if (statuses.length > 0) params.set('status', statuses.join(','))
+    }
+    if (query.q?.trim()) params.set('q', query.q.trim())
+    if (query.includeArchived !== undefined) {
+      params.set('includeArchived', String(query.includeArchived))
+    }
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/operator/v1/projects${qs ? `?${qs}` : ''}`,
+      OperatorProjectsListResponseSchema,
+    )
+  }
+
+  async listSignals(query: OperatorSignalListQuery = {}): Promise<ListPlatformSignalsResponse> {
+    const params = new URLSearchParams()
+    if (query.afterSeq !== undefined) params.set('afterSeq', String(query.afterSeq))
+    if (query.topics && query.topics.length > 0) params.set('topics', query.topics.join(','))
+    if (query.status) {
+      const statuses = Array.isArray(query.status) ? query.status : [query.status]
+      if (statuses.length > 0) params.set('status', statuses.join(','))
+    }
+    if (query.severity) {
+      const severities = Array.isArray(query.severity) ? query.severity : [query.severity]
+      if (severities.length > 0) params.set('severity', severities.join(','))
+    }
+    if (query.projectId?.trim()) params.set('projectId', query.projectId.trim())
+    if (query.threadId?.trim()) params.set('threadId', query.threadId.trim())
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.requestJson(
+      'GET',
+      `/api/bridge/v1/signals${qs ? `?${qs}` : ''}`,
+      ListPlatformSignalsResponseSchema,
+    )
+  }
+
+  async replySignal(
+    signalId: string,
+    body: ReplyPlatformSignalRequest,
+  ): Promise<ReplyPlatformSignalResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/signals/${encodeURIComponent(signalId)}/reply`,
+      ReplyPlatformSignalResponseSchema,
+      body,
+    )
+  }
+
+  async ackSignal(
+    signalId: string,
+    body: AckPlatformSignalRequest = {},
+  ): Promise<AckPlatformSignalResponse> {
+    return this.requestJson(
+      'POST',
+      `/api/bridge/v1/signals/${encodeURIComponent(signalId)}/ack`,
+      AckPlatformSignalResponseSchema,
       body,
     )
   }

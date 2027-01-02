@@ -6,7 +6,9 @@ import {
   type OperatorGrantCreditsResponse,
   type OperatorPatchProjectControlResponse,
   type OperatorPatchUserOverridesResponse,
+  type OperatorProjectsListResponse,
   type OperatorUserPulseResponse,
+  type OperatorUsersListResponse,
   type Project,
 } from '@agentrouter-top/container-protocol'
 import type { AiAccessGateService } from '../../access-gate.ts'
@@ -23,6 +25,12 @@ import {
   type OperatorEnvelopeContext,
 } from './operator-control-repo.ts'
 import {
+  listOperatorProjects,
+  listOperatorUsers,
+  type OperatorProjectsDiscoveryQuery,
+  type OperatorUsersDiscoveryQuery,
+} from './operator-discovery-repo.ts'
+import {
   OperatorFleetDomain,
   type FleetLiveQueryOptions,
 } from './operator-fleet-repo.ts'
@@ -36,6 +44,8 @@ export type {
   FleetLiveQueryOptions,
   OperatorAuditListQuery,
   OperatorEnvelopeContext,
+  OperatorProjectsDiscoveryQuery,
+  OperatorUsersDiscoveryQuery,
   UserPulseQueryOptions,
 }
 
@@ -94,6 +104,20 @@ export class OperatorControlPlaneFacade {
       items: result.items,
       pagination: result.pagination,
     }
+  }
+
+  listUsers(
+    envCtx: OperatorEnvelopeContext,
+    query: OperatorUsersDiscoveryQuery = {},
+  ): Promise<OperatorUsersListResponse> {
+    return listOperatorUsers(this.ctx.pool, envCtx, query)
+  }
+
+  listProjects(
+    envCtx: OperatorEnvelopeContext,
+    query: OperatorProjectsDiscoveryQuery = {},
+  ): Promise<OperatorProjectsListResponse> {
+    return listOperatorProjects(this.ctx.pool, envCtx, query)
   }
 
   grantOrAdjustUserCredits(params: {

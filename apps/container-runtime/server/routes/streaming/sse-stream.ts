@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Pool } from 'pg'
 import { resolveProjectEffectiveReleaseMode } from '../../config.ts'
 import { mergeAutoReleaseSubjectsFromOverrides } from '../../domains/operator/operator-overrides-query.ts'
 import { normalizeProjectEventForStream } from '../../domains/projects/event-normalizer.ts'
@@ -6,12 +7,72 @@ import { getSseProjectHub, type SseProjectSubscriber } from '../../domains/proje
 import type { ProjectAccessContext } from '../../domains/shared/types.ts'
 import {
   getExecutorLivenessSnapshot,
+  type ExecutorLivenessSnapshot,
   type ProjectFreshnessSnapshot,
 } from '../../domains/signals/turn-sla-watchdog.ts'
 import type { RouteContext, SseCleanupFn, SseCleanupOptions } from '../helpers.ts'
 
 // Drop stalled SSE subscribers whose socket write buffer exceeds 2 MiB to prevent unbounded RAM growth.
 export const MAX_SSE_BACKPRESSURE_BYTES = 2 * 1024 * 1024
+export const DEFAULT_SSE_EXECUTOR_LIVENESS_CACHE_TTL_MS = 5_000
+
+interface CachedExecutorLivenessEntry {
+  value?: ExecutorLivenessSnapshot
+  expiresAtMs: number
+  inFlight?: Promise<ExecutorLivenessSnapshot>
+}
+
+// Process-level WeakMap keyed by Pool so all SSE tabs share one 5s liveness query (single-flight)
+// without leaking memory or cross-contaminating isolated test pools.
+const sseExecutorLivenessCache = new WeakMap<Pool, Map<number, CachedExecutorLivenessEntry>>()
+
+export function getCachedExecutorLivenessSnapshot(
+  pool: Pool,
+  onlineTtlMs: number,
+  options: {
+    cacheTtlMs?: number
+    nowMs?: number
+    fetchSnapshot?: (p: Pool, ttlMs: number) => Promise<ExecutorLivenessSnapshot>
+  } = {},
+): Promise<ExecutorLivenessSnapshot> {
+  const normalizedOnlineTtlMs = Math.max(5_000, Math.floor(onlineTtlMs))
+  const cacheTtlMs = Math.max(
+    100,
+    Math.floor(options.cacheTtlMs ?? DEFAULT_SSE_EXECUTOR_LIVENESS_CACHE_TTL_MS),
+  )
+  const nowMs = options.nowMs ?? Date.now()
+  const fetchSnapshot = options.fetchSnapshot ?? getExecutorLivenessSnapshot
+
+  let byTtl = sseExecutorLivenessCache.get(pool)
+  if (!byTtl) {
+    byTtl = new Map<number, CachedExecutorLivenessEntry>()
+    sseExecutorLivenessCache.set(pool, byTtl)
+  }
+
+  const existing = byTtl.get(normalizedOnlineTtlMs)
+  if (existing?.value && nowMs < existing.expiresAtMs) {
+    return Promise.resolve(existing.value)
+  }
+  if (existing?.inFlight) {
+    return existing.inFlight
+  }
+
+  const entry: CachedExecutorLivenessEntry = existing ?? { expiresAtMs: 0 }
+  const promise = fetchSnapshot(pool, normalizedOnlineTtlMs)
+    .then((snap) => {
+      entry.value = snap
+      entry.expiresAtMs = (options.nowMs ?? Date.now()) + cacheTtlMs
+      entry.inFlight = undefined
+      return snap
+    })
+    .catch((err) => {
+      entry.inFlight = undefined
+      throw err
+    })
+  entry.inFlight = promise
+  byTtl.set(normalizedOnlineTtlMs, entry)
+  return promise
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : null
@@ -260,7 +321,7 @@ export function openSseStream(
   const keepaliveTimer = setInterval(() => {
     if (!writeSseFrame(': keepalive\n\n', false)) return
     if (!initialFreshness) return
-    void getExecutorLivenessSnapshot(ctx.store.pool, ctx.config.executorOnlineTtlMs)
+    void getCachedExecutorLivenessSnapshot(ctx.store.pool, ctx.config.executorOnlineTtlMs)
       .then((snap) => {
         if (!closed) sendEvent('executor_status', { projectId, ...snap, lastTurnProgressAt }, false)
       })
