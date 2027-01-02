@@ -16,6 +16,13 @@ const EXPECTED_RECIPE_SKILLS: Record<string, readonly string[]> = {
     'swarm-delivery',
     'vault-asset-compounding',
   ],
+  'general-workspace-v1': [
+    'customer-service-guide',
+    'independent-quality-review',
+    'multi-option-explore',
+    'prototype-and-app-craft',
+    'structured-deliverable-craft',
+  ],
   'miniprogram-devops-v1': [
     'align-iterate',
     'customer-service-guide',
@@ -70,7 +77,7 @@ function parseFrontmatter(raw: string): { name: string | null; description: stri
 }
 
 describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skills-Only Architecture)', () => {
-  it('1. maintains exact recipe directory and 13-skill parity (2 customer-service-guides + 11 vertical craft skills)', async () => {
+  it('1. maintains exact recipe directory and 18-skill parity (3 customer-service-guides + 15 vertical craft skills)', async () => {
     const recipeDirs = (await readdir(RECIPE_SKILLS_ROOT, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
@@ -86,7 +93,7 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
       expect(actualSkills).toEqual([...expectedSkills].sort())
       totalSkills += actualSkills.length
     }
-    expect(totalSkills).toBe(13)
+    expect(totalSkills).toBe(18)
   })
 
   it('2. validates YAML frontmatter, valid skill names, line budget, LF endings, zero secrets, and zero UI mode-switcher wording', async () => {
@@ -162,6 +169,18 @@ describe('Site-Isolated Recipe Skills & Main-Agent Customer-Service Guides (Skil
     expect(xgfGuide).toContain('previewQr')
     expect(xgfGuide).toContain('container_report_feedback')
     expect(xgfGuide).not.toMatch(/^- \[ \]/m)
+
+    const generalGuide = await readSkill('general-workspace-v1', 'customer-service-guide')
+    for (const sibling of [
+      'prototype-and-app-craft',
+      'structured-deliverable-craft',
+      'multi-option-explore',
+      'independent-quality-review',
+    ]) {
+      expect(generalGuide, `general customer-service-guide should point to ${sibling}`).toContain(sibling)
+    }
+    expect(generalGuide).not.toMatch(/^- \[ \]/m)
+    expect(generalGuide).not.toMatch(/标书|招标|废标|弱电|青禾/)
   })
 
   it('4. verifies core domain craft & safety invariants across vertical skills', async () => {

@@ -72,6 +72,32 @@ function getBuiltInRecipeMap(): Map<string, ContainerDefinition> {
   return map
 }
 
+function applyBrandEnvOverrides(
+  definition: ContainerDefinition,
+  env: EnvMap,
+): ContainerDefinition {
+  const title = env.CONTAINER_BRAND_TITLE?.trim()
+  const subtitle = env.CONTAINER_BRAND_SUBTITLE?.trim()
+  const welcomeCopy = env.CONTAINER_BRAND_WELCOME_COPY?.trim()
+  const accentColor = env.CONTAINER_BRAND_ACCENT_COLOR?.trim()
+  if (!title && !subtitle && !welcomeCopy && !accentColor) return definition
+
+  return ContainerDefinitionSchema.parse({
+    ...definition,
+    ...(title ? { name: title } : {}),
+    branding: {
+      ...definition.branding,
+      ...(title ? { title } : {}),
+      ...(subtitle ? { subtitle } : {}),
+      ...(welcomeCopy ? { welcomeCopy } : {}),
+      ...(accentColor ? { accentColor } : {}),
+    },
+    ...(title && definition.metadata && typeof definition.metadata === 'object'
+      ? { metadata: { ...definition.metadata, brandName: title } }
+      : {}),
+  })
+}
+
 function applyBillingAndQuotaEnvOverrides(
   definition: ContainerDefinition,
   env: EnvMap,
@@ -314,6 +340,7 @@ export function loadContainerDefinition(
     definition = found
   }
 
+  definition = applyBrandEnvOverrides(definition, env)
   definition = applyBillingAndQuotaEnvOverrides(definition, env, planOverlaysById)
 
   const validation = validateContainerManifest(definition, catalog)

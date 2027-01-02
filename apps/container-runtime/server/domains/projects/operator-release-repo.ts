@@ -31,19 +31,35 @@ export class OperatorReleaseDomain {
     this.ctx = ctx
   }
 
-  async listProjectsForOperator(limit = 100): Promise<OperatorProjectSummary[]> {
+  async listProjectsForOperator(
+    limit = 100,
+    options?: { containerId?: string | null },
+  ): Promise<OperatorProjectSummary[]> {
     const boundedLimit = Math.max(1, Math.min(200, Math.floor(limit)))
-    const { rows } = await this.ctx.pool.query(
-      `SELECT p.*,
-              ca.display_name AS customer_display_name,
-              ca.username AS customer_username
-       FROM projects p
-       LEFT JOIN customer_accounts ca ON ca.subject = p.subject
-       WHERE p.container_id = $1 AND p.purged_at IS NULL AND p.status <> 'purged'
-       ORDER BY p.updated_at DESC, p.created_at DESC
-       LIMIT $2`,
-      [this.ctx.container.id, boundedLimit],
-    )
+    const containerIdFilter = options?.containerId?.trim() || null
+    const { rows } = containerIdFilter
+      ? await this.ctx.pool.query(
+          `SELECT p.*,
+                  ca.display_name AS customer_display_name,
+                  ca.username AS customer_username
+           FROM projects p
+           LEFT JOIN customer_accounts ca ON ca.subject = p.subject
+           WHERE p.container_id = $1 AND p.purged_at IS NULL AND p.status <> 'purged'
+           ORDER BY p.updated_at DESC, p.created_at DESC
+           LIMIT $2`,
+          [containerIdFilter, boundedLimit],
+        )
+      : await this.ctx.pool.query(
+          `SELECT p.*,
+                  ca.display_name AS customer_display_name,
+                  ca.username AS customer_username
+           FROM projects p
+           LEFT JOIN customer_accounts ca ON ca.subject = p.subject
+           WHERE p.purged_at IS NULL AND p.status <> 'purged'
+           ORDER BY p.updated_at DESC, p.created_at DESC
+           LIMIT $1`,
+          [boundedLimit],
+        )
     if (rows.length === 0) return []
 
     const projects = await this.ctx.enrichProjectRows(rows)

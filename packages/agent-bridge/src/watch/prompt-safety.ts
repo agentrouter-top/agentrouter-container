@@ -1,5 +1,6 @@
 import {
   BID_DELIVERY_RECIPE_V1,
+  GENERAL_WORKSPACE_RECIPE_V1,
   INTERNAL_XML_TAG_NAMES,
   stripInternalXmlTags,
   type BridgeAgentProfileResponse,
@@ -200,6 +201,7 @@ export function sanitizeWatchCustomerSummary(
   for (const s of [
     ...DEFAULT_GENERIC_SPECIALISTS,
     ...(BID_DELIVERY_RECIPE_V1.agentProfile?.specialists ?? []),
+    ...(GENERAL_WORKSPACE_RECIPE_V1.agentProfile?.specialists ?? []),
     ...(specialists ?? []),
   ]) {
     roleMap.set(s.id, s.label)
