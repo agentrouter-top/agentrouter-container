@@ -41,6 +41,29 @@ export type VoiceLiveServerMessage =
   | { type: 'turn_complete' }
   | { type: 'error'; code: string; message: string }
 
+export type VoiceLiveUsageSource = 'usage_metadata' | 'audio_fallback'
+
+export interface VoiceLiveUsageDelta {
+  inputTokens: number
+  cacheReadTokens: number
+  outputTokens: number
+  totalTokens: number
+  source: VoiceLiveUsageSource
+  inputAudioBytes?: number
+  outputAudioBytes?: number
+  inputAudioSeconds?: number
+  outputAudioSeconds?: number
+  elapsedSeconds?: number
+}
+
+export interface VoiceLiveAudioStats {
+  inputAudioBytes: number
+  outputAudioBytes: number
+  inputAudioSeconds: number
+  outputAudioSeconds: number
+  elapsedSeconds: number
+}
+
 export interface VoiceLiveSessionConfig {
   sessionId: string
   projectId: string
@@ -58,6 +81,7 @@ export interface VoiceLiveSessionConfig {
 
 export interface VoiceLiveAdapterCallbacks {
   onMessage: (msg: VoiceLiveServerMessage) => void
+  onUsage?: (usage: VoiceLiveUsageDelta) => void
   onClose: (reason?: string) => void
 }
 
@@ -68,6 +92,7 @@ export interface VoiceLiveUpstreamAdapter {
   endTurn(): void
   interrupt(): void
   close(reason?: string): void
+  getAudioStats?: () => VoiceLiveAudioStats
 }
 
 export type VoiceLiveAdapterFactory = (

@@ -6,6 +6,10 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import { computeBillableTokens } from '@agentrouter-top/container-protocol'
+import {
+  assertProjectNotPurgedOrCancelled,
+  assertProjectQuotaAllowsAiExecution,
+} from '../domains/billing/ai-execution-quota-guard.ts'
 import { transcribeAudioWithProvider } from '../domains/voice/asr-client.ts'
 import { HttpError } from '../errors.ts'
 import {
@@ -13,7 +17,6 @@ import {
   decodeHeaderValue,
   headerStr,
   readRawBody,
-  resolveClientIp,
   sendJson,
   type CustomerRouteIdentity,
   type RouteContext,
@@ -189,146 +192,6 @@ async function readAudioUpload(
   }
 }
 
-async function resolveProjectWalletSubject(
-  ctx: RouteContext,
-  projectSubject: string,
-  billingAccountId: string | null,
-): Promise<string> {
-  if (billingAccountId) {
-    const accRes = await ctx.store.pool.query(
-      `SELECT wallet_subject FROM billing_accounts WHERE id = $1`,
-      [billingAccountId],
-    )
-    const walletSubject = accRes.rows[0]?.wallet_subject
-    if (typeof walletSubject === 'string' && walletSubject.trim()) {
-      return walletSubject.trim()
-    }
-  }
-  return projectSubject
-}
-
-async function assertProjectQuotaAllowsVoiceTranscribe(
-  ctx: RouteContext,
-  customer: CustomerRouteIdentity,
-  projectId: string,
-  req: IncomingMessage,
-): Promise<void> {
-  const { store, accessGate } = ctx
-  const { subject, isGuest, isExplicitOperator, access } = customer
-
-  let project = await store.getProjectOrThrow(projectId, access)
-
-  // Check Access Gate (invite / rate limit / daily caps; PR #83 exempts funded accounts from
-  // free-trial daily cap; skipConcurrentTurnLock so composer dictation works while a turn runs).
-  await accessGate.assertAiTurnAllowed({
-    projectId,
-    subject,
-    clientIp: resolveClientIp(req),
-    isGuest,
-    isOperator: isExplicitOperator,
-    skipConcurrentTurnLock: true,
-    studioStatus: project.studioStatus,
-  })
-
-  // Manual-release concierge mode never blocks 0-credit invited pilot customers on PAYG gates
-  if (project.deliveryReleaseMode === 'manual_release') {
-    return
-  }
-
-  let summary = project.usageSummary
-  if (summary?.quotaStatus === 'blocked_insufficient_credits') {
-    const walletSubject = await resolveProjectWalletSubject(
-      ctx,
-      project.subject,
-      project.billingAccountId ?? null,
-    )
-    await store.reconcileBlockedProjectsForSubject(walletSubject)
-    project = await store.getProjectOrThrow(projectId, access)
-    summary = project.usageSummary
-  }
-
-  if (summary?.payerType === 'organization' && summary.payerAccountId) {
-    const memRes = await store.pool.query(
-      `SELECT status FROM billing_account_members
-       WHERE billing_account_id = $1 AND subject = $2`,
-      [summary.payerAccountId, project.subject],
-    )
-    if (memRes.rows[0]?.status === 'disabled') {
-      throw new HttpError(
-        403,
-        'member_disabled',
-        '您在当前企业统一账户中的成员权限已被停用，请联系企业管理员。',
-        { billingAccountId: summary.payerAccountId },
-      )
-    }
-  }
-
-  if (summary?.quotaStatus === 'blocked_hard_cap') {
-    throw new HttpError(
-      402,
-      'project_quota_hard_cap',
-      summary.blockReason ?? '本项目已达到用量上限，已暂停语音转写。',
-      { quotaStatus: 'blocked_hard_cap' },
-    )
-  }
-
-  if (summary?.quotaStatus === 'blocked_member_limit') {
-    throw new HttpError(
-      402,
-      'member_monthly_limit_reached',
-      summary.blockReason ?? '您本月的个人可用额度已达上限，已暂停语音转写。',
-      { quotaStatus: 'blocked_member_limit' },
-    )
-  }
-
-  if (summary?.quotaStatus === 'blocked_insufficient_credits') {
-    throw new HttpError(
-      402,
-      'insufficient_credits_for_overage',
-      summary.blockReason ?? '当前账户余额不足，已暂停语音转写。请充值或开通月卡后继续。',
-      { quotaStatus: 'blocked_insufficient_credits' },
-    )
-  }
-
-  // Catch cross-project wallet drain for metered_overage / pure PAYG accounts when not covered by monthly pass
-  const policy = store.container.pricingPolicy?.usageQuota
-  if (policy?.enabled && policy.overageMode === 'metered_overage' && summary) {
-    const monthlyPassRemaining =
-      summary.monthlyPassTokensTotal !== null
-        ? Math.max(0, summary.monthlyPassTokensTotal - summary.monthlyPassTokensUsed)
-        : 0
-    if (monthlyPassRemaining === 0) {
-      const nonPassBillable = Math.max(0, summary.billableTokens - summary.monthlyTokensCharged)
-      if (nonPassBillable >= summary.effectiveIncludedTokens) {
-        const walletSubject = await resolveProjectWalletSubject(
-          ctx,
-          project.subject,
-          project.billingAccountId ?? null,
-        )
-        const balRes = await store.pool.query(
-          `SELECT balance_credits FROM credit_accounts WHERE subject = $1`,
-          [walletSubject],
-        )
-        const availableCredits = Number(balRes.rows[0]?.balance_credits ?? 0)
-        const minCredits = policy.minCreditsToContinue ?? policy.overageCreditsPerUnit
-        const unpaid = summary.unpaidOverageCredits ?? 0
-        if (unpaid > 0 || availableCredits < minCredits) {
-          throw new HttpError(
-            402,
-            'insufficient_credits_for_overage',
-            '当前账户余额不足，已暂停语音转写。请充值或开通月卡后继续。',
-            {
-              quotaStatus: 'blocked_insufficient_credits',
-              availableCredits,
-              requiredCredits: unpaid + minCredits,
-            },
-          )
-        }
-      }
-    }
-  }
-}
-
 export async function tryRouteProjectVoiceTranscribe(
   ctx: RouteContext,
   customer: CustomerRouteIdentity,
@@ -349,28 +212,7 @@ export async function tryRouteProjectVoiceTranscribe(
   const project = await store.getProjectOrThrow(projectId, access)
 
   // 2. Project lifecycle guard (`409` if purged or cancelled)
-  const stateRes = await store.pool.query(
-    `SELECT purged_at, status FROM projects WHERE id = $1`,
-    [projectId],
-  )
-  const projRow = stateRes.rows[0]
-  if (!projRow) {
-    throw new HttpError(404, 'project_not_found', `Project not found: ${projectId}`)
-  }
-  if (projRow.purged_at) {
-    throw new HttpError(
-      409,
-      'project_purged',
-      `Project ${project.id} has been purged and can no longer accept voice input`,
-    )
-  }
-  if (project.status === 'cancelled' || projRow.status === 'cancelled') {
-    throw new HttpError(
-      409,
-      'project_closed',
-      `Project ${project.id} is cancelled and can no longer accept voice input`,
-    )
-  }
+  await assertProjectNotPurgedOrCancelled(ctx, projectId, project, 'voice input')
 
   // 3. ASR provider enabled check (`503 asr_not_configured`)
   if (!config.asrEnabled || !config.asrBaseUrl || !config.asrApiKey) {
@@ -381,7 +223,9 @@ export async function tryRouteProjectVoiceTranscribe(
   const audio = await readAudioUpload(req, config.asrMaxBytes, config.asrMaxDurationSec)
 
   // 5. Pre-flight quota & access-gate check (strictly BEFORE calling external ASR)
-  await assertProjectQuotaAllowsVoiceTranscribe(ctx, customer, projectId, req)
+  await assertProjectQuotaAllowsAiExecution(ctx, customer, projectId, req, {
+    actionLabel: '语音转写',
+  })
 
   // 6. Call decoupled ASR provider (`openai_compat` | `gemini`)
   const startedAtMs = Date.now()
