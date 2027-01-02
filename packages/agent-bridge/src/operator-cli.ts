@@ -480,9 +480,21 @@ export function parseOperatorCliArgs(
     }
   }
 
-  const effectiveEnv: Record<string, string | undefined> = envFile
-    ? { ...env, ...loadOperatorEnvFile(envFile) }
-    : env
+  let effectiveEnv: Record<string, string | undefined> = env
+  if (envFile) {
+    // Isolate site URL & credential keys strictly to the requested --env-file so ambient
+    // process.env (e.g. prod AR_OPERATOR_URL or AR_OPERATOR_TOKEN) can NEVER cross-contaminate
+    // a site profile that sets AR_BRIDGE_URL or AR_ADMIN_TOKEN, or bypass bridge-only rejection.
+    const {
+      AR_OPERATOR_URL: _dropOpUrl,
+      AR_BRIDGE_URL: _dropBridgeUrl,
+      AR_OPERATOR_TOKEN: _dropOpToken,
+      AR_ADMIN_TOKEN: _dropAdminToken,
+      AR_BRIDGE_TOKEN: _dropBridgeToken,
+      ...ambientWithoutSiteCreds
+    } = env
+    effectiveEnv = { ...ambientWithoutSiteCreds, ...loadOperatorEnvFile(envFile) }
+  }
   const connection = resolveOperatorClientConfig({ url, operatorToken, actor }, effectiveEnv)
 
   if (subcommand === 'op-mcp') {

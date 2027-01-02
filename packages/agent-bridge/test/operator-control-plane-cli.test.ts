@@ -856,16 +856,38 @@ describe('Operator Control Plane v1 CLI, Client & Isolated MCP (RT-15a, RT-15b)'
         expect(parsed2.query.q).toBe('luo')
       }
 
-      // Env file with ONLY AR_BRIDGE_TOKEN must still be rejected
+      // Env file with ONLY AR_BRIDGE_TOKEN must still be rejected — even when ambient env has AR_OPERATOR_TOKEN!
       const bridgeOnlyPath = path.join(tmpDir, 'bridge-only.env')
       await writeFile(
         bridgeOnlyPath,
         'AR_BRIDGE_URL=https://dev.desk.example.test\nAR_BRIDGE_TOKEN=ar_brg_forbidden\n',
         'utf8',
       )
-      expect(() => parseCliArgs(['op-fleet', '--env-file', bridgeOnlyPath], {})).toThrow(
-        /AR_BRIDGE_TOKEN is strictly rejected/,
+      expect(() =>
+        parseCliArgs(['op-fleet', '--env-file', bridgeOnlyPath], {
+          AR_OPERATOR_URL: 'https://prod.should.not.leak',
+          AR_OPERATOR_TOKEN: 'ar_op_ambient_should_not_leak',
+        }),
+      ).toThrow(/AR_BRIDGE_TOKEN is strictly rejected/)
+
+      // Real site profile using AR_BRIDGE_URL + AR_ADMIN_TOKEN must NEVER inherit ambient prod AR_OPERATOR_URL/AR_OPERATOR_TOKEN!
+      const devProfilePath = path.join(tmpDir, 'dev-site-operator.env')
+      await writeFile(
+        devProfilePath,
+        'AR_BRIDGE_URL=https://dev-app.example.test/\nAR_ADMIN_TOKEN=ar_adm_dev_only\n',
+        'utf8',
       )
+      const parsedDev = parseCliArgs(['op-fleet', '--env-file', devProfilePath], {
+        AR_OPERATOR_URL: 'https://prod.desk.example.test',
+        AR_OPERATOR_TOKEN: 'ar_op_prod_must_not_leak',
+        AR_OPERATOR_ACTOR: 'ambient-actor-fallback',
+      })
+      expect(parsedDev.mode).toBe('op-fleet')
+      if (parsedDev.mode === 'op-fleet') {
+        expect(parsedDev.connection.baseUrl).toBe('https://dev-app.example.test')
+        expect(parsedDev.connection.operatorToken).toBe('ar_adm_dev_only')
+        expect(parsedDev.connection.actor).toBe('ambient-actor-fallback')
+      }
 
       // Missing env file fails cleanly
       expect(() =>
